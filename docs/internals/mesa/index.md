@@ -453,7 +453,9 @@ The driver's GL extension policy uses the acceptance set, its recorded exclusion
 names with passing conformance evidence. The screen hides the rest through Mesa's
 `mesa_extension_override`
 ([poulsback_extensions.c](../../../src/gallium/mesa/poulsback/poulsback_extensions.c)), ahead of
-any user value.
+any user value. `MESA_EXTENSION_OVERRIDE` in the environment, even empty, replaces that whole
+setting, so every hidden name is listed again, also the one
+[hidden from ioquake3](#names-hidden-from-one-program), unless the variable takes it out itself.
 
 Some names stay visible regardless:
 
@@ -476,6 +478,25 @@ Some names stay visible regardless:
     The `poulsback-extensions` fixture checks that the screen's override keeps the name, and
     `poulsback-private-mip` checks that an R8 and a GR88 layer import gives one resource sampled
     with the base swizzle and no allocation (class `egl-image`).
+
+#### Names hidden from one program
+
+ioquake3's OpenGL 2 renderer renders its world into RGBA16F textures wherever it finds
+GL_ARB_texture_float. Such a framebuffer is unsupported here
+([limits](../../using/limits.md)); the renderer only logs that and draws on, and the world stays
+black. Without the name it takes RGBA8 textures, so the driver hides the name from that program.
+GL_ATI_texture_float goes with it, as the two share an enable. Every other program keeps both,
+since float textures can be read.
+
+The program is known by its file name up to the first dot: `ioquake3`, which Debian's `openarena`
+starts too, or `ioquake3_opengl2`, the build with the renderer linked in. An OpenGL 1 renderer
+under the same name loses nothing by it. The names stand in
+[poulsback_extensions.c](../../../src/gallium/mesa/poulsback/poulsback_extensions.c) and not in a
+driconf file, because the packages that sit beside the system's Mesa install no such file. The
+entry comes ahead of the user's `mesa_extension_override`, so `+GL_ARB_texture_float` for the
+program in `~/.drirc` brings the name back.
+
+#### Other names
 
 Mesa's EGL frontend sets its platform and client extension names itself. One of them,
 `EGL_ANDROID_blob_cache`, follows from the driver's [program cache](#program-cache).
