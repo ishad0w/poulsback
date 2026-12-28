@@ -1425,7 +1425,8 @@ Limits:
 - a scaled variant needs a straight-line vertex program. When the variant's coordinates do not
   link with the bound vertex program (or a scale dword is past the bound constants), the program
   draws, decided before the draw counts anything; the variant stays refused for that vertex
-  program only;
+  program only. A vertex program that a draw makes for itself (a narrower viewport's, line
+  stipple's) goes without the variant and does not refuse it for the program it is made from;
 - when the fragment backend refuses the variant before anything of the call is drawn, the
   program draws the call and the grouping stays refused (that call's box and bias metrics
   count twice, once); after a drawn part the refusal is that operation's alone, so nothing

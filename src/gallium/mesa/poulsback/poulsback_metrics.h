@@ -100,7 +100,8 @@ void poulsback_metrics_shadow_copy(uint64_t bytes);
 void poulsback_metrics_target_copy(uint64_t bytes);
 /* The verdict for UNITS fragment units
  * (docs/internals/mesa/resources.md#npot-repeat-inside-the-box and
- * #npot-chain-within-one-period); VERTICES are those the scans read. */
+ * #npot-chain-within-one-period); VERTICES are those the scans read. A draw that is prepared again,
+ * with another variant or viewport, counts here and in poulsback_metrics_bias again. */
 enum poulsback_metrics_box {
     POULSBACK_METRICS_BOX_TAKEN,
     POULSBACK_METRICS_BOX_PROGRAM, /* a read, the varying or the vertex program is not a copy */

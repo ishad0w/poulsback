@@ -75,6 +75,13 @@ drawn aliased: the hardware has no coverage for them, and the driver draws their
 the smoothed edge. Smooth points and lines are also one pixel wide (`GL_SMOOTH_POINT_SIZE_RANGE`
 and `GL_SMOOTH_LINE_WIDTH_RANGE` are 1.0 to 1.0); aliased ones reach 16 pixels.
 
+Under a viewport smaller than the window or framebuffer, wide points and lines are drawn past the
+viewport's edge as OpenGL has it. The viewport's edge cuts their width in these cases only: the wide
+outlines and points of the polygon modes `GL_LINE` and `GL_POINT`, a window wider or higher than 2048
+pixels, and a vertex program without room for four more constants and instructions. Points and lines
+whose centre lies outside the viewport may then show inside it. OpenGL ES 2.0 cuts them there by its
+own rules.
+
 In polygon mode `GL_LINE`, an edge flag turned off (`glEdgeFlag(GL_FALSE)`) is exact while the
 primitive lies inside the view volume. When the view volume clips the primitive, the hidden edge
 can move.

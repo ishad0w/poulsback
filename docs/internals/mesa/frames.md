@@ -733,8 +733,9 @@ The frame writer holds the frame's use (`poulsback_frame_use`) and adds every dr
 appends, so no append can go uncounted. Its box is the union of the draws' covers,
 which the context names with each draw:
 
-- a GPU draw's cover is its mask (viewport ∩ scissor, what the ISP's draw mask cuts it
-  to);
+- a GPU draw's cover is its mask (viewport ∩ scissor, for wide points and lines the viewport
+  [with their reach](draw-state.md#wide-points-and-lines-at-the-viewports-edge): what the ISP's draw
+  mask cuts it to);
 - an object's cover is the rectangle it writes (a partial clear's scissor box, the
   stencil's set-up over the whole target);
 - draw-mask objects set the ISP's mask alone and have an empty cover.
