@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: MIT
 # Build the i386 image that `make check` and `make check-series` run in on GitHub
 # (.github/workflows/check.yml, kernel-series.yml): Debian 12 bookworm, with the packages they need,
-# from the Debian archive as it was on 2026-11-28.
+# from the Debian archive as it was on 2026-11-28. The numbers of
+# src/gallium/mesa/poulsback/tests/draw-price.txt hold for its GCC: count them anew with another one.
 #   tools/ci/check-image.sh [TAG]   (default poulsback-check)
 # Docker's default seccomp profile refuses socket() to i386 programs on some hosts, GitHub's runners
 # among them, and `docker build` cannot lift it: the packages are installed in a container without
@@ -36,8 +37,8 @@ apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
     libxcb-glx0-dev libxcb-present-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-sync-dev \
     libxcb-xfixes0-dev libxext-dev libxrandr-dev libxshmfence-dev libxxf86vm-dev libzstd-dev \
     ninja-build openssh-client openssl patch pkg-config python3 python3-mako python3-packaging \
-    python3-venv python3-yaml rsync util-linux xserver-xorg-dev xz-utils zlib1g-dev
+    python3-venv python3-yaml rsync util-linux valgrind xserver-xorg-dev xz-utils zlib1g-dev
 rm -rf /var/lib/apt/lists/*
 '
-docker commit "$name" "$tag" >/dev/null
+docker commit --change 'ENV DRAW_PRICE=required' "$name" "$tag" >/dev/null
 echo "$tag"

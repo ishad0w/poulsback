@@ -93,8 +93,8 @@ check-userspace:
 		timeout --kill-after=10s $$((600 * $(CPU_TIME_SCALE)))s $(PYTHON) -I -B tools/check-userspace.py \
 		$(BUILD_DIR)/userspace "$$libva"
 
-# The Gallium driver's host fixtures, built in the locked Mesa with its build-tests option
-# (tools/quality.py gallium); check-quality reuses that Mesa tree.
+# The Gallium driver's host fixtures, built in the locked Mesa with its build-tests option, and the
+# price of a plain draw (tools/quality.py gallium); check-quality reuses that Mesa tree.
 check-gallium: check-format-tools
 	$(PYTHON) -I -B tools/quality.py gallium $(CHECK_INPUTS) --jobs $(JOBS)
 
