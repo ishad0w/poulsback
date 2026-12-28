@@ -2804,25 +2804,30 @@ static struct poulsback_vertex_shader *create_vertex(nir_shader *nir, nir_shader
     gl_nir_opts(taken); /* the adapter needs st/mesa's folded offsets */
     return poulsback_vertex_shader_create(taken, &refusal);
 }
-/* One of check_capped_values' programs, FRAGMENT, as a vertex program: its coordinate an attribute,
- * its colour a texture coordinate. */
-static void capped_vertex(const char *fragment, bool per_instance,
-                          void (*run)(int n, unsigned cap, float x, float y, float out[2]))
+/* FRAGMENT as a vertex program: its coordinate an attribute, its colour a texture coordinate. */
+struct VertexTwin {
+    std::string source;
+    std::vector<unsigned> attributes;
+    nir_shader *taken;
+    struct poulsback_vertex_shader *vs;
+    struct sgx535_vertex_nir_program p;
+    struct sgx535_vertex_code code;
+};
+static void vertex_twin(const char *fragment, VertexTwin &twin)
 {
     static gl_context context;
-    static struct sgx535_vertex_nir_program p;
-    static struct sgx535_vertex_code code;
-    static Inputs in;
-    static struct sgx535_sim sim;
-    std::string vertex = fragment, why;
-    for (size_t at; (at = vertex.find("gl_TexCoord[0]")) != std::string::npos;)
-        vertex.replace(at, 14, "gl_MultiTexCoord0");
-    vertex.replace(vertex.find("gl_FragColor"), 12, "gl_Position = gl_Vertex; gl_TexCoord[1]");
-    char directory[] = "/tmp/poulsback-vs-cap-XXXXXX";
+    std::string why;
+    twin.source = fragment;
+    twin.attributes.clear();
+    for (size_t at; (at = twin.source.find("gl_TexCoord[0]")) != std::string::npos;)
+        twin.source.replace(at, 14, "gl_MultiTexCoord0");
+    twin.source.replace(twin.source.find("gl_FragColor"), 12,
+                        "gl_Position = gl_Vertex; gl_TexCoord[1]");
+    char directory[] = "/tmp/poulsback-vs-twin-XXXXXX";
     assert(mkdtemp(directory));
     std::string files[2] = {std::string(directory) + "/pair.vert",
                             std::string(directory) + "/pair.frag"};
-    const char *const sources[2] = {vertex.c_str(),
+    const char *const sources[2] = {twin.source.c_str(),
                                     "void main() { gl_FragColor = gl_TexCoord[1]; }\n"};
     for (unsigned i = 0; i < 2; i++) {
         FILE *f = std::fopen(files[i].c_str(), "w");
@@ -2836,13 +2841,26 @@ static void capped_vertex(const char *fragment, bool per_instance,
     want_vertex = false;
     remove_pair(directory);
     assert(linked && vertex_stage);
-    nir_shader *taken;
-    std::vector<unsigned> attributes;
     const char *refusal = nullptr;
-    struct poulsback_vertex_shader *vs = create_vertex(vertex_stage, taken, attributes, refusal);
+    twin.vs = create_vertex(vertex_stage, twin.taken, twin.attributes, refusal);
     const std::vector<struct sgx535_vertex_tc> tc = {
         {.location = VARYING_SLOT_TEX1, .components = 4, .unclamped = 1}};
-    assert(vs && link_vertex(taken, vs, tc, &p, &code) && code.per_instance == per_instance);
+    assert(twin.vs && link_vertex(twin.taken, twin.vs, tc, &twin.p, &twin.code));
+}
+static void drop(VertexTwin &twin)
+{
+    poulsback_vertex_shader_destroy(twin.vs);
+    ralloc_free(twin.taken);
+}
+/* One of check_capped_values' programs, FRAGMENT, as a vertex program. */
+static void capped_vertex(const char *fragment, bool per_instance,
+                          void (*run)(int n, unsigned cap, float x, float y, float out[2]))
+{
+    static VertexTwin twin;
+    static Inputs in;
+    static struct sgx535_sim sim;
+    vertex_twin(fragment, twin);
+    assert(twin.code.per_instance == per_instance);
     for (unsigned cap = 0; cap <= 9; cap++)
         for (int n = 0; n <= 7; n++)
             for (int k = -8; k <= 8; k++) {
@@ -2853,22 +2871,168 @@ static void capped_vertex(const char *fragment, bool per_instance,
                 in.uniform[0] = (uint32_t)n;
                 in.varying[0][VERT_ATTRIB_TEX0][0] = x, in.varying[0][VERT_ATTRIB_TEX0][1] = y;
                 vertex_cap = (float)cap;
-                const bool ran = run_vertex(&sim, vs, p, code, in, attributes, lanes, 0);
+                const bool ran =
+                    run_vertex(&sim, twin.vs, twin.p, twin.code, in, twin.attributes, lanes, 0);
                 vertex_cap = -1.0f;
                 if (!ran)
-                    std::fprintf(stderr, "%s: %s\n", vertex.c_str(), sim.error);
+                    std::fprintf(stderr, "%s: %s\n", twin.source.c_str(), sim.error);
                 assert(ran);
                 run(n, cap, x, y, want);
                 for (unsigned c = 0; c < 2; c++)
                     if (f32(sim.pixel[0].o[4 + c]) != want[c]) {
                         std::fprintf(stderr, "%s: cap %u, n %d, x %g, component %u: %g, want %g\n",
-                                     vertex.c_str(), cap, n, (double)x, c,
+                                     twin.source.c_str(), cap, n, (double)x, c,
                                      (double)f32(sim.pixel[0].o[4 + c]), (double)want[c]);
                         assert(false);
                     }
             }
-    poulsback_vertex_shader_destroy(vs);
-    ralloc_free(taken);
+    drop(twin);
+}
+/* A program's own test for a NaN, x != x or x == x: in both stages it answers as IEEE 754 says, for
+ * a NaN of either sign that comes in or that the program computes, and an infinity equals itself.
+ * Each program is compared with the same expressions on the host. */
+static float flushed(float x)
+{
+    return std::fpclassify(x) == FP_SUBNORMAL ? 0.0f : x;
+}
+static void check_own_nan()
+{
+    static const char *const vertex =
+        "void main() { gl_Position = gl_Vertex; gl_TexCoord[0] = gl_MultiTexCoord0; }\n";
+    static const struct {
+        const char *fragment;
+        void (*run)(float x, float y, float out[2]);
+        bool (*killed)(float x); /* a discard, which no vertex program has */
+        bool numbers = false;    /* no test for a NaN: only numbers go in */
+    } cases[] = {
+        {"void main() { float x = gl_TexCoord[0].x; "
+         "gl_FragColor = vec4(x != x ? 1.0 : 0.0, x == x ? 1.0 : 0.0, 0.0, 1.0); }\n",
+         [](float x, float, float out[2]) { out[0] = x != x, out[1] = x == x; }, nullptr},
+        /* what reads the answer: a select, and a logic with a compare of another value */
+        {"void main() { float x = gl_TexCoord[0].x, y = gl_TexCoord[0].y; "
+         "gl_FragColor = vec4(x != x ? 0.25 : 0.5, x == x && y > 0.0 ? 1.0 : 0.0, 0.0, 1.0); }\n",
+         [](float x, float y, float out[2]) {
+             out[0] = x != x ? 0.25f : 0.5f, out[1] = x == x && flushed(y) > 0.0f;
+         },
+         nullptr},
+        /* a NaN of the program's own, behind a sign */
+        {"void main() { float q = gl_TexCoord[0].x * gl_TexCoord[0].y; "
+         "gl_FragColor = vec4(q != q ? 1.0 : 0.0, -q == -q ? 1.0 : 0.0, 0.0, 1.0); }\n",
+         [](float x, float y, float out[2]) {
+             const float q = flushed(x) * flushed(y);
+             out[0] = q != q, out[1] = q == q;
+         },
+         nullptr},
+        /* vectors */
+        {"void main() { vec2 v = gl_TexCoord[0].xy; "
+         "gl_FragColor = vec4(v != v ? 1.0 : 0.0, all(equal(v, v)) ? 1.0 : 0.0, 0.0, 1.0); }\n",
+         [](float x, float y, float out[2]) {
+             out[0] = x != x || y != y, out[1] = x == x && y == y;
+         },
+         nullptr},
+        /* no such test: a value beside itself under another sign, and two components of one vector */
+        {"void main() { float x = gl_TexCoord[0].x; "
+         "gl_FragColor = vec4(abs(x) != -x ? 1.0 : 0.0, abs(x) == -x ? 1.0 : 0.0, 0.0, 1.0); }\n",
+         [](float x, float, float out[2]) {
+             out[0] = std::fabs(flushed(x)) != -flushed(x);
+             out[1] = std::fabs(flushed(x)) == -flushed(x);
+         },
+         nullptr, true},
+        {"void main() { vec4 p = gl_TexCoord[0]; "
+         "gl_FragColor = vec4(p.x != p.y ? 1.0 : 0.0, p.x == p.y ? 1.0 : 0.0, 0.0, 1.0); }\n",
+         [](float x, float y, float out[2]) {
+             out[0] = flushed(x) != flushed(y), out[1] = flushed(x) == flushed(y);
+         },
+         nullptr, true},
+        /* a uniform (uniform dword 0 is X) */
+        {"uniform float u; void main() { gl_FragColor = vec4(u != u ? 1.0 : 0.0, "
+         "u == u ? gl_TexCoord[0].w : 0.5, 0.0, 1.0); }\n",
+         [](float x, float, float out[2]) { out[0] = x != x, out[1] = x == x ? 1.0f : 0.5f; },
+         nullptr},
+        /* a branch */
+        {"uniform float u; uniform int n; void main() { float a = gl_TexCoord[0].x, c = 0.0; "
+         "for (int i = 0; i < n; i++) { if (a != a) break; c += 1.0; a *= gl_TexCoord[0].y; } "
+         "gl_FragColor = vec4(c, u == u ? 1.0 : 0.0, 0.0, 1.0); }\n",
+         [](float x, float y, float out[2]) {
+             float a = flushed(x);
+             out[0] = 0.0f, out[1] = x == x;
+             for (int i = 0; i < 3 && a == a; i++)
+                 out[0] += 1.0f, a = flushed(a * flushed(y));
+         },
+         nullptr},
+        {"void main() { if (gl_TexCoord[0].x != gl_TexCoord[0].x) discard; "
+         "gl_FragColor = vec4(0.5, 0.25, 0.0, 1.0); }\n",
+         [](float, float, float out[2]) { out[0] = 0.5f, out[1] = 0.25f; },
+         [](float x) { return x != x; }},
+        {"void main() { if (gl_TexCoord[0].x == gl_TexCoord[0].x) discard; "
+         "gl_FragColor = vec4(0.5, 0.25, 0.0, 1.0); }\n",
+         [](float, float, float out[2]) { out[0] = 0.5f, out[1] = 0.25f; },
+         [](float x) { return x == x; }},
+    };
+    static const uint32_t values[] = {
+        0x7fc00000u, 0xffc00000u, 0x7fffffffu, 0x7f800001u, 0xff800001u,              /* NaNs */
+        0x7f800000u, 0xff800000u, 0x7f7fffffu, 0xff7fffffu, 0x00000000u, 0x80000000u, /* ends */
+        0x00000001u, 0x807fffffu, 0x00800000u, 0x3f800000u, 0xbf800000u, 0x3f000000u, 0xc0490fdbu};
+    static struct sgx535_sim sim;
+    static Inputs in;
+    static struct sgx535_fs_nir ir;
+    static struct sgx535_fs_program body;
+    static VertexTwin twin;
+    const unsigned lanes[4] = {0, 0, 0, 0};
+    for (const auto &k : cases) {
+        char directory[] = "/tmp/poulsback-fs-nan-XXXXXX";
+        Textures textures;
+        assert(mkdtemp(directory));
+        compile_pair(directory, 120, vertex, k.fragment, ir, body);
+        remove_pair(directory);
+        assert(body.color_form == SGX535_FS_COLOR_FLOAT);
+        std::vector<uint32_t> code(body.words, body.words + 2 * body.instruction_count);
+        code.push_back(0);
+        code.push_back(0xf8040140u);
+        if (!k.killed)
+            vertex_twin(k.fragment, twin);
+        for (const uint32_t x : values)
+            for (const uint32_t y : values) {
+                float want[2], got[2][2] = {};
+                if (k.numbers && !(std::isfinite(f32(x)) && std::isfinite(f32(y))))
+                    continue;
+                std::memset(&in, 0, sizeof(in));
+                in.textures = &textures;
+                in.uniform[0] = x, in.uniform[1] = 3;
+                in.height = 64.0f, in.ysign = 1.0f;
+                for (auto &varying : in.varying)
+                    for (const unsigned at :
+                         {(unsigned)VARYING_SLOT_TEX0, (unsigned)VERT_ATTRIB_TEX0})
+                        varying[at][0] = f32(x), varying[at][1] = f32(y), varying[at][3] = 1.0f;
+                k.run(f32(x), f32(y), want);
+                load(&sim, &ir, &body, in);
+                bool ran = sgx535_sim_run(&sim, code.data(), (uint32_t)code.size() / 2u);
+                const bool killed =
+                    (body.kill != 0xffu && f32(sim.pixel[0].r[body.kill]) != 0.0f) ||
+                    (body.kill_pred && !sim.pixel[0].p[1]);
+                for (unsigned c = 0; c < 2; c++)
+                    got[0][c] = got[1][c] = operand(&sim, 0, body.color[c]);
+                if (ran && !k.killed) {
+                    ran =
+                        run_vertex(&sim, twin.vs, twin.p, twin.code, in, twin.attributes, lanes, 0);
+                    for (unsigned c = 0; c < 2; c++)
+                        got[1][c] = f32(sim.pixel[0].o[4 + c]);
+                }
+                if (!ran || killed != (k.killed && k.killed(f32(x))) ||
+                    std::memcmp(got[0], want, sizeof(want)) ||
+                    std::memcmp(got[1], want, sizeof(want))) {
+                    std::fprintf(
+                        stderr,
+                        "%s: x %08x, y %08x: fragment %g %g%s, vertex %g %g, want %g %g%s\n",
+                        k.fragment, x, y, (double)got[0][0], (double)got[0][1],
+                        killed ? " killed" : "", (double)got[1][0], (double)got[1][1],
+                        (double)want[0], (double)want[1], ran ? "" : sim.error);
+                    assert(false);
+                }
+            }
+        if (!k.killed)
+            drop(twin);
+    }
 }
 /* --vertex: NIR, the pair's vertex stage as lower_io leaves it, compiled as the driver takes it
  * from st/mesa (create_vertex) and linked
@@ -3046,6 +3210,7 @@ static void self_checks()
     check_loop_trips();
     check_loop_exits();
     check_capped_values();
+    check_own_nan();
     check_vertex_loop_trips();
 }
 

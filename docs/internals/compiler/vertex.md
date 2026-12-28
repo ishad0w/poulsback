@@ -66,6 +66,10 @@ Comparisons produce 0.0 or 1.0 through arithmetic steps. For comparisons of two
 variable float values, separate operand scaling preserves the ordering of
 adjacent normal values even if their unscaled difference underflows.
 
+A value compared with itself takes no steps: `x != x` is max(min(-|x|, 1), 0), 1 for a NaN alone, as
+MIN and MAX return the operand that is not a NaN, and `x == x` one minus that. The fragment stage
+[answers alike](fragment.md#comparisons).
+
 A select is TEST p0 on its condition, then a move of one side and a
 p0-predicated move of the other. So an unselected NaN or infinity (a spotlight's
 pow outside its cone, atan's 1/0, refract's sqrt of a negative) never reaches

@@ -595,9 +595,15 @@ predicate for a branch, a sole discard or [predicated moves](#conditions). inf -
 tests unequal. So `==` and `!=` of two float operands that are not finite constants test max(|d|, 0)
 instead (MAX returns the non-NaN operand):
 
-- inf equals inf, and a NaN operand compares equal as in the vertex
-  stage.
+- inf equals inf, and a NaN operand compares equal to any other value, as in the
+  vertex stage.
 - The compare costs one more instruction, the MAX, and by TEST two, the difference and the MAX.
+
+A value compared with itself is a program's own test for a NaN, and answers as IEEE 754 says in both
+stages: `x != x` holds for a NaN alone. The adapter makes `|x| >= 0` of `x == x`, false for a NaN
+alone, and `max(|x|, -1) < 0` of `x != x`: MAX gives -1 for a NaN and a number not below 0 for all
+else, an infinity too. Neither costs more than the difference and the MAX. How to check:
+`check_own_nan` in `test_fs_nir.cpp`, both stages.
 
 TEST takes any two operands. A difference made for `movc` or MAX costs a copy of the first one where
 neither is a temporary or PA (two uniforms).

@@ -284,10 +284,12 @@ kinds of shader differ. OpenGL 2.1 and GLSL 1.20 leave the answer open:
 | In a fragment shader, with a variable | false | false | true | false |
 | In a fragment shader, with a constant | false | false | false | true |
 
-So `x != x` does not find a NaN. An `if` of a vertex shader may take `>=` with a constant as false,
-and the compiler may turn a comparison round and swap what depends on it: do not rely on any of
-these answers. Two equal infinities compare as equal numbers do, but for `<=` and `>=` in a fragment
-shader, which are false.
+A value compared with itself does answer right: `x != x` is true for a NaN alone, and `x == x` false
+for it alone. Mesa may join such a test with another comparison of the same value into one of the
+table, so keep it in an `if` of its own. An `if` of a vertex shader may take `>=` with a constant as
+false, and the compiler may turn a comparison round and swap what depends on it: do not rely on any
+of the table's answers. Two equal infinities compare as equal numbers do, but for `<=` and `>=` in a
+fragment shader, which are false.
 
 ## Polygon offset
 

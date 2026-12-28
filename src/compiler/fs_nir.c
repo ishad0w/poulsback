@@ -1838,6 +1838,24 @@ static bool alu(struct adapter *a, nir_alu_instr *alu)
             in.src[s] = r.v, in.mod[s] = r.mod;
         }
         in.imm = (op == SGX535_FS_SEQ || op == SGX535_FS_SNE) && alu->no_signed_wrap;
+        /* Of a value and itself, a test for a NaN: |x| >= 0 fails for that alone, and max(|x|, -1)
+         * is below 0 for that alone, as MAX returns the other operand. */
+        if ((op == SGX535_FS_SEQ || op == SGX535_FS_SNE) && in.src[0] == in.src[1] &&
+            in.mod[0] == in.mod[1]) {
+            const uint16_t zero = constant(a, 0.0f);
+            if (op == SGX535_FS_SEQ)
+                in = (struct sgx535_fs_instruction){
+                    .op = SGX535_FS_SGE, .src = {in.src[0], zero}, .mod = {SGX535_USE_ABS}};
+            else
+                in = (struct sgx535_fs_instruction){
+                    .op = SGX535_FS_SLT,
+                    .src = {emit(a,
+                                 (struct sgx535_fs_instruction){
+                                     .op = SGX535_FS_MAX,
+                                     .src = {in.src[0], constant(a, 1.0f)},
+                                     .mod = {SGX535_USE_ABS, SGX535_USE_NEG}}),
+                            zero}};
+        }
         return !a->failed && bind(a, d, 0, in);
     }
     return refuse(a, nir_op_infos[alu->op].name);
