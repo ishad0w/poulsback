@@ -16,6 +16,7 @@
  * usage: poulsback-fs-nir [--words] [--rounds N] [--seed S] VERT FRAG
  *        poulsback-fs-nir --vertex [--words] [--rounds N] [--seed S] VERT FRAG
  *        poulsback-fs-nir --link-verdict VERT FRAG
+ *        poulsback-fs-nir --checks
  * Prints one SHADER line; --words prints every word with the model's text
  * for independent decoding. A source comment `compare-marks MARKED PLAIN` states how many
  * of the adapter's SEQ and SNE carry imm 1 (compares of integers, Booleans and converted
@@ -3029,13 +3030,31 @@ static int vertex_words(const char *name, nir_shader *nir, long most, unsigned r
     return few;
 }
 
-int main(int argc, char **argv)
+/* What needs no shader of the caller's: once for a list of shaders (--checks). */
+static void self_checks()
 {
     check_texture_resources();
+    check_three_component_slots_are_uvst();
+    check_point_coord_is_tc0();
+    check_guarded_loop_blend();
+    check_external_sampler_is_2d();
+    check_split_pairs();
+    check_split_limits();
+    check_spill_plan();
+    check_packable_varyings();
+    check_logic_of_uniforms();
+    check_loop_trips();
+    check_loop_exits();
+    check_capped_values();
+    check_vertex_loop_trips();
+}
+
+int main(int argc, char **argv)
+{
     static gl_context context;
     bool words = false, require_admitted = false;
     bool gles2 = false, require_per_instance = false;
-    bool verdict = false, vertex = false;
+    bool verdict = false, vertex = false, checks = false;
     unsigned rounds = 64;
     int arg = 1;
     for (; arg < argc && argv[arg][0] == '-' && argv[arg][1] == '-'; arg++) {
@@ -3051,6 +3070,8 @@ int main(int argc, char **argv)
             verdict = true;
         else if (!std::strcmp(argv[arg], "--vertex"))
             vertex = true;
+        else if (!std::strcmp(argv[arg], "--checks"))
+            checks = true;
         else if (!std::strcmp(argv[arg], "--rounds") && arg + 1 < argc)
             rounds = (unsigned)std::atoi(argv[++arg]);
         else if (!std::strcmp(argv[arg], "--seed") && arg + 1 < argc)
@@ -3058,7 +3079,12 @@ int main(int argc, char **argv)
         else
             return 2;
     }
-    if (argc - arg != 2)
+    if (checks && argc == arg) {
+        self_checks();
+        std::puts("CHECKS: OK");
+        return 0;
+    }
+    if (checks || argc - arg != 2)
         return 2;
     const long reserved = stated(argv + arg, "reserved-constants ");
     /* a stated bound pins the compiled program: a refusal must fail it, not skip its check */
@@ -3068,19 +3094,6 @@ int main(int argc, char **argv)
                         stated(argv + arg, "compare-marks ") >= 0 ||
                         stated(argv + arg, "alpha-dead-saves-at-least ") >= 0 || reserved >= 0;
     const char *name = argv[arg + 1];
-    check_three_component_slots_are_uvst();
-    check_point_coord_is_tc0();
-    check_guarded_loop_blend();
-    check_external_sampler_is_2d();
-    check_split_pairs();
-    check_split_limits();
-    check_spill_plan();
-    check_packable_varyings();
-    check_logic_of_uniforms();
-    check_loop_trips();
-    check_loop_exits();
-    check_capped_values();
-    check_vertex_loop_trips();
     Textures textures;
     std::string why;
     /* as st/mesa links for poulsback_screen.c's caps, with the vertex stage */

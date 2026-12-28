@@ -649,6 +649,9 @@ The gate builds the fixture (`poulsback-fs-nir`, declared in
 and each vertex shader with the fragment shader of the same name. The list holds no `fs-pins`
 entry.
 
+The fixture has checks of its own, which need no shader of the list: of loops' bounds, spills, splits
+and lowerings. The gate runs them once (`poulsback-fs-nir --checks`) and names them `self-checks`.
+
 The fixture links the stage it runs for the NIR options of the driver's screen, so the passes that
 the state tracker runs before the driver take part. The fragment program that NIR's values come from
 is linked once more with its floors kept whole. An option that takes one apart, for a pass to regroup,
