@@ -54,6 +54,13 @@ static const struct sgx535_use_instruction refused[] = {
     OP(FDSX, .dst = R(1), .src = {NONE, SA(2), SA(2)}),
     OP(FRCP, .dst = R(1), .src = {NONE, R(2), R(3)}),
     OP(MOV, .dst = R(1), .src = {NONE, NEG(R, 2), NONE}),
+    /* the tested source has no extension; no modifiers, and four tests alone */
+    OP(MOVC, .test = SGX535_USE_TEST_LT, .dst = R(1), .src = {SA(0), R(2), R(3)}),
+    OP(MOVC, .test = SGX535_USE_TEST_LT, .dst = R(1), .src = {NEG(R, 0), R(2), R(3)}),
+    OP(MOVC, .test = SGX535_USE_TEST_LT, .dst = R(1), .src = {R(0), NEG(R, 2), R(3)}),
+    OP(MOVC, .test = SGX535_USE_TEST_LT, .dst = R(1), .src = {R(0), R(2), ABS(R, 3)}),
+    OP(MOVC, .test = SGX535_USE_TEST_GT, .dst = R(1), .src = {R(0), R(2), R(3)}),
+    OP(MOVC, .test = SGX535_USE_TEST_LE, .dst = R(1), .src = {R(0), R(2), R(3)}),
     OP(TEST, .test = 6, .src = {NONE, R(1), R(2)}),
     OP(TEST, .end = 1, .src = {NONE, R(1), R(2)}),
     OP(PCKU8F32, .mask = 7, .dst = O(0), .src = {NONE, R(0), R(1)}),
@@ -567,6 +574,37 @@ static void test_fdpc_planes(void)
     }
 }
 
+/* MOVC chooses as IEEE 754 does for numbers, zeros, infinities and NaNs, but takes a denormal for
+ * zero; the arms pass unchanged. */
+static void test_movc_sim(void)
+{
+    enum { LT = 1, GE = 2, EQ = 4, NE = 8 };
+    static const struct {
+        uint32_t x;
+        unsigned holds;
+    } rows[] = {
+        {0x00000000, GE | EQ}, {0x80000000, GE | EQ}, {0x00000001, GE | EQ}, {0x80000001, GE | EQ},
+        {0x007fffff, GE | EQ}, {0x807fffff, GE | EQ}, {0x00800000, GE | NE}, {0x80800000, LT | NE},
+        {0x3f800000, GE | NE}, {0xbf800000, LT | NE}, {0x7f7fffff, GE | NE}, {0xff7fffff, LT | NE},
+        {0x7f800000, GE | NE}, {0xff800000, LT | NE}, {0x7fc00000, NE},      {0xffc00000, NE},
+        {0x7fffffff, NE},      {0x7f800001, NE},
+    };
+    static const uint8_t test[] = {SGX535_USE_TEST_LT, SGX535_USE_TEST_GE, SGX535_USE_TEST_EQ,
+                                   SGX535_USE_TEST_NE};
+    for (unsigned r = 0; r < sizeof(rows) / sizeof(rows[0]); r++)
+        for (unsigned t = 0; t < 4; t++) {
+            const struct sgx535_use_instruction in =
+                OP(MOVC, .test = test[t], .end = 1, .dst = R(1), .src = {R(0), SA(1), SA(2)});
+            struct sgx535_sim sim = {.sa = {[1] = 0x80000001, [2] = 0xffc12345}};
+            uint32_t w[2] = {0, 0};
+            EXPECT(sgx535_use_encode(&in, w) == SGX535_USE_OK);
+            for (unsigned p = 0; p < 4; p++)
+                sim.pixel[p].r[0] = rows[r].x;
+            EXPECT_RUN(sim, sgx535_sim_run(&sim, w, 1));
+            EXPECT(sim.pixel[0].r[1] == sim.sa[rows[r].holds >> t & 1u ? 1 : 2]);
+        }
+}
+
 int main(int argc, char **argv)
 {
     unsigned i;
@@ -621,6 +659,7 @@ int main(int argc, char **argv)
         test_imae_sim();
         test_local_sim();
         test_f16_sim();
+        test_movc_sim();
     }
     if (!dump && sgx535_use_encode(NULL, NULL) != SGX535_USE_ERR_ARGUMENT)
         failures++;

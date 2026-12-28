@@ -261,6 +261,9 @@ static unsigned compiled;
 void poulsback_metrics_loop_unwitnessed(void)
 {
 }
+void poulsback_metrics_work_given_up(void)
+{
+}
 void poulsback_metrics_compiled(enum poulsback_metrics_compile what)
 {
     (void)what;
@@ -2077,14 +2080,12 @@ static void test_shader_facts(void)
                                       (sgx535_loop_vertex_price(20) * vertices));
     CHECK(whole > 447u);
     for (unsigned over = 0; over < 2; over++) {
-        vs->ir.trips =
-            (struct sgx535_loop_trips){.count = 1,
-                                       .known = true,
-                                       .loop[0] = {.top = 1,
-                                                   .compare = SGX535_LOOP_GE,
-                                                   .limit_kind = SGX535_LOOP_LIMIT_CONSTANT,
-                                                   .step = 1.0f,
-                                                   .limit = (float)(whole - 1u + over)}};
+        vs->ir.trips = (struct sgx535_loop_trips){.count = 1,
+                                                  .known = true,
+                                                  .loop[0] = {.top = 1,
+                                                              .compare = SGX535_LOOP_GE,
+                                                              .step = 1.0f,
+                                                              .limit = (float)(whole - 1u + over)}};
         const struct sgx535_loop_draw l =
             poulsback_vertex_shader_loops(vs, NULL, 0, vertices, 0, false);
         CHECK(l.cut == (bool)over && l.cap == whole - over && l.passes == whole);

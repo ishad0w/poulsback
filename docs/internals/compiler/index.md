@@ -279,9 +279,9 @@ of more than 16 loops (`SGX535_LOOP_TRIPS`) has no known bound. In any other, a 
   past 2^23, with no `continue` that could skip the add (a phi, or a register where an adapter's NIR
   is out of SSA: the vertex adapter's, and the fragment adapter's outer-guard path);
 - one break at its top level, alone in its block's end, compares the counter (or the counter plus a
-  constant of at most 2^23, or the counter behind its step) against any 32-bit float constant, a
-  direct float or integer uniform dword, or the lesser of two values of which one is such a limit.
-  The comparison may be one of several conditions any of which ends the loop;
+  constant of at most 2^23, or the counter behind its step) against any 32-bit float constant or a
+  limit that uniforms and constants bound ([below](#limits-computed-from-uniforms)). The comparison
+  may be one of several conditions any of which ends the loop;
 - its body's loops are known too.
 
 The count is an upper bound: what else ends a loop only makes it shorter. Where constants alone make
@@ -297,12 +297,44 @@ Sequential loops add. For each loop:
 - A loop with several breaks, or inner loops inside an `if`, is counted as if every round ran
   them all: the count can only be too high, so a known bound may report a draw the cap did not
   cut, never miss one.
-- Anything else (a counter with another update, a limit otherwise computed in the shader, an
-  indirect uniform) makes the whole program's bound unknown.
+- Anything else (a counter with another update, a limit that no uniform bounds, an indirect uniform)
+  makes the whole program's bound unknown.
 
 At each draw the context evaluates the tops from the bound uniform values (`sgx535_loop_tops`;
 a limit no float compare reaches counts as endless, and so does a counter that ends past 2^23, where
 its sum with a constant may leave F32's exact integers).
+
+#### Limits computed from uniforms
+
+A blur's radius from its width, `int(ceil(1.5 * sigma)) * 2`, is a limit that the shader computes
+and the draw can know. The adapter exports what it is computed from: at most 32 values for a
+program's loops (`SGX535_LOOP_VALUES`), each one of `enum sgx535_loop_limit` over earlier ones:
+
+- direct float and integer uniform dwords and constants;
+- sums, products, MIN, MAX, negation, magnitude, `fract`, reciprocals, `<`, `>=` and a choice by
+  them; `floor`, `ceil` and `trunc` are made of these;
+- "any number, or a NaN" for everything else.
+
+The limit is taken when these give the end that bounds the rounds: an upper one for a counter that
+rises, a lower one for one that falls (`sgx535_nir_trip_bounded`). So `min(u, x)` bounds a counter
+that rises whatever x is, and `max(u, x)` does not.
+
+The draw works the values out as ranges in which the USSE's own result lies
+(`sgx535_loop_limit.h`). The count of rounds takes the end that gives more of them:
+
+- A sum or product of two single numbers is the USSE's, bit for bit
+  ([arithmetic](fragment.md#the-usses-arithmetic)). With ranges it is wider by four units of the
+  last place, a reciprocal by 2^-16 of itself.
+- A denormal is anything between it and zero, also as a constant limit.
+- An infinity or a NaN, from a uniform or an overflow, is any number or a NaN, and so is a product
+  or a sum with one. MIN and MAX return the operand that is no NaN, so their other end holds.
+- A compare that is open for its ranges is 0.0 or 1.0, and a choice by it either value.
+
+A limit that stays without that end is endless: the draw gets the cap of an unknown bound.
+
+How to check: `loop_limits` in `test_sgx535_fs.c` holds random expressions, with everything rolled
+that is open in the USSE's result, against their ranges; `check_loop_trips` and
+`check_vertex_loop_trips` in `test_fs_nir.cpp` compare the tops with the loops' own rounds.
 
 ### Truncation reports
 

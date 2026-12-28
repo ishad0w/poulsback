@@ -242,6 +242,32 @@ static bool compare_per_select(nir_shader *s)
     return nir_progress(progress, impl, nir_metadata_control_flow);
 }
 
+/* AND and OR of a compare that nothing else reads become a select by it, which spares the compare
+ * its own 1.0 and 0.0 (docs/internals/compiler/fragment.md#conditions). Of two, not the one of
+ * uniforms alone, whose 1.0 or 0.0 the draw supplies. */
+static bool logic_to_select(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+    int compare = -1;
+    (void)data;
+    if (alu->def.bit_size != 1 || (alu->op != nir_op_iand && alu->op != nir_op_ior))
+        return false;
+    for (unsigned k = 0; k < 2; k++) {
+        const nir_alu_instr *x = nir_def_as_alu_or_null(alu->src[k].src.ssa);
+        if (x && nir_alu_instr_is_comparison(x) && list_is_singular(&x->def.uses) &&
+            (compare < 0 || !nir_src_is_always_uniform(alu->src[k].src)))
+            compare = (int)k;
+    }
+    if (compare < 0)
+        return false;
+    b->cursor = nir_before_instr(&alu->instr);
+    nir_def *const c = nir_ssa_for_alu_src(b, alu, (unsigned)compare), *const other =
+                                                                           nir_ssa_for_alu_src(
+                                                                               b, alu, !compare);
+    nir_def_replace(&alu->def, alu->op == nir_op_iand ? nir_bcsel(b, c, other, nir_imm_false(b))
+                                                      : nir_bcsel(b, c, nir_imm_true(b), other));
+    return true;
+}
+
 #define NO_VALUE 0xffffu
 
 /* The FMAD is NIR's fmad, the product rounded before the add, but it is declared as ffma so that
@@ -1123,6 +1149,7 @@ static nir_shader *lowered(const nir_shader *source, struct adapter *a)
         NIR_PASS(_, s, nir_opt_copy_prop);
         NIR_PASS(_, s, nir_opt_dce);
     } while (fused);
+    NIR_PASS(_, s, nir_shader_alu_pass, logic_to_select, nir_metadata_control_flow, NULL);
     if (a->array_selects)
         NIR_PASS(_, s, compare_per_select);
     /* Booleans become floats once, after the control-flow and algebraic passes, which add 1-bit

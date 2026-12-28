@@ -136,6 +136,7 @@ int main(void)
     poulsback_metrics_loop_unwitnessed();
     poulsback_metrics_loop_unwitnessed();
     CHECK(loop_unwitnessed == 2u);
+    poulsback_metrics_work_given_up();
     /* A refusal counts by errno; a value that is no errno has its own slot. */
     poulsback_metrics_refused(-ENOSPC);
     poulsback_metrics_refused(-ENOSPC);
@@ -155,7 +156,7 @@ int main(void)
                        "\"region_declined_offset\":0,\"region_declined_pitch\":0,"
                        "\"region_declined_format\":2,\"zfree_parts\":4,\"zfree_whole\":1,"
                        "\"texture_room_holds\":1,\"texture_room_deleted\":2,\"mixed_frames\":3,"
-                       "\"loop_truncated\":3,\"loop_unwitnessed\":2,"));
+                       "\"loop_truncated\":3,\"loop_unwitnessed\":2,\"work_given_up\":1,"));
     bytes = format_sample(line, (struct pipe_screen *)line, 6u, false);
     line[bytes] = 0;
     CHECK(strstr(line, "\"slab_kept_bytes\":3145728,\"slab_reclaim_bytes\":2097152,"));

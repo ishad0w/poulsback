@@ -3,9 +3,8 @@
 
 /* What may run with per-pixel flow (MODE1; docs/internals/compiler/fragment.md#ir). Each pixel runs
  * as its own thread with its own PC, so structured flow needs no reconvergence while the program
- * has no quad effects and no sync (EMGD's nested and mixed-exit programs run so). A TEST and its
- * predicated moves or branch stay together, so no predicate lives across a branch or a loop's
- * end. */
+ * has no quad effects and no sync (EMGD's nested and mixed-exit programs run so). A TEST and what
+ * it predicates stay together, so no predicate lives across a branch or a loop's end. */
 #include "sgx535_fs.h"
 #include <stdbool.h>
 

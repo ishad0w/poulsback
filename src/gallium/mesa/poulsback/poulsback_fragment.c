@@ -28,12 +28,14 @@ _Static_assert(SGX535_FS_MAX_VARYINGS == SGX535_VERTEX_TCS &&
 #define BODIES 4u
 struct body {
     uint64_t id, used; /* id 0: empty */
-    /* its form under key alpha_dead where a draw that never reads the alpha takes that one, with an
-     * id of its own; owned, gone with this body. NULL: none worth taking once dead_tried */
-    struct body *dead;
+    /* Its forms, each with an id of its own: owned, in no slot, gone with this body. WHOLE does its
+     * work on uniforms itself, for the draws that give that work up (NULL: none asked for it yet).
+     * DEAD is the one under key alpha_dead where a draw that never reads the alpha takes that one
+     * (NULL: none worth taking once dead_tried). */
+    struct body *whole, *dead;
     bool dead_tried;
-    bool alpha_dead; /* it is such a form: in no slot */
-    /* from here to PACKED the key, which that form shares */
+    bool alpha_dead, whole_work; /* it is such a form */
+    /* from here to PACKED the key, which those forms share */
     bool flat;
     bool flat_last;         /* flat filled triangles whose epilogue issues nothing (body_packed) */
     uint16_t unorm;         /* the key's: a clamped COL0 and byte vertex attributes */
@@ -111,6 +113,12 @@ struct poulsback_fragment {
     uint32_t loop, loop_slot; /* the cap constant's value (0: no loop) and SA slot */
     struct sgx535_loop_draw loops;
     uint32_t witness; /* an SA slot, 0: none */
+    /* the work on uniforms the last draw's body leaves to the draw (NULL: none), and the values it
+     * gave, for as long as WORK_BODY and the inputs stay (WORKED) */
+    const struct sgx535_fs_work *work;
+    uint64_t work_body;
+    bool worked;
+    uint32_t work_value[SGX535_FS_MAX_INPUTS + SGX535_FS_MAX_STEPS];
     /* the frame of the last memory copy, and its address and mask words */
     uint64_t memory_frame;
     uint32_t memory_address, memory_words;
@@ -128,6 +136,7 @@ struct poulsback_fragment {
     uint16_t last_unorm_uniform, last_unorm_fog;
     uint8_t last_reduction;
     bool last_color_matrix_f16;
+    bool last_whole_work; /* the body did the work on uniforms itself, for these values of them */
     struct {
         struct sgx535_fs_sampler form;
         uint32_t words[3], handle;
@@ -466,12 +475,21 @@ struct poulsback_fragment *poulsback_fragment_create_slice(uint32_t px, uint32_t
     return f;
 }
 
+static void free_forms(struct body *b)
+{
+    if (b->whole)
+        free(b->whole->dead);
+    free(b->whole);
+    free(b->dead);
+    b->whole = b->dead = NULL, b->dead_tried = false;
+}
+
 void poulsback_fragment_destroy(struct poulsback_fragment *f)
 {
     for (uint32_t i = 0; f && i < VARIANTS; i++)
         free(f->variant[i]);
     for (uint32_t i = 0; f && i < BODIES; i++)
-        free(f->body[i].dead);
+        free_forms(&f->body[i]);
     free(f);
 }
 
@@ -902,6 +920,7 @@ static void body_build(struct poulsback_fragment *f, struct body *b)
     key.color_matrix_f16 = b->color_matrix_f16;
     key.swap_rb = b->swap_rb;
     key.alpha_dead = b->alpha_dead;
+    key.compute = !b->whole_work;
     key.frag_origin = b->frag_origin;
     memcpy(key.sampler, b->sampler, sizeof(key.sampler));
     if (body_compile(f, &key, &b->program) != SGX535_FS_OK)
@@ -942,8 +961,7 @@ static struct body *body(struct poulsback_fragment *f, bool flat, bool flat_last
         if (!x->id ? b->id != 0 : b->id && x->used < b->used)
             b = x;
     }
-    free(b->dead);
-    b->dead = NULL, b->dead_tried = false;
+    free_forms(b);
     b->used = ++f->uses, b->flat = flat, b->flat_last = flat_last, b->unorm = unorm;
     b->routed = routed;
     b->unorm_uniform = unorm_uniform, b->unorm_fog = unorm_fog, b->reduction = reduction;
@@ -957,20 +975,32 @@ static struct body *body(struct poulsback_fragment *f, bool flat, bool flat_last
     return b;
 }
 
+/* A form of B's key that takes no slot, where it would push out a body that draws use: WHOLE_WORK
+ * or ALPHA_DEAD beside what B is. NULL: no memory. */
+static struct body *body_form(struct poulsback_fragment *f, const struct body *b, bool whole_work,
+                              bool alpha_dead)
+{
+    struct body *x = malloc(sizeof(*x));
+    if (!x)
+        return NULL;
+    *x = *b;
+    x->whole = x->dead = NULL, x->dead_tried = false;
+    x->whole_work |= whole_work, x->alpha_dead |= alpha_dead;
+    body_build(f, x);
+    return x;
+}
+
 /* B's form without the alpha, for a key that never reads it: where it compiles and is shorter, or
- * has the byte form B lacks. NULL: B itself. B's key alone decides, so it is asked once in B's life;
- * the losing form takes no slot, where it would push out a body that draws use. Without memory for
- * it the next draw asks again; a compiler that has none refuses it for good, as it does any body. */
+ * has the byte form B lacks. NULL: B itself. B's key alone decides, so it is asked once in B's
+ * life. Without memory for it the next draw asks again; a compiler that has none refuses it for
+ * good, as it does any body. */
 static const struct body *body_dead(struct poulsback_fragment *f, struct body *b)
 {
     if (b->dead_tried)
         return b->dead;
-    struct body *d = malloc(sizeof(*d));
+    struct body *d = body_form(f, b, false, true);
     if (!d)
         return NULL;
-    *d = *b;
-    d->dead = NULL, d->alpha_dead = true;
-    body_build(f, d);
     if (d->refusal ||
         (!b->program.alpha_dead_bytes &&
          d->program.instruction_count + sgx535_fs_color_instructions(&d->program) >=
@@ -1056,17 +1086,16 @@ static bool explicit_word0(const struct sgx535_fs_constant *k)
            (k->value & SGX535_FS_TEXTURE_EXPLICIT) && !(k->value & 3u);
 }
 
-/* False when a draw cannot supply constant K. */
-static bool constant(const struct sgx535_fs_constant *k, const struct poulsback_fragment_state *s,
-                     uint32_t *word)
+/* constant() for every kind but a uniform's own word. */
+static bool other_constant(const struct sgx535_fs_constant *k,
+                           const struct poulsback_fragment_state *s, uint32_t *word)
 {
     const uint8_t *cb0 = s->cb0;
     const uint32_t bytes = cb0 ? s->bytes : 0, height = s->height;
     const struct poulsback_fragment_texture *t;
     uint32_t u = 0, feedback[2];
     struct sgx535_fs_feedback face;
-    if ((k->kind == SGX535_FS_CONSTANT_UNIFORM || k->kind == SGX535_FS_CONSTANT_UNIFORM_INT ||
-         k->kind == SGX535_FS_CONSTANT_UNIFORM_BOOL)) {
+    if (k->kind == SGX535_FS_CONSTANT_UNIFORM_INT || k->kind == SGX535_FS_CONSTANT_UNIFORM_BOOL) {
         if (k->value >= bytes / 4u)
             return false;
         memcpy(&u, cb0 + 4u * k->value, 4);
@@ -1074,9 +1103,6 @@ static bool constant(const struct sgx535_fs_constant *k, const struct poulsback_
     switch (k->kind) {
     case SGX535_FS_CONSTANT_NONE:
         *word = 0;
-        return true;
-    case SGX535_FS_CONSTANT_UNIFORM:
-        *word = u;
         return true;
     case SGX535_FS_CONSTANT_UNIFORM_INT:
         *word = bits((float)(int32_t)u);
@@ -1257,12 +1283,25 @@ static bool constant(const struct sgx535_fs_constant *k, const struct poulsback_
         return true;
     case SGX535_FS_CONSTANT_LOOP_CAP: /* draw_constants */
     case SGX535_FS_CONSTANT_LOCAL:    /* poulsback_fragment_local */
+    case SGX535_FS_CONSTANT_COMPUTED: /* draw_constants */
     case SGX535_FS_CONSTANT_WITNESS:  /* poulsback_fragment_witness */
         *word = 0;
         return true;
     default:
         return false;
     }
+}
+
+/* False when a draw cannot supply constant K. */
+static inline bool constant(const struct sgx535_fs_constant *k,
+                            const struct poulsback_fragment_state *s, uint32_t *word)
+{
+    if (k->kind != SGX535_FS_CONSTANT_UNIFORM)
+        return other_constant(k, s, word);
+    if (!s->cb0 || k->value >= s->bytes / 4u)
+        return false;
+    memcpy(word, (const uint8_t *)s->cb0 + 4u * k->value, 4);
+    return true;
 }
 
 bool poulsback_fragment_texture_constant(const struct poulsback_fragment_texture *t, uint32_t units,
@@ -1647,14 +1686,45 @@ static const struct poulsback_fragment_state *tested_state(const struct reductio
     return copy;
 }
 
-/* False when S cannot supply a word. The draw cache compares these words whole
- * (fragment_last_matches). */
+/* F's work on S's uniforms, which is done again only when one of them has changed. False where S
+ * cannot supply an input or a result is the USSE's to make. */
+static bool work_done(struct poulsback_fragment *f, const struct poulsback_fragment_state *s)
+{
+    const struct sgx535_fs_work *w = f->work;
+    bool same = f->worked;
+    f->worked = false;
+    for (unsigned k = 0; k < w->inputs; k++) {
+        const uint32_t before = f->work_value[k];
+        if (!constant(&w->input[k], s, &f->work_value[k]))
+            return false;
+        same &= f->work_value[k] == before;
+    }
+    if (!same && !sgx535_fs_compute(w, f->work_value))
+        return false;
+    f->worked = true;
+    return true;
+}
+
+/* The same for the work of body B, F's from here on. */
+static bool body_work_done(struct poulsback_fragment *f, const struct body *b,
+                           const struct poulsback_fragment_state *s)
+{
+    f->work = b->program.work.steps ? &b->program.work : NULL;
+    f->worked &= f->work_body == b->id;
+    f->work_body = b->id;
+    return !f->work || work_done(f, s);
+}
+
+/* False when S cannot supply a word. The work of F is done. */
 static bool draw_constants(struct poulsback_fragment *f, const struct sgx535_fs_variant *v,
                            uint32_t count, const struct poulsback_fragment_state *s, uint32_t *sa)
 {
     for (uint32_t c = 0; c < count; c++)
         if (!constant(&v->constant[c], s, &sa[c]))
             return false;
+    for (unsigned k = 0; f->work && count && k < f->work->steps; k++)
+        if (f->work->step[k].sa)
+            sa[f->work->step[k].sa] = f->work_value[SGX535_FS_MAX_INPUTS + k];
     if (f->loop) {
         if (!s->second_face) {
             const uint32_t instructions = f->loop & 0xffffu, all = v->instruction_count,
@@ -1692,8 +1762,8 @@ static void keep_texture_words(struct poulsback_fragment *f,
     }
 }
 
-/* Whether S draws as the last draw did: the state, the choice of body and every SA word its table
- * produces. REDUCED is reduction(f, s). */
+/* Whether S draws as the last draw did, in state and choice of body. The words of its constants and
+ * textures may be others: the frame then gets them. REDUCED is reduction(f, s). */
 static bool fragment_last_matches(struct poulsback_fragment *f,
                                   const struct poulsback_fragment_state *s, uint8_t reduced)
 {
@@ -1719,8 +1789,8 @@ static bool fragment_last_matches(struct poulsback_fragment *f,
     if (reduced != f->last_reduction || color_range(f, s) != f->last_unorm_uniform ||
         fog_range(f, s) != f->last_unorm_fog ||
         color_matrix_f16(r, s) != f->last_color_matrix_f16 ||
-        !draw_constants(f, f->last_variant, f->frame.constant_count, drawn, sa) ||
-        memcmp(sa, f->sa, f->frame.constant_count * 4u))
+        (f->work && f->frame.constant_count && !work_done(f, drawn)) ||
+        !draw_constants(f, f->last_variant, f->frame.constant_count, drawn, sa))
         return false;
     bool tex_words_changed = false;
     for (uint32_t m = f->ir.sampler_mask; m; m &= m - 1u) {
@@ -1731,6 +1801,12 @@ static bool fragment_last_matches(struct poulsback_fragment *f,
         if (t->handle != f->last_texture[u].handle ||
             memcmp(t->words, f->last_texture[u].words, sizeof(t->words)))
             tex_words_changed = true;
+    }
+    if (memcmp(f->sa, sa, f->frame.constant_count * 4u)) {
+        if (f->last_whole_work)
+            return false;
+        memcpy(f->sa, sa, f->frame.constant_count * 4u);
+        f->frame.generation++;
     }
     if (!tex_words_changed)
         return true;
@@ -1763,7 +1839,20 @@ static bool filled_triangles(const struct sgx535_isp_state *isp)
 
 static const struct poulsback_frame_fragment *
 fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_fragment_state *in,
-                       uint8_t reduced, const char **refusal)
+                       uint8_t reduced, bool whole_work, const char **refusal);
+/* The draw IN by the body that does its work on uniforms itself. */
+static const struct poulsback_frame_fragment *
+draw_work_given_up(struct poulsback_fragment *f, const struct poulsback_fragment_state *in,
+                   uint8_t reduced, const char **refusal)
+{
+    poulsback_metrics_work_given_up();
+    return fragment_draw_uncached(f, in, reduced, true, refusal);
+}
+
+/* WHOLE_WORK: with the body that does its work on uniforms itself. */
+static const struct poulsback_frame_fragment *
+fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_fragment_state *in,
+                       uint8_t reduced, bool whole_work, const char **refusal)
 {
     struct poulsback_fragment_state copy;
     const struct reduction *r = &f->reduction[reduced];
@@ -1816,9 +1905,16 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
     /* only of a program whose one input is COL0: body_packed takes no other */
     const bool flat_last = s->flat && triangles && f->color == 0 && unorm & 1u && f->tcs == 1u &&
                            !f->ir.sampler_mask && !s->key.alpha_test && !s->key.stencil_pt;
-    struct body *whole = body(f, s->flat, flat_last, unorm, routed, unorm_uniform, unorm_fog,
-                              reduced, f16, s->swap_rb, s->frag_x != 0, s->texture);
-    b = whole;
+    struct body *own = body(f, s->flat, flat_last, unorm, routed, unorm_uniform, unorm_fog, reduced,
+                            f16, s->swap_rb, s->frag_x != 0, s->texture);
+    if (whole_work) {
+        if (!own->whole && !(own->whole = body_form(f, own, true, false))) {
+            *refusal = "memory";
+            return NULL;
+        }
+        own = own->whole;
+    }
+    b = own;
     /* Under a key that never reads alpha, the body without it where it is shorter; the ordinary
      * body where that one or its variant refuses. A draw without a colour effect binds the masked
      * write alike for each form (docs/internals/mesa/draw-state.md#occlusion-queries). */
@@ -1828,22 +1924,27 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
         (b->program.alpha_dead_bytes ||
          (b->program.alpha_values && !sgx535_fs_epilogue_no_color(&s->key))) &&
         sgx535_fs_alpha_dead(&s->key)) {
-        const struct body *dead = body_dead(f, whole);
+        const struct body *dead = body_dead(f, own);
+        /* before the link: a variant that no draw takes would push out one that draws use */
+        if (dead && !body_work_done(f, dead, s))
+            return draw_work_given_up(f, in, reduced, refusal);
         struct variant *y = dead ? variant(f, dead, &s->key) : NULL;
-        settled = whole->dead_tried && (!dead || y);
+        settled = own->dead_tried && (!dead || y);
         if (y && !y->refusal)
             b = dead, x = y;
     }
     *refusal = b->refusal;
     if (b->refusal)
         return NULL;
+    if (!x && !body_work_done(f, b, s))
+        return draw_work_given_up(f, in, reduced, refusal);
     if (!x)
         x = variant(f, b, &s->key);
     /* the body holds every issue and the variant's ZABS needs one: the body that leaves it one */
     if (x && x->refusal && !f->ir.key.zabs && !sgx535_fs_zabs_fits(&b->program)) {
         f->ir.key.zabs = 1;
         const struct poulsback_frame_fragment *drawn =
-            fragment_draw_uncached(f, in, reduced, refusal);
+            fragment_draw_uncached(f, in, reduced, whole_work, refusal);
         f->ir.key.zabs = 0;
         return drawn;
     }
@@ -1955,6 +2056,7 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
     f->last_unorm_fog = unorm_fog;
     f->last_reduction = reduced;
     f->last_color_matrix_f16 = f16;
+    f->last_whole_work = whole_work;
     f->last_valid = settled;
     return &f->frame;
 }
@@ -1966,14 +2068,14 @@ poulsback_fragment_draw(struct poulsback_fragment *f, const struct poulsback_fra
 {
     const uint8_t reduced = reduction(f, s);
     if (!fragment_last_matches(f, s, reduced))
-        return fragment_draw_uncached(f, s, reduced, refusal);
+        return fragment_draw_uncached(f, s, reduced, false, refusal);
     if (POULSBACK_SELFCHECK) {
         struct poulsback_frame_fragment hit;
         uint32_t hit_sa[SGX535_FS_MAX_CONSTANTS];
         memcpy(&hit, &f->frame, sizeof(hit));
         memcpy(hit_sa, f->sa, hit.constant_count * 4u);
         const struct poulsback_frame_fragment *again =
-            fragment_draw_uncached(f, s, reduced, refusal);
+            fragment_draw_uncached(f, s, reduced, false, refusal);
         if (!again || memcmp(&hit, again, sizeof(hit)) ||
             memcmp(hit_sa, f->sa, hit.constant_count * 4u)) {
             fprintf(stderr, "poulsback: a fragment draw cache hit differs from the draw\n");

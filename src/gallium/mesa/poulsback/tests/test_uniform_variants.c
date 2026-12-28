@@ -542,8 +542,10 @@ static void variant_without_memory(void)
     end(st);
 }
 /* In each frame DECOYS values that never come again, each followed by the same steady one: the
- * program's first value gets a variant, and then only the steady one, in the second frame. With
- * more values than notes (OVER) it may take a few frames more. */
+ * program's first value gets a variant, and then only the steady one, in the second frame. That
+ * asks for a note that is free when the second frame begins, as a new value comes first there. With
+ * all notes taken (OVER) that value replaces one by its hash, now and then the steady one's, which
+ * then takes a few frames more. */
 static void decoys(const char *what, unsigned decoys, bool over)
 {
     enum { DECOY_FRAMES = 64, STEADY = 7 };
@@ -602,10 +604,10 @@ static void among_decoys(void)
 }
 /* Programs with a steady value each, not their first, beside one whose values pass its four
  * variants and the notes: every steady value gets its variant, though a key may lose its note in a
- * frame. */
+ * frame. Which one does hangs on the hash, so there are many frames. */
 static void among_many(void)
 {
-    enum { PROGRAMS = 8, MANY = 2u * POULSBACK_FOLD_NOTES, MANY_FRAMES = 64 };
+    enum { PROGRAMS = 8, MANY = 2u * POULSBACK_FOLD_NOTES, MANY_FRAMES = 256 };
     struct st_context *st = begin(NULL);
     const GLuint busy = program(chosen);
     GLuint name[PROGRAMS];
@@ -1102,7 +1104,8 @@ int main(void)
     title = "values that never come again before a steady one";
     decoys("one a frame", 1, false);
     decoys("eight a frame", 8, false);
-    decoys("as many as the notes hold, the steady one in", POULSBACK_FOLD_NOTES - 1u, false);
+    decoys("as many as leave a note free", POULSBACK_FOLD_NOTES - 2u, false);
+    decoys("as many as the notes hold, the steady one in", POULSBACK_FOLD_NOTES - 1u, true);
     decoys("twice as many as notes", 2u * POULSBACK_FOLD_NOTES, true);
     among_decoys();
     among_many();

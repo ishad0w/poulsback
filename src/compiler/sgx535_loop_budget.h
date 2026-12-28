@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#include "sgx535_loop_limit.h"
 
 /* A draw's loops and the jobs they take (docs/internals/compiler/index.md#loop-budget): a program's
  * loops share one count of rounds per instance, which a cap from the draw ends. Known gap: a draw
@@ -83,31 +84,23 @@ enum sgx535_loop_compare { /* the loop ends when the counter is ... the limit */
                            SGX535_LOOP_LT,
                            SGX535_LOOP_LE
 };
-enum sgx535_loop_limit {
-    SGX535_LOOP_LIMIT_CONSTANT,
-    SGX535_LOOP_LIMIT_FLOAT, /* the dword's F32 bits */
-    SGX535_LOOP_LIMIT_INT    /* the dword as an int32, converted to F32 */
-};
 struct sgx535_loop_trip {
-    uint8_t inner;      /* the loops directly inside it, which follow it in the array */
-    uint8_t top;        /* terminator first: the last round enters no inner loop */
-    uint8_t compare;    /* sgx535_loop_compare */
-    uint8_t limit_kind; /* sgx535_loop_limit */
-    uint32_t dword;     /* the limit's uniform dword */
+    uint8_t inner;   /* the loops directly inside it, which follow it in the array */
+    uint8_t top;     /* terminator first: the last round enters no inner loop */
+    uint8_t compare; /* sgx535_loop_compare */
+    uint8_t value;   /* 1 + the number of the limit in the program's values, 0: LIMIT */
     float init, step, limit;
 };
 struct sgx535_loop_trips {
     uint8_t count; /* each loop before the loops inside it */
     bool known;
+    uint8_t values;
     struct sgx535_loop_trip loop[SGX535_LOOP_TRIPS];
+    struct sgx535_loop_value value[SGX535_LOOP_VALUES]; /* each behind its operands */
 };
 
 /* Past any cap: a loop that never ends, or whose counter may leave F32's exact integers. */
 #define SGX535_LOOP_ENDLESS (UINT64_C(1) << 40)
-/* The most that a counter, its step and a constant that its compare adds may be: the sum of two is
- * exact, too. */
-#define SGX535_LOOP_EXACT 8388608.0
-
 static inline bool sgx535_loop_ends(uint8_t compare, double counter, double limit)
 {
     return compare == SGX535_LOOP_GE   ? counter >= limit
@@ -115,27 +108,19 @@ static inline bool sgx535_loop_ends(uint8_t compare, double counter, double limi
            : compare == SGX535_LOOP_LT ? counter < limit
                                        : counter <= limit;
 }
-/* The bodies loop T enters with the uniform dwords CB (WORDS of them). */
-static inline uint64_t sgx535_loop_rounds(const struct sgx535_loop_trip *t, const uint32_t *cb,
-                                          uint32_t words)
+/* The bodies loop T enters, at most, where the program's values have the ranges R. */
+static inline uint64_t sgx535_loop_rounds(const struct sgx535_loop_trip *t,
+                                          const struct sgx535_loop_range *r)
 {
     const double x0 = t->init, s = t->step;
-    double limit = t->limit, q; /* beside a uniform the most that one counts, else INFINITY */
-    if (t->limit_kind != SGX535_LOOP_LIMIT_CONSTANT) {
-        if (t->dword >= words)
-            return SGX535_LOOP_ENDLESS;
-        float f;
-        if (t->limit_kind == SGX535_LOOP_LIMIT_INT)
-            f = (float)(int32_t)cb[t->dword];
-        else
-            memcpy(&f, &cb[t->dword], sizeof(f));
-        limit = f > limit ? limit : f;
-    }
+    const bool up = t->compare == SGX535_LOOP_GE || t->compare == SGX535_LOOP_GT;
+    const double limit = !t->value ? t->limit : up ? r[t->value - 1u].hi : r[t->value - 1u].lo;
+    double q;
     if (limit != limit) /* NaN: no compare ends it */
         return SGX535_LOOP_ENDLESS;
     if (sgx535_loop_ends(t->compare, x0, limit))
         return 0;
-    if (t->compare == SGX535_LOOP_GE || t->compare == SGX535_LOOP_GT ? s <= 0 : s >= 0)
+    if (up ? s <= 0 : s >= 0)
         return SGX535_LOOP_ENDLESS;
     q = (limit - x0) / s;
     if (!(q < (double)(1u << 24)))
@@ -152,14 +137,15 @@ static inline uint64_t sgx535_loop_rounds(const struct sgx535_loop_trip *t, cons
 }
 
 static inline uint64_t sgx535_loop_tops_from(const struct sgx535_loop_trips *t, uint32_t *at,
-                                             const uint32_t *cb, uint32_t words)
+                                             const struct sgx535_loop_range *r)
 {
     const struct sgx535_loop_trip *l = &t->loop[(*at)++];
     uint64_t inner = 0;
     for (uint32_t k = 0; k < l->inner && *at < t->count; k++)
-        inner += sgx535_loop_tops_from(t, at, cb, words);
-    const uint64_t n = sgx535_loop_rounds(l, cb, words);
-    if (n >= SGX535_LOOP_ENDLESS || inner >= SGX535_LOOP_ENDLESS)
+        inner += sgx535_loop_tops_from(t, at, r);
+    const uint64_t n = sgx535_loop_rounds(l, r);
+    /* so many inner tops a round that all of them pass it, or 64 bits */
+    if (n >= SGX535_LOOP_ENDLESS || inner >= SGX535_LOOP_ENDLESS / (n ? n : 1u))
         return SGX535_LOOP_ENDLESS;
     /* n tops that enter the body, their inner loops' tops, and the top that ends the loop; a
      * terminator after the inner loops may enter them in that last round too */
@@ -167,13 +153,21 @@ static inline uint64_t sgx535_loop_tops_from(const struct sgx535_loop_trips *t, 
     return tops < SGX535_LOOP_ENDLESS ? tops : SGX535_LOOP_ENDLESS;
 }
 
-/* The loop tops a program with KNOWN trips passes, counted as its round counter counts them. */
+/* The loop tops a program with KNOWN trips passes with the uniform dwords CB (WORDS of them),
+ * counted as its round counter counts them. */
 static inline uint64_t sgx535_loop_tops(const struct sgx535_loop_trips *t, const uint32_t *cb,
                                         uint32_t words)
 {
+    struct sgx535_loop_range r[SGX535_LOOP_VALUES];
     uint64_t tops = 0;
+    for (uint32_t k = 0; k < t->values; k++) {
+        const struct sgx535_loop_value *v = &t->value[k];
+        /* operands that V has not are the first value's, or nothing's before there is one */
+        r[k] = sgx535_loop_any();
+        r[k] = sgx535_loop_value(v, r[v->a], r[v->b], r[v->c], cb, words);
+    }
     for (uint32_t at = 0; at < t->count && tops < SGX535_LOOP_ENDLESS;)
-        tops += sgx535_loop_tops_from(t, &at, cb, words);
+        tops += sgx535_loop_tops_from(t, &at, r);
     return tops < SGX535_LOOP_ENDLESS ? tops : SGX535_LOOP_ENDLESS;
 }
 

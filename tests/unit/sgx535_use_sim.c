@@ -4,6 +4,7 @@
 /* USSE model for host tests (sgx535_use_sim.h). Field positions follow
  * docs/re/findings/usse-instruction-contracts.md. */
 #include "sgx535_use_sim.h"
+#include "sgx535_f32.h"
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -182,15 +183,27 @@ static bool text_float(struct buffer *b, uint32_t w0, uint32_t w1)
 
 static bool text_mov(struct buffer *b, uint32_t w0, uint32_t w1)
 {
-    if (BITS(w1, 10, 8) || (!(w1 >> 21 & 1) && BITS(w1, 15, 12) != 1))
+    static const char *const condition[] = {"eq0", "ne0", "lt0", "ge0"};
+    const unsigned type = BITS(w1, 10, 8);
+    if ((type && type != 4) || (!(w1 >> 21 & 1) && BITS(w1, 15, 12) != 1))
         return false;
     out(b, "%smov", epred[BITS(w1, 26, 24)]);
+    if (type)
+        out(b, "c.f32.%s", condition[(w1 >> 22 & 1) << 1 | (w1 >> 7 & 1)]);
     flags(b, w1, true, false, true);
     repeat(b, w1);
     out(b, " ");
     reg_text(b, dst(w0, w1, true));
     out(b, ", ");
+    if (type) {
+        reg_text(b, src0(w0, w1, 99));
+        out(b, ", ");
+    }
     reg_text(b, src1(w0, w1));
+    if (type) {
+        out(b, ", ");
+        reg_text(b, src2(w0, w1));
+    }
     return true;
 }
 
@@ -808,7 +821,8 @@ static struct operand step(struct operand o, unsigned k)
     return o;
 }
 
-/* TEST's sign (STST) and zero (ZTST) tests. A float ALU's NaN result is neither negative,
+/* TEST's sign (STST) and zero (ZTST) tests. An infinity counts by its sign and is no zero
+ * (measured on GMA 500 and GMA 600). A float ALU's NaN result is neither negative,
  * positive nor zero, as an IEEE comparison with zero (only "non-zero" holds): the Dell
  * and the LOOX read GT and GE false for every NaN of
  * fadd/fsub/fmul/fmin/fmax, NE true; its zero is either zero (unverified: a float test compares as
@@ -885,8 +899,18 @@ static uint32_t arithmetic_bits(float r)
 {
     return r != r ? 0x7fffffffu : sgx535_sim_bits(flush(r));
 }
+float sgx535_sim_multiply_add(float a, float b, float c)
+{
+    a = flush(a), b = flush(b), c = flush(c);
+    const uint32_t x = sgx535_sim_bits(a), y = sgx535_sim_bits(b), z = sgx535_sim_bits(c);
+    if (!sgx535_f32_plain(x) || !sgx535_f32_plain(y) || !sgx535_f32_plain(z))
+        return (float)(a * b) + c;
+    const float product = flush(sgx535_sim_f32(sgx535_f32_product(x, y)));
+    return isinf(product) ? product
+                          : flush(sgx535_sim_f32(sgx535_f32_sum(sgx535_sim_bits(product), z)));
+}
 /* MIN and MAX select an operand: a NaN one yields the other, two NaNs the second (src2)
- * unchanged (225/252: fmin/fmax edge rows); denormals read as signed zeros. */
+ * unchanged; denormals read as signed zeros. Measured on GMA 500 and GMA 600, in both orders. */
 static float select_min_max(float a, float b, bool max)
 {
     if (b != b)
@@ -1039,8 +1063,7 @@ static void execute(struct sgx535_sim *sim, uint32_t w0, uint32_t w1, int32_t *b
                 float x = readf(sim, pixel, step(b, k)),
                       y = unary ? 0.0f : readf(sim, pixel, step(c, k)), r;
                 if (op == 0 && op2 == 0)
-                    /* Round the product to binary32 before adding. */
-                    r = (float)(readf(sim, pixel, step(a, k)) * x) + y;
+                    r = sgx535_sim_multiply_add(readf(sim, pixel, step(a, k)), x, y);
                 else if (op == 0 && op2 == 3)
                     r = x - floorf(y);
                 else if (op == 1)
@@ -1084,9 +1107,16 @@ static void execute(struct sgx535_sim *sim, uint32_t w0, uint32_t w1, int32_t *b
                 write(sim, pixel, step(d, count - 1u), staged[pixel][0]);
         return;
     }
-    case 5: /* mov */
-        for (pixel = 0; pixel < 4; pixel++)
-            staged[pixel][0] = read(sim, pixel, src1(w0, w1));
+    case 5: /* mov, movc: the condition of readf(), whose denormals are zeros; a NaN meets ne0 alone */
+        for (pixel = 0; pixel < 4; pixel++) {
+            bool first = true;
+            if (BITS(w1, 10, 8)) {
+                const float x = readf(sim, pixel, src0(w0, w1, 99));
+                first = w1 >> 22 & 1 ? (w1 >> 7 & 1 ? x >= 0.0f : x < 0.0f)
+                                     : (w1 >> 7 & 1 ? x != 0.0f : x == 0.0f);
+            }
+            staged[pixel][0] = read(sim, pixel, first ? src1(w0, w1) : src2(w0, w1));
+        }
         for (pixel = 0; pixel < 4; pixel++)
             if (predicate(sim, pixel, BITS(w1, 26, 24), false))
                 write(sim, pixel, dst(w0, w1, true), staged[pixel][0]);

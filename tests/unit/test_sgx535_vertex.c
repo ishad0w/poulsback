@@ -267,6 +267,7 @@ struct machine {
      * stops the run with ERROR set when TOLERATE, else it aborts. */
     uint32_t *local, local_va, local_words, instance, pipe;
     bool tolerate;
+    bool usse_sums; /* an fmad rounds as the USSE's (sgx535_sim_multiply_add), else as the host */
     const char *error;
     /* The MTE planes an fdpc updated, and the output dword each took its distance from. */
     unsigned planes;
@@ -566,7 +567,7 @@ static void run(const struct sgx535_vertex_code *c, struct machine *m)
             float s0 = modify((hi & 4u ? m->pa : m->r)[lo >> 14 & 127u], hi, 7);
             volatile float product = s0 * a;
             CHECK((hi & 0x07fff600u) == 0x00a00000u);
-            d[dst] = product + b;
+            d[dst] = m->usse_sums ? sgx535_sim_multiply_add(s0, a, b) : product + b;
         } else if (op == 3) { /* fmin/fmax; a source may be c52 (1.0) with its modifiers */
             if (hi & (1u << 17)) {
                 CHECK(lo >> 30 == 1u && (lo >> 7 & 127u) == 52u);
@@ -4237,6 +4238,7 @@ static void run_on_sim(const struct sgx535_vertex_code *c, const struct machine 
     CHECK(sgx535_sim_run(&sim, words, c->instruction_count));
     for (unsigned p = 0; p < 4; p++) {
         struct machine m = *base;
+        m.usse_sums = true;
         for (unsigned r = 0; r < 4; r++)
             m.pa[r] += 0.0625f * (float)p;
         run(c, &m);

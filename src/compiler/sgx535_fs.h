@@ -357,6 +357,9 @@ struct sgx535_fs_key {
     /* 1: COLOR0's R and B outputs trade places, at no instruction, for a target whose tile holds
      * them exchanged. A fogged colour then takes the F32 fog. */
     uint8_t swap_rb;
+    /* 1: what depends on uniforms and constants alone is left to the draw (struct
+     * sgx535_fs_work), where the program loses no other form by it. */
+    uint8_t compute;
 };
 /* Whether the pixel PDS takes ISSUES iterations, READS of them its own texture reads. */
 static inline bool sgx535_fs_issues_fit(uint32_t issues, uint32_t reads)
@@ -459,6 +462,8 @@ enum sgx535_fs_constant_kind {
     SGX535_FS_CONSTANT_WITNESS,
     /* the target's column 0 in the window, as F32 */
     SGX535_FS_CONSTANT_FRAG_X,
+    /* value: the program's step whose result it is (struct sgx535_fs_work) */
+    SGX535_FS_CONSTANT_COMPUTED,
 };
 /* The apron map's bias on an NPOT axis of N texels the unit clamps, in 1/1024 texel. Up to 1024
  * texels it is the least that puts every centre of a 1:1 read on its texel, for a varying and
@@ -472,6 +477,26 @@ static inline uint32_t sgx535_fs_npot_bias_steps(uint32_t n)
 struct sgx535_fs_constant {
     uint32_t kind, value;
 };
+
+/* Arithmetic on uniforms and constants alone, made once for the draw in place of once a pixel (key
+ * compute). A value is an input, or SGX535_FS_MAX_INPUTS + k for step k's result. */
+#define SGX535_FS_MAX_INPUTS 128u
+#define SGX535_FS_MAX_STEPS 128u
+struct sgx535_fs_step {
+    uint8_t op; /* enum sgx535_fs_op: MOV to MAX, SLT to SEL */
+    uint8_t mod[3], src[3];
+    uint8_t sa; /* the SA word the result goes to, 0: only later steps read it */
+};
+struct sgx535_fs_work {
+    uint8_t inputs, steps;                                 /* no steps: no work */
+    struct sgx535_fs_constant input[SGX535_FS_MAX_INPUTS]; /* uniforms, literals, texture sizes */
+    struct sgx535_fs_step step[SGX535_FS_MAX_STEPS];
+};
+/* The steps' results behind the inputs in VALUE, with the bits the USSE would give them. False
+ * where that is not certain: an operand or a result of arithmetic or of a test is a denormal, an
+ * infinity or a NaN. Such a draw needs a program without key compute. */
+bool sgx535_fs_compute(const struct sgx535_fs_work *,
+                       uint32_t value[SGX535_FS_MAX_INPUTS + SGX535_FS_MAX_STEPS]);
 
 enum { SGX535_FS_NO_VARYING = 0xff }; /* a texture read, the position or the depth */
 /* One pixel PDS issue: a varying iterated for the USE, or a non-dependent texture read. DOUTI
@@ -544,6 +569,7 @@ struct sgx535_fs_program {
      * word's. FOG_SWAPPED: the factor weighs the fog colour, not the word */
     uint8_t fog, fog_swapped;
     struct sgx535_use_operand fog_src;
+    struct sgx535_fs_work work; /* what its COMPUTED constants need */
     /* The IR instruction and the reason of a failed compile. */
     uint32_t failed_at;
     const char *reason;

@@ -59,9 +59,9 @@ Its epilogue may blend and take a logic op: these words follow the loops and use
 alpha test, a discard and a written depth, which hand a pixel's verdict back to the ISP, are
 refused, and so is a blend or a logic op in a draw that writes stencil.
 
-Compares and selects are admitted inside its loops and after them; p0 never
-holds a [test](#conditions) across a loop's end. Hypothesis: a predicate after
-a per-pixel loop behaves per pixel when the pixels of a quad leave the loop at
+Compares and selects are admitted inside its loops and after them. They need no predicate unless the
+temporaries run short ([conditions](#conditions)), and none lives across a loop's end. Hypothesis: a
+predicate after a per-pixel loop behaves per pixel when the pixels of a quad leave the loop at
 different iterations; the host model proves one pixel's semantics only.
 
 #### Branch padding and comparisons
@@ -93,8 +93,8 @@ After optimization Mesa's late algebraic pass fuses a product that only
 feeds adds into one FMAD with its add; a precise add (no contraction)
 keeps both.
 
-The USSE's FMAD rounds its product before the add (measured on GMA 500:
-`MAD(a, b, c) = MAD(MAD(a, b, 0), 1, c)`). So fusion
+The USSE's FMAD rounds its product before the add (measured on GMA 500 and GMA 600:
+`MAD(a, b, c) = MAD(MAD(a, b, 0), 1, c)`; [the two roundings](#work-on-uniforms)). So fusion
 changes no result but the sign of a zero sum (a MUL is an FMAD adding
 +0). NIR still folds an ffma with one rounding.
 
@@ -355,16 +355,18 @@ the bound instead of multiplying it.
 
 #### Comparisons
 
-Comparisons use TEST of the difference and predicated moves. inf - inf
-is NaN, which tests unequal. So `==` and `!=` of two float operands that
-are not finite constants test max(|d|, 0) of d = a - b (MAX returns the
-non-NaN operand):
+A compare is the difference d = a - b of its operands and a test of d against zero, made by the
+conditional move `movc` (`dst = src0 meets the test ? src1 : src2`) or by TEST, which sets a
+predicate for a branch, a sole discard or [predicated moves](#conditions). inf - inf is NaN, which
+tests unequal. So `==` and `!=` of two float operands that are not finite constants test max(|d|, 0)
+instead (MAX returns the non-NaN operand):
 
 - inf equals inf, and a NaN operand compares equal as in the vertex
   stage.
-- The compare costs two more instructions, the difference and the MAX;
-  three when neither operand is a temporary or PA (two uniforms) and the
-  difference's first operand needs a copy.
+- The compare costs one more instruction, the MAX, and by TEST two, the difference and the MAX.
+
+TEST takes any two operands. A difference made for `movc` or MAX costs a copy of the first one where
+neither is a temporary or PA (two uniforms).
 
 These keep the plain difference:
 
@@ -376,20 +378,63 @@ These keep the plain difference:
   form.
 - `>=`: `inf >= inf` is false.
 
+`movc` tests `< 0`, `>= 0`, `== 0` or `!= 0`. Of these a NaN meets `!= 0` alone, so `<`, `>=` and a
+finite constant's `==` are false for it, as IEEE 754 asks; GLSL leaves the result of 0.0 / 0.0
+undefined. A denormal counts as zero, and an infinity by its sign. TEST decides alike
+([HW-SHADER-018](../../re/register.md#hw-shader-018--movc-tests), measured on GMA 500 and GMA 600:
+all four tests on normals, denormals, infinities, NaNs and zeros of either sign; `== 0` and `!= 0`
+also without `skipinv`, on a PA operand, with arms in constant registers and in a loop).
+
 #### Conditions
 
-A select, a discard and an `if` test their condition against zero into p0. A compare's own test
-leaves in p0 what its value would test as, so what reads that value next tests nothing: `held` in
-`struct emitter` names the value whose test p0 holds. Every word of the body goes through
-`emit_words`, which forgets it at each TEST into p0, whoever writes one (an sRGB decode, a border, a
-shadow compare, the loop cap), and `label_here` forgets it where another path joins. With per-pixel
-flow `branch` forgets it, too: whether each instance keeps p0 behind a branch is not known.
+What reads a compare decides what is made of it (`plan_conditions`):
 
-A select whose one arm is a temporary that nothing reads later writes the other arm over it: one
-predicated move in place of two.
+| Readers | Made at the compare | Made at the reader |
+| --- | --- | --- |
+| Any that takes its value | The difference, then `movc` to 1.0 or 0.0 | Selects, discards and branches test the value `!= 0` |
+| Selects and discards, perhaps branches | The difference | One `movc` each by the compare's own test, a TEST for a branch |
+| Branches and predicated moves alone | Nothing | TEST of the operands, then the branch or the moves |
+| Several of them, of an `==` or `!=` that needs the MAX | The difference | TEST of it, then the branch or the moves |
 
-How to check: `held_condition` and `select_in_place` in `test_sgx535_fs.c`,
-[fs-select-held.frag](../../../tests/compiler/fs-select-held.frag).
+A discard outside branches and loops that is the program's only one, by a compare that nothing else
+reads, is the compare's own TEST. Where the other operand is 0.0, a temporary or PA operand is
+itself the difference and costs nothing. For `<` and `>=` its sign has to fit: `0.0 < x` and a
+negated operand take a copy. The difference, the operand in its place or the operands of a TEST live
+up to the last reader.
+
+`movc` takes no operand modifiers, and its tested operand has to be a temporary or PA:
+
+- A condition in a constant register (a Boolean uniform, a compare that the draw
+  [computes](#work-on-uniforms)) is copied to a temporary once for all of them: at the first one, or
+  behind the condition's definition where a branch or a loop holds that reader, which need not run.
+- A negated or absolute arm costs a copy, the first one to the result's own register where that is
+  new.
+
+A select whose one arm is a temporary that nothing reads later puts its result there.
+
+So a row of selects by one condition can be shorter by a TEST and predicated moves: an arm that dies
+stays where it is and the other one, with its modifier, is moved over it, as in `on ? s : -v`. The
+backend counts both forms of each row (`plan_row`) and takes the moves where they are no longer, as
+they need no temporary for a copy. A row ends at a branch, an effect or a texture read, and
+predicate p0 holds one condition through it. A program with [per-pixel
+flow](#uniform-and-per-pixel-control-flow) has no such rows.
+
+A program that finds too few temporaries with `movc` is compiled again with every select and discard
+by predicated moves, the form that needs the fewest (`compile_once`): with [coordinates in
+pairs](#texture-reads-and-derivatives) and then without. A read needs its temporaries side by side,
+and either form may be the one that has them free.
+
+The adapter turns AND and OR of a compare that nothing else reads into a select by it
+(`logic_to_select`): `a < b && c` is `a < b ? c : false`, which spares the compare its 1.0 and 0.0.
+Of two such compares it takes the one that is not made of uniforms and constants alone, whose number
+the draw supplies.
+
+How to check: `conditions` (every pair of the special values above, each compare, kind of operand
+and set of readers), `condition_words` (the instructions each form costs), `condition_in_flow`,
+`condition_held`, `condition_lifetime`, `select_in_place`, `selects_short_of_temporaries` and
+`last_form_of_temporaries` in `test_sgx535_fs.c`, `check_logic_of_uniforms` in `test_fs_nir.cpp`,
+[fs-selects-one-compare.frag](../../../tests/compiler/fs-selects-one-compare.frag) and
+[fs-condition-logic.frag](../../../tests/compiler/fs-condition-logic.frag).
 
 #### Texture reads and derivatives
 
@@ -459,6 +504,8 @@ data carry distinct kinds.
 - Integer uniforms convert to F32 at upload.
 - Any nonzero Boolean uniform becomes F32 1.0, zero becomes 0.0.
 - Uniform addresses are dwords (`packed_uniforms`).
+- A result of the draw's own arithmetic ([work on uniforms](#work-on-uniforms)) is a word as a
+  uniform is; the uniforms only it reads take none.
 - Constants 0.0, 1.0 and 0.25 use c48, c52 and c15, with a negate modifier for a negative one.
 - `gl_FragCoord` is the window's: y is `height - y` (`FRAG_Y`, `FRAG_YSIGN`) and x is `x + FRAG_X`,
   the target's column 0 in the window, on a wide window stage away from column 0 only (the key's
@@ -1273,7 +1320,9 @@ every pixel.
 constant-buffer dwords on the program's IR:
 
 1. first those a KILL's condition is computed from;
-2. then a SEL's, an IF's or an EXP2's operand, in program order;
+2. then a SEL's, an IF's or an EXP2's operand, in program order, and before a SEL's own the arm that
+   is a bool or a compare of uniforms alone: of `a < b && on` [conditions](#conditions) make
+   `a < b ? on : false`, and folding `on` removes more than folding `b`;
 3. then the index of a FETCH, for some of them.
 
 The walk goes through MOV, ADD, MUL, MAD, MIN, MAX, the compares and SEL
@@ -1342,6 +1391,82 @@ A density of +0.0 removes the fog, its `exp2` and its varying, as NIR's fast
 math makes `x * 0` zero. The draw's side is in
 [graphics](../mesa/draw-state.md#uniform-value-variants).
 
+### Work on uniforms
+
+What a program computes from uniforms, literals and texture sizes alone is the same in every pixel:
+a product of two matrices, 1 minus an opacity, a colour times a brightness. Under the key `compute`
+the backend leaves it to the draw, which does it once on the CPU and supplies the results as SA
+words (`SGX535_FS_CONSTANT_COMPUTED`). A pixel gets the same bits as from the program that does it
+all.
+
+#### What leaves the program
+
+`plan_work` in `fs_emit.c` writes the steps into the program's `struct sgx535_fs_work`: at most 128,
+of at most 128 different inputs. A step is a MOV, ADD, MUL, MAD, MIN, MAX, a compare or a SEL whose
+sources are all inputs or earlier steps. It may stand anywhere, in a branch or a loop too, since it
+has no effect but its result.
+
+- A MAD of two such factors and any other addend leaves only its product: the program adds it, which
+  frees a temporary or lets the sum read two SA words. The step adds -0.0, which changes no
+  product, not even a zero's sign.
+- RCP, RSQ, LOG2, EXP2 and FRACT stay in the program, and with them whatever reads their result: how
+  the USSE rounds them is not known to the bit.
+- The compare that a sole discard takes over stays, as it costs the program nothing.
+- [Fog in bytes](#matched-shape) packs f without its clamp and the fog colour without its share.
+  Where the draw makes both, the pack is what reads them (`fog_body`).
+
+The form with the key is taken where it compiles at the first attempt and with at most 59 SA words.
+Else the backend compiles the program without it, so the key costs no program its other optional
+forms and refuses none.
+
+#### The USSE's arithmetic
+
+`sgx535_f32.h` holds the two operations as measured on GMA 500 and GMA 600, which agree in every bit
+([HW-SHADER-017](../../re/register.md#hw-shader-017--fmad-rounding)):
+
+- **Sum.** The smaller number is moved to the greater one's exponent and keeps one bit below its
+  last place. The sum of these is cut off toward zero. x - x is +0.
+- **Product.** The 24 by 24 bit product is made without its 18 lowest columns; 25/32 of the last
+  place (as a product below 2 has it) is added, and the rest is cut off.
+- **FMAD.** The product by this rule, then the sum by its rule. A MUL adds +0, an ADD multiplies by
+  1.
+- A denormal counts as zero, as an operand and as a result.
+
+Many results differ from the nearest F32 in the last place, so the draw's are not the host's float
+arithmetic.
+
+`sgx535_fs_compute` runs the steps and gives up at any value whose bits these rules do not settle:
+an operand or a result that is a denormal, an infinity or a NaN. MIN and MAX take -0 as below +0, in
+either order ([HW-SHADER-019](../../re/register.md#hw-shader-019--min-and-max), measured on GMA 500
+and GMA 600).
+
+#### At a draw
+
+`poulsback_fragment.c` compiles its bodies with the key. `work_done` reads the inputs and runs the
+steps only when an input or the body has changed; a program without steps pays one test. Where
+`sgx535_fs_compute` gives up, or the draw cannot supply an input, the draw takes the body's form
+without the key: it draws, or is refused, as if there were no steps. That form is compiled once in
+the body's life and takes none of the program's four places (`body_form`), so such draws push out no
+body. The steps run before the body is linked for the draw's output state, so a draw that gives them
+up links that form alone.
+
+A draw that differs from the program's last one only in the words of its constants keeps body and
+variant, and its frame gets the new words (`fragment_last_matches`). It chooses its body again where
+the last one did the work itself, as values chose that form.
+
+A program with too many uniforms for some output states ([size](#bodies-with-too-many-uniforms))
+may draw with them once its sums are the draw's, and is refused as before where a uniform is a
+denormal.
+
+The CPU pays about 120 instructions for a step, the GPU saves one instruction in each pixel
+([CPU routes](../mesa/index.md#gl)).
+
+How to check: `work_arithmetic` (results of the USSE), `work_plan` and `color_word_fog_computed` in
+`test_sgx535_fs.c`, where every other program is also run with and without the key and must give the
+same bits; `work_on_uniforms`, `work_given_up_in_turn`, `links_of_work` and `changed_words` in
+`test_fragment_bodies.c` for the draw.
+`poulsback-fs-nir` compares the two forms bit for bit too.
+
 ### Products with uniforms of 0 and 1
 
 A uniform that holds +0.0 or 1.0 leaves arithmetic without effect: a colour matrix that is the
@@ -1385,11 +1510,13 @@ instruction then, and two planes of video through their own matrix and an identi
 form.
 
 A program has at most three such pairs in its life, the first three its draws ask for, and the whole
-program as the fourth form (`REDUCTIONS`), as many as it keeps bodies. A draw with another pair takes
-the kept one that folds the most of what it may fold, else the whole program. So uniforms that change
-from draw to draw alone cost a program three compiles more, and then no more. Each pair needs a body
-for every other part of the body's key that changes, as a texture's form: where more than four bodies
-take turns, they replace each other and compile again.
+program as the fourth form (`REDUCTIONS`), as many as it keeps bodies. A draw with another pair
+takes the kept one that folds the most of what it may fold, else the whole program. So uniforms that
+change from draw to draw alone cost a program three bodies more, and then no more. Each is compiled
+once, and once more for each form its draws ask for: [without the alpha](#dead-alpha), or with [all
+of its work](#work-on-uniforms). Each pair needs a body for every other part of the body's key that
+changes, as a texture's form: where more than four bodies take turns, they replace each other and
+compile again.
 
 1.0 counts for less in two places, which saves a pair:
 

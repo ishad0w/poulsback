@@ -48,6 +48,9 @@ void poulsback_metrics_loop_truncated(const char *program);
 /* A fragment body or a draw without the truncation witness its unknown loop bound asked for: its
  * cut loops go unreported. */
 void poulsback_metrics_loop_unwitnessed(void);
+/* A draw that left its work on uniforms to the fragment program, for a value whose result the CPU
+ * does not know to the bit. */
+void poulsback_metrics_work_given_up(void);
 /* The open frame ended because it had no room for a new texture: its holds were taken, or DELETED,
  * the deleted textures it samples passed their bound. */
 void poulsback_metrics_texture_room(bool deleted);

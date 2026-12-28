@@ -1186,10 +1186,11 @@ A variant is its own program, with its own:
 - texture-coordinate slots, so a variant that no longer reads a varying (the fog
   coordinate) is a vertex link key of its own.
 
-A variant takes about 140 KB, and 18 KB more for each state that it is linked for (up to 16) and for
-each body that it also compiles without the alpha (up to four): 160–190 KB where it draws in one
-state, at most about 490 KB. The eight of a program refused at its creation take about 1.4 MB in one
-state, at most about 3.9 MB. `fs_fold_compiles` and `cpu_ns_fs_fold` count the compiles
+A variant takes about 150 KB, 18 KB more for each state that it is linked for (up to 16) and 20 KB
+for each further form of a body: without the alpha, with its work on uniforms in the program, or
+both (up to twelve): 170 to 200 KB where it draws in one state, at most about 680 KB. The eight of a
+program refused at its creation take about 1.5 MB in one state, at most about 5.4 MB.
+`fs_fold_compiles` and `cpu_ns_fs_fold` count the compiles
 ([diagnostics](../../development/diagnostics.md)).
 
 ## Occlusion queries

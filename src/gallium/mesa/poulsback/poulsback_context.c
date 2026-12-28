@@ -537,8 +537,8 @@ static bool fold_admit(struct poulsback_context *c, struct state *fs)
     return true;
 }
 /* Whether KEY missed in an earlier frame; notes it. A new key takes an empty note or the one not
- * seen for longest. Where this frame or the last saw them all it takes one whose place differs
- * from frame to frame, so that no two keys keep replacing each other. A note only tells when to
+ * seen for longest. Where this frame or the last saw them all it takes one whose place is hashed
+ * with the frame, so that no two keys keep replacing each other. A note only tells when to
  * compile: one of an equal hash or a deleted program does no harm. */
 static bool fold_seen(struct poulsback_context *c, const struct state *fs,
                       const uint32_t key[SGX535_FS_FOLDS])
@@ -557,7 +557,8 @@ static bool fold_seen(struct poulsback_context *c, const struct state *fs,
             room = note;
     }
     if (room->last && frame - room->last <= 1u)
-        room = &c->fold_note[(hash * (2u * frame + 1u) >> 16) % POULSBACK_FOLD_NOTES];
+        room = &c->fold_note[_mesa_hash_data_with_seed(&hash, sizeof(hash), frame) %
+                             POULSBACK_FOLD_NOTES];
     *room = (struct poulsback_fold_note){.hash = hash, .first = frame, .last = frame};
     return false;
 }

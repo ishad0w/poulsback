@@ -208,17 +208,29 @@ static enum sgx535_use_status farith(const struct sgx535_use_instruction *in, ui
     return SGX535_USE_OK;
 }
 
-/* src2 is the immediate #0, as in an unconditional MOVC. */
+/* MOVC's conditions: a NaN meets NE alone and a denormal counts as zero (measured on GMA 500 and
+ * GMA 600). MOV is the unconditional one, whose src2 is the immediate #0. */
 static enum sgx535_use_status mov(const struct sgx535_use_instruction *in, uint32_t w[2])
 {
-    struct field d, s1, s2 = {0, 2, 1};
+    /* CCEXT 22, CC 7 */
+    static const uint32_t cond[] = {[SGX535_USE_TEST_EQ] = 0,
+                                    [SGX535_USE_TEST_NE] = 1u << 7,
+                                    [SGX535_USE_TEST_LT] = 1u << 22,
+                                    [SGX535_USE_TEST_GE] = 1u << 22 | 1u << 7};
+    const bool conditional = in->opcode == SGX535_USE_MOVC;
+    struct field d, s0 = {0, 0, 0}, s1, s2 = {0, 2, 1};
     if (!flags_ok(in, 6) || in->syncs || in->src[1].mod || !destination(&in->dst, &d) ||
         !source(&in->src[1], &s1))
         return SGX535_USE_ERR_RANGE;
-    if (!unused(&in->src[0]) || !unused(&in->src[2]))
+    if (!conditional && (!unused(&in->src[0]) || !unused(&in->src[2])))
         return SGX535_USE_ERR_UNSUPPORTED;
-    w[0] = low(&d, &s1, &s2);
-    w[1] = W1_OP(OP_MOVC) | common(in, 11) | high(&d, &s1, &s2);
+    if (conditional && (in->src[0].mod || in->src[2].mod || in->test > SGX535_USE_TEST_NE ||
+                        in->test == SGX535_USE_TEST_GT || in->test == SGX535_USE_TEST_LE ||
+                        !source0(&in->src[0], &s0, false) || !source(&in->src[2], &s2)))
+        return SGX535_USE_ERR_RANGE;
+    w[0] = low(&d, &s1, &s2) | s0.number << 14;
+    w[1] = W1_OP(OP_MOVC) | common(in, 11) | high(&d, &s1, &s2) | s0.bank << 2 |
+           (conditional ? UINT32_C(4) << 8 | cond[in->test] : 0u);
     return SGX535_USE_OK;
 }
 
@@ -455,6 +467,7 @@ enum sgx535_use_status sgx535_use_encode(const struct sgx535_use_instruction *in
         status = farith(in, out);
         break;
     case SGX535_USE_MOV:
+    case SGX535_USE_MOVC:
         status = mov(in, out);
         break;
     case SGX535_USE_LIMM:
@@ -499,11 +512,6 @@ enum sgx535_use_status sgx535_use_encode(const struct sgx535_use_instruction *in
     if (status == SGX535_USE_OK)
         w[0] = out[0], w[1] = out[1];
     return status;
-}
-
-bool sgx535_use_tests_p0(const uint32_t w[2])
-{
-    return w[1] >> 27 == OP_TEST && !(w[1] >> 2 & 3u);
 }
 
 enum sgx535_use_status sgx535_use_append(uint32_t *words, uint32_t *count, uint32_t capacity,

@@ -274,7 +274,7 @@ static struct {
     uint64_t program[GOT_DRAWS];   /* the vertex program's identity */
     uint32_t constants[GOT_DRAWS]; /* the name of its constants */
     /* the fragment program's identity, its ISPA pass type (8: none) and whether one of its SA
-     * words is 3.0 (fold_draws' int uniform, uploaded) */
+     * words is 1.0 (fold_draws' int uniform is 3) */
     uint64_t fragment[GOT_DRAWS];
     uint8_t pass[GOT_DRAWS];
     bool three[GOT_DRAWS];
@@ -423,7 +423,7 @@ int fake_draw_gpu(struct poulsback_ws_render *r, const poulsback_frame_shape *sh
     got.want[got.draws] = false;
     got.job[got.draws] = budget_ctx ? budget_ctx->capacity[CAPACITY_LOOP] : 0;
     for (uint32_t k = 0; f && k < f->constant_count; k++) {
-        got.three[got.draws] |= f->constants[k] == 0x40400000u;
+        got.three[got.draws] |= f->constants[k] == 0x3f800000u;
         got.want[got.draws] |= want_word && f->constants[k] == want_word;
     }
     got.program[got.draws] = g->program ? g->program->id : 0;
@@ -751,13 +751,11 @@ struct sgx535_loop_draw fake_vs_loops(const struct poulsback_vertex_shader *vs, 
                                       bool pixel_loops)
 {
     (void)vs;
-    const struct sgx535_loop_trips t = {.count = 1,
-                                        .known = vertex_rounds != 0,
-                                        .loop[0] = {.top = 1,
-                                                    .compare = SGX535_LOOP_GE,
-                                                    .limit_kind = SGX535_LOOP_LIMIT_CONSTANT,
-                                                    .step = 1.0f,
-                                                    .limit = (float)vertex_rounds}};
+    const struct sgx535_loop_trips t = {
+        .count = 1,
+        .known = vertex_rounds != 0,
+        .loop[0] = {
+            .top = 1, .compare = SGX535_LOOP_GE, .step = 1.0f, .limit = (float)vertex_rounds}};
     return sgx535_loop_draw(&t, cb0, bytes / 4u, vertices, least, SGX535_LOOP_N_OCC,
                             sgx535_loop_vertex_price(vertex_loop_k),
                             sgx535_loop_cap(vertices, vertex_loop_k),
@@ -4606,7 +4604,7 @@ static void fold_draws(struct poulsback_context *c)
     CHECK(!fold_draw(c, 3, 0, 3) && fold_draw(c, 4, 0, 7) && !fold_draw(c, 4, 1, 3));
     CHECK(got.draws == 3 && got.fragment[0] == off && got.fragment[2] == on && got.pass[1] == 0 &&
           got.fragment[1] != program && got.fragment[1] != off);
-    /* the folded int is no SA word; the program uploads it (3.0) */
+    /* the folded int makes no SA word; for the program the draw compares it with 3 (1.0) */
     CHECK(!got.three[0] && !got.three[2]);
     reset(c);
     fs->u.fs.folds = 0;

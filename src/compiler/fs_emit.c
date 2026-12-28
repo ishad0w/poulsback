@@ -6,6 +6,7 @@
  * does not contain the definition keeps it to that loop's end, and a VAR keeps its own over every
  * loop that names it. */
 #include "poulsback_selfcheck.h"
+#include "sgx535_f32.h"
 #include "sgx535_fs.h"
 #include <stdbool.h>
 #include <stdlib.h>
@@ -61,10 +62,18 @@ struct emitter {
     uint16_t beside[SGX535_FS_MAX_INSTRUCTIONS];
     bool upper[SGX535_FS_MAX_INSTRUCTIONS];
     uint8_t kept[SGX535_FS_MAX_INSTRUCTIONS];
+    uint8_t computed[SGX535_FS_MAX_INSTRUCTIONS];  /* enum computed */
+    uint8_t step[SGX535_FS_MAX_INSTRUCTIONS];      /* the work's step that makes such a value */
+    uint8_t condition[SGX535_FS_MAX_INSTRUCTIONS]; /* enum condition */
+    bool predicated[SGX535_FS_MAX_INSTRUCTIONS]; /* a SEL made by predicated moves (plan_selects) */
+    /* at a condition in a constant register, which movc does not test: the instruction behind which
+     * (itself) or before which (a reader) it is copied to a temporary for all its readers, + 1 */
+    uint16_t copied_at[SGX535_FS_MAX_INSTRUCTIONS];
+    bool predicates; /* every SEL and KILL by predicated moves, which take the fewest temporaries */
     bool temps_short;     /* the instruction asked for more temporaries than are free */
     uint32_t pending_drc; /* the first TEX whose result is not waited for, + 1 */
     uint32_t in_flight;   /* the reads issued on drc0 since the last wdf */
-    uint32_t held;        /* the value whose test against zero p0 holds, + 1; 0: none */
+    uint32_t held;        /* the condition whose test p0 holds, + 1; 0: none */
     bool skipinv, gradients, output_top[5];
     bool witness; /* key witness in uniform flow: the body ends with witness() */
     struct scope scope[SGX535_FS_MAX_DEPTH];
@@ -90,6 +99,15 @@ struct emitter {
     /* the program as the key changes it, when ir is it (writable_ir) */
     struct sgx535_fs_instruction folded[SGX535_FS_MAX_INSTRUCTIONS];
 };
+
+/* What the draw does of a value (plan_work): nothing, an input or a step that only steps read, one
+ * that the program reads, or the product of a MAD whose sum the program makes. */
+enum computed { COMPUTED_NOT, COMPUTED_INSIDE, COMPUTED_READ, COMPUTED_PRODUCT };
+
+/* What stands for a value that is read as a condition (plan_conditions): the number itself, which
+ * holds where it is not zero; the number that a compare tests against zero; or nothing, as each
+ * branch that reads the compare makes its test. */
+enum condition { CONDITION_NUMBER, CONDITION_DIFFERENCE, CONDITION_BRANCH };
 
 static enum sgx535_fs_status fail(struct emitter *e, uint32_t at, const char *reason,
                                   enum sgx535_fs_status status)
@@ -124,15 +142,10 @@ static enum sgx535_fs_status exhausted(struct emitter *e, uint32_t at)
 #define ONE reg(SGX535_USE_C, SGX535_USE_C_ONE)
 #define TEMP(n) reg(SGX535_USE_R, (uint32_t)(n))
 
-/* Every word of the body is appended here, so that one which writes p0 forgets whose test it held.
- */
 static bool emit_words(struct emitter *e, const uint32_t *w, unsigned pairs)
 {
     if (e->out->instruction_count + pairs > SGX535_FS_MAX_WORDS / 2u)
         return false;
-    for (unsigned k = 0; k < pairs; k++)
-        if (sgx535_use_tests_p0(&w[2u * k]))
-            e->held = 0;
     memcpy(&e->out->words[2u * e->out->instruction_count], w, pairs * 8u);
     e->out->instruction_count += pairs;
     return true;
@@ -145,6 +158,8 @@ static bool emit(struct emitter *e, struct sgx535_use_instruction in)
      * branches. */
     if (e->loops && in.opcode == SGX535_USE_SMP)
         e->loop_reads++;
+    if (in.opcode == SGX535_USE_TEST && !in.pdst)
+        e->held = 0;
     if (e->skipinv && in.opcode != SGX535_USE_SMP && in.opcode != SGX535_USE_FDSX &&
         in.opcode != SGX535_USE_FDSY && in.opcode <= SGX535_USE_UNPCKF16U8)
         in.skipinv = 1;
@@ -181,11 +196,16 @@ static int constant(struct emitter *e, uint32_t kind, uint32_t value)
 
 /* A literal: the hardware constants seen in EMGD's words (c48 0.0, c52 1.0,
  * c15 0.25), negated by a modifier; else an SA word. */
+static bool hardware_constant(uint32_t bits)
+{
+    const uint32_t magnitude = bits & ~F32_MINUS_ZERO;
+    return magnitude == 0 || magnitude == F32_ONE || magnitude == F32_QUARTER;
+}
 static bool literal(struct emitter *e, uint32_t bits, struct sgx535_use_operand *o)
 {
     uint32_t magnitude = bits & ~F32_MINUS_ZERO;
     int sa;
-    if (magnitude == 0 || magnitude == F32_ONE || magnitude == F32_QUARTER) {
+    if (hardware_constant(bits)) {
         *o = magnitude == 0 ? ZERO : magnitude == F32_ONE ? ONE : reg(SGX535_USE_C, 15);
         o->mod = (uint8_t)(bits & F32_MINUS_ZERO ? SGX535_USE_NEG : 0);
         return true;
@@ -295,17 +315,6 @@ static bool compare(struct emitter *e, uint8_t test, struct sgx535_use_operand a
                     struct sgx535_use_operand b)
 {
     return compare_into(e, test, 0, a, b);
-}
-
-/* p0 = value V != 0, which no modifier changes. No code where p0 holds that already. */
-static bool condition(struct emitter *e, uint16_t v)
-{
-    if (e->held == v + 1u)
-        return true;
-    if (!compare(e, SGX535_USE_TEST_NE, e->value[v], ZERO))
-        return false;
-    e->held = v + 1u;
-    return true;
 }
 
 static bool local_access(unsigned op)
@@ -516,6 +525,162 @@ static enum sgx535_fs_status analyse(struct emitter *e)
     return SGX535_FS_OK;
 }
 
+/* ---- work on uniforms alone (docs/internals/compiler/fragment.md#work-on-uniforms) ----------- */
+
+static uint32_t uniform_kind(const struct sgx535_fs_instruction *in)
+{
+    return in->comp == 2   ? SGX535_FS_CONSTANT_UNIFORM_BOOL
+           : in->comp == 1 ? SGX535_FS_CONSTANT_UNIFORM_INT
+                           : SGX535_FS_CONSTANT_UNIFORM;
+}
+/* The place of an input among the work's values, or -1 when it is full. */
+static int work_input(struct sgx535_fs_work *w, uint32_t kind, uint32_t value)
+{
+    unsigned k = 0;
+    while (k < w->inputs && (w->input[k].kind != kind || w->input[k].value != value))
+        k++;
+    if (k == SGX535_FS_MAX_INPUTS)
+        return -1;
+    if (k == w->inputs)
+        w->input[w->inputs++] = (struct sgx535_fs_constant){kind, value};
+    return (int)k;
+}
+/* The place of value V, which the draw knows. */
+static int work_value(struct emitter *e, uint16_t v)
+{
+    const struct sgx535_fs_instruction *in = &e->ir[v];
+    switch (in->op) {
+    case SGX535_FS_CONST:
+        return work_input(&e->out->work, SGX535_FS_CONSTANT_LITERAL, in->imm);
+    case SGX535_FS_UNIFORM:
+        return work_input(&e->out->work, uniform_kind(in), in->index);
+    case SGX535_FS_TEXSIZE:
+        return work_input(&e->out->work, SGX535_FS_CONSTANT_TEXSIZE,
+                          (uint32_t)in->index << 2 | in->comp);
+    default:
+        return (int)(SGX535_FS_MAX_INPUTS + e->step[v]);
+    }
+}
+/* The ops whose result the draw knows to the bit. Not RCP, RSQ, LOG2, EXP2 and FRACT: how the USSE
+ * rounds them is not known. */
+static bool exact_op(uint8_t op)
+{
+    return (op >= SGX535_FS_MOV && op <= SGX535_FS_MAX) ||
+           (op >= SGX535_FS_SLT && op <= SGX535_FS_SEL);
+}
+/* Fills the program's work with every value made of uniforms and constants alone, wherever it
+ * stands: it has no effect but its result. A MAD of two such factors and another source leaves only
+ * its sum to the program, as FMAD rounds the product by itself; -0.0 is the addend that changes no
+ * product. */
+static void plan_work(struct emitter *e)
+{
+    struct sgx535_fs_work *w = &e->out->work;
+    for (uint32_t i = 0; i < e->count; i++) {
+        const struct sgx535_fs_instruction *in = &e->ir[i];
+        const unsigned n = sgx535_fs_sources(in);
+        unsigned known = 0;
+        if (in->op == SGX535_FS_CONST || in->op == SGX535_FS_UNIFORM ||
+            in->op == SGX535_FS_TEXSIZE) {
+            e->computed[i] = COMPUTED_INSIDE;
+            continue;
+        }
+        while (known < n && (e->computed[in->src[known]] == COMPUTED_INSIDE ||
+                             e->computed[in->src[known]] == COMPUTED_READ))
+            known++;
+        const bool product = in->op == SGX535_FS_MAD && known == 2;
+        bool made = n && exact_op(in->op) && (known == n || product) && i + 1u != e->kill_compare &&
+                    w->steps < SGX535_FS_MAX_STEPS;
+        if (made) {
+            struct sgx535_fs_step s = {.op = in->op};
+            int at = product ? work_input(w, SGX535_FS_CONSTANT_LITERAL, F32_MINUS_ZERO) : 0;
+            s.src[2] = (uint8_t)at;
+            for (unsigned k = 0; k < known && at >= 0; k++) {
+                at = work_value(e, in->src[k]);
+                s.src[k] = (uint8_t)at, s.mod[k] = in->mod[k];
+            }
+            made = at >= 0;
+            if (made) {
+                e->computed[i] = product ? COMPUTED_PRODUCT : COMPUTED_INSIDE;
+                e->step[i] = w->steps;
+                w->step[w->steps++] = s;
+            }
+        }
+        /* what the program itself reads */
+        for (unsigned k = made ? known : 0; k < n; k++)
+            if (e->computed[in->src[k]] == COMPUTED_INSIDE)
+                e->computed[in->src[k]] = COMPUTED_READ;
+    }
+}
+/* The SA word for value I's step. */
+static bool computed_word(struct emitter *e, uint32_t i, struct sgx535_use_operand *o)
+{
+    const uint32_t step = e->step[i];
+    const int sa = constant(e, SGX535_FS_CONSTANT_COMPUTED, step);
+    if (sa < 0)
+        return false;
+    e->out->work.step[step].sa = (uint8_t)sa;
+    *o = reg(SGX535_USE_SA, (uint32_t)sa);
+    return true;
+}
+bool sgx535_fs_compute(const struct sgx535_fs_work *w,
+                       uint32_t value[SGX535_FS_MAX_INPUTS + SGX535_FS_MAX_STEPS])
+{
+    for (unsigned k = 0; k < w->steps; k++) {
+        const struct sgx535_fs_step *s = &w->step[k];
+        const uint8_t op = s->op;
+        uint32_t x[3], r;
+        for (unsigned j = 0; j < 3; j++) {
+            x[j] = value[s->src[j]] & ~(s->mod[j] & SGX535_USE_ABS ? SGX535_F32_SIGN : 0u);
+            x[j] ^= s->mod[j] & SGX535_USE_NEG ? SGX535_F32_SIGN : 0u;
+        }
+        if (op == SGX535_FS_MOV || op == SGX535_FS_SEL) {
+            const unsigned from = op == SGX535_FS_MOV ? 0 : x[0] << 1 ? 1 : 2;
+            /* a copy keeps any bits, a modifier's MAX does not */
+            if ((op == SGX535_FS_SEL && !sgx535_f32_plain(x[0])) ||
+                (s->mod[from] && !sgx535_f32_plain(x[from])))
+                return false;
+            value[SGX535_FS_MAX_INPUTS + k] = x[from];
+            continue;
+        }
+        if (!sgx535_f32_plain(x[0]) || !sgx535_f32_plain(x[1]))
+            return false;
+        if (op == SGX535_FS_MUL || op == SGX535_FS_MAD) {
+            const uint32_t product = sgx535_f32_product(x[0], x[1]),
+                           addend = op == SGX535_FS_MAD ? x[2] : 0;
+            if (!sgx535_f32_plain(product) || !sgx535_f32_plain(addend))
+                return false;
+            r = sgx535_f32_sum(product, addend);
+        } else
+            r = sgx535_f32_sum(x[0], op == SGX535_FS_ADD ? x[1] : x[1] ^ SGX535_F32_SIGN);
+        if (!sgx535_f32_plain(r))
+            return false;
+        const bool equal = !(r << 1), less = !equal && r >> 31;
+        switch (op) {
+        case SGX535_FS_MIN:
+        case SGX535_FS_MAX:
+            if (equal) /* of two zeros -0 is the lesser */
+                r = op == SGX535_FS_MIN ? x[0] | x[1] : x[0] & x[1];
+            else
+                r = less == (op == SGX535_FS_MIN) ? x[0] : x[1];
+            break;
+        case SGX535_FS_SLT:
+            r = less ? F32_ONE : 0;
+            break;
+        case SGX535_FS_SGE:
+            r = less ? 0 : F32_ONE;
+            break;
+        case SGX535_FS_SEQ:
+            r = equal ? F32_ONE : 0;
+            break;
+        case SGX535_FS_SNE:
+            r = equal ? 0 : F32_ONE;
+            break;
+        }
+        value[SGX535_FS_MAX_INPUTS + k] = r;
+    }
+    return true;
+}
+
 /* Zeroed before the first instruction, since a KILL may sit in a branch or loop that does not run
  * first. */
 static enum sgx535_fs_status kill_flag(struct emitter *e)
@@ -602,8 +767,7 @@ static uint16_t sgx535_fs_decoded_units(const struct sgx535_fs_instruction *ir, 
     return units;
 }
 
-/* DST = the F32 sRGB channel in temporary SRC as linear; p0 is lost. False: out of constants or
- * code. */
+/* DST = the F32 sRGB channel in temporary SRC as linear. False: out of constants or code. */
 static bool srgb_decode(struct emitter *e, struct sgx535_use_operand dst,
                         struct sgx535_use_operand src)
 {
@@ -794,8 +958,7 @@ static bool branch(struct emitter *e, struct label *l, uint8_t pred, bool backwa
     if (!emit(e, (struct sgx535_use_instruction){
                      .opcode = SGX535_USE_BR, .pred = pred, .immediate = offset}))
         return false;
-    if (e->out->per_instance) /* no predicate lives across a branch (fs_flow.c) */
-        e->held = 0;
+    e->held = 0; /* no predicate lives across a branch (fs_flow.c) */
     if (!backward) {
         e->out->words[2u * at] = l->head;
         l->head = at + 1u;
@@ -822,13 +985,17 @@ static void retire(struct emitter *e, uint32_t i)
 }
 
 /* A temporary for value I: beside the other coordinate of its read, for which the first of the two
- * keeps one. */
+ * keeps one. It is given out once: by the time fog_body() makes a coordinate again, another value
+ * may have it. */
 static int value_temp(struct emitter *e, uint32_t i)
 {
     if (!e->beside[i])
         return temp(e);
-    if (e->kept[i])
-        return e->kept[i] - 1;
+    if (e->kept[i]) {
+        const int kept = e->kept[i] - 1;
+        e->kept[i] = 0;
+        return kept;
+    }
     const int first = temps(e, 2);
     if (first < 0)
         return first;
@@ -1280,7 +1447,7 @@ static enum sgx535_fs_status linear_texture(struct emitter *e, uint32_t i, const
     const uint32_t fraction = (uint32_t)at + dim, reciprocal = (uint32_t)at + 2u * dim;
     int reference = -1;
     const bool referenced = value >= 0 && (!compared || shadow_reference(e, i, &reference));
-    struct sgx535_use_operand half, three_halves, minus_half;
+    struct sgx535_use_operand half = ZERO, three_halves = ZERO, minus_half = ZERO;
     bool ok = referenced && (!border || flag >= 0) && (!volume || slice >= 0) &&
               (!r_border || r_in >= 0) && literal(e, UINT32_C(0x3f000000), &half) &&
               literal(e, UINT32_C(0x3fc00000), &three_halves) &&
@@ -2769,20 +2936,292 @@ static bool kill_pass(struct emitter *e, unsigned op, bool ordered, struct sgx53
     return ok;
 }
 
-/* A and B become a temporary and ZERO, whose difference is |a - b| with the NaN of inf - inf
- * dropped, as MAX returns the non-NaN operand. Returns the temporary, or -1. */
-static int scrubbed_difference(struct emitter *e, struct sgx535_use_operand *a,
-                               struct sgx535_use_operand *b)
+static bool is_compare(const struct sgx535_fs_instruction *in)
 {
+    return in->op >= SGX535_FS_SLT && in->op <= SGX535_FS_SNE;
+}
+static uint8_t compare_test(uint8_t op)
+{
+    static const uint8_t test[] = {SGX535_USE_TEST_LT, SGX535_USE_TEST_GE, SGX535_USE_TEST_EQ,
+                                   SGX535_USE_TEST_NE};
+    return test[op - SGX535_FS_SLT];
+}
+/* The test against zero by which value V holds. */
+static uint8_t condition_test(const struct emitter *e, uint16_t v)
+{
+    return e->condition[v] == CONDITION_NUMBER ? SGX535_USE_TEST_NE : compare_test(e->ir[v].op);
+}
+/* inf - inf is NaN, which tests unequal: == and != of two floats that may be infinite compare |a - b|
+ * without it, while a finite constant's NaN difference has a NaN operand. */
+static bool scrubs(const struct emitter *e, const struct sgx535_fs_instruction *in)
+{
+    return in->op >= SGX535_FS_SEQ && !in->imm && !finite_constant(e, in->src[0]) &&
+           !finite_constant(e, in->src[1]);
+}
+/* DST = the number that compare IN tests against zero: a - b, or max(|a - b|, 0), as MAX returns the
+ * operand that is not NaN. */
+static bool difference(struct emitter *e, const struct sgx535_fs_instruction *in,
+                       struct sgx535_use_operand dst)
+{
+    const struct sgx535_use_operand magnitude = {dst.bank, dst.number, SGX535_USE_ABS};
+    struct sgx535_use_operand a = operand(e, in->src[0], in->mod[0]),
+                              b = operand(e, in->src[1], in->mod[1] ^ SGX535_USE_NEG);
+    if (!r_or_pa(&a) && !r_or_pa(&b)) {
+        if (!copy(e, 0, dst, a))
+            return false;
+        a = dst;
+    }
+    return sum(e, dst, a, b) &&
+           (!scrubs(e, in) || op3(e, SGX535_USE_FMAX, dst, none, magnitude, ZERO));
+}
+/* p[PDST] = the TEST of compare IN's operands. */
+static bool test_compare(struct emitter *e, const struct sgx535_fs_instruction *in, uint8_t test,
+                         uint8_t pdst)
+{
+    int t;
+    if (!scrubs(e, in))
+        return compare_into(e, test, pdst, operand(e, in->src[0], in->mod[0]),
+                            operand(e, in->src[1], in->mod[1]));
+    t = temp(e);
+    const bool ok =
+        t >= 0 && difference(e, in, TEMP(t)) && compare_into(e, test, pdst, TEMP(t), ZERO);
+    if (t >= 0)
+        release(e, (uint32_t)t);
+    return ok;
+}
+
+/* The source of compare IN that is itself the number tested, the other one being zero, or -1. A
+ * temporary or PA serves in place; its sign matters to < and >= alone. */
+static int tested_source(const struct emitter *e, const struct sgx535_fs_instruction *in)
+{
+    for (unsigned k = 0; k < 2; k++) {
+        const struct sgx535_fs_instruction *zero = &e->ir[in->src[1u - k]];
+        if (zero->op == SGX535_FS_CONST && !(zero->imm << 1))
+            return (int)k;
+    }
+    return -1;
+}
+static uint8_t tested_modifiers(const struct sgx535_fs_instruction *in, unsigned k)
+{
+    return in->op >= SGX535_FS_SEQ ? 0 : k ? in->mod[k] ^ SGX535_USE_NEG : in->mod[k];
+}
+
+/* A value that stands in a constant register or a hardware constant. */
+static bool constant_word(const struct emitter *e, uint16_t v)
+{
+    return e->ir[v].op == SGX535_FS_UNIFORM || e->ir[v].op == SGX535_FS_CONST || e->computed[v];
+}
+/* Whether movc takes value V under MOD only as a copy: it has no operand modifiers, and one stands
+ * for the sign of a hardware constant too. */
+static bool copied_arm(const struct emitter *e, uint16_t v, uint8_t mod)
+{
+    const struct sgx535_fs_instruction *in = &e->ir[v];
+    return mod || (in->op == SGX535_FS_CONST && in->imm >> 31 && hardware_constant(in->imm));
+}
+/* Whether SEL I may leave its arm K where it is and move the other one over it: a result of the
+ * ALU, in a temporary of its own that dies here. */
+static bool kept_arm(const struct emitter *e, uint32_t i, unsigned k)
+{
+    const struct sgx535_fs_instruction *in = &e->ir[i];
+    const uint16_t v = in->src[k];
+    return !in->mod[k] && e->last[v] == i && !e->computed[v] && e->ir[v].op > SGX535_FS_SYSTEM &&
+           e->ir[v].op <= SGX535_FS_SEL;
+}
+/* Whether condition V is a compare whose readers, tested by p0, spare it an instruction: one that is
+ * not itself a number to test and whose operands a TEST takes as they are. */
+static bool spares_difference(const struct emitter *e, uint16_t v)
+{
+    const struct sgx535_fs_instruction *in = &e->ir[v];
+    if (e->condition[v] != CONDITION_DIFFERENCE || scrubs(e, in))
+        return false;
+    const int own = tested_source(e, in);
+    return own < 0 || tested_modifiers(in, (unsigned)own) || constant_word(e, in->src[own]);
+}
+static bool reads_condition(const struct emitter *e, uint32_t i)
+{
+    return (e->ir[i].op == SGX535_FS_SEL && !e->computed[i]) ||
+           (e->ir[i].op == SGX535_FS_KILL && e->kill_compare != e->ir[i].src[0] + 1u);
+}
+
+/* The row of selects by one condition that starts at SEL I: those up to a branch or an effect, for
+ * p0 lives through what stands between them. A movc costs one instruction and one more for each arm
+ * it takes as a copy; predicated moves cost one where an arm is kept and two elsewhere, and one TEST
+ * for the row. That may be the compare itself where nothing else reads it: READS readers in all. What
+ * movc tests is made once, outside a loop that the row is in: COPIED if an earlier row has done so.
+ * The row goes by predicated moves where these are no longer, as they take fewer temporaries. Returns
+ * the row's end if it does, else 0. */
+static uint32_t plan_row(struct emitter *e, uint32_t i, uint32_t reads, bool copied, bool may,
+                         bool *planned)
+{
+    const uint16_t v = e->ir[i].src[0];
+    const bool constant = constant_word(e, v), here = e->inner_loop[i] == e->inner_loop[v];
+    unsigned movc = constant && here && !copied, predicated = 1u, fit = 0;
+    uint32_t end = 0;
+    for (unsigned pass = 0; pass < 2u; pass++) {
+        const bool chosen = pass && may && fit && predicated <= movc;
+        for (uint32_t j = i; j < e->count; j++) {
+            const struct sgx535_fs_instruction *in = &e->ir[j];
+            if (in->op > SGX535_FS_SEL && in->op != SGX535_FS_TEXC && in->op != SGX535_FS_OUTPUT &&
+                in->op != SGX535_FS_LOAD)
+                break;
+            if (in->op != SGX535_FS_SEL || e->computed[j] || in->src[0] != v)
+                continue;
+            const unsigned one = 1u + copied_arm(e, in->src[1], in->mod[1]) +
+                                 copied_arm(e, in->src[2], in->mod[2]),
+                           other = kept_arm(e, j, 1) || kept_arm(e, j, 2) ? 1u : 2u;
+            const bool better = constant || other < one;
+            planned[j] = true;
+            if (!pass)
+                movc += one, predicated += better ? other : one, fit += better;
+            else if (chosen && better)
+                e->predicated[j] = true, end = j + 1u;
+        }
+        if (!pass && here && fit == reads && spares_difference(e, v))
+            movc++;
+    }
+    return end;
+}
+/* How the selects and discards of each condition are made. A condition in a constant register, which
+ * movc does not test, is copied once for all that do: where the first of them stands, or, as that
+ * one need not run when it is inside a branch or a loop, behind its definition. */
+static void plan_selects(struct emitter *e)
+{
+    uint16_t reads[SGX535_FS_MAX_INSTRUCTIONS] = {0}, moves[SGX535_FS_MAX_INSTRUCTIONS] = {0},
+             first[SGX535_FS_MAX_INSTRUCTIONS], ifs[SGX535_FS_MAX_INSTRUCTIONS] = {0};
+    bool planned[SGX535_FS_MAX_INSTRUCTIONS] = {false};
+    /* of the last row that holds p0; per-pixel flow has none (sgx535_fs_varying_flow) */
+    uint32_t end = e->out->per_instance ? e->count : 0;
+    for (uint32_t i = 0; i < e->count; i++)
+        if (reads_condition(e, i))
+            reads[e->ir[i].src[0]]++;
+        else if (e->ir[i].op == SGX535_FS_IF)
+            ifs[e->ir[i].src[0]]++;
+    for (uint32_t i = 0; i < e->count; i++) {
+        const uint16_t v = e->ir[i].src[0];
+        if (!reads_condition(e, i))
+            continue;
+        if (e->ir[i].op == SGX535_FS_SEL && !planned[i]) {
+            const uint32_t row = plan_row(e, i, reads[v], moves[v], i >= end, planned);
+            end = row ? row : end;
+        }
+        if (!e->predicated[i] && !moves[v]++)
+            first[v] = (uint16_t)i;
+    }
+    for (uint32_t v = 0; v < e->count; v++) {
+        /* a difference of two instructions is made once for several tests */
+        const bool shared = is_compare(&e->ir[v]) && scrubs(e, &e->ir[v]) && reads[v] + ifs[v] > 1u;
+        if (shared && e->condition[v] == CONDITION_BRANCH)
+            e->condition[v] = CONDITION_DIFFERENCE;
+        else if (!shared && reads[v] && !moves[v] && e->condition[v] == CONDITION_DIFFERENCE)
+            e->condition[v] = CONDITION_BRANCH;
+        if (!moves[v] || !constant_word(e, (uint16_t)v))
+            continue;
+        if (!e->nest[v] && !e->nest[first[v]]) {
+            if (moves[v] > 1u)
+                e->copied_at[v] = (uint16_t)(first[v] + 1u);
+        } else if (e->nest[first[v]] >= e->nest[v] &&
+                   (moves[v] > 1u || e->inner_loop[first[v]] != e->inner_loop[v]))
+            e->copied_at[v] = (uint16_t)(v + 1u);
+    }
+}
+
+/* What stands for each compare. One that is read as a condition alone needs no 1.0 or 0.0: a movc
+ * tests its difference, whose own operand lives as long where the other one is zero, and what goes
+ * by p0, a branch or predicated moves, the operands themselves, which live up to it. */
+static void plan_conditions(struct emitter *e)
+{
+    if (e->predicates)
+        return;
+    for (uint32_t i = 0; i < e->count; i++)
+        if (is_compare(&e->ir[i]) && !e->computed[i] && e->kill_compare != i + 1u)
+            e->condition[i] = CONDITION_BRANCH;
+    for (uint32_t i = 0; i < e->count; i++) {
+        const struct sgx535_fs_instruction *in = &e->ir[i];
+        for (unsigned s = 0; s < sgx535_fs_sources(in); s++) {
+            const uint8_t as = in->op == SGX535_FS_IF ? CONDITION_BRANCH
+                               : in->op == SGX535_FS_KILL || (in->op == SGX535_FS_SEL && !s)
+                                   ? CONDITION_DIFFERENCE
+                                   : CONDITION_NUMBER;
+            if (as < e->condition[in->src[s]])
+                e->condition[in->src[s]] = as;
+        }
+    }
+    plan_selects(e);
+    for (uint32_t i = e->count; i--;) {
+        const struct sgx535_fs_instruction *in = &e->ir[i];
+        const int own = e->condition[i] == CONDITION_DIFFERENCE ? tested_source(e, in) : -1;
+        for (unsigned s = 0; e->condition[i] && s < 2; s++)
+            if ((e->condition[i] == CONDITION_BRANCH || own == (int)s) &&
+                e->last[in->src[s]] < e->last[i])
+                e->last[in->src[s]] = e->last[i];
+    }
+}
+
+static enum sgx535_fs_status compare_value(struct emitter *e, uint32_t i)
+{
+    const struct sgx535_fs_instruction *in = &e->ir[i];
+    const int own = tested_source(e, in);
+    struct sgx535_use_operand dst, x = none;
+    if (e->kill_compare == i + 1u) {
+        e->out->kill_pred = 1;
+        /* p1 = pass: SEQ's negation NE, SNE's EQ */
+        const bool ok =
+            in->op >= SGX535_FS_SEQ
+                ? test_compare(e, in,
+                               in->op == SGX535_FS_SEQ ? SGX535_USE_TEST_NE : SGX535_USE_TEST_EQ, 1)
+                : kill_pass(e, (unsigned)(in->op - SGX535_FS_SLT),
+                            finite_value(e, in->src[0]) && finite_value(e, in->src[1]),
+                            operand(e, in->src[0], in->mod[0]), operand(e, in->src[1], in->mod[1]));
+        return ok ? SGX535_FS_OK : exhausted(e, i);
+    }
+    if (e->condition[i] == CONDITION_BRANCH)
+        return SGX535_FS_OK;
+    if (own >= 0)
+        x = operand(e, in->src[own], tested_modifiers(in, (unsigned)own));
+    const bool in_place = own >= 0 && r_or_pa(&x) && !x.mod;
+    if (in_place && e->condition[i] == CONDITION_DIFFERENCE) {
+        e->value[i] = x;
+        return SGX535_FS_OK;
+    }
+    if (!define(e, i, &dst))
+        return fail(e, i, "temporaries", SGX535_FS_ERR_LIMIT);
+    if (!in_place) {
+        if (!(own >= 0 ? copy(e, 0, dst, x) : difference(e, in, dst)))
+            return exhausted(e, i);
+        x = dst;
+    }
+    return e->condition[i] == CONDITION_DIFFERENCE ||
+                   emit(e, (struct sgx535_use_instruction){.opcode = SGX535_USE_MOVC,
+                                                           .test = compare_test(in->op),
+                                                           .dst = dst,
+                                                           .src = {x, ONE, ZERO}})
+               ? SGX535_FS_OK
+               : exhausted(e, i);
+}
+
+/* Condition V in a temporary from here on, where it is planned at instruction I. */
+static bool copy_condition(struct emitter *e, uint32_t i, uint16_t v)
+{
+    const struct sgx535_use_operand word = e->value[v];
+    if (e->copied_at[v] != i + 1u)
+        return true;
     const int t = temp(e);
-    if (t < 0)
-        return -1;
-    const struct sgx535_use_operand d = TEMP(t), magnitude = {d.bank, d.number, SGX535_USE_ABS};
-    b->mod ^= SGX535_USE_NEG;
-    if (!sum(e, d, *a, *b) || !op3(e, SGX535_USE_FMAX, d, none, magnitude, ZERO))
-        return -1;
-    *a = d, *b = ZERO;
-    return t;
+    if (t < 0 || !copy(e, 0, TEMP(t), word))
+        return false;
+    own_value(e, v, (uint32_t)t, 0);
+    return true;
+}
+/* p0 = condition V. No code where p0 holds it already. */
+static bool hold(struct emitter *e, uint16_t v)
+{
+    if (e->held == v + 1u)
+        return true;
+    if (!(e->condition[v] == CONDITION_BRANCH
+              ? test_compare(e, &e->ir[v], condition_test(e, v), 0)
+              : compare(e, condition_test(e, v), e->value[v], ZERO)))
+        return false;
+    e->held = v + 1u;
+    return true;
 }
 
 /* Value I takes the temporary of value V, which I is the last to read. */
@@ -2799,32 +3238,73 @@ static bool inherit(struct emitter *e, uint32_t i, uint16_t v, uint8_t mod)
     return false;
 }
 
-/* The arm whose temporary dies here stays where it is and the other one overwrites it. */
 static enum sgx535_fs_status select_value(struct emitter *e, uint32_t i)
 {
     const struct sgx535_fs_instruction *in = &e->ir[i];
-    const struct sgx535_use_operand a = operand(e, in->src[1], in->mod[1]),
-                                    b = operand(e, in->src[2], in->mod[2]);
+    const uint16_t v = in->src[0];
     struct sgx535_use_operand dst;
-    bool ok = condition(e, in->src[0]);
-    if (!ok)
+    if (!copy_condition(e, i, v))
         return exhausted(e, i);
-    if (inherit(e, i, in->src[2], in->mod[2]))
-        ok = copy(e, 1, e->value[i], a);
-    else if (inherit(e, i, in->src[1], in->mod[1]))
-        ok = copy(e, 5, e->value[i], b);
-    else
-        ok = define(e, i, &dst) && copy(e, 0, dst, b) && copy(e, 1, dst, a);
+    struct sgx535_use_operand src[3] = {e->value[v], operand(e, in->src[1], in->mod[1]),
+                                        operand(e, in->src[2], in->mod[2])};
+    if (e->predicates || e->predicated[i]) {
+        /* the arm whose temporary dies here stays where it is and the other one overwrites it */
+        bool ok = hold(e, v);
+        if (ok && inherit(e, i, in->src[2], in->mod[2]))
+            ok = copy(e, 1, e->value[i], src[1]);
+        else if (ok && inherit(e, i, in->src[1], in->mod[1]))
+            ok = copy(e, 5, e->value[i], src[2]);
+        else
+            ok = ok && define(e, i, &dst) && copy(e, 0, dst, src[2]) && copy(e, 1, dst, src[1]);
+        return ok ? SGX535_FS_OK : exhausted(e, i);
+    }
+    /* an arm whose temporary dies here gives it to the result */
+    bool fresh = !inherit(e, i, in->src[2], 0) && !inherit(e, i, in->src[1], 0);
+    if (!fresh)
+        dst = e->value[i];
+    else if (!define(e, i, &dst))
+        return fail(e, i, "temporaries", SGX535_FS_ERR_LIMIT);
+    /* The movc takes no modifiers and tests a temporary or PA: what does not fit is copied, first to
+     * the result's own temporary if that is FRESH, no source of the move. */
+    int scratch[3] = {-1, -1, -1};
+    bool ok = true;
+    for (unsigned k = 0; ok && k < 3; k++) {
+        if (k ? !src[k].mod : r_or_pa(&src[k]))
+            continue;
+        if (!fresh)
+            ok = (scratch[k] = temp(e)) >= 0;
+        const struct sgx535_use_operand t = fresh ? dst : TEMP(scratch[k]);
+        ok = ok && copy(e, 0, t, src[k]);
+        src[k] = t;
+        fresh = false;
+    }
+    ok = ok && emit(e, (struct sgx535_use_instruction){.opcode = SGX535_USE_MOVC,
+                                                       .test = condition_test(e, v),
+                                                       .dst = dst,
+                                                       .src = {src[0], src[1], src[2]}});
+    for (unsigned k = 0; k < 3; k++)
+        release_span(e, scratch[k], 1);
     return ok ? SGX535_FS_OK : exhausted(e, i);
+}
+/* The discard flag = 1.0 where condition V holds. */
+static bool kill_where(struct emitter *e, uint32_t i, uint16_t v)
+{
+    const struct sgx535_use_operand kill = TEMP(e->out->kill);
+    if (!copy_condition(e, i, v))
+        return false;
+    if (e->predicates || !r_or_pa(&e->value[v]))
+        return hold(e, v) && copy(e, 1, kill, ONE);
+    return emit(e, (struct sgx535_use_instruction){.opcode = SGX535_USE_MOVC,
+                                                   .test = condition_test(e, v),
+                                                   .dst = kill,
+                                                   .src = {e->value[v], ONE, kill}});
 }
 
 static enum sgx535_fs_status alu(struct emitter *e, uint32_t i)
 {
-    static const uint8_t test[] = {SGX535_USE_TEST_LT, SGX535_USE_TEST_GE, SGX535_USE_TEST_EQ,
-                                   SGX535_USE_TEST_NE};
     const struct sgx535_fs_instruction *in = &e->ir[i];
     struct sgx535_use_operand dst, a, b, c, t;
-    int scratch = -1, pair = -1;
+    int scratch = -1;
     bool ok;
     uint8_t opcode;
     if (!define(e, i, &dst))
@@ -2841,6 +3321,12 @@ static enum sgx535_fs_status alu(struct emitter *e, uint32_t i)
         break;
     case SGX535_FS_MUL:
     case SGX535_FS_MAD:
+        if (e->computed[i] == COMPUTED_PRODUCT) {
+            if (!computed_word(e, i, &a))
+                return fail(e, i, "constants", SGX535_FS_ERR_LIMIT);
+            ok = sum(e, dst, a, c);
+            break;
+        }
         /* fmad's src0 must be a temporary or PA */
         if (in->op == SGX535_FS_MUL)
             c = ZERO;
@@ -2880,41 +3366,11 @@ static enum sgx535_fs_status alu(struct emitter *e, uint32_t i)
         opcode = in->op == SGX535_FS_DDX ? SGX535_USE_FDSX : SGX535_USE_FDSY;
         ok = op3(e, opcode, dst, none, a, a);
         break;
-    case SGX535_FS_SLT:
-    case SGX535_FS_SGE:
-    case SGX535_FS_SEQ:
-    case SGX535_FS_SNE:
-        /* inf - inf is NaN, which tests unequal: two floats that may be infinite compare their
-         * scrubbed difference, while a finite constant's NaN difference has a NaN operand */
-        if (in->op >= SGX535_FS_SEQ && !in->imm && !finite_constant(e, in->src[0]) &&
-            !finite_constant(e, in->src[1]) && (pair = scrubbed_difference(e, &a, &b)) < 0) {
-            ok = false;
-            break;
-        }
-        if (e->kill_compare == i + 1u && in->op <= SGX535_FS_SGE) {
-            ok = kill_pass(e, (unsigned)(in->op - SGX535_FS_SLT),
-                           finite_value(e, in->src[0]) && finite_value(e, in->src[1]), a, b);
-            e->out->kill_pred = 1;
-            break;
-        }
-        if (e->kill_compare == i + 1u) {
-            /* p1 = pass: SEQ's negation NE, SNE's EQ */
-            ok = compare_into(e, in->op == SGX535_FS_SEQ ? SGX535_USE_TEST_NE : SGX535_USE_TEST_EQ,
-                              1, a, b);
-            e->out->kill_pred = 1;
-            break;
-        }
-        ok = compare(e, test[in->op - SGX535_FS_SLT], a, b) && copy(e, 0, dst, ZERO) &&
-             copy(e, 1, dst, ONE);
-        e->held = i + 1u;
-        break;
     default:
         return fail(e, i, "opcode", SGX535_FS_ERR_ARGUMENT);
     }
     if (scratch >= 0)
         release(e, (uint32_t)scratch);
-    if (pair >= 0)
-        release(e, (uint32_t)pair);
     return ok ? SGX535_FS_OK : exhausted(e, i);
 }
 
@@ -3173,6 +3629,17 @@ static enum sgx535_fs_status statement(struct emitter *e, uint32_t i)
     bool ok = true;
     if (e->local_loads && in->op != SGX535_FS_LOCAL_LOAD && !drain_loads(e))
         return exhausted(e, i);
+    if (e->computed[i] == COMPUTED_INSIDE)
+        return SGX535_FS_OK;
+    if (e->computed[i] == COMPUTED_READ && exact_op(in->op)) {
+        if (!computed_word(e, i, &a))
+            return fail(e, i, "constants", SGX535_FS_ERR_LIMIT);
+        e->value[i] = a;
+        /* beside a read's other coordinate */
+        if (e->beside[i] && (!define(e, i, &dst) || !copy(e, 0, dst, a)))
+            return exhausted(e, i);
+        return SGX535_FS_OK;
+    }
     switch (in->op) {
     case SGX535_FS_CONST:
         if (e->last[i] == i)
@@ -3192,11 +3659,7 @@ static enum sgx535_fs_status statement(struct emitter *e, uint32_t i)
                    ? SGX535_FS_OK
                    : exhausted(e, i);
     case SGX535_FS_UNIFORM:
-        return constant_value(e, i,
-                              in->comp == 2   ? SGX535_FS_CONSTANT_UNIFORM_BOOL
-                              : in->comp == 1 ? SGX535_FS_CONSTANT_UNIFORM_INT
-                                              : SGX535_FS_CONSTANT_UNIFORM,
-                              in->index);
+        return constant_value(e, i, uniform_kind(in), in->index);
     case SGX535_FS_TEXSIZE:
         return constant_value(e, i, SGX535_FS_CONSTANT_TEXSIZE,
                               (uint32_t)in->index << 2 | in->comp);
@@ -3287,8 +3750,7 @@ static enum sgx535_fs_status statement(struct emitter *e, uint32_t i)
     case SGX535_FS_KILL:
         if (e->kill_compare == in->src[0] + 1u)
             break; /* p1 already holds the passing condition */
-        /* kill = 1.0 where src != 0 */
-        ok = condition(e, in->src[0]) && copy(e, 1, TEMP(e->out->kill), ONE);
+        ok = kill_where(e, i, in->src[0]);
         break;
     case SGX535_FS_OUTPUT:
         a = operand(e, in->src[0], in->mod[0]);
@@ -3321,7 +3783,7 @@ static enum sgx535_fs_status statement(struct emitter *e, uint32_t i)
     case SGX535_FS_IF:
         e->scope[e->depth++] = (struct scope){.op = SGX535_FS_IF};
         s = &e->scope[e->depth - 1u];
-        ok = wait(e) && condition(e, in->src[0]) && branch(e, &s->other, 5, false);
+        ok = wait(e) && hold(e, in->src[0]) && branch(e, &s->other, 5, false);
         break;
     case SGX535_FS_ELSE:
         ok = wait(e) && branch(e, &s->exit, 0, false);
@@ -3371,6 +3833,11 @@ static enum sgx535_fs_status statement(struct emitter *e, uint32_t i)
         ok = label_here(e, &s->exit) && ok;
         e->depth--;
         break;
+    case SGX535_FS_SLT:
+    case SGX535_FS_SGE:
+    case SGX535_FS_SEQ:
+    case SGX535_FS_SNE:
+        return compare_value(e, i);
     case SGX535_FS_SEL:
         return select_value(e, i);
     default:
@@ -4651,12 +5118,12 @@ static bool fog_body(struct emitter *e, const struct fog_shape *fog)
         if (m->op != SGX535_FS_MUL || m->mod[0] || m->mod[1])
             m = NULL;
     }
-    /* fused only when the sum is the product's one reader */
+    /* fused only when the sum is the product's one reader and the program makes both */
     unsigned readers = 0;
     for (uint32_t i = 0; m && i < e->count; i++)
         for (unsigned j = 0; j < sgx535_fs_sources(&e->ir[i]); j++)
             readers += e->ir[i].src[j] == (uint16_t)(m - e->ir);
-    if (readers != 1)
+    if (readers != 1 || e->computed[m - e->ir])
         m = NULL;
     bool need[SGX535_FS_MAX_INSTRUCTIONS] = {false}; /* the statements f needs */
     need[fog->g] = true;
@@ -4665,6 +5132,13 @@ static bool fog_body(struct emitter *e, const struct fog_shape *fog)
         need[fog->g] = false, need[m - e->ir] = false;
     for (unsigned k = 0; k < 3; k++)
         need[fog->fog[k]] = true;
+    /* f's clamp and the fog colour's share may be the draw's work: then the pack below is the
+     * program's one reader of both. */
+    for (unsigned k = 0; k < 4; k++) {
+        uint8_t *const computed = &e->computed[k < 3 ? fog->fog[k] : fog->g];
+        if (*computed == COMPUTED_INSIDE)
+            *computed = COMPUTED_READ;
+    }
     for (uint32_t i = 0; i < e->count; i++)
         if (need[i] && statement(e, i) != SGX535_FS_OK)
             return false;
@@ -5200,12 +5674,14 @@ static bool fold_walks(uint8_t op)
         return false;
     }
 }
-/* Marks in FIXED the values that constants and integer or bool uniforms alone decide, also through a
- * rounding (FRACT). A source comes before its reader. */
-static void fixed_values(const struct sgx535_fs_instruction *ir, uint32_t count, bool *fixed)
+/* Marks in FIXED the values that constants and integer or bool uniforms, with FLOATS any uniforms,
+ * alone decide, also through a rounding (FRACT). A source comes before its reader. */
+static void fixed_values(const struct sgx535_fs_instruction *ir, uint32_t count, bool floats,
+                         bool *fixed)
 {
     for (uint32_t i = 0; i < count; i++) {
-        fixed[i] = ir[i].op == SGX535_FS_CONST || (ir[i].op == SGX535_FS_UNIFORM && ir[i].comp);
+        fixed[i] = ir[i].op == SGX535_FS_CONST ||
+                   (ir[i].op == SGX535_FS_UNIFORM && (floats || ir[i].comp));
         if (!fold_walks(ir[i].op) && ir[i].op != SGX535_FS_FRACT)
             continue;
         fixed[i] = true;
@@ -5252,16 +5728,24 @@ uint32_t sgx535_fs_fold_candidates(const struct sgx535_fs_instruction *ir, uint3
     for (uint32_t i = 0; i < count; i++)
         quad |= ir[i].op == SGX535_FS_DDX || ir[i].op == SGX535_FS_DDY ||
                 (ir[i].op == SGX535_FS_TEX && ir[i].comp != SGX535_FS_TEX_LOD);
+    fixed_values(ir, count, true, fixed);
     for (unsigned pass = 0; pass < 2; pass++)
         for (uint32_t i = 0; i < count; i++) {
             const uint8_t op = ir[i].op;
+            /* the arm that an AND or OR left (logic_to_select): a condition as well, and one that the
+             * values decide alone */
+            for (unsigned k = 1; pass && op == SGX535_FS_SEL && k < 3u; k++)
+                if (ir[i].src[k] < i && fixed[ir[i].src[k]] &&
+                    (is_compare(&ir[ir[i].src[k]]) ||
+                     (ir[ir[i].src[k]].op == SGX535_FS_UNIFORM && ir[ir[i].src[k]].comp == 2)))
+                    fold_leaves(ir, count, ir[i].src[k], seen, out, &n);
             if (pass == 0 ? op == SGX535_FS_KILL
                           : op == SGX535_FS_SEL || op == SGX535_FS_IF || op == SGX535_FS_EXP2)
                 fold_leaves(ir, count, ir[i].src[0], seen, out, &n);
         }
     /* A fetch whose index the values decide is a literal or an SA word in the variant. Not every
      * one: an index that changes with each draw takes the slots and compiles of the others. */
-    fixed_values(ir, count, fixed);
+    fixed_values(ir, count, false, fixed);
     for (uint32_t i = 0; i < count; i++)
         if (ir[i].op == SGX535_FS_FETCH && !ir[i].comp && (quad || ir[i].index) &&
             ir[i].src[0] < i && fixed[ir[i].src[0]])
@@ -5271,7 +5755,7 @@ uint32_t sgx535_fs_fold_candidates(const struct sgx535_fs_instruction *ir, uint3
 
 static enum sgx535_fs_status compile_form(const struct sgx535_fs_instruction *ir, uint32_t count,
                                           const struct sgx535_fs_key *key, bool paired,
-                                          struct sgx535_fs_program *out)
+                                          bool predicates, struct sgx535_fs_program *out)
 {
     struct emitter *e;
     enum sgx535_fs_status status;
@@ -5283,6 +5767,7 @@ static enum sgx535_fs_status compile_form(const struct sgx535_fs_instruction *ir
     if (!e)
         return SGX535_FS_ERR_LIMIT;
     e->ir = ir, e->count = count, e->key = key, e->out = out;
+    e->predicates = predicates;
     memset(e->var_reg, NO_REG, sizeof(e->var_reg));
     memset(e->sampler_sa, NO_REG, sizeof(e->sampler_sa));
     memset(e->output_reg, NO_REG, sizeof(e->output_reg));
@@ -5306,6 +5791,8 @@ static enum sgx535_fs_status compile_form(const struct sgx535_fs_instruction *ir
         ir = e->ir;
         if (paired)
             pair_coordinates(e);
+        if (key->compute)
+            plan_work(e);
     }
     /* Gradients and implicit-LOD or biased samples need the quad's invalid pixels computed, so
      * nothing up to the last of them is .skipinv then. So does a read at an explicit level that
@@ -5339,6 +5826,7 @@ static enum sgx535_fs_status compile_form(const struct sgx535_fs_instruction *ir
     if (status == SGX535_FS_OK)
         status = iterations(e);
     if (status == SGX535_FS_OK) {
+        plan_conditions(e);
         struct fog_shape fog;
         const bool fogged = e->key->unorm_fog && fog_shape(ir, count, &fog) &&
                             fog.base + 1 == (int32_t)e->key->unorm_fog;
@@ -5365,6 +5853,8 @@ static enum sgx535_fs_status compile_form(const struct sgx535_fs_instruction *ir
         e->temps_short = false;
         status =
             loop_registers(e, i) ? statement(e, i) : fail(e, i, "temporaries", SGX535_FS_ERR_LIMIT);
+        if (status == SGX535_FS_OK && !copy_condition(e, i, (uint16_t)i))
+            status = exhausted(e, i);
         retire(e, i);
         if (e->rounds_end && i == e->rounds_end && !e->witness)
             release(e, e->rounds);
@@ -5388,14 +5878,18 @@ static enum sgx535_fs_status compile_form(const struct sgx535_fs_instruction *ir
     return status;
 }
 
-/* Pairs of coordinates can leave temporaries unused between them: a program that then finds too few
- * goes without them. */
+/* Pairs of coordinates can leave temporaries unused between them, and conditional moves keep their
+ * conditions and copies in some: a program that then finds too few goes without the pairs, and then
+ * without the moves too, which takes the fewest. A read needs its temporaries side by side, and
+ * which ones are free there is another thing in each form, so the moves go with the pairs first. */
 static enum sgx535_fs_status compile_once(const struct sgx535_fs_instruction *ir, uint32_t count,
                                           const struct sgx535_fs_key *key,
                                           struct sgx535_fs_program *out)
 {
-    const enum sgx535_fs_status status = compile_form(ir, count, key, true, out);
-    return status == SGX535_FS_ERR_LIMIT ? compile_form(ir, count, key, false, out) : status;
+    enum sgx535_fs_status status = SGX535_FS_ERR_LIMIT;
+    for (unsigned form = 0; form < 4u && status == SGX535_FS_ERR_LIMIT; form++)
+        status = compile_form(ir, count, key, !(form & 1u), form > 1u, out);
+    return status;
 }
 
 /* A program that does not fit is compiled again without its optional forms, one at a time. */
@@ -5443,16 +5937,31 @@ static enum sgx535_fs_status compile_fallbacks(const struct sgx535_fs_instructio
     return status;
 }
 
-/* A witness must cost no fallback: only a first form that compiles and leaves the link its constant
- * headroom has one. Otherwise the program is compiled without it and marked unwitnessed; its cap
- * stays. */
+/* Work on uniforms and a witness must cost no fallback: only a first form that compiles and leaves
+ * the link its constant headroom has them. Otherwise the program is compiled without that work, and
+ * then without the witness and marked unwitnessed; its cap stays. */
 enum sgx535_fs_status sgx535_fs_compile_registers(const struct sgx535_fs_instruction *ir,
                                                   uint32_t count, const struct sgx535_fs_key *key,
                                                   struct sgx535_fs_program *out)
 {
+    enum sgx535_fs_status status;
+    struct sgx535_fs_key whole;
+    if (key && out && key->compute) {
+        status = compile_once(ir, count, key, out);
+        if (status == SGX535_FS_OK && out->constant_count <= SGX535_FS_OPTIONAL_CONSTANTS) {
+            bool read = false; /* a byte form may read none */
+            for (unsigned k = 0; k < out->work.steps; k++)
+                read |= out->work.step[k].sa != 0;
+            out->work.steps = read ? out->work.steps : 0;
+            return status;
+        }
+        whole = *key;
+        whole.compute = 0;
+        key = &whole;
+    }
     if (!key || !out || !key->witness)
         return compile_fallbacks(ir, count, key, out);
-    enum sgx535_fs_status status = compile_once(ir, count, key, out);
+    status = compile_once(ir, count, key, out);
     if (status == SGX535_FS_OK && out->constant_count <= SGX535_FS_OPTIONAL_CONSTANTS)
         return status;
     struct sgx535_fs_key unwitnessed = *key;
@@ -5546,6 +6055,9 @@ static enum sgx535_fs_status compile_spilling(const struct sgx535_fs_instruction
         free(work), free(map);
         return status;
     }
+    struct sgx535_fs_key whole = *key; /* every step is a compile: not two */
+    whole.compute = 0;
+    key = &whole;
     next = work + SGX535_FS_MAX_INSTRUCTIONS;
     memcpy(work, ir, count * sizeof(*ir));
     for (uint32_t i = 0; i < count; i++)

@@ -201,6 +201,9 @@ int poulsback_ws_render_witness(struct poulsback_ws_render *render, const char *
 void poulsback_metrics_loop_unwitnessed(void)
 {
 }
+void poulsback_metrics_work_given_up(void)
+{
+}
 void poulsback_ws_render_sequence(struct poulsback_ws_render *r, uint64_t *address,
                                   uint32_t *handle)
 {

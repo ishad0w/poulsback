@@ -45,6 +45,7 @@ enum sgx535_use_opcode {
     SGX535_USE_FDSY,
     SGX535_USE_FDP,        /* sum over repeat of src1[i] * src2[i] */
     SGX535_USE_MOV,        /* src1 */
+    SGX535_USE_MOVC,       /* F32 src0 meets test (LT, GE, EQ or NE) against 0 ? src1 : src2 */
     SGX535_USE_LIMM,       /* immediate, dst r or o */
     SGX535_USE_TEST,       /* alu(src1, src2) tested into p[pdst] */
     SGX535_USE_PCKU8F32,   /* bytes of mask from src1, src2 (F32 -> U8) */
@@ -103,7 +104,7 @@ struct sgx535_use_instruction {
     uint8_t lane1, lane2;
     struct sgx535_use_operand dst, src[3];
     uint32_t immediate; /* LIMM data; BR/BA target */
-    /* TEST */
+    /* TEST; MOVC's test */
     uint8_t test, alu, pdst, writeback;
     /* SMP: cdim 0-2 (u, uv, uvs), lodm 0-3 (none, bias, replace, gradients) */
     uint8_t cdim, lodm, drc;
@@ -194,9 +195,6 @@ static inline uint32_t sgx535_use_local_area_bytes(uint32_t stride)
  * number. */
 enum sgx535_use_status sgx535_use_pipe_base(uint32_t *words, uint32_t dst, uint32_t scale_temp,
                                             uint32_t pipe_temp, uint32_t base, uint32_t scale);
-/* Whether the instruction at W is a TEST into p0. Of what a program's body runs only TEST writes a
- * predicate. */
-bool sgx535_use_tests_p0(const uint32_t w[2]);
 /* IN encoded after the *COUNT instructions of WORDS; SGX535_USE_ERR_RANGE when CAPACITY is
  * reached. */
 enum sgx535_use_status sgx535_use_append(uint32_t *words, uint32_t *count, uint32_t capacity,

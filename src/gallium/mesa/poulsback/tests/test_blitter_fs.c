@@ -3192,20 +3192,18 @@ static void derivative_bind(struct poulsback_fragment *f, unsigned axes)
                 poulsback_fragment_draw(f, &state, &refusal);
             CHECK(bound && !refusal && bound->has_viewport);
             if (axes & 2) {
-                uint32_t previous[SGX535_FS_MAX_CONSTANTS], expected;
+                uint32_t previous[SGX535_FS_MAX_CONSTANTS];
                 const uint32_t count = bound->constant_count;
                 const uint64_t id = bound->id;
                 CHECK(count <= ARRAY_SIZE(previous));
                 memcpy(previous, bound->constants, count * sizeof(previous[0]));
                 cb[5] = -cb[5];
-                memcpy(&expected, &cb[5], sizeof(expected));
                 bound = poulsback_fragment_draw(f, &state, &refusal);
                 CHECK(bound && !refusal && bound->id == id && bound->constant_count == count);
                 unsigned changed = 0;
                 for (unsigned k = 0; k < count; ++k)
                     if (previous[k] != bound->constants[k]) {
-                        CHECK(bound->constants[k] == expected &&
-                              (previous[k] ^ expected) == 0x80000000u);
+                        CHECK((previous[k] ^ bound->constants[k]) == 0x80000000u);
                         ++changed;
                     }
                 CHECK(changed == 1);
@@ -3723,10 +3721,11 @@ static void word_touches(uint32_t w0, uint32_t w1, struct touched *t)
                   fetch4_word(w0, w1) ? 4 : 1);
         return;
     }
-    if ((op == 0u && !BITS(w1, 10, 9)) || op == 6u)
+    const bool conditional = op == 5u && BITS(w1, 10, 8);
+    if ((op == 0u && !BITS(w1, 10, 9)) || op == 6u || conditional)
         touch(t->reads, src0(w0, w1, 99), n);
     touch(t->reads, src1(w0, w1), n);
-    if (op != 1u && op != 5u)
+    if (op != 1u && (op != 5u || conditional))
         touch(t->reads, src2(w0, w1), n);
     if (op == 9u) {
         BITSET_SET(t->writes, TOUCH_P + BITS(w1, 3, 2));
@@ -6306,11 +6305,15 @@ static void fragment_constant_boundary(void)
 /* Draws around that boundary with no word of the epilogue's and with all three, an alpha test's and a
  * constant colour's: also with a loop, whose cap takes a word, and with every dword in the loop's
  * condition. FS_LONG has no instructions left for a fetch: up to 127 dwords it keeps its registers
- * and draws with a key that they leave room for, with more it is refused. */
+ * and draws with a key that they leave room for, with more it is refused. Denormals leave all work
+ * to the program; of other values the draw makes FS_LONG's sums, which leaves room for any key. */
 static void fragment_constant_epilogue(void)
 {
     static const unsigned forms[] = {FS_PLAIN, FS_BRANCH, FS_BRANCH_ALL, FS_LONG};
-    const uint32_t cb[SGX535_FS_MAX_CONSTANTS + 2u] = {0};
+    static const uint32_t zeros[SGX535_FS_MAX_CONSTANTS + 2u];
+    uint32_t cb[SGX535_FS_MAX_CONSTANTS + 2u];
+    for (unsigned k = 0; k < ARRAY_SIZE(cb); ++k)
+        cb[k] = 1;
     glsl_type_singleton_init_or_ref();
     for (unsigned at = 0; at < 4u; ++at)
         for (unsigned floats = 118; floats <= 130u; ++floats) {
@@ -6335,6 +6338,8 @@ static void fragment_constant_epilogue(void)
             state.key.rgb_src = state.key.alpha_src = SGX535_FS_CONSTANT_COLOR;
             state.key.rgb_dst = state.key.alpha_dst = SGX535_FS_ONE_MINUS_SRC_ALPHA;
             CHECK(!!poulsback_fragment_draw(f, &state, &why) == (!full || floats <= 124u));
+            state.cb0 = zeros;
+            CHECK(poulsback_fragment_draw(f, &state, &why));
             poulsback_fragment_destroy(f);
             ralloc_free(shader);
         }
@@ -6365,7 +6370,8 @@ static void fragment_constant_copy(void)
         CHECK(ir.cb_words == 128u && ir.memory_words == (form == FS_ARRAY ? 20u : 0u));
         CHECK(poulsback_fragment_memory_bytes(f) == (ir.memory_words + 128u) * 4u);
         for (unsigned w = 0; w < 128u; ++w)
-            cb[w] = 0x3f800000u + w * 0x10000u; /* distinct finite floats */
+            cb[w] = 0x3f800000u + w * 0x10000u; /* distinct finite floats, */
+        cb[1] = 1; /* one a denormal, so that the program does all of its work itself */
         /* no buffer, or one that ends a dword short, is refused; the whole buffer is not */
         state.cb0 = NULL, state.bytes = 0;
         CHECK(!poulsback_fragment_draw(f, &state, &why) && why && !strcmp(why, "constants"));
@@ -6611,7 +6617,7 @@ static void fragment_constant_range(void)
             .isp = {.front_ccw = 1, .colormask = 15},
             .cb0 = cb,
             .bytes = at * 4u};
-        unsigned extent = 1, mask = 0, found = 0;
+        unsigned extent = 1, masks = 0, found = 0;
         CHECK(f && !why);
         CHECK(sgx535_fs_from_nir(shader, &ir) == SGX535_FS_OK);
         CHECK(sgx535_fs_compile(ir.ir, ir.count, &ir.key, &body) == SGX535_FS_OK);
@@ -6628,10 +6634,9 @@ static void fragment_constant_range(void)
         CHECK(poulsback_fragment_memory(f, (struct poulsback_ws_render *)&state, 7u, cb,
                                         state.bytes) == 0);
         CHECK(stream_bytes_last == (extent + 4u) * 4u);
-        for (uint32_t k = 1; k < body.constant_count; ++k)
-            if (body.constant[k].kind == SGX535_FS_CONSTANT_MEMORY_MASK)
-                mask = k;
-        CHECK(mask && bound->constants[mask] == extent - 1u);
+        for (uint32_t k = 1; k < bound->constant_count; ++k)
+            masks += bound->constants[k] == extent - 1u;
+        CHECK(masks == 1u);
         for (unsigned w = 0; w < ir.memory_words; ++w)
             CHECK(stream_store[1u + w] == ir.memory[w]);
         for (uint32_t k = 0; k < ir.count; ++k) {
