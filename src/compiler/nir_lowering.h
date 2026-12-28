@@ -87,4 +87,44 @@ static inline bool sgx535_nir_lower_idiv(nir_builder *b, nir_alu_instr *alu, voi
     return true;
 }
 
+/* The units whose reads are a rectangle texture's. The state tracker has made those 2D ones and
+ * divided their coordinates by the texture's size, which no other read asks for. */
+static inline uint32_t sgx535_nir_rectangles(const nir_shader *s)
+{
+    uint32_t units = 0;
+    nir_foreach_function_impl(impl, s) nir_foreach_block(block, impl)
+        nir_foreach_instr(instr, block)
+    {
+        const nir_tex_instr *t = instr->type == nir_instr_type_tex ? nir_instr_as_tex(instr) : NULL;
+        if (t && t->texture_index < 32u &&
+            (t->op == nir_texop_txs || t->sampler_dim == GLSL_SAMPLER_DIM_RECT))
+            units |= 1u << t->texture_index;
+    }
+    return units;
+}
+
+/* Goes ahead of nir_lower_tex, which makes the level of a read with gradients of its own from them
+ * and the texture's size, and raises it to the least one given here: gradients of zero make log2(0).
+ * A rectangle texture's gradients are in texels already, so RECTANGLES' reads (a unit mask) get
+ * their level here. */
+static inline bool sgx535_nir_gradient_level(nir_builder *b, nir_tex_instr *t, void *rectangles)
+{
+    nir_def *dx, *dy, *least, *level;
+    if (t->op != nir_texop_txd || nir_tex_instr_src_index(t, nir_tex_src_min_lod) >= 0)
+        return false;
+    b->cursor = nir_before_instr(&t->instr);
+    least = nir_imm_float(b, -30.0f);
+    if (t->texture_index >= 32u || !(*(const uint32_t *)rectangles >> t->texture_index & 1u)) {
+        nir_tex_instr_add_src(t, nir_tex_src_min_lod, least);
+        return true;
+    }
+    dx = nir_steal_tex_src(t, nir_tex_src_ddx);
+    dy = nir_steal_tex_src(t, nir_tex_src_ddy);
+    level = nir_flog2(b, nir_fmax(b, nir_fdot(b, dx, dx), nir_fdot(b, dy, dy)));
+    level = nir_fmax(b, nir_fmul_imm(b, level, 0.5), least);
+    nir_tex_instr_add_src(t, nir_tex_src_lod, level);
+    t->op = nir_texop_txl;
+    return true;
+}
+
 #endif

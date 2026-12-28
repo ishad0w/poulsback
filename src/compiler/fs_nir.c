@@ -1229,38 +1229,6 @@ static bool outside_uniform(nir_builder *b, nir_intrinsic_instr *in, void *data)
     return true;
 }
 
-/* Whether S reads a rectangle texture with gradients of its own. The state tracker has divided the
- * coordinates by the texture's size, which only a rectangle's read asks for, but not the gradients:
- * the LOD made of them would take the minification filter for the magnification one. */
-static bool rectangle_gradients(const nir_shader *s)
-{
-    uint32_t sized = 0, gradients = 0;
-    nir_foreach_function_impl(impl, s) nir_foreach_block(block, impl)
-        nir_foreach_instr(instr, block)
-    {
-        if (instr->type != nir_instr_type_tex)
-            continue;
-        const nir_tex_instr *t = nir_instr_as_tex(instr);
-        const uint32_t unit = t->texture_index < 32u ? 1u << t->texture_index : 0;
-        if (t->op == nir_texop_txs)
-            sized |= unit;
-        else if (t->op == nir_texop_txd)
-            gradients |= unit;
-    }
-    return sized & gradients;
-}
-/* Gradients of zero make a level of log2(0). nir_lower_tex raises the level to this one, that of
- * the least rho of the levels made in USE. */
-static bool least_level(nir_builder *b, nir_tex_instr *t, void *data)
-{
-    (void)data;
-    if (t->op != nir_texop_txd || nir_tex_instr_src_index(t, nir_tex_src_min_lod) >= 0)
-        return false;
-    b->cursor = nir_before_instr(&t->instr);
-    nir_tex_instr_add_src(t, nir_tex_src_min_lod, nir_imm_float(b, -30.0f));
-    return true;
-}
-
 /* A read, or a size query, of an array of samplers at an index that is no constant: one of each
  * element, and selects by the index. An index past the array is undefined in GLSL. RANGES: what
  * nir_unsigned_upper_bound knows; the state tracker holds the index under the array's length. */
@@ -1480,11 +1448,9 @@ static nir_shader *begun(const nir_shader *source, struct adapter *a, bool *oute
     NIR_PASS(_, s, nir_lower_indirect_derefs_to_if_else_trees, nir_var_function_temp, UINT32_MAX);
     NIR_PASS(_, s, nir_opt_dce);
     NIR_PASS(_, s, nir_lower_vars_to_ssa);
-    if (rectangle_gradients(s)) {
-        refuse(a, "gradients of a rectangle texture");
-        return s;
-    }
-    NIR_PASS(_, s, nir_shader_tex_pass, least_level, nir_metadata_control_flow, NULL);
+    uint32_t rectangles = sgx535_nir_rectangles(s);
+    NIR_PASS(_, s, nir_shader_tex_pass, sgx535_nir_gradient_level, nir_metadata_control_flow,
+             &rectangles);
     NIR_PASS(_, s, nir_lower_tex, &tex);
     struct hash_table *ranges = _mesa_pointer_hash_table_create(NULL);
     if (!ranges) {

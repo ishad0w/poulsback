@@ -2104,13 +2104,13 @@ words and the `TEXSIZE` constants that USE filters with name that level.
 
 GLSL 1.20 fragment programs name a LOD only through `GL_ARB_shader_texture_lod` (the screen's
 `fragment_shader_texture_lod` cap). It is not offered, as a program with another way would lose
-draws: refused are gradients of a rectangle texture and the LOD of a cube whose side is no power of
-two. `MESA_EXTENSION_OVERRIDE=+GL_ARB_shader_texture_lod` turns it on for a test. Its reads with
+draws: refused is the LOD of a cube whose side is no power of two. `MESA_EXTENSION_OVERRIDE=+GL_ARB_shader_texture_lod` turns it on for a test. Its reads with
 gradients of their own (`texture2DGradARB` and the like) become reads at the LOD that
 `nir_lower_tex` makes of the gradients and the texture's size, raised to −30 where it is less:
 gradients of zero would make it minus infinity. That costs one instruction for each read, and none
-where the gradients are the constant zero. A rectangle texture's are refused because the state
-tracker has divided its coordinates by the size, but not the gradients.
+where the gradients are the constant zero. The state tracker divides a rectangle texture's
+coordinates by its size, but not its gradients: their LOD is made without the size
+(`sgx535_nir_gradient_level`).
 
 An explicit LOD still takes object/unit bias. GL 2.1 magnification uses
 only the base level, with its 0.5 crossover for mag LINEAR and either

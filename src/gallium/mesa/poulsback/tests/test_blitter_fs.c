@@ -5489,12 +5489,14 @@ static void loop_reads(void)
 
 /* A read with gradients of its own is one at the LOD made of them, -30 at the least: gradients of
  * zero make no level of minus infinity. FORM 0: the gradients vary, 1: they are zero in the
- * program, 2: a rectangle texture's, whose coordinates come divided by its size, refused. */
+ * program, 2 and 3: a rectangle texture's, whose coordinates come divided by its size and whose
+ * gradients are in texels: they vary, or their LOD is 2 in the program. */
 static void gradient_reads(void)
 {
     static const nir_shader_compiler_options options = {0};
-    for (unsigned form = 0; form < 3; form++) {
-        const bool rectangle = form == 2;
+    for (unsigned form = 0; form < 4; form++) {
+        const bool rectangle = form >= 2, constant = form & 1u;
+        const float least = -30.0f, level = rectangle ? 2.0f : least;
         nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "gradients");
         nir_def *v = shape_input(&b, VARYING_SLOT_VAR0, 4);
         nir_def *coord = nir_trim_vector(&b, v, 2);
@@ -5514,7 +5516,9 @@ static void gradient_reads(void)
         tex->coord_components = 2;
         tex->dest_type = nir_type_float32;
         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
-        nir_def *gradient = form == 1 ? nir_imm_vec2(&b, 0, 0) : nir_channels(&b, v, 3u << 2);
+        nir_def *gradient = form == 3   ? nir_imm_vec2(&b, 0, 4)
+                            : form == 1 ? nir_imm_vec2(&b, 0, 0)
+                                        : nir_channels(&b, v, 3u << 2);
         tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_ddx, gradient);
         tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_ddy, gradient);
         nir_def_init(&tex->instr, &tex->def, 4, 32);
@@ -5525,25 +5529,23 @@ static void gradient_reads(void)
         b.shader->info.io_lowered = true;
         nir_validate_shader(b.shader, "read with gradients");
         static struct sgx535_fs_nir ir;
-        const enum sgx535_fs_status status = sgx535_fs_from_nir(b.shader, &ir);
-        unsigned levels = 0;
-        if (rectangle)
-            CHECK(status == SGX535_FS_ERR_UNSUPPORTED &&
-                  !strcmp(ir.reason, "gradients of a rectangle texture"));
-        else
-            CHECK(status == SGX535_FS_OK);
-        for (unsigned i = 0; !rectangle && i < ir.count; i++)
+        unsigned levels = 0, sizes = 0;
+        CHECK(sgx535_fs_from_nir(b.shader, &ir) == SGX535_FS_OK);
+        for (unsigned i = 0; i < ir.count; i++) {
+            if (ir.ir[i].op == SGX535_FS_TEXSIZE) /* a rectangle's divides its coordinates alone */
+                sizes++;
             if (ir.ir[i].op == SGX535_FS_TEX) {
                 const struct sgx535_fs_instruction *lod = &ir.ir[ir.ir[i].src[2]];
-                const float least = -30.0f;
                 CHECK(ir.ir[i].comp == SGX535_FS_TEX_LOD);
-                CHECK(lod->op == (form ? SGX535_FS_CONST : SGX535_FS_MAX));
-                if (!form)
+                CHECK(lod->op == (constant ? SGX535_FS_CONST : SGX535_FS_MAX));
+                if (!constant)
                     lod = &ir.ir[lod->src[ir.ir[lod->src[1]].op == SGX535_FS_CONST]];
-                CHECK(lod->op == SGX535_FS_CONST && !memcmp(&lod->imm, &least, 4));
+                CHECK(lod->op == SGX535_FS_CONST &&
+                      !memcmp(&lod->imm, constant ? &level : &least, 4));
                 levels++;
             }
-        CHECK(levels == !rectangle);
+        }
+        CHECK(levels == 1 && sizes == (form == 1 ? 0u : 2u));
         ralloc_free(b.shader);
     }
 }
@@ -8964,6 +8966,8 @@ struct vertex_run {
         *sa;    /* the draw's constant block, for its SGX535_VERTEX_TC_BIAS and NARROW words */
     bool flush; /* a denormal MAD result becomes a zero of its sign */
     bool fused; /* a MAD rounds once (fmaf), not the product before the sum */
+    const float *size; /* the texture's, for its SGX535_FS_CONSTANT_TEXSIZE words */
+    float *lod;        /* the LOD of the last read, whose texel is zero */
 };
 static float run_source(const struct sgx535_vertex_nir_program *p, const struct vertex_run *r,
                         const float *value, const float *reg, uint32_t k,
@@ -8991,6 +8995,9 @@ static float run_source(const struct sgx535_vertex_nir_program *p, const struct 
             v = r->uniform[c->value];
         } else if (c->kind == SGX535_VERTEX_LOOP_CAP) {
             v = 1e9f;
+        } else if (c->kind == SGX535_VERTEX_STATE && r->size) {
+            CHECK(c->value >> 16 == SGX535_FS_CONSTANT_TEXSIZE && (c->value & 3u) < 3u);
+            v = r->size[c->value & 3u];
         } else if ((c->kind == SGX535_VERTEX_TC_BIAS || c->kind == SGX535_VERTEX_TC_SCALE ||
                     c->kind == SGX535_VERTEX_NARROW) &&
                    r->sa) {
@@ -9029,8 +9036,9 @@ static void vertex_run(const struct sgx535_vertex_nir_program *p, const struct v
                     x->opcode == SGX535_VERTEX_LOCAL_STORE
                 ? 3u
             : x->opcode == SGX535_VERTEX_MOV || x->opcode == SGX535_VERTEX_RCP ||
-                    x->opcode == SGX535_VERTEX_LOG || x->opcode == SGX535_VERTEX_EXP ||
-                    x->opcode == SGX535_VERTEX_LOCAL_AREA
+                    x->opcode == SGX535_VERTEX_RSQ || x->opcode == SGX535_VERTEX_LOG ||
+                    x->opcode == SGX535_VERTEX_EXP || x->opcode == SGX535_VERTEX_LOCAL_AREA ||
+                    x->opcode == SGX535_VERTEX_CHANNEL
                 ? 1u
             : x->opcode == SGX535_VERTEX_BR ? 0u
                                             : 2u;
@@ -9056,6 +9064,9 @@ static void vertex_run(const struct sgx535_vertex_nir_program *p, const struct v
             break;
         case SGX535_VERTEX_RCP:
             result = reciprocal_off(v[0], r->ulps);
+            break;
+        case SGX535_VERTEX_RSQ:
+            result = 1.0f / sqrtf(v[0]);
             break;
         case SGX535_VERTEX_LOG:
             result = log2f(v[0]);
@@ -9112,6 +9123,15 @@ static void vertex_run(const struct sgx535_vertex_nir_program *p, const struct v
             result = *dword;
             break;
         }
+        case SGX535_VERTEX_SAMPLE:
+        case SGX535_VERTEX_SAMPLE_CUBE:
+            CHECK(r->lod);
+            if (r->lod)
+                *r->lod = run_source(p, r, value, reg, at,
+                                     &x->source[x->opcode == SGX535_VERTEX_SAMPLE ? 2 : 3]);
+            break;
+        case SGX535_VERTEX_CHANNEL:
+            break;
         default:
             CHECK(!"an opcode the run does not know");
         }
@@ -9660,9 +9680,11 @@ enum texture_form {
     TEX_SAMPLER_INDEX,    /* its element a uniform names, units 1 to 3: a read of each */
     TEX_SAMPLER_ARRAY, /* the same as sampler2D a[3] at unit 1, a cube (4) and a shadow (5) after it:
                         * a read of units 1 to 3 only */
+    TEX_GRADIENTS,     /* txd of unit 0 at x, y: the gradients (0, w) and (w, 0) */
+    TEX_CUBE_GRADIENTS, /* of the cube sampler at x, y, z: (w, 0, 0) and (0, 0, 4 w) */
+    TEX_RECT_GRADIENTS, /* of a 2D sampler whose coordinates are divided by its size: (z, w), 0 */
     TEX_FORMS,
-    TEX_GRADIENTS = TEX_FORMS, /* the refused forms */
-    TEX_FETCH,
+    TEX_FETCH = TEX_FORMS, /* the refused forms */
     TEX_SIZE,
     TEX_GATHER,
     TEX_ARRAY,
@@ -9670,13 +9692,11 @@ enum texture_form {
     TEX_OFFSET,
     TEX_UNIT,
     TEX_UNLOWERED, /* a texture unit that is not the sampler's: not a lowered binding */
-    TEX_CUBE_GRADIENTS,
     TEX_CUBE_SHADOW,
     TEX_CUBE_ARRAY,
     TEX_ALL,
 };
 static const char *const texture_refusals[TEX_ALL - TEX_FORMS] = {
-    "vertex texture gradients",
     "vertex texture fetch",
     "vertex texture query",
     "vertex texture gather",
@@ -9685,7 +9705,6 @@ static const char *const texture_refusals[TEX_ALL - TEX_FORMS] = {
     "vertex texture source",
     "vertex texture unit",
     "vertex texture unit",
-    "vertex texture gradients",
     "vertex texture shadow of a cube or a volume",
     "vertex texture dimension",
 };
@@ -9800,12 +9819,33 @@ static nir_shader *texture_shader(enum texture_form form)
         break;
     }
     case TEX_GRADIENTS:
-        tex = texture_read(&b, nir_texop_txd, GLSL_SAMPLER_DIM_2D, 0, 2, f32, 4, 3,
-                           (nir_tex_src[]){nir_tex_src_for_ssa(nir_tex_src_coord, uv),
-                                           nir_tex_src_for_ssa(nir_tex_src_ddx, uv),
-                                           nir_tex_src_for_ssa(nir_tex_src_ddy, uv)});
+    case TEX_CUBE_GRADIENTS:
+    case TEX_RECT_GRADIENTS: {
+        nir_def *zero = nir_imm_float(&b, 0.0f), *at = uv, *dx, *dy;
+        const bool cube = form == TEX_CUBE_GRADIENTS;
+        if (cube) {
+            at = xyz;
+            dx = nir_vec3(&b, w, zero, zero);
+            dy = nir_vec3(&b, zero, zero, nir_fmul_imm(&b, w, 4.0));
+        } else if (form == TEX_GRADIENTS) {
+            dx = nir_vec2(&b, zero, w);
+            dy = nir_vec2(&b, w, zero);
+        } else {
+            tex = texture_read(
+                &b, nir_texop_txs, GLSL_SAMPLER_DIM_2D, 0, 0, nir_type_int32, 2, 1,
+                (nir_tex_src[]){nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b, 0))});
+            at = nir_fdiv(&b, uv, nir_i2f32(&b, &tex->def));
+            dx = nir_vec2(&b, z, w);
+            dy = nir_vec2(&b, zero, zero);
+        }
+        tex = texture_read(&b, nir_texop_txd, cube ? GLSL_SAMPLER_DIM_CUBE : GLSL_SAMPLER_DIM_2D, 0,
+                           cube ? 3 : 2, f32, 4, 3,
+                           (nir_tex_src[]){nir_tex_src_for_ssa(nir_tex_src_coord, at),
+                                           nir_tex_src_for_ssa(nir_tex_src_ddx, dx),
+                                           nir_tex_src_for_ssa(nir_tex_src_ddy, dy)});
         result = &tex->def;
         break;
+    }
     case TEX_FETCH:
         tex =
             texture_read(&b, nir_texop_txf, GLSL_SAMPLER_DIM_2D, 0, 2, f32, 4, 2,
@@ -9836,13 +9876,6 @@ static nir_shader *texture_shader(enum texture_form form)
         tex = texture_read(&b, nir_texop_txl, GLSL_SAMPLER_DIM_3D, 0, 3, f32, 4, 2,
                            (nir_tex_src[]){nir_tex_src_for_ssa(nir_tex_src_coord, xyz),
                                            nir_tex_src_for_ssa(nir_tex_src_lod, w)});
-        result = &tex->def;
-        break;
-    case TEX_CUBE_GRADIENTS:
-        tex = texture_read(&b, nir_texop_txd, GLSL_SAMPLER_DIM_CUBE, 0, 3, f32, 4, 3,
-                           (nir_tex_src[]){nir_tex_src_for_ssa(nir_tex_src_coord, xyz),
-                                           nir_tex_src_for_ssa(nir_tex_src_ddx, xyz),
-                                           nir_tex_src_for_ssa(nir_tex_src_ddy, xyz)});
         result = &tex->def;
         break;
     case TEX_CUBE_SHADOW:
@@ -10146,6 +10179,28 @@ static void vertex_texture(void)
         case TEX_SAMPLER_ARRAY: /* its own units, not the samplers declared after it */
             texture_reads(&p, 3, (const unsigned[]){1, 2, 3}, all);
             break;
+        case TEX_GRADIENTS: /* 16 and 8 texels to a vertex; on the face the direction is on; |g| */
+        case TEX_CUBE_GRADIENTS:
+        case TEX_RECT_GRADIENTS: {
+            static const float size[3] = {64, 32, 1};
+            const float want = form == TEX_GRADIENTS        ? 4.0f
+                               : form == TEX_CUBE_GRADIENTS ? log2f(32.0f * hypotf(0.25f, 0.5f))
+                                                            : log2f(hypotf(1.0f, 0.25f));
+            float lod[2] = {99, 99}, position[4];
+            struct vertex_run r = {
+                .attribute = {0.25f, 0.5f, 1.0f, 0.25f}, .size = size, .lod = &lod[0]};
+            texture_reads(&p, 1, one_b, all);
+            vertex_run(&p, &r, position, NULL);
+            /* gradients of zero */
+            r.attribute[2] = form == TEX_RECT_GRADIENTS ? 0.0f : 1.0f;
+            r.attribute[3] = 0.0f, r.lod = &lod[1];
+            vertex_run(&p, &r, position, NULL);
+            if (fabsf(lod[0] - want) >= 1e-5f || lod[1] != -30.0f)
+                fprintf(stderr, "vertex gradients form %u: %g for %g, %g\n", form, (double)lod[0],
+                        (double)want, (double)lod[1]);
+            CHECK(fabsf(lod[0] - want) < 1e-5f && lod[1] == -30.0f);
+            break;
+        }
         case TEX_3D: /* a volume's x, y, z and the LOD w: SAMPLE_CUBE on unit 0's words */
             texture_reads(&p, 1, one_b, all);
             CHECK(sample->opcode == SGX535_VERTEX_SAMPLE_CUBE);

@@ -1432,7 +1432,8 @@ static bool texture_words(struct work *w, uint32_t sampler, uint32_t *out)
     return true;
 }
 
-/* The size of level 0, which only the lowering of a rectangle read asks for: words of the draw. */
+/* The size of level 0, which the lowering of a rectangle read or of gradients asks for: words of the
+ * draw. */
 static bool texture_size(struct work *w, const nir_tex_instr *t)
 {
     const int lod = nir_tex_instr_src_index(t, nir_tex_src_lod);
@@ -1465,8 +1466,6 @@ static bool texture(struct work *w, const nir_tex_instr *t)
     switch (t->op) {
     case nir_texop_txl:
         break;
-    case nir_texop_txd:
-        return refuse(w, "vertex texture gradients");
     case nir_texop_txf:
         return refuse(w, "vertex texture fetch");
     case nir_texop_txs:
@@ -2219,9 +2218,15 @@ static enum sgx535_vertex_status vertex_ir(const struct nir_shader *source,
              (nir_lower_io_options)0);
     NIR_PASS(_, s, nir_shader_alu_pass, sgx535_nir_lower_sincos, nir_metadata_control_flow, NULL);
     /* The vertex stage has no derivatives: a read without a LOD is LOD 0. A projective, 1D or
-     * rectangle read becomes a 2D one. */
-    const nir_lower_tex_options tex = {
-        .lower_txp = ~0u, .lower_rect = true, .lower_1d = true, .lower_invalid_implicit_lod = true};
+     * rectangle read becomes a 2D one, and one with gradients a read at their LOD. */
+    const nir_lower_tex_options tex = {.lower_txp = ~0u,
+                                       .lower_rect = true,
+                                       .lower_1d = true,
+                                       .lower_txd = true,
+                                       .lower_invalid_implicit_lod = true};
+    uint32_t rectangles = sgx535_nir_rectangles(s);
+    NIR_PASS(_, s, nir_shader_tex_pass, sgx535_nir_gradient_level, nir_metadata_control_flow,
+             &rectangles);
     NIR_PASS(_, s, nir_lower_tex, &tex);
     NIR_PASS(_, s, nir_lower_flrp, 32, false);
     NIR_PASS(_, s, nir_lower_alu_to_scalar, NULL, NULL);
