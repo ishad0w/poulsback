@@ -1483,8 +1483,8 @@ bool poulsback_fragment_state(const struct pipe_rasterizer_state *rs,
 }
 
 /* ISPB takes any finite factor and units, truncated and clamped to -16..15 (sgx535_isp_words), and
- * the draw's viewport the units past that (poulsback_context_draw_viewport); neither has an offset
- * clamp. Without offset_tri or a filled face the values do nothing here. */
+ * the draw's viewport a step of the depth buffer for each (poulsback_context_draw_viewport);
+ * neither has an offset clamp. Without offset_tri or a filled face the values do nothing here. */
 bool poulsback_fragment_offset_supported(const struct pipe_rasterizer_state *r)
 {
     return !r->offset_tri ||

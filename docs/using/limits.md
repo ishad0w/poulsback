@@ -282,22 +282,23 @@ shader, which are false.
 The numbers do not count as OpenGL has them:
 
 - The factor is a whole number from −16 to 15; its fraction is dropped: 1.5 is 1, and 0.5 is 0.
-- Units from −16 to 15 also count without their fraction. On a surface with the same depth everywhere
-  each is 256 steps of a 24-bit depth buffer at depths from 0.5, and half as many each time the depth
-  halves below that.
-- A unit past that range is one step of the depth buffer more. On a slanted surface the units inside
-  the range do not move every pixel alike, so there a few pixels can move less with more units. With a
-  24-bit depth buffer two offsets past the range need about 10 units between them to be told apart in
-  every pixel of surfaces with the same corners. Measured on GMA 500 and GMA 600, where only a steep
-  surface needed as many; no calculation guarantees the number. One unit of a 16-bit depth buffer is
-  256 of those steps.
+- Every unit moves the surface by one step of the depth buffer. Whole units from −16 to 15 move it
+  farther: on a surface with the same depth everywhere by 64 steps more of a 24-bit depth buffer at
+  depths from 0.5, and by half as many each time the depth halves below that. On a slanted surface
+  the units inside the range do not move every pixel alike, so there a few pixels can move less with
+  more units; so can a surface that lies just beyond a depth of 1/2, 1/4 and so on, moved towards the
+  eye. With a 24-bit depth buffer two offsets past the range need about 10 units between them to be
+  told apart in every pixel of surfaces with the same corners. Measured on GMA 500 and GMA 600, where
+  only a steep surface needed as many; no calculation guarantees the number. One unit of a 16-bit
+  depth buffer is 256 of those steps.
 - An offset reaches farther than its units say, so that a decal can show through an object close
-  before it: −600 moves a surface at depths from 0.5 by 4680 steps, not by 600.
+  before it: −600 moves a surface at depths from 0.5 by 1624 steps of a 24-bit depth buffer, not by
+  600.
 - Units without a factor do not hold in every pixel of a steep surface if what lies on it has corners
   of its own, as a decal smaller than its wall. With a factor of 1 every pixel measured was right, on
   the same two.
 - The near plane gives a surface that reaches through it new corners at depth 0. The hardware cuts
-  their moved depth to 0, so towards that cut an offset loses the units past −16.
+  their moved depth to 0, so towards that cut an offset loses the one step of each unit.
 - A surface at depth 1 that an offset moves away is compared as lying past 1, where OpenGL cuts it to
   1: against a depth of 1, `GL_LEQUAL` and `GL_EQUAL` do not draw it, and `GL_GREATER` does.
 

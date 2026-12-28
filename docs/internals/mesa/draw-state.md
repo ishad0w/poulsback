@@ -779,8 +779,8 @@ connects:
 - Z24S8 stencil and two-sided stencil;
 - culling;
 - polygon offset: GL's factor and units, any finite values, each truncated toward
-  zero and clamped to −16…15 (a factor below 1 in size is 0); the units past that, with their
-  fraction, move the depth in the draw's viewport words
+  zero and clamped to −16…15 (a factor below 1 in size is 0); every unit, with its
+  fraction, also moves the depth in the draw's viewport words by one step of the depth buffer
   ([depth storage](../../hardware/3d.md#isp-and-depth-storage)); no offset clamp.
 
 Linked output variants supply blending, colour masks, logic operations, alpha

@@ -937,15 +937,14 @@ bool poulsback_context_damage(const struct poulsback_context *c, struct pipe_sci
             (((uint32_t)out->maxy + 15u) & ~15u) < c->fb.height ||
             (!c->fb.zsbuf.texture && (out->minx >= 16u || out->miny >= 16u)));
 }
-/* The move of window depth for the UNITS of glPolygonOffset that ISPB's field cuts off
- * (sgx535_isp_words). The field keeps all it reaches, 16 units of 256 depth steps: the viewport's
- * move is lost at the corners that the near plane makes, as the hardware cuts their depth to 0.
- * Past the field a unit is one step of the depth buffer. */
-#define OFFSET_STEP 0x1p-24f
-static float offset_rest(enum pipe_format depth, float units)
+/* The move of window depth for the UNITS of glPolygonOffset, one step of the depth buffer each,
+ * beside what ISPB's field adds for those it reaches (sgx535_isp_words): the field's unit shrinks
+ * with the depth to less than a step, which a stored depth does not keep, and this one's does not.
+ * The field stays: the viewport's move is lost at the corners that the near plane makes, as the
+ * hardware cuts their depth to 0. */
+static float offset_move(enum pipe_format depth, float units)
 {
-    const float rest = units - CLAMP(units, -16.0f, 15.0f);
-    return CLAMP(rest * (depth == PIPE_FORMAT_Z16_UNORM ? 0x1p-16f : OFFSET_STEP), -1.0f, 1.0f);
+    return CLAMP(units * (depth == PIPE_FORMAT_Z16_UNORM ? 0x1p-16f : 0x1p-24f), -1.0f, 1.0f);
 }
 /* The MTE's words (Tx, Sx, Ty, Sy, Tz, Sz) of a draw whose polygon offset has UNITS (0: none);
  * NULL: the whole window, top-down, depth 0 to 1. A back buffer whose damage can make a region gets
@@ -955,8 +954,8 @@ const uint32_t *poulsback_context_draw_viewport(const struct poulsback_context *
 {
     const struct pipe_viewport_state *v = c->sent_viewport ? c->sent_viewport : &c->viewport;
     struct pipe_scissor_state damage;
-    const float rest = offset_rest(c->fb.zsbuf.format, units);
-    if (rest == 0 && !poulsback_context_damage(c, &damage) && v->scale[1] < 0 &&
+    const float move = offset_move(c->fb.zsbuf.format, units);
+    if (move == 0 && !poulsback_context_damage(c, &damage) && v->scale[1] < 0 &&
         v->scale[2] == .5f && v->translate[2] == .5f && v->scale[0] == (float)c->fb.width / 2.0f &&
         v->translate[0] == (float)c->fb.width / 2.0f &&
         v->scale[1] == -(float)c->fb.height / 2.0f && v->translate[1] == (float)c->fb.height / 2.0f)
@@ -965,7 +964,7 @@ const uint32_t *poulsback_context_draw_viewport(const struct poulsback_context *
         memcpy(&words[2 * i], &v->translate[i], 4);
         memcpy(&words[2 * i + 1], &v->scale[i], 4);
     }
-    const float depth = v->translate[2] + rest;
+    const float depth = v->translate[2] + move;
     memcpy(&words[4], &depth, 4);
     return words;
 }
