@@ -418,8 +418,8 @@ static void test_kernels(int fd, bool writes)
 }
 
 /* An engine whose BOs find no room calls its caller's reclaim once and asks once more, and has the
- * other engines' caches freed. The file's limit of contexts, the same errno, is no want of room: no
- * reclaim and no second attempt. */
+ * other engines' caches freed. Only that second request may wait in the kernel, none after it. The
+ * file's limit of contexts, the same errno, is no want of room: no reclaim, no second attempt. */
 static unsigned reclaims_asked;
 static void reclaim_code(void *room)
 {
@@ -441,6 +441,7 @@ static void test_reclaiming(int fd)
         CHECK(ret == (room ? 0 : -ENOSPC) && reclaims_asked == 1 &&
               code_refused == refused + 2u - room);
     }
+    CHECK(retried_flags(e) == POULSBACK_BO_NO_WAIT);
     CHECK(!poulsback_engine_destroy(e, &status) && status == 1);
     CHECK(registered() == 0 && code_pages_used() == 0);
     CHECK(!poulsback_engine_create(fd, &other) && !heavy_frame(other, 95000u));

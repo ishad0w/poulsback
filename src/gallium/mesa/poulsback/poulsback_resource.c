@@ -2078,7 +2078,8 @@ static int buffer_rename(struct poulsback_resource_domain *d, struct poulsback_r
     return ret;
 }
 /* Before a CPU write of [offset, offset + bytes): storage that a job may still read is replaced,
- * so the write neither waits nor flushes. */
+ * so the write neither waits for it nor flushes. Where the new storage was refused, the retry after
+ * the reclaim may wait in the kernel, up to 2 s. */
 static int buffer_write(struct poulsback_resource_domain *d, struct poulsback_resource *r,
                         uint64_t offset, uint64_t bytes)
 {

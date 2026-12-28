@@ -1386,8 +1386,9 @@ static struct pipe_resource *slice_bound(const struct scene *s, struct pipe_reso
 }
 /* A slice's cut frame without room for its mask scratch, whose job is kept after its one retry. The
  * buffers freed since leave empty slabs: the next flush gives them back before the job goes again,
- * with its scratch. */
-static void slice_kept_job(void)
+ * with its scratch. Without ROOM they stay in use, and the job, which had its retry, is dropped, but
+ * the kernel may wait for the room first. */
+static void slice_kept_job(bool room)
 {
     enum { SLABS = 2 };
     struct pipe_resource *b, *full[SLABS];
@@ -1401,12 +1402,21 @@ static void slice_kept_job(void)
     flush(&s);
     CHECK(!s.c->error && s.c->slice && !s.c->capacity[CAPACITY_DROP] &&
           captable_kernel.refused_submits == 2);
-    slabs_emptied(full, SLABS);
+    if (room)
+        slabs_emptied(full, SLABS);
     captable_kernel = (struct captable_kernel){0};
     flush(&s);
-    CHECK(!s.c->error && !s.c->slice && !s.c->capacity[CAPACITY_DROP] &&
-          !captable_kernel.refused_submits && !captable_kernel.refused_bos);
-    CHECK(captable_kernel.submits == 2 && captable_kernel.submits_2d == 1);
+    CHECK(!s.c->error && (s.c->slice == NULL) == room && s.c->capacity[CAPACITY_DROP] == !room);
+    if (room) {
+        CHECK(!captable_kernel.refused_submits && !captable_kernel.refused_bos);
+        CHECK(captable_kernel.submits == 2 && captable_kernel.submits_2d == 1);
+    } else {
+        CHECK(captable_kernel.refused_submits == 1 && captable_kernel.refused_bos == 1 &&
+              captable_kernel.refused_waits == 1);
+        slabs_emptied(full, SLABS);
+        flush(&s); /* the slice goes on without the job */
+        CHECK(!s.c->error && !s.c->slice && s.c->capacity[CAPACITY_DROP] == 1);
+    }
     pipe_resource_reference(&volume, NULL);
     room_closed(&s, b);
 }
@@ -1490,7 +1500,8 @@ int main(void)
     texture_from_ended_job();
     context_from_slabs();
     rename_from_slabs();
-    slice_kept_job();
+    slice_kept_job(true);
+    slice_kept_job(false);
     for (enum wait_end end = ENDS; end < WAIT_ENDS; end++) {
         in_child(planes_from_slabs, end);
         in_child(slice_from_slabs, end);
