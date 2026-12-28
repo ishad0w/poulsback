@@ -165,8 +165,14 @@ static struct gma_crtc crtcs[2];
 static struct drm_crtc_state current_crtc[2];
 static struct drm_plane *plane;
 static struct poulsback_overlay *ovl;
-static const struct drm_format_info nv12 = {DRM_FORMAT_NV12, 2}, i420 = {DRM_FORMAT_YUV420, 3},
-                                    yuyv = {DRM_FORMAT_YUYV, 1}, xrgb = {DRM_FORMAT_XRGB8888, 1};
+/* The primary planes and what they show while no commit carries them. */
+static struct drm_plane primaries[2] = {{.type = DRM_PLANE_TYPE_PRIMARY},
+                                        {.type = DRM_PLANE_TYPE_PRIMARY}};
+static struct drm_plane_state primary_current[2];
+static const struct drm_format_info nv12 = {DRM_FORMAT_NV12, 2, 0},
+                                    i420 = {DRM_FORMAT_YUV420, 3, 0},
+                                    yuyv = {DRM_FORMAT_YUYV, 1, 0},
+                                    xrgb = {DRM_FORMAT_XRGB8888, 1, 24};
 static struct drm_gem_object bos[4];
 static struct drm_framebuffer fbs[4];
 
@@ -363,6 +369,9 @@ static void setup(bool poulsbo)
         crtcs[i] = (struct gma_crtc){.base = {.index = (unsigned)i}, .pipe = i};
         psb.pipe_to_crtc_mapping[i] = &crtcs[i].base;
         crtcs[i].base.state = &current_crtc[i];
+        crtcs[i].base.primary = &primaries[i];
+        primaries[i].state = &primary_current[i];
+        primary_current[i] = (struct drm_plane_state){.plane = &primaries[i]};
         mock_crtc_current[i] = &current_crtc[i];
         current_crtc[i] = (struct drm_crtc_state){
             .crtc = &crtcs[i].base,
@@ -465,8 +474,6 @@ static int last_off_result, last_on_result;
 static struct drm_crtc *last_off_crtc, *last_on_crtc;
 /* Scaled primary: the primary planes the next commit carries (old and new states, cleared
  * after it), and whether the overlay was on between the tail's two steps. */
-static struct drm_plane primaries[2] = {{.type = DRM_PLANE_TYPE_PRIMARY},
-                                        {.type = DRM_PLANE_TYPE_PRIMARY}};
 static struct drm_plane_state *primary_old[2], *primary_new[2];
 static bool on_between;
 
@@ -867,6 +874,43 @@ static void test_key_and_colour(void)
     CHECK(to_ovl_state(ps)->colour.contrast == 0x80 &&
           to_ovl_state(ps)->colorkey == (OVL_KEY_ON | 0xfe01fe));
     drop(ps);
+    commit(next_state(NULL, -1, 0, 0, 0, 0));
+    run_work();
+    teardown(false);
+}
+
+/* The key is the primary's own pixel, and the image has it for the primary of the overlay's pipe:
+ * the one in the commit, else the one that is shown. */
+static void test_key_of_the_primary(void)
+{
+    static const struct drm_format_info c8 = {DRM_FORMAT_C8, 1, 8},
+                                        rgb565 = {DRM_FORMAT_RGB565, 1, 16};
+    struct drm_framebuffer narrow = {.format = &rgb565}, index = {.format = &c8},
+                           wide = {.format = &xrgb};
+    struct drm_plane_state next = {.plane = &primaries[1], .fb = &index};
+    struct drm_plane_state *ps;
+
+    setup(true);
+    primary_current[0].fb = &wide;
+    primary_current[1].fb = &narrow;
+    ps = next_state(&fbs[0], 1, 0, 0, 640, 360);
+    CHECK(plane->funcs->atomic_set_property(plane, ps, property("COLORKEY", NULL),
+                                            OVL_KEY_ON | 0xf81f) == 0);
+    CHECK(commit(ps) == 0);
+    mock_vblank();
+    CHECK(loaded(POULSBACK_OVL_DCLRKV) == 0xf800f8 && loaded(POULSBACK_OVL_DCLRKM) == 0x80070307);
+    /* The commit's own primary comes before the shown one; the property stays as it was set. */
+    primary_old[1] = &primary_current[1];
+    primary_new[1] = &next;
+    CHECK(commit(next_state(&fbs[1], 1, 0, 0, 640, 360)) == 0);
+    mock_vblank();
+    CHECK(loaded(POULSBACK_OVL_DCLRKV) == 0x1f1f1f && loaded(POULSBACK_OVL_DCLRKM) == 0x80000000);
+    CHECK(to_ovl_state(plane->state)->colorkey == (OVL_KEY_ON | 0xf81f));
+    /* No picture below: the key as it is. */
+    primary_current[1].fb = NULL;
+    CHECK(commit(next_state(&fbs[0], 1, 0, 0, 640, 360)) == 0);
+    mock_vblank();
+    CHECK(loaded(POULSBACK_OVL_DCLRKV) == 0x00f81f && loaded(POULSBACK_OVL_DCLRKM) == 0x80000000);
     commit(next_state(NULL, -1, 0, 0, 0, 0));
     run_work();
     teardown(false);
@@ -2775,6 +2819,7 @@ int main(void)
     test_show();
     test_gem_source();
     test_key_and_colour();
+    test_key_of_the_primary();
     test_master_gone();
     test_pipes();
     test_hold();

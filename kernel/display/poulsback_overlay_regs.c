@@ -229,11 +229,29 @@ void poulsback_overlay_set_colour(struct poulsback_overlay_image *image,
 	put(image, POULSBACK_OVL_OCLRC1, saturation);
 }
 
+void poulsback_overlay_set_key(struct poulsback_overlay_image *image, u32 pixel, u32 depth)
+{
+	u32 key = pixel & 0xffffff, ignored = 0;
+
+	/* The plane compares 24 bits: a C8 index in each byte, a 16-bit pixel's fields at the top
+	 * of theirs (HW-OVL-004). */
+	if (depth == 8) {
+		key = (pixel & 0xff) * 0x010101;
+	} else if (depth == 15) {
+		key = (pixel & 0x7c00) << 9 | (pixel & 0x3e0) << 6 | (pixel & 0x1f) << 3;
+		ignored = 0x070707;
+	} else if (depth == 16) {
+		key = (pixel & 0xf800) << 8 | (pixel & 0x7e0) << 5 | (pixel & 0x1f) << 3;
+		ignored = 0x070307;
+	}
+	put(image, POULSBACK_OVL_DCLRKV, key);
+	put(image, POULSBACK_OVL_DCLRKM, DCLRKM_ENABLE | ignored);
+}
+
 void poulsback_overlay_build(struct poulsback_overlay_image *image,
 			     enum poulsback_overlay_chip chip,
 			     const struct poulsback_overlay_source *s,
-			     const struct poulsback_overlay_dest *d, bool key_on, u32 key_rgb,
-			     bool buffer1)
+			     const struct poulsback_overlay_dest *d, bool buffer1)
 {
 	struct poulsback_overlay_colour colour;
 	static const u32 ocmd[] = {
@@ -299,10 +317,10 @@ void poulsback_overlay_build(struct poulsback_overlay_image *image,
 		poulsback_overlay_default_colour(chip, &colour);
 		poulsback_overlay_set_colour(image, &colour);
 	}
-	put(image, POULSBACK_OVL_DCLRKV, key_on ? key_rgb & 0xffffff : 0);
+	put(image, POULSBACK_OVL_DCLRKV, 0);
 	/* Tunnel Creek: no compare at all without a key (HW-TNC-016). */
-	if (key_on || chip != POULSBACK_OVERLAY_TUNNEL_CREEK)
-		put(image, POULSBACK_OVL_DCLRKM, DCLRKM_ENABLE | (key_on ? 0 : DCLRKM_ANY));
+	if (chip != POULSBACK_OVERLAY_TUNNEL_CREEK)
+		put(image, POULSBACK_OVL_DCLRKM, DCLRKM_ENABLE | DCLRKM_ANY);
 	config = poulsback_overlay_word(image, POULSBACK_OVL_OCONFIG);
 	if (three)
 		config |= OCONFIG_THREE_LINES;

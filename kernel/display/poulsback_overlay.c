@@ -51,7 +51,7 @@
 #define OVL_LOAD_US 100000
 #define OVL_RETIRE_POLL_MS 5
 #define OVL_RETIRE_POLLS 40
-/* COLORKEY bits 23..0 are the key. */
+/* COLORKEY bits 23..0 are the key, a pixel value of the primary. */
 #define OVL_KEY_ON BIT(24)
 
 /* What the overlay fetches for one framebuffer: a SCANOUT or CPU_WC BO mapped into its window, or,
@@ -121,14 +121,14 @@ struct poulsback_overlay {
 /* A checked frame, plane offsets relative to the BO. wait: the commit carries a client's event or
  * out-fence, noted in the check because the helper adds its own events later and a typed primary's
  * latch may take the event before the overlay's step. borrowed: a primary plane's image
- * (ovl_borrow). */
+ * (ovl_borrow). below: the primary's colour depth, for the key. */
 struct ovl_state {
 	struct drm_plane_state base;
 	struct ovl_image *image;
 	struct poulsback_overlay_source src;
 	struct poulsback_overlay_dest dst;
 	struct poulsback_overlay_colour colour;
-	u32 colorkey;
+	u32 colorkey, below;
 	bool wait, borrowed;
 };
 
@@ -393,8 +393,9 @@ static int ovl_show(struct poulsback_overlay *o, struct ovl_state *s, u32 pipe)
 			ret = ovl_gamma(o);
 	}
 	if (!ret) {
-		poulsback_overlay_build(&o->shadow, o->chip, &src, &dst, s->colorkey & OVL_KEY_ON,
-					s->colorkey, o->buffer1);
+		poulsback_overlay_build(&o->shadow, o->chip, &src, &dst, o->buffer1);
+		if (s->colorkey & OVL_KEY_ON)
+			poulsback_overlay_set_key(&o->shadow, s->colorkey, s->below);
 		if (!poulsback_overlay_rgb(src.format))
 			poulsback_overlay_set_colour(&o->shadow, &s->colour);
 		if (memcmp(tables, o->tables, sizeof(tables))) {
@@ -1137,6 +1138,7 @@ static int ovl_atomic_check(struct drm_plane *plane, struct drm_atomic_state *st
 		[POULSBACK_OVERLAY_CLOCK] = "dot clock",
 	};
 	struct drm_plane_state *ps = drm_atomic_get_new_plane_state(state, plane);
+	const struct drm_plane_state *below;
 	struct ovl_state *s = to_ovl_state(ps);
 	struct drm_framebuffer *fb = ps->fb;
 	enum poulsback_overlay_refusal refusal;
@@ -1168,6 +1170,16 @@ static int ovl_atomic_check(struct drm_plane *plane, struct drm_atomic_state *st
 		ps->visible = false;
 	if (ret || !ps->visible)
 		return ret;
+	if (s->colorkey & OVL_KEY_ON) {
+		/* The key is read in the format of the primary, in this commit or as shown. */
+		ret = drm_modeset_lock(&ps->crtc->primary->mutex, state->acquire_ctx);
+		if (ret)
+			return ret;
+		below = drm_atomic_get_new_plane_state(state, ps->crtc->primary);
+		if (!below)
+			below = ps->crtc->primary->state;
+		s->below = below->fb ? below->fb->format->depth : 24;
+	}
 	s->src = (struct poulsback_overlay_source){
 		.format = ovl_format(fb->format->format),
 		.base = {fb->offsets[0], fb->offsets[1], fb->offsets[2]},

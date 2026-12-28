@@ -88,7 +88,7 @@ static void golden_poulsbo(void)
     struct poulsback_overlay_dest d = dest(1366, 768, 1);
 
     CHECK(poulsback_overlay_check(&s, &d, 1366, 768, 76000) == POULSBACK_OVERLAY_OK);
-    poulsback_overlay_build(&im, POULSBACK_OVERLAY_POULSBO, &s, &d, false, 0, false);
+    poulsback_overlay_build(&im, POULSBACK_OVERLAY_POULSBO, &s, &d, false);
     CHECK(WORD(im, OBUF_0Y) == BASE && WORD(im, OBUF_1Y) == BASE);
     CHECK(WORD(im, OBUF_0U) == BASE + 0x170000 && WORD(im, OBUF_1U) == BASE + 0x170000);
     CHECK(WORD(im, OCMD) == 0x2c01);
@@ -110,7 +110,8 @@ static void golden_poulsbo(void)
     /* 1080p down to the LOOX's 1024x600: two line buffers, vertical step 1.8 */
     s = nv12(1920, 1080, 2048, 1088);
     d = dest(1024, 600, 1);
-    poulsback_overlay_build(&im, POULSBACK_OVERLAY_POULSBO, &s, &d, true, 0x0101fe, true);
+    poulsback_overlay_build(&im, POULSBACK_OVERLAY_POULSBO, &s, &d, true);
+    poulsback_overlay_set_key(&im, 0x0101fe, 24);
     CHECK(WORD(im, OBUF_0U) == BASE + 0x220000);
     CHECK(WORD(im, SWIDTH) == 0x03c00780 && WORD(im, SWIDTHSW) == 0x007400ec);
     CHECK(WORD(im, SHEIGHT) == 0x021c0438);
@@ -123,7 +124,7 @@ static void golden_poulsbo(void)
     /* 1024x600 at 1:1: three line buffers, 4:2:0 chroma a quarter line up */
     s = nv12(1024, 600, 1024, 608);
     d = dest(1024, 600, 0);
-    poulsback_overlay_build(&im, POULSBACK_OVERLAY_POULSBO, &s, &d, false, 0, false);
+    poulsback_overlay_build(&im, POULSBACK_OVERLAY_POULSBO, &s, &d, false);
     CHECK(WORD(im, OCONFIG) == 0x00000001);
     CHECK(WORD(im, YRGBSCALE) == 0x00010000 && WORD(im, UVSCALE) == 0x80004000);
     CHECK(WORD(im, UVSCALEV) == 0x00010000);
@@ -135,7 +136,7 @@ static void golden_poulsbo(void)
     s = (struct poulsback_overlay_source){
         POULSBACK_OVERLAY_YUYV, {BASE}, {2560}, 0, 0, 1280, 720, false};
     d = dest(1280, 800, 0);
-    poulsback_overlay_build(&im, POULSBACK_OVERLAY_POULSBO, &s, &d, false, 0, false);
+    poulsback_overlay_build(&im, POULSBACK_OVERLAY_POULSBO, &s, &d, false);
     CHECK(WORD(im, OCMD) == 0x2001 && WORD(im, OBUF_0U) == 0);
     CHECK(WORD(im, OSTRIDE) == 0x00000a00);
     CHECK(WORD(im, SWIDTHSW) == 0x009c013c);
@@ -145,18 +146,18 @@ static void golden_poulsbo(void)
     CHECK(WORD(im, YRGB_VPH) == 0 && WORD(im, UV_VPH) == 0);
     /* UYVY: the same with the Y byte-order swap */
     s.format = POULSBACK_OVERLAY_UYVY;
-    poulsback_overlay_build(&im, POULSBACK_OVERLAY_POULSBO, &s, &d, false, 0, false);
+    poulsback_overlay_build(&im, POULSBACK_OVERLAY_POULSBO, &s, &d, false);
     CHECK(WORD(im, OCMD) == 0xa001);
     /* 1920 wide packed: two line buffers, half-line phases */
     s = (struct poulsback_overlay_source){
         POULSBACK_OVERLAY_YUYV, {BASE}, {3840}, 0, 0, 1920, 1080, false};
     d = dest(1920, 1080, 1);
-    poulsback_overlay_build(&im, POULSBACK_OVERLAY_POULSBO, &s, &d, false, 0, false);
+    poulsback_overlay_build(&im, POULSBACK_OVERLAY_POULSBO, &s, &d, false);
     CHECK(WORD(im, OCONFIG) == 0x00040000);
     CHECK(WORD(im, YRGB_VPH) == 0x80008000 && WORD(im, UV_VPH) == 0x80008000);
     CHECK(WORD(im, SWIDTHSW) == 0x00ec01dc);
     s.bt709 = true;
-    poulsback_overlay_build(&im, POULSBACK_OVERLAY_POULSBO, &s, &d, false, 0, false);
+    poulsback_overlay_build(&im, POULSBACK_OVERLAY_POULSBO, &s, &d, false);
     CHECK(WORD(im, OCONFIG) == 0x00040020);
 }
 
@@ -166,7 +167,7 @@ static void golden_oaktrail(void)
     struct poulsback_overlay_source s = nv12(1280, 720, 1280, 736);
     struct poulsback_overlay_dest d = dest(1280, 800, 0);
 
-    poulsback_overlay_build(&im, POULSBACK_OVERLAY_OAKTRAIL, &s, &d, false, 0, false);
+    poulsback_overlay_build(&im, POULSBACK_OVERLAY_OAKTRAIL, &s, &d, false);
     CHECK(WORD(im, OBUF_0U) == BASE + 0xe6000);
     CHECK(WORD(im, OSTRIDE) == 0x05000500);
     CHECK(WORD(im, OCONFIG) == 0x08000008);
@@ -176,22 +177,22 @@ static void golden_oaktrail(void)
     CHECK(WORD(im, OCLRC0) == 0x01000000 && WORD(im, OCLRC1) == 0x80);
     /* HDMI on pipe B: 720p up to 1080p, then 1080p at 1:1 */
     d = dest(1920, 1080, 1);
-    poulsback_overlay_build(&im, POULSBACK_OVERLAY_OAKTRAIL, &s, &d, false, 0, false);
+    poulsback_overlay_build(&im, POULSBACK_OVERLAY_OAKTRAIL, &s, &d, false);
     CHECK(WORD(im, OCONFIG) == 0x08040008);
     CHECK(WORD(im, YRGBSCALE) == 0xaa605540 && WORD(im, UVSCALE) == 0x55302aa0);
     s = nv12(1920, 1080, 2048, 1088);
-    poulsback_overlay_build(&im, POULSBACK_OVERLAY_OAKTRAIL, &s, &d, false, 0, false);
+    poulsback_overlay_build(&im, POULSBACK_OVERLAY_OAKTRAIL, &s, &d, false);
     CHECK(WORD(im, YRGBSCALE) == 0x00010000 && WORD(im, UVSCALE) == 0x80004000);
     CHECK(WORD(im, UVSCALEV) == 0x00010000);
     /* The BT.709 matrix: OCONFIG bit 5, nothing else changed. */
     s.bt709 = true;
-    poulsback_overlay_build(&im, POULSBACK_OVERLAY_OAKTRAIL, &s, &d, false, 0, false);
+    poulsback_overlay_build(&im, POULSBACK_OVERLAY_OAKTRAIL, &s, &d, false);
     CHECK(WORD(im, OCONFIG) == 0x08040028 && WORD(im, OCLRC0) == 0x01000000 &&
           WORD(im, OCLRC1) == 0x80);
     /* two line buffers even at 1024 wide */
     s = nv12(1024, 600, 1024, 608);
     d = dest(1280, 800, 0);
-    poulsback_overlay_build(&im, POULSBACK_OVERLAY_OAKTRAIL, &s, &d, false, 0, false);
+    poulsback_overlay_build(&im, POULSBACK_OVERLAY_OAKTRAIL, &s, &d, false);
     CHECK(WORD(im, OCONFIG) == 0x08000008);
     CHECK(WORD(im, YRGBSCALE) == 0xbfa06640 && WORD(im, UVSCALE) == 0x5fd03320);
 }
@@ -206,7 +207,7 @@ static void golden_tunnel_creek(void)
     uint32_t i, differ = 0;
 
     CHECK(poulsback_overlay_check(&s, &d, 1920, 1080, 148500) == POULSBACK_OVERLAY_OK);
-    poulsback_overlay_build(&im, POULSBACK_OVERLAY_TUNNEL_CREEK, &s, &d, false, 0, false);
+    poulsback_overlay_build(&im, POULSBACK_OVERLAY_TUNNEL_CREEK, &s, &d, false);
     for (i = 0; i < 6; i++) {
         CHECK(im.word[POULSBACK_OVL_OBUF_0Y / 4 + i] == 0);
         CHECK(im.word[POULSBACK_OVL_OSTART_0Y / 4 + i] == (i < 2 ? BASE : BASE + 0x220000));
@@ -240,15 +241,31 @@ static void golden_tunnel_creek(void)
     }
 
     /* The key; the other buffer. */
-    poulsback_overlay_build(&im, POULSBACK_OVERLAY_TUNNEL_CREEK, &s, &d, true, 0x0101fe, true);
+    poulsback_overlay_build(&im, POULSBACK_OVERLAY_TUNNEL_CREEK, &s, &d, true);
+    poulsback_overlay_set_key(&im, 0x0101fe, 24);
     CHECK(WORD(im, DCLRKV) == 0x0101fe && WORD(im, DCLRKM) == 0x80000000);
     CHECK(WORD(im, OCMD) == 0x2c05);
+    /* The property's enable bit is no part of it. */
+    poulsback_overlay_set_key(&im, 0x1fe01fe, 32);
+    CHECK(WORD(im, DCLRKV) == 0xfe01fe && WORD(im, DCLRKM) == 0x80000000);
+    /* A pixel of fewer bits: an index in each byte, each field at the top of its byte and the bits
+     * below it ignored. One field at a time. */
+    static const uint32_t narrow[][4] = {
+        {8, 0x5a, 0x5a5a5a, 0},          {8, 0xff5b, 0x5b5b5b, 0},
+        {16, 0xf800, 0xf80000, 0x70307}, {16, 0x07e0, 0x00fc00, 0x70307},
+        {16, 0x001f, 0x0000f8, 0x70307}, {16, 0x118c, 0x103060, 0x70307},
+        {15, 0x7c00, 0xf80000, 0x70707}, {15, 0x03e0, 0x00f800, 0x70707},
+        {15, 0x801f, 0x0000f8, 0x70707}};
+    for (i = 0; i < sizeof(narrow) / sizeof(narrow[0]); i++) {
+        poulsback_overlay_set_key(&im, 1u << 24 | narrow[i][1], narrow[i][0]);
+        CHECK(WORD(im, DCLRKV) == narrow[i][2] && WORD(im, DCLRKM) == (0x80000000 | narrow[i][3]));
+    }
 
     /* A crop: the row and column go into the page's remainder and, from there, into the start. */
     s = nv12(640, 360, 1024, 368);
     s.x = 6, s.y = 10;
     d = dest(640, 360, 0);
-    poulsback_overlay_build(&im, POULSBACK_OVERLAY_TUNNEL_CREEK, &s, &d, false, 0, false);
+    poulsback_overlay_build(&im, POULSBACK_OVERLAY_TUNNEL_CREEK, &s, &d, false);
     CHECK(WORD(im, OSTART_0Y) == BASE + 0x2000 && WORD(im, OBUF_0Y) == 0x806);
     CHECK(WORD(im, OSTART_0U) == BASE + 1024 * 368 + 0x1000 && WORD(im, OBUF_0U) == 0x406);
     CHECK(WORD(im, SWIDTHSW) == (6u * 8 << 16 | 11u * 8));
@@ -257,8 +274,8 @@ static void golden_tunnel_creek(void)
      * Poulsbo's. */
     s = nv12(1024, 600, 1024, 608);
     d = dest(1920, 1080, 1);
-    poulsback_overlay_build(&im, POULSBACK_OVERLAY_TUNNEL_CREEK, &s, &d, false, 0, false);
-    poulsback_overlay_build(&psb, POULSBACK_OVERLAY_POULSBO, &s, &d, false, 0, false);
+    poulsback_overlay_build(&im, POULSBACK_OVERLAY_TUNNEL_CREEK, &s, &d, false);
+    poulsback_overlay_build(&psb, POULSBACK_OVERLAY_POULSBO, &s, &d, false);
     CHECK(poulsback_overlay_build_coefficients(&im, POULSBACK_OVERLAY_TUNNEL_CREEK, &s, &d));
     CHECK(poulsback_overlay_build_coefficients(&psb, POULSBACK_OVERLAY_POULSBO, &s, &d));
     CHECK(WORD(im, OCONFIG) == 0x00040001 && WORD(im, SWIDTHSW) == 0x00400080);
@@ -284,11 +301,11 @@ static void rgb(void)
     struct poulsback_overlay_dest d = dest(1920, 1080, 1);
 
     CHECK(poulsback_overlay_check(&s, &d, 1920, 1080, 148500) == POULSBACK_OVERLAY_OK);
-    poulsback_overlay_build(&im, POULSBACK_OVERLAY_POULSBO, &s, &d, false, 0, false);
+    poulsback_overlay_build(&im, POULSBACK_OVERLAY_POULSBO, &s, &d, false);
     CHECK(WORD(im, OCMD) == 0x401 && WORD(im, OCONFIG) == 0x00040010);
     /* The bypassed converter has no matrix to choose. */
     s.bt709 = true;
-    poulsback_overlay_build(&im, POULSBACK_OVERLAY_POULSBO, &s, &d, false, 0, false);
+    poulsback_overlay_build(&im, POULSBACK_OVERLAY_POULSBO, &s, &d, false);
     CHECK(WORD(im, OCONFIG) == 0x00040010);
     s.bt709 = false;
     CHECK(WORD(im, OBUF_0Y) == BASE && WORD(im, OBUF_0U) == BASE && WORD(im, OBUF_1V) == BASE);
@@ -306,14 +323,14 @@ static void rgb(void)
     s.x = 2, s.y = 3, s.width = 640, s.height = 360;
     d = dest(1280, 720, 0);
     CHECK(poulsback_overlay_check(&s, &d, 1280, 800, 71000) == POULSBACK_OVERLAY_OK);
-    poulsback_overlay_build(&im, POULSBACK_OVERLAY_POULSBO, &s, &d, false, 0, false);
+    poulsback_overlay_build(&im, POULSBACK_OVERLAY_POULSBO, &s, &d, false);
     CHECK(WORD(im, OBUF_0Y) == BASE + 3 * 3840 + 8);
     CHECK(WORD(im, OCONFIG) == 0x00000011); /* three line buffers at 640 */
     CHECK(WORD(im, SWIDTHSW) ==
           (sw(BASE + 3 * 3840 + 8, 2560) << 16 | sw(BASE + 3 * 3840 + 8, 2560)));
     CHECK(poulsback_overlay_build_coefficients(&im, POULSBACK_OVERLAY_POULSBO, &s, &d));
     s.width = 642;
-    poulsback_overlay_build(&im, POULSBACK_OVERLAY_POULSBO, &s, &d, false, 0, false);
+    poulsback_overlay_build(&im, POULSBACK_OVERLAY_POULSBO, &s, &d, false);
     CHECK(WORD(im, OCONFIG) == 0x00000010);
     /* Limits: 960 wide, 1080 high. */
     s.x = s.y = 0, s.width = 962, s.height = 540;
@@ -325,7 +342,7 @@ static void rgb(void)
     CHECK(poulsback_overlay_check(&s, &d, 1920, 1080, 148500) == POULSBACK_OVERLAY_OK);
     /* Oak Trail: psb_video's scale rounding, two line buffers, the bypass bit. */
     s.height = 540;
-    poulsback_overlay_build(&im, POULSBACK_OVERLAY_OAKTRAIL, &s, &d, false, 0, false);
+    poulsback_overlay_build(&im, POULSBACK_OVERLAY_OAKTRAIL, &s, &d, false);
     CHECK(WORD(im, OCONFIG) == 0x08000018 && WORD(im, OCMD) == 0x401);
     CHECK(WORD(im, YRGBSCALE) == 0x7fc03fe8 && WORD(im, UVSCALE) == 0x7fc03fe8);
     CHECK(WORD(im, OCLRC0) == 0x01000000 && WORD(im, OCLRC1) == 0x80);
@@ -348,7 +365,7 @@ static void planar_and_crop(void)
     uint32_t u = BASE + 640 * 368 + 16 * 320 + 32, v = BASE + 640 * 368 + 320 * 184 + 16 * 320 + 32;
 
     CHECK(poulsback_overlay_check(&s, &d, 1024, 600, 50000) == POULSBACK_OVERLAY_OK);
-    poulsback_overlay_build(&im, POULSBACK_OVERLAY_POULSBO, &s, &d, false, 0, false);
+    poulsback_overlay_build(&im, POULSBACK_OVERLAY_POULSBO, &s, &d, false);
     CHECK(WORD(im, OBUF_0Y) == BASE + 32 * 640 + 64);
     CHECK(WORD(im, OBUF_0U) == u && WORD(im, OBUF_0V) == v);
     CHECK(WORD(im, OSTRIDE) == (320u << 16 | 640));
@@ -359,14 +376,14 @@ static void planar_and_crop(void)
     s.format = POULSBACK_OVERLAY_YVU420;
     s.base[1] = BASE + 640 * 368 + 320 * 184;
     s.base[2] = BASE + 640 * 368;
-    poulsback_overlay_build(&im, POULSBACK_OVERLAY_POULSBO, &s, &d, false, 0, false);
+    poulsback_overlay_build(&im, POULSBACK_OVERLAY_POULSBO, &s, &d, false);
     CHECK(WORD(im, OBUF_0U) == u && WORD(im, OBUF_0V) == v);
     CHECK(WORD(im, OCMD) == 0x3001);
     /* NV12 crop: chroma at half the row, same column */
     s = nv12(640, 360, 1024, 368);
     s.x = 6;
     s.y = 10;
-    poulsback_overlay_build(&im, POULSBACK_OVERLAY_OAKTRAIL, &s, &d, false, 0, false);
+    poulsback_overlay_build(&im, POULSBACK_OVERLAY_OAKTRAIL, &s, &d, false);
     CHECK(WORD(im, OBUF_0Y) == BASE + 10 * 1024 + 6);
     CHECK(WORD(im, OBUF_0U) == BASE + 1024 * 368 + 5 * 1024 + 6);
 }
@@ -512,19 +529,19 @@ static void cutoffs(void)
     struct poulsback_overlay_dest d = dest(512, 288, 1);
 
     /* 3.75 is 3 * 1.25; chroma's 1.875 has step 1. */
-    poulsback_overlay_build(&im, POULSBACK_OVERLAY_POULSBO, &s, &d, false, 0, false);
+    poulsback_overlay_build(&im, POULSBACK_OVERLAY_POULSBO, &s, &d, false);
     CHECK(poulsback_overlay_build_coefficients(&im, POULSBACK_OVERLAY_POULSBO, &s, &d));
     CHECK(table_is(&im, POULSBACK_OVL_Y_HCOEFS, 5, 0x14000, 7, 9));
     CHECK(table_is(&im, POULSBACK_OVL_UV_HCOEFS, 3, 0x1e000, 7, 9));
     /* (1920 - 1) / 512 is over the limit; chroma is half of it in 12 fraction bits. */
-    poulsback_overlay_build(&im, POULSBACK_OVERLAY_OAKTRAIL, &s, &d, false, 0, false);
+    poulsback_overlay_build(&im, POULSBACK_OVERLAY_OAKTRAIL, &s, &d, false);
     CHECK(poulsback_overlay_build_coefficients(&im, POULSBACK_OVERLAY_OAKTRAIL, &s, &d));
     CHECK(table_is(&im, POULSBACK_OVL_Y_HCOEFS, 5, 0x30000, 7, 9));
     CHECK(table_is(&im, POULSBACK_OVL_UV_HCOEFS, 3, 0x1dfc0, 7, 9));
     /* The same ratios down the lines, with three line buffers. */
     s = nv12(1024, 600, 1024, 608);
     d = dest(1024, 160, 1);
-    poulsback_overlay_build(&im, POULSBACK_OVERLAY_POULSBO, &s, &d, false, 0, false);
+    poulsback_overlay_build(&im, POULSBACK_OVERLAY_POULSBO, &s, &d, false);
     CHECK(poulsback_overlay_build_coefficients(&im, POULSBACK_OVERLAY_POULSBO, &s, &d));
     CHECK(table_is(&im, POULSBACK_OVL_Y_VCOEFS, 3, 0x14000, 6, 8));
     CHECK(table_is(&im, POULSBACK_OVL_UV_VCOEFS, 3, 0x1e000, 6, 6));
@@ -551,7 +568,7 @@ static void coefficients(void)
         CHECK(decode(c[16 * 5 + 2]) == 1 << 20);
     }
     /* Two line buffers (1080p): no vertical tables; three (1024x600): all four. */
-    poulsback_overlay_build(&im, POULSBACK_OVERLAY_POULSBO, &s, &d, false, 0, false);
+    poulsback_overlay_build(&im, POULSBACK_OVERLAY_POULSBO, &s, &d, false);
     CHECK(poulsback_overlay_build_coefficients(&im, POULSBACK_OVERLAY_POULSBO, &s, &d));
     for (i = POULSBACK_OVL_Y_VCOEFS / 4; i < POULSBACK_OVL_Y_HCOEFS / 4; i++)
         zero &= im.word[i] == 0;
@@ -561,10 +578,10 @@ static void coefficients(void)
     CHECK(WORD(im, Y_HCOEFS) != 0 && WORD(im, UV_HCOEFS) != 0);
     s = nv12(1024, 600, 1024, 608);
     d = dest(1280, 800, 1);
-    poulsback_overlay_build(&im, POULSBACK_OVERLAY_POULSBO, &s, &d, false, 0, false);
+    poulsback_overlay_build(&im, POULSBACK_OVERLAY_POULSBO, &s, &d, false);
     CHECK(poulsback_overlay_build_coefficients(&im, POULSBACK_OVERLAY_POULSBO, &s, &d));
     CHECK(WORD(im, Y_VCOEFS) != 0 && WORD(im, UV_VCOEFS) != 0);
-    poulsback_overlay_build(&im, POULSBACK_OVERLAY_OAKTRAIL, &s, &d, false, 0, false);
+    poulsback_overlay_build(&im, POULSBACK_OVERLAY_OAKTRAIL, &s, &d, false);
     CHECK(poulsback_overlay_build_coefficients(&im, POULSBACK_OVERLAY_OAKTRAIL, &s, &d));
     CHECK(WORD(im, Y_VCOEFS) == 0 && WORD(im, Y_HCOEFS) != 0);
 }

@@ -170,11 +170,22 @@ Format-specific layout and restrictions remain part of admission.
 
 ## Overlay colour and keying
 
-With the key compare off (mask bit 31 clear), the overlay is behind the primary plane.
-Mask `0x80ffffff` enables the key and ignores every bit, exposing
-the overlay across the window. Mask `0x80000000` compares the primary
-pixel with the 24-bit key value. Loading an image with OCMD bit 0 clear
-does not fetch pixels.
+With the key compare off (mask bit 31 clear), the overlay is behind the primary plane. Mask
+`0x80ffffff` enables the key and ignores every bit, exposing the overlay across the window. Mask
+`0x80000000` compares the primary pixel with the 24-bit key value. Loading an image with OCMD bit
+0 clear does not fetch pixels.
+
+A shorter primary pixel is compared after it is widened to 24 bits. Measured on Tunnel Creek with
+mask `0x80000000`, one pixel value for each format:
+
+| Primary | Pixel | Matches | Does not match |
+| --- | --- | --- | --- |
+| RGB565 | `0xf81f` | `0xff00ff` | `0xf800f8`, `0x00f81f` |
+| C8, grey palette | index `0x5a` | `0x5a5a5a` | `0x00005a`, `0x00005b` |
+
+So a full 5-bit field compares as a full byte. How other values fill the low bits is not measured;
+the driver leaves these bits out of the compare. The grey palette does not tell the index from the
+palette's colour. Poulsbo, Oak Trail and XRGB1555 are not measured.
 
 YCbCr conversion defaults to BT.601 limited range. OCONFIG bit 5
 selects the BT.709 matrix in the compared source profiles. LOOX VGA and
