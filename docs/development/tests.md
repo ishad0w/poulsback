@@ -684,7 +684,9 @@ Its limits:
 The builds run in the i386 build environment (on GitHub, the [check image](#checks-on-github)): the
 module with Kbuild ([module gate](#module-gate)), the Mesa archive with Mesa's flags and the DDX,
 all with `-ffunction-sections -fdata-sections -fno-inline` (without inlining, the section graph is
-the source call graph) and the gate's warnings.
+the source call graph) and the gate's warnings. The build fails, too, when a function that
+`packaging/tools/mesa-order.ld` lists has no section and no source file names it
+([building](building.md)).
 
 `reach` adds `-O2 -flto -fno-inline -fno-ipa-icf` links of the archive (exporting only what
 libgallium's other inputs reference) and of the DDX.

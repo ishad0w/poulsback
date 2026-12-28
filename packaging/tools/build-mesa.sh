@@ -61,7 +61,17 @@ ninja -C wl-build install
 # -Doptimization=2 below, in place of the release build's -O3, and what -O2 leaves out
 # (MESA_LOOP_FLAGS in build_targets.py).
 loop_flags=$(python3 -I -B "$targets" mesa-loop-flags)
-export CFLAGS="$CFLAGS $loop_flags" CXXFLAGS="$CXXFLAGS $loop_flags"
+export CFLAGS="$CFLAGS $loop_flags -ffunction-sections" CXXFLAGS="$CXXFLAGS $loop_flags -ffunction-sections"
+order=$(cd -- "$(dirname -- "$0")" && pwd)/mesa-order.ld
+test -f "$order"
+# The library $1 has the listed functions side by side: 700 KiB of them, not a stray few.
+ordered() {
+    size=$(readelf -SW "$1" | sed -n 's/.* \.text\.first *PROGBITS *[0-9a-f]* [0-9a-f]* \([0-9a-f]*\) .*/\1/p')
+    test $((0x${size:-0})) -ge 524288 || {
+        echo "build-mesa: $1 has 0x${size:-0} bytes in .text.first (mesa-order.ld)" >&2
+        exit 1
+    }
+}
 
 # alpine-x86 (lock "mesa_layout": "system"): Alpine packages no libglvnd, so this Mesa
 # replaces the system Mesa set (libGL, libEGL, GLES, libgbm, DRI) with matching sonames.
@@ -69,7 +79,7 @@ export CFLAGS="$CFLAGS $loop_flags" CXXFLAGS="$CXXFLAGS $loop_flags"
 # The glvnd entrypoint fixture does not apply; the loader fixture still runs, and the
 # soname check below replaces the glvnd vendor layout check.
 if test "${POULSBACK_MESA_LAYOUT:-glvnd}" = system; then
-    export LDFLAGS=-Wl,-Bsymbolic-functions
+    export LDFLAGS="-Wl,-Bsymbolic-functions -Wl,-T,$order"
     python3 -m mesonbuild.mesonmain setup mesa-build mesa-source \
         --prefix=/usr --libdir=lib --buildtype=release -Doptimization=2 \
         -Db_ndebug="$ndebug" -Dpoulsback-selfcheck="$selfcheck" \
@@ -87,6 +97,7 @@ if test "${POULSBACK_MESA_LAYOUT:-glvnd}" = system; then
     mkdir -p mesa/lib mesa/share
     cp -a mesa-install/usr/lib/gbm mesa-install/usr/lib/dri mesa/lib/
     cp -L "mesa-install/usr/lib/poulsback/libgallium-poulsback-$(cat mesa-source/VERSION).so" mesa/lib/
+    ordered mesa/lib/libgallium-poulsback-*.so
     # libgbm falls back to the "dri" backend for any other DRM driver (QEMU, softpipe).
     ln -s poulsback_gbm.so mesa/lib/gbm/dri_gbm.so
     cp -a mesa-install/usr/share/drirc.d mesa/share/
@@ -107,7 +118,7 @@ fi
 # another Mesa (system libEGL_mesa, libgallium) loaded in the same process.
 # -Dlegacy-wayland=bind-wayland-display: a compositor's EGL display (Weston 10) offers the
 # wl_drm global, the only way libva 2.17's Wayland backend learns the DRM device.
-export LDFLAGS=-Wl,-Bsymbolic-functions
+export LDFLAGS="-Wl,-Bsymbolic-functions -Wl,-T,$order"
 python3 -m mesonbuild.mesonmain setup mesa-build mesa-source \
     --prefix=/usr --libdir=lib --buildtype=release -Doptimization=2 \
     -Db_ndebug="$ndebug" -Dpoulsback-selfcheck="$selfcheck" \
@@ -132,6 +143,7 @@ lib=mesa-install/usr/lib
 mkdir -p mesa/poulsback mesa/gbm mesa/dri mesa/egl_vendor.d
 cp -L "$lib/libEGL_poulsback.so.0" "$lib/libGLX_poulsback.so.0" mesa/
 cp -L "$lib/poulsback/libgallium-poulsback-$mesa_version.so" mesa/poulsback/
+ordered "mesa/poulsback/libgallium-poulsback-$mesa_version.so"
 cp -L "$lib/gbm/poulsback_gbm.so" mesa/gbm/
 cp -L "$lib/dri/poulsback_glx_dri.so" mesa/dri/
 cp mesa-install/usr/share/glvnd/egl_vendor.d/10_poulsback.json mesa/egl_vendor.d/

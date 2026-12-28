@@ -1646,6 +1646,22 @@ no loop whose length it does not know, such as the scans of a draw's indices and
 pixels. A loop that tests the size of its elements in every pass can only be vectorised once
 `-funswitch-loops` has taken the test out.
 
+The functions that a program's processor time goes to lie side by side at the start of `libgallium`.
+Scattered over its more than 9 MiB of code they need more pages than the Atom's code TLB holds, and
+more sets of its second-level cache. The setups compile with `-ffunction-sections`, and the linker
+script `packaging/tools/mesa-order.ld` names them, some 900 functions of 700 KiB. They were found by
+sampling the processor under games, and those with the most samples a byte come first, as not
+all of them fit the TLB either. The script changes no code: a function that a compiler inlines or names
+otherwise stays in the rest. `readelf -SW` shows them as the section `.text.first`.
+
+The build stops when `libgallium` has less than 512 KiB in that section. The linker flags hold for
+every library of the build: each has a few of the functions, at least the compiler's
+`__x86.get_pc_thunk.bx`, and pays up to a page of padding for them. The script needs GNU ld (gold and
+mold refuse it). A Mesa that is built
+without it, as by a distribution, works the same, only slower. `make check` fails when a listed
+function has no section and no source file names it any more; then its line goes too, or gets the new
+name.
+
 Both setups build Mesa with `-Dlegacy-wayland=bind-wayland-display`: the compositor's EGL display
 then offers `EGL_WL_bind_wayland_display`, so Weston creates the `wl_drm` global through which a
 Wayland VA client finds the DRM device
