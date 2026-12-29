@@ -12,7 +12,8 @@
  *   buffer is not copied again each time, and nothing waits
  *   (docs/internals/mesa/resources.md#buffers-written-in-parts).
  * - A program that maps a whole buffer unsynchronized for each draw, writes and flushes a part and
- *   draws it: nothing is copied and nothing waits.
+ *   draws it: nothing is copied, nothing waits, and the hardware gets 32 of the calls as one
+ *   (docs/internals/mesa/draw-state.md#maps-beside-open-calls).
  * - No write of any kind changes a byte that a queued or running job reads, and the vertices that
  *   each draw names are what the program wrote last: 20000 writes and draws in any order, from two
  *   contexts, some in the middle of the other's draw.
@@ -80,7 +81,7 @@ static struct reading {
     size_t bytes;
     unsigned job;
 } *reading;
-static unsigned readings, fetches[2], copies, kept_copies;
+static unsigned readings, fetches[2], copies, kept_copies, draws;
 static struct poulsback_resource_gpu vertex_storage;
 static struct {
     const uint8_t *cpu;
@@ -234,6 +235,7 @@ int __wrap_poulsback_vertex_elements_emit(struct poulsback_context *c,
         else if (copy)
             copy_from = r;
     }
+    draws++;
     const int e = __real_poulsback_vertex_elements_emit(c, p, sequence, g);
     restored();
     if (e || !checked)
@@ -326,7 +328,7 @@ enum order { FORWARD, RESTARTED, SCATTERED };
  * the other through the whole buffer, RESTARTED from its start in every frame, after the last one's
  * job has ended, or SCATTERED over it. The large copy of the first write is all that may be copied.
  * A STREAM maps the whole buffer each time, unsynchronized or, from the start again, invalidated,
- * and flushes the part. Nothing is copied for it. */
+ * and flushes the part. Nothing is copied for it, and its calls are drawn together, 32 at a time. */
 static void small_writes(const char *name, enum how how, enum order order)
 {
     static const float quad[PART / 4] = {0, 0, 0, 1, 1, 0, 0, 1, 1, 1, 0, 1, 0, 1, 0, 1};
@@ -341,6 +343,7 @@ static void small_writes(const char *name, enum how how, enum order order)
     GL(Flush)();
     copied = 0;
     const unsigned submits = captable_kernel.submits;
+    draws = 0;
     for (unsigned n = 0; n < FRAMES * DRAWS; n++) {
         const unsigned part = order == RESTARTED ? n % DRAWS : order == SCATTERED ? n * 1237u : n;
         const unsigned at = part * PART % LARGE;
@@ -369,9 +372,10 @@ static void small_writes(const char *name, enum how how, enum order order)
     }
     const double each = (double)copied / 1024 / (FRAMES * DRAWS),
                  frame = (double)(captable_kernel.submits - submits) / FRAMES;
-    printf("%s: %.2f KiB copied a draw, %.2f jobs a frame\n", name, each, frame);
-
+    printf("%s: %.2f KiB copied a draw, %.2f jobs and %.2f draws a frame\n", name, each, frame,
+           (double)draws / FRAMES);
     CHECK(copied <= (how == STREAM ? 0 : LARGE) && frame <= 1);
+    CHECK(how != STREAM || draws <= 5u * FRAMES);
     GL(DisableClientState)(GL_VERTEX_ARRAY);
     GL(DeleteBuffers)(1, &buffer);
 }
@@ -538,6 +542,19 @@ static void copies_end(void)
     map_write(&stored[0], 0, 16, 0);
     CHECK(copied_vertices(1, 63) == 63);
 }
+/* A call that such a map leaves open is drawn while the buffer is still mapped, too. */
+static void drawn_beside_map(void)
+{
+    draws = 0;
+    GL(DrawArrays)(GL_TRIANGLES, 0, 3);
+    CHECK(GL(MapBufferRange)(GL_ARRAY_BUFFER, 0, VERTEX_BYTES,
+                             GL_MAP_WRITE_BIT | GL_MAP_FLUSH_EXPLICIT_BIT |
+                                 GL_MAP_UNSYNCHRONIZED_BIT));
+    CHECK(!draws);
+    GL(Flush)();
+    CHECK(draws == 1);
+    CHECK(GL(UnmapBuffer)(GL_ARRAY_BUFFER));
+}
 /* Arrays of more strides than the hardware takes: the draw copies its rows when it is planned, and
  * nothing holds the storage then but the frame's earlier draws, whose job may end. */
 static void rows_replaced(struct st_context *const st[2])
@@ -595,6 +612,7 @@ static void any_order(struct st_context *const st[2])
     }
     buffers_bound(st[0]);
     copies_end();
+    drawn_beside_map();
     rows_replaced(st);
     losses = 0;
     other = st[1]->pipe;

@@ -2474,9 +2474,10 @@ static void flush_buffer(struct pipe_context *ctx, struct pipe_transfer *base,
 }
 #define BUFFER_UNMAP_WAIT_S 2 /* the GPU's job timeout */
 /* Whether every open transfer on R's storage spares a fetch of [FETCH[0], FETCH[1]): an
- * unsynchronized write-only map without a whole discard, disjoint from it. */
-static bool transfers_spare(const struct poulsback_resource_domain *d,
-                            const struct poulsback_resource *r, const uint64_t fetch[2])
+ * unsynchronized write-only map without a whole discard, disjoint from it or flushed explicitly. */
+static ATTRIBUTE_NOINLINE bool transfers_spare(const struct poulsback_resource_domain *d,
+                                               const struct poulsback_resource *r,
+                                               const uint64_t fetch[2])
 {
     const unsigned spared =
         PIPE_MAP_READ | PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_DISCARD_WHOLE_RESOURCE;
@@ -2487,7 +2488,8 @@ static bool transfers_spare(const struct poulsback_resource_domain *d,
             poulsback_metrics_open(POULSBACK_METRICS_FETCH_USAGE);
             return false;
         }
-        if (fetch[0] < (uint64_t)(unsigned)t->base.box.x + (unsigned)t->base.box.width &&
+        if (!POULSBACK_RESOURCE_MAP_FLUSHES(t->base.usage) &&
+            fetch[0] < (uint64_t)(unsigned)t->base.box.x + (unsigned)t->base.box.width &&
             (uint64_t)(unsigned)t->base.box.x < fetch[1]) {
             poulsback_metrics_open(POULSBACK_METRICS_FETCH_OVERLAP);
             return false;

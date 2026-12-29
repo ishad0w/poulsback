@@ -521,8 +521,9 @@ struct poulsback_open_draw {
     } bounds[POULSBACK_OPEN_DRAWS];
     struct pipe_draw_start_count_bias draw[POULSBACK_OPEN_DRAWS];
     /* per vertex buffer the bytes [hull[i][0], hull[i][1]) every sub-draw's fetch lies in (empty:
-     * none). No open transfer's box may meet it: checked by map_buffer, by a joining call and by
-     * the draw. Aligned, as every joined call reads and writes them whole and i386 aligns a
+     * none). No open transfer's box may meet it, unless the transfer names its writes
+     * (POULSBACK_RESOURCE_MAP_FLUSHES): checked by map_buffer, by a joining call and by the draw.
+     * Aligned, as every joined call reads and writes them whole and i386 aligns a
      * uint64_t to 4. */
     _Alignas(16) uint64_t hull[PB_VERTEX_BUFFERS][2];
 };

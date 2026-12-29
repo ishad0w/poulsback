@@ -285,8 +285,8 @@ Every hook draws the open calls first, as one call whose sub-draws keep their
 own primitive types, through the runs above. The exceptions are `draw_vbo` and
 the hooks that change neither state nor what a pending command reads:
 
-- an unsynchronized map that keeps the storage and writes no byte the open calls
-  fetch (below);
+- an unsynchronized map that keeps the storage and by its box or by the program's
+  promise writes no byte the open calls fetch (below);
 - an unmap;
 - a transfer's flush.
 
@@ -468,18 +468,23 @@ fetch (the DMA's padding of a row included; the bindings of one buffer share one
 hull).
 
 A map keeps them open when it keeps the storage (unsynchronized, no whole
-discard) and either:
+discard) and one of these holds:
 
-- they read nothing of the buffer; or
-- it is write-only and its box is disjoint from every hull on it.
+- they read nothing of the buffer;
+- it is write-only and its box is disjoint from every hull on it;
+- it is write-only, discards no range and names what it writes with explicit
+  flushes. A program that writes a few vertices for each draw may map its whole
+  buffer so each time, as Direct3D programs in Wine do. Its promise is that it
+  writes no byte an earlier draw reads.
 
-Any other map draws them first. A call joins only if the bytes it adds meet no
-open transfer of the buffer; the opening call is checked at its fetch alone.
+Any other map draws them first. A call joins only if every open transfer of the
+buffer is such a map and spares the bytes it adds, by its box or by its explicit
+flushes; the opening call is checked at its fetch alone.
 
 When they are drawn, the vertex fetch (elements preparation and emission, the box scan) reads a
 buffer beside open transfers only if every transfer on its storage, of any context (the resource
 layer lists them per screen), is such a write-only unsynchronized map whose box is disjoint from
-the bytes that draw fetches.
+the bytes that draw fetches or whose writes are flushed explicitly.
 
 For any other transfer or an overlap the fetch waits, and so does every other read of a mapped buffer
 for a draw (indices) and a buffer copy, for both of its buffers: another
@@ -492,9 +497,9 @@ so stops its context
 ([client errors and context stops](frames.md#client-errors-and-context-stops)). A buffer copy
 refused so is skipped with a line on stderr, and the context goes on.
 
-So no byte an open or queued draw reads lies in an open transfer's box: checked
-at the map, at each join and at the fetch. An unmap ends a transfer's claim on its
-box and a later map is checked again; a flush keeps the claim.
+So no byte an open or queued draw reads lies in the box of an open transfer, unless that names its
+writes with explicit flushes: checked at the map, at each join and at the fetch. An unmap ends a
+transfer's claim on its box, and a later map is checked again.
 
 The `open_map_*`, `open_join_closed_transfer` and `fetch_*` counters count the
 kept maps, each refusal by its reason, and the fetches served or held up beside a

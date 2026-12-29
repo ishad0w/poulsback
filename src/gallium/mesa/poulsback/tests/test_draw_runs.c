@@ -354,7 +354,8 @@ static int fetch_spared(const struct pipe_resource *r, uint64_t first, uint64_t 
     for (unsigned k = 0; k < transfers; k++)
         if (transfer[k].resource == r &&
             ((transfer[k].usage & spared) != (PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED) ||
-             (first < transfer[k].end && transfer[k].first < end)))
+             (!POULSBACK_RESOURCE_MAP_FLUSHES(transfer[k].usage) && first < transfer[k].end &&
+              transfer[k].first < end)))
             return -EBUSY;
     return 0;
 }
@@ -2558,16 +2559,28 @@ static void open_maps(struct poulsback_context *c)
         bind_vb(c, 1, 0, 0, false);
     }
 
+    /* a map of the whole buffer that flushes explicitly keeps them too, and they are drawn beside it */
+    const unsigned flushed = PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_FLUSH_EXPLICIT;
+    transfers = 0;
+    opened(c);
+    MAP(&vbo[0], flushed, 0, 1024);
+    STILL_OPEN(c);
+    hook(c);
+    ENDED(c);
+
     /* each of these ends them first: a box meeting [0, 64) (one byte), a map that may read, a
-     * synchronized one, a whole discard; then a map of the same box
-     * after an unmap is checked again */
+     * synchronized one, a whole discard, an explicitly flushed one that may read, waits or discards
+     * its range; then a map of the same box after an unmap is checked again */
     static const struct {
         unsigned usage;
         int x;
     } ends[] = {{tail, 63},
                 {PIPE_MAP_READ | PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED, 64},
                 {PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE, 64},
-                {PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_DISCARD_WHOLE_RESOURCE, 64}};
+                {PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_DISCARD_WHOLE_RESOURCE, 64},
+                {flushed | PIPE_MAP_READ, 0},
+                {flushed & ~PIPE_MAP_UNSYNCHRONIZED, 0},
+                {flushed | PIPE_MAP_DISCARD_RANGE, 0}};
     for (unsigned k = 0; k < ARRAY_SIZE(ends); k++) {
         transfers = 0;
         opened(c);
