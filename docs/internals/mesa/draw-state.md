@@ -245,7 +245,13 @@ A run takes at most 32 sub-draws and 65,536 indices. Each of its sub-draws:
 
 - needs no origin subtraction and no canonical indices;
 - has the same index size as the others and, when indexed, the same bias;
-- and the run's vertex rows are no more than its sub-draws' own spans.
+- and the run's vertex rows are no more than its sub-draws' own spans, unless the
+  GPU reads the rows in place: from buffers, with offsets, strides and sizes of
+  whole words, at most eight inputs and four strides. It then fetches only the
+  rows that an index names, so the sub-draws' rows may lie anywhere within 16
+  bits. Rows that the CPU copies are copied from the lowest to the highest. A list
+  of more than 512 indices that the GPU would read from its index buffer or the
+  shared sequence joins no rows apart: the run would copy it into the stream.
 
 These calls are not merged and go alone:
 
@@ -257,7 +263,8 @@ These calls are not merged and go alone:
 
 A run is one operation: a refusal refuses all of it. So a vertex fetch past its
 buffer skips the sub-draws of the run before the bad one too, which drawn alone
-would have been drawn. A run with no room after one reclaim, or refused with
+would have been drawn. Only a run whose rows lie apart then goes as its sub-draws,
+up to the bad one. A run with no room after one reclaim, or refused with
 `E2BIG` (no reclaim cures that), goes as its sub-draws, each with its own split.
 A run of [open calls](#open-calls) that holds unindexed lists goes first as those
 lists and the runs between them.
@@ -285,7 +292,7 @@ the hooks that change neither state nor what a pending command reads:
 
 A call opens or joins only when all of these hold:
 
-- it draws arrays (no indices) from buffers, or arrays or user-pointer indices
+- it draws arrays (no indices) or user-pointer indices from buffers, or either
   from user-pointer vertices (below);
 - its state would merge (not per face, no edge list, no fragment program that
   loops or was unrolled) and its vertex program does not loop;
@@ -308,7 +315,19 @@ jobs](../compiler/index.md#splitting-a-frame-into-jobs)).
 
 A frame with runs holds at most 1,086 sub-draws, one without runs what the TA
 window takes ([writer limits](frames.md#writer-limits)). So a frame of some 1,087
-to 1,480 short lists needs a second batch only when they join.
+to 1,480 short lists or calls of user indices needs a second batch only when they
+join.
+
+User-pointer indices into buffers, which are the application's again when the
+call returns, are copied as u16 when a call opens or joins, with the call's index
+bias and the vertices its binding has moved (below) added. The open calls are
+then one indexed call with bias 0, and the vertices stay in their buffers. Such a
+call is drawn at once when one of its vertices is past 65,535 or before the
+binding's first, or when the open calls would hold more than 196,608 indices. A
+call without indices does not join them, nor do they join open arrays. Lone calls
+[back off](#user-pointer-vertices) as those of user-pointer vertices do, and so do
+calls whose copied indices turn out not to fit. A robust context's are drawn at
+once.
 
 A refused sub-draw of the open calls is skipped and counted by its own name; the
 others are drawn. An error that stops the context ends them.
@@ -375,9 +394,9 @@ Limits:
 - Elements whose bytes span more than their stride (overlapping rows) and missing
   user indices are drawn at once too.
 
-Backing off. After 8 such open draws in a row that each took one call (a client
-drawing one call a frame), the next 63 user calls are drawn at once without the
-copy, then merging is tried again. Two events clear the count:
+Backing off. A client may draw one call a frame. So after 8 open draws in a row
+that each copied rows or indices for one call alone, the next 63 calls that would
+copy are drawn at once, then merging is tried again. Two events clear the count:
 
 - a draw that took more than one call;
 - a second skipped call on the same state within one frame (it would have joined

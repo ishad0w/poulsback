@@ -158,8 +158,10 @@ static void cases(void)
     title = "between others";
     calls = 0;
     GL(MultiDrawArrays)(GL_TRIANGLES, first, count, 5);
-    drawn(0, 5);                     /* the shape's rows are kept from its second draw on */
-    CHECK(calls == 3 + 5);           /* those before it, itself, those behind it */
+    /* the cut one alone, the two before and the two behind it a run each, though the rows of a run
+     * lie apart; the shape's rows are kept from its second draw on */
+    drawn(0, 3);
+    CHECK(calls == 3 + 3);           /* those before it, itself, those behind it */
     CHECK(driver->flat->count == 3); /* one entry a shape */
     title = "joined calls of other modes";
     calls = 0;

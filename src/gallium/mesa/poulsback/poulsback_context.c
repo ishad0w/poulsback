@@ -1914,7 +1914,8 @@ static int run_draw(struct poulsback_context *c, const struct gpu_call *call,
     }
     /* a run partly drawn in bands keeps them: its parts are not drawn again */
     if (result >= 0 || c->error || c->declined || c->band_partial ||
-        !(poulsback_context_capacity(result) || (call->open && result == -EOPNOTSUPP)))
+        !(poulsback_context_capacity(result) ||
+          ((call->open || run->apart) && result == -EOPNOTSUPP)))
         return result;
     c->refusal = NULL;
     const bool lists = run_has_list(run);
@@ -2584,10 +2585,13 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
                                   .open = open != NULL,
                                   .modes = open ? open->mode + open->first : NULL,
                                   .draws = draws};
-    struct poulsback_index_plan parts[POULSBACK_MERGE_PARTS], run = {.parts = parts};
+    struct poulsback_index_plan parts[POULSBACK_MERGE_PARTS];
+    const struct poulsback_index_plan none = {.parts = parts,
+                                              .spread = merge && poulsback_vertex_rows_in_place(c)};
+    struct poulsback_index_plan run = none;
     struct pipe_draw_info part = *info;
     /* an application's glDrawRangeElements range, which Mesa passes on as valid, may be wrong */
-    part.index_bounds_valid = open && open->user;
+    part.index_bounds_valid = open && open->indexed;
     unsigned first = 0; /* its index_bias is the run's */
     for (unsigned i = 0; i < n; ++i) {
         struct poulsback_index_plan indices = {0};
@@ -2618,7 +2622,7 @@ static int gpu_draw(struct poulsback_context *c, const struct pipe_draw_info *in
             continue;
         }
         const int drawn = run_draw(c, &call, &draws[first], &run, true);
-        run = (struct poulsback_index_plan){.parts = parts};
+        run = none;
         if (call_redrawn(c, info->mode)) {
             poulsback_vertex_indices_release(&indices);
             return gpu_draw(c, info, open, draws, n, depth_copy);
@@ -3039,8 +3043,37 @@ static void open_hull(const struct poulsback_context *c, uint64_t first, uint64_
     }
     memcpy(hull, shared, c->vb_count * sizeof(shared[0]));
 }
-/* Adds the call's sub-draws to the open draw, or nothing (false). Every hull it widens is checked
- * against open transfers, as the draw's fetch is. */
+/* Widens the open draw's hulls by the vertices FIRST to LAST of a joining call (none: FIRST past
+ * LAST), or changes nothing (false): every hull that grows is checked against open transfers, as
+ * the draw's fetch is. */
+static bool open_widen(struct poulsback_context *c, uint64_t first, uint64_t last)
+{
+    struct poulsback_open_draw *o = &c->open;
+    uint64_t hull[PB_VERTEX_BUFFERS][2];
+    const size_t hull_bytes = c->vb_count * sizeof(hull[0]);
+    memcpy(hull, o->hull, hull_bytes);
+    if (first <= last)
+        open_hull(c, first, last, hull);
+    for (unsigned i = 0; o->count && i < c->vb_count; i++) {
+        const void *data;
+        size_t bytes;
+        if (hull[i][0] < hull[i][1] &&
+            (hull[i][0] != o->hull[i][0] || hull[i][1] != o->hull[i][1]) &&
+            poulsback_resource_buffer_fetch_borrow(c->vb[i].buffer.resource, hull[i][0], hull[i][1],
+                                                   &data, &bytes)) {
+            poulsback_metrics_open(POULSBACK_METRICS_OPEN_JOIN_TRANSFER);
+            return false;
+        }
+    }
+    memcpy(o->hull, hull, hull_bytes);
+    return true;
+}
+static void open_put(struct poulsback_open_draw *o, unsigned mode, unsigned start, unsigned count)
+{
+    o->mode[o->count] = (uint8_t)mode;
+    o->draw[o->count++] = (struct pipe_draw_start_count_bias){start, count, 0};
+}
+/* Adds the call's sub-draws to the open draw, or nothing (false). */
 static bool open_add(struct poulsback_context *c, const struct pipe_draw_info *info,
                      const struct pipe_draw_start_count_bias *draws, unsigned n)
 {
@@ -3062,29 +3095,11 @@ static bool open_add(struct poulsback_context *c, const struct pipe_draw_info *i
             last = MAX2(last, (uint64_t)draws[i].start + o->shift + draws[i].count - 1u);
         }
     }
-    uint64_t hull[PB_VERTEX_BUFFERS][2];
-    const size_t hull_bytes = c->vb_count * sizeof(hull[0]);
-    memcpy(hull, o->hull, hull_bytes);
-    if (k)
-        open_hull(c, first, last, hull);
-    for (unsigned i = 0; o->count && i < c->vb_count; i++) {
-        const void *data;
-        size_t bytes;
-        if (hull[i][0] < hull[i][1] &&
-            (hull[i][0] != o->hull[i][0] || hull[i][1] != o->hull[i][1]) &&
-            poulsback_resource_buffer_fetch_borrow(c->vb[i].buffer.resource, hull[i][0], hull[i][1],
-                                                   &data, &bytes)) {
-            poulsback_metrics_open(POULSBACK_METRICS_OPEN_JOIN_TRANSFER);
-            return false;
-        }
-    }
-    memcpy(o->hull, hull, hull_bytes);
+    if (!open_widen(c, first, last))
+        return false;
     for (unsigned i = 0; i < n; i++)
-        if (draws[i].count) {
-            o->mode[o->count] = (uint8_t)info->mode;
-            o->draw[o->count++] =
-                (struct pipe_draw_start_count_bias){draws[i].start + o->shift, draws[i].count, 0};
-        }
+        if (draws[i].count)
+            open_put(o, info->mode, draws[i].start + o->shift, draws[i].count);
     return true;
 }
 /* Per buffer the stride and the bytes LO to HI of a row that its elements read (HI 0: none). False
@@ -3126,6 +3141,23 @@ static void *grown(void *p, size_t *room, size_t need)
         *room = size;
     return q;
 }
+/* Room in the open draw for the K sub-draws and the indices of a call; false: none. */
+static bool open_room(struct poulsback_open_draw *o, const struct pipe_draw_start_count_bias *draws,
+                      unsigned n, unsigned *k)
+{
+    uint64_t indices = o->indices;
+    *k = 0;
+    for (unsigned i = 0; i < n; i++)
+        *k += draws[i].count != 0, indices += draws[i].count;
+    if (*k > POULSBACK_OPEN_DRAWS - o->count || indices > POULSBACK_OPEN_INDICES)
+        return false;
+    uint16_t *const index =
+        *k ? grown(o->index, &o->index_room, (size_t)indices * sizeof(*index)) : o->index;
+    if (*k && !index)
+        return false;
+    o->index = index;
+    return true;
+}
 /* Adds a call's sub-draws to an open draw of user pointers, copying their rows (lowest to highest
  * vertex read) and indices now: the application may change its memory after the call. False:
  * nothing joined. */
@@ -3138,21 +3170,15 @@ static bool user_add(struct poulsback_context *c, const struct pipe_draw_info *i
     if ((info->index_size && (!info->has_user_indices || !info->index.user)) ||
         !user_rows(c, vb, stride, lo, hi))
         return false;
-    unsigned k = 0;
-    uint64_t rows = o->rows, indices = o->indices;
-    for (unsigned i = 0; i < n; i++)
-        k += draws[i].count != 0, indices += draws[i].count;
-    if (k > POULSBACK_OPEN_DRAWS - o->count || indices > POULSBACK_OPEN_INDICES)
+    unsigned k;
+    uint64_t rows = o->rows;
+    if (!open_room(o, draws, n, &k))
         return false;
     if (!k)
         return true;
-    uint16_t *const index = grown(o->index, &o->index_room, (size_t)indices * sizeof(*o->index));
-    if (!index)
-        return false;
-    o->index = index;
     int64_t first[POULSBACK_OPEN_DRAWS];
     uint32_t span[POULSBACK_OPEN_DRAWS];
-    uint16_t *out = index + o->indices;
+    uint16_t *out = o->index + o->indices;
     for (unsigned i = 0, j = 0; i < n; i++) {
         const struct pipe_draw_start_count_bias *d = &draws[i];
         if (!d->count)
@@ -3199,30 +3225,84 @@ static bool user_add(struct poulsback_context *c, const struct pipe_draw_info *i
                        (size_t)(span[j] - 1u) * stride[b] + hi[b] - lo[b]);
         /* 65,536 rows at most are open, so an index's low 16 bits are enough to move it to them */
         const uint16_t to = (uint16_t)(o->rows + (info->index_size ? d->index_bias - first[j] : 0));
-        out = index + o->indices;
+        out = o->index + o->indices;
         if (info->index_size)
             for (unsigned q = 0; q < d->count; q++)
                 out[q] = (uint16_t)(out[q] + to);
         else
             for (unsigned q = 0; q < d->count; q++)
                 out[q] = (uint16_t)(to + q);
-        o->mode[o->count] = (uint8_t)info->mode;
         o->bounds[o->count].low = (uint16_t)o->rows;
         o->bounds[o->count].high = (uint16_t)(o->rows + span[j] - 1u);
-        o->draw[o->count++] = (struct pipe_draw_start_count_bias){o->indices, d->count, 0};
+        open_put(o, info->mode, o->indices, d->count);
         o->rows += span[j++];
         o->indices += d->count;
     }
     return true;
 }
-/* The vertex bindings point at the row copies until draw_close restores them. */
-static int user_draw(struct poulsback_context *c, struct poulsback_open_draw *open)
+/* Adds a call's sub-draws to an open draw of buffers and user indices, copying the indices now,
+ * moved by its bias and o->shift to the vertices of the opening binding. False: nothing joined, as
+ * where a vertex is past 16 bits. */
+static ATTRIBUTE_NOINLINE bool indexed_add(struct poulsback_context *c,
+                                           const struct pipe_draw_info *info,
+                                           const struct pipe_draw_start_count_bias *draws,
+                                           unsigned n)
+{
+    struct poulsback_open_draw *o = &c->open;
+    if (!info->index_size || !info->has_user_indices || !info->index.user)
+        return false;
+    unsigned k;
+    if (!open_room(o, draws, n, &k))
+        return false;
+    if (!k)
+        return true;
+    uint16_t *out = o->index + o->indices;
+    uint64_t first = UINT64_MAX, last = 0;
+    for (unsigned i = 0, j = o->count; i < n; i++) {
+        const struct pipe_draw_start_count_bias *d = &draws[i];
+        if (!d->count)
+            continue;
+        const void *at = (const uint8_t *)info->index.user + (size_t)d->start * info->index_size;
+        const int64_t to = (int64_t)d->index_bias + o->shift;
+        uint32_t min = 0, max;
+        /* mostly a list that does not fit shows it at once: nothing is copied for it */
+        memcpy(&min, at, info->index_size);
+        if (min + to < 0 || min + to > UINT16_MAX)
+            return false;
+        poulsback_index_take(out, at, info->index_size, d->count, &min, &max);
+        if (min + to < 0 || max + to > UINT16_MAX)
+            return false;
+        if (to)
+            for (unsigned q = 0; q < d->count; q++)
+                out[q] = (uint16_t)(out[q] + to);
+        out += d->count;
+        o->bounds[j].low = (uint16_t)(min + to), o->bounds[j++].high = (uint16_t)(max + to);
+        first = MIN2(first, (uint64_t)(min + to));
+        last = MAX2(last, (uint64_t)(max + to));
+    }
+    if (!open_widen(c, first, last))
+        return false;
+    for (unsigned i = 0; i < n; o->indices += draws[i++].count)
+        if (draws[i].count)
+            open_put(o, info->mode, o->indices, draws[i].count);
+    return true;
+}
+/* An open draw with copied indices. USER: the vertex bindings point at the row copies, too, until
+ * draw_close restores them. */
+static ATTRIBUTE_NOINLINE int indexed_draw(struct poulsback_context *c,
+                                           struct poulsback_open_draw *open)
 {
     struct pipe_draw_info info = open->info;
     info.index_size = 2, info.has_user_indices = true, info.index.user = open->index;
-    for (unsigned i = 0; i < c->vb_count; i++)
+    for (unsigned i = 0; open->user && i < c->vb_count; i++)
         c->vb[i] = (struct pipe_vertex_buffer){.is_user_buffer = true, .buffer.user = open->row[i]};
     return state_draw(c, &info, open, open->draw, open->count, false);
+}
+/* A copy that served one call. */
+static void user_lone(struct poulsback_context *c)
+{
+    if (++c->user_lone >= POULSBACK_USER_LONE)
+        c->user_lone = 0, c->user_rest = POULSBACK_USER_REST;
 }
 /* Whether a call opens a draw instead of drawing (docs/internals/mesa/draw-state.md#open-calls): it
  * must merge into runs and need no variant per mode nor the state of a blit, depth copy or
@@ -3231,13 +3311,14 @@ static bool open_start(struct poulsback_context *c, const struct pipe_draw_info 
                        const struct pipe_draw_start_count_bias *draws, unsigned n, bool depth_copy)
 {
     const bool user = c->vb_count && c->vb[0].is_user_buffer;
-    if ((info->index_size && !user) || depth_copy || c->mipmap_pass ||
+    const bool copied = user || info->index_size;
+    if ((info->index_size && !user && !info->has_user_indices) || depth_copy || c->mipmap_pass ||
         (c->blitter && c->blitter->running) || stippled(c, info->mode) ||
         sprite_mask(c, info->mode) || c->bound[FS]->u.fs.refused ||
         !runs_merge(&c->bound[RASTER]->u.raster, info->mode, draw_fragment(c, info->mode)) ||
         poulsback_vertex_shader_loop_instructions(c->bound[VS]->u.vs.gpu))
         return false;
-    if (user && c->user_rest) { /* lone calls lately: drawn at once, not copied */
+    if (copied && c->user_rest) { /* lone calls lately: drawn at once, not copied */
         if (!c->user_skipped || c->user_skip_serial != c->state_serial) {
             c->user_rest--;
             c->user_skipped = true;
@@ -3246,14 +3327,19 @@ static bool open_start(struct poulsback_context *c, const struct pipe_draw_info 
         }
         c->user_rest = c->user_lone = 0; /* a call that would have joined the skipped one */
     }
-    if (user) { /* a robust context's indexed sub-draws would go alone (gpu_draw) */
-        memcpy(c->open.latest, c->vb, sizeof(c->open.latest));
-        c->open.user = !c->robust_access;
-        c->open.rows = c->open.indices = 0;
+    if (copied) {
+        if (c->robust_access) /* its indexed sub-draws would go alone (gpu_draw) */
+            return false;
+        c->open.indices = 0;
         c->open.calls = 1;
+    }
+    if (user) {
+        memcpy(c->open.latest, c->vb, sizeof(c->open.latest));
+        c->open.user = c->open.indexed = true;
+        c->open.rows = 0;
         c->open.info = *info;
-        if (!c->open.user || !user_add(c, info, draws, n)) {
-            c->open.user = false;
+        if (!user_add(c, info, draws, n)) {
+            c->open.user = c->open.indexed = false;
             c->open.count = 0;
             return false;
         }
@@ -3268,8 +3354,13 @@ static bool open_start(struct poulsback_context *c, const struct pipe_draw_info 
     c->open.shift = 0;
     for (unsigned i = 0; i < PB_VERTEX_BUFFERS; i++)
         c->open.hull[i][0] = UINT64_MAX, c->open.hull[i][1] = 0;
-    if (!open_add(c, info, draws, n))
+    if (copied && !indexed_add(c, info, draws, n)) {
+        user_lone(c);
         return false;
+    }
+    if (!copied && !open_add(c, info, draws, n))
+        return false;
+    c->open.indexed = copied;
     if (POULSBACK_SELFCHECK)
         c->open.key = open_key(c);
     return true;
@@ -3279,8 +3370,9 @@ static bool open_join(struct poulsback_context *c, const struct pipe_draw_info *
                       const struct pipe_draw_start_count_bias *draws, unsigned n)
 {
     if (c->depth_copy || u_reduced_prim(info->mode) != u_reduced_prim(c->open.info.mode) ||
-        (c->open.user ? !user_add(c, info, draws, n)
-                      : info->index_size || !open_add(c, info, draws, n)))
+        (!c->open.indexed ? info->index_size || !open_add(c, info, draws, n)
+         : c->open.user   ? !user_add(c, info, draws, n)
+                          : !indexed_add(c, info, draws, n)))
         return false;
     c->open.calls++;
     open_check(c);
@@ -3320,23 +3412,25 @@ void poulsback_context_draw_close(struct poulsback_context *c)
     struct poulsback_open_draw open;
     memcpy(&open, &c->open, offsetof(struct poulsback_open_draw, mode));
     memcpy(open.mode, c->open.mode, open.count * sizeof(open.mode[0]));
-    if (open.user)
+    if (open.indexed)
         memcpy(open.bounds, c->open.bounds, open.count * sizeof(open.bounds[0]));
     memcpy(open.draw, c->open.draw, open.count * sizeof(open.draw[0]));
     c->open.count = 0;
     c->open.shift = 0;
-    c->open.user = false;
+    c->open.user = c->open.indexed = false;
     if (!c->error) {
         open_check(c);
         c->refusal = NULL;
-        draw_end(c, open.user ? user_draw(c, &open)
-                              : state_draw(c, &open.info, &open, open.draw, open.count, false));
+        draw_end(c, open.indexed ? indexed_draw(c, &open)
+                                 : state_draw(c, &open.info, &open, open.draw, open.count, false));
     }
-    if (open.user) {
-        memcpy(c->vb, open.latest, sizeof(c->vb));
-        c->user_lone = open.calls > 1 ? 0 : c->user_lone + 1;
-        if (c->user_lone >= POULSBACK_USER_LONE)
-            c->user_lone = 0, c->user_rest = POULSBACK_USER_REST;
+    if (open.indexed) {
+        if (open.user)
+            memcpy(c->vb, open.latest, sizeof(c->vb));
+        if (open.calls > 1)
+            c->user_lone = 0;
+        else
+            user_lone(c);
     }
     /* drawn, refused or dropped: the binding is the latest vertex-buffer call's again */
     if (open.shift)

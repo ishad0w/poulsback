@@ -469,17 +469,20 @@ struct poulsback_index_plan {
     struct poulsback_flat_entry *flat;
     bool canonical_kept;
     /* A merged plan's sub-draws, borrowed: their lists one after another. PART_ROWS: the sum of
-     * their vertex spans. */
+     * their vertex spans. SPREAD: these may lie apart, as the GPU reads the rows in place
+     * (poulsback_vertex_rows_in_place). APART: they do. */
     struct poulsback_index_plan *parts;
     uint32_t part_count, part_rows;
+    bool spread, apart;
 };
 #define POULSBACK_MERGE_PARTS 32u
 /* The open draw: sub-draws of draw_vbo calls since the last pipe hook, not drawn yet
  * (docs/internals/mesa/draw-state.md#open-calls). ctx() draws it before any state changes. */
 #define POULSBACK_OPEN_DRAWS 128u
 /* The longest list that an open draw's run copies into the stream though the shared index sequence
- * would take it alone. A frame with runs holds POULSBACK_FRAME_WINDOW_DRAWS sub-draws: that many
- * such lists are about the stream's 1 MiB. */
+ * would take it alone, and that a run of rows apart copies though the GPU would read it from that
+ * sequence or its index buffer. A frame with runs holds POULSBACK_FRAME_WINDOW_DRAWS sub-draws: that
+ * many such lists are about the stream's 1 MiB. */
 #define POULSBACK_OPEN_SEQUENCE 512u
 /* An open draw of user pointers holds at most this many rows (its indices are u16) and indices. A
  * call joins only when its copy is cheap: rows within 4 per index plus 32, and
@@ -498,10 +501,11 @@ struct poulsback_open_draw {
      * the latest offsets, are bound by poulsback_context_draw_close */
     unsigned shift;
     unsigned vb_offset[PB_VERTEX_BUFFERS];
-    /* Vertices from user pointers, valid only during their call: the rows (ROW[i], ROWS rows of
-     * buffer i) and u16 indices are copied when a call joins, and drawn as one indexed call.
-     * LATEST, the latest binding, is bound afterwards. The copies stay allocated. */
-    bool user;
+    /* INDEXED: user indices, valid only during their call, are copied as u16 when a call joins, and
+     * drawn as one indexed call. USER: the vertices are user pointers, too: their rows (ROW[i],
+     * ROWS rows of buffer i) are copied, always INDEXED, and LATEST, the latest binding, is bound
+     * afterwards. The copies stay allocated. */
+    bool user, indexed;
     uint32_t rows, indices, calls;
     struct pipe_vertex_buffer latest[PB_VERTEX_BUFFERS];
     uint8_t *row[PB_VERTEX_BUFFERS];
@@ -510,7 +514,7 @@ struct poulsback_open_draw {
     size_t index_room;
     /* Of the members from here on poulsback_context_draw_close copies the COUNT sub-draws alone. */
     uint8_t mode[POULSBACK_OPEN_DRAWS];
-    /* USER: the lowest and highest of each sub-draw's indices, both among them */
+    /* INDEXED: the lowest and highest of each sub-draw's indices, both among them */
     struct {
         uint16_t low, high;
     } bounds[POULSBACK_OPEN_DRAWS];
@@ -625,9 +629,13 @@ void poulsback_index_take(uint16_t *out, const void *indices, unsigned size, uns
 int poulsback_vertex_indices_prepare(struct poulsback_context *, const struct pipe_draw_info *,
                                      const struct pipe_draw_start_count_bias *,
                                      struct poulsback_index_plan *);
-/* Appends the prepared sub-draw Q to RUN (zero but for PARTS, which holds POULSBACK_MERGE_PARTS)
- * when one list takes them all and fetches no more rows than the parts alone. False leaves RUN
- * unchanged. The caller keeps one bias per run and joins no edge list. */
+/* Whether the GPU will read the bound vertices in place, so that rows no index names cost nothing. A
+ * forecast of poulsback_vertex_elements_prepare: where it copies after all, it copies the span. */
+bool poulsback_vertex_rows_in_place(const struct poulsback_context *);
+/* Appends the prepared sub-draw Q to RUN (zero but for SPREAD and PARTS, which holds
+ * POULSBACK_MERGE_PARTS) when one list takes them all and, unless SPREAD, spans no more rows than
+ * the parts alone. False leaves RUN unchanged. The caller keeps one bias per run and joins no edge
+ * list. */
 bool poulsback_vertex_indices_join(struct poulsback_index_plan *run,
                                    const struct poulsback_index_plan *q);
 int poulsback_vertex_indices_emit(struct poulsback_context *, const struct poulsback_index_plan *,
@@ -981,9 +989,10 @@ struct poulsback_context {
     uint8_t *index_scratch;
     size_t index_scratch_room;
     struct poulsback_flat_cache *flat;
-    /* Copying a call nothing joins costs a second pass over its rows: after POULSBACK_USER_LONE
-     * user-pointer open draws of one call each (USER_LONE) the next POULSBACK_USER_REST calls are
-     * drawn at once (USER_REST). A second skipped call on USER_SKIP_SERIAL's state would have
+    /* Copying a call nothing joins costs a second pass over its rows or indices: after
+     * POULSBACK_USER_LONE INDEXED open draws of one call each (USER_LONE) the next
+     * POULSBACK_USER_REST such calls are drawn at once (USER_REST). Indices copied for a call that
+     * then cannot open count, too. A second skipped call on USER_SKIP_SERIAL's state would have
      * joined the first, so it opens a draw. */
     uint32_t user_lone, user_rest, user_skip_serial;
     bool user_skipped;

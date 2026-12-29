@@ -1179,7 +1179,9 @@ A NIR/model comparison has host scope, separate from device execution or API con
 - runs, their capacity fallbacks and bounds;
 - a split slice gathered when its span copy fits no frame;
 - a refused sub-draw skipped under its own name;
-- what ends open calls, and open calls of user pointers drawn from their copies;
+- what ends open calls, open calls of user pointers drawn from their copies, and those of user
+  indices into buffers, whose indices alone are copied;
+- runs of sub-draws whose rows lie apart, and which rows are copied and so keep them alone;
 - open calls of unindexed lists: their order, which of them join a run, the end of the 16-bit
   indices, a rewritten vertex buffer and flat shading;
 - `draw`'s answers to a call's arguments, and the context flags;

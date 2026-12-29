@@ -1324,6 +1324,23 @@ static bool stage_strides_fit(const struct poulsback_element_source *source, uin
     return true;
 }
 
+bool poulsback_vertex_rows_in_place(const struct poulsback_context *c)
+{
+    const struct state *ve = c->bound[ELEMENTS];
+    struct poulsback_element_source source[POULSBACK_FRAME_GPU_ELEMENTS];
+    const uint32_t count = ve->u.ve.count;
+    if (!count || count > POULSBACK_FRAME_GPU_ELEMENTS)
+        return false;
+    for (uint32_t i = 0; i < count; i++) {
+        const struct pipe_vertex_element *a = &ve->u.ve.element[i];
+        const struct pipe_vertex_buffer *b = &c->vb[a->vertex_buffer_index];
+        if (b->is_user_buffer || a->src_stride > 0xffffu ||
+            ((b->buffer_offset + a->src_offset) | a->src_stride | ve->u.ve.bytes[i]) & 3u)
+            return false;
+        source[i].stride = a->src_stride, source[i].staged = false;
+    }
+    return stage_strides_fit(source, count, 0);
+}
 /* The bytes R's bindings fetch for COUNT elements, [span[0], span[1]): the hull over all of them,
  * the last row's DMA padding included. */
 static void fetch_span(const struct poulsback_element_source *source, uint32_t count,
@@ -3232,6 +3249,11 @@ void poulsback_vertex_indices_release(struct poulsback_index_plan *p)
     p->canonical = NULL, p->snapshot = NULL;
 }
 
+/* A list that the GPU reads where it lies, too long to copy for one hardware draw less. */
+static bool list_stays(const struct poulsback_index_plan *p)
+{
+    return (p->direct || p->sequence) && p->count > POULSBACK_OPEN_SEQUENCE;
+}
 bool poulsback_vertex_indices_join(struct poulsback_index_plan *run,
                                    const struct poulsback_index_plan *q)
 {
@@ -3239,9 +3261,13 @@ bool poulsback_vertex_indices_join(struct poulsback_index_plan *run,
     const uint32_t high = MAX2(run->high, q->high), rows = q->high - q->low + 1u;
     if (run->part_count == POULSBACK_MERGE_PARTS || q->canonical || q->snapshot ||
         q->first_vertex || (run->part_count && q->size != run->size) ||
-        run->count + q->count > POULSBACK_FRAME_SEQUENCE ||
-        (uint64_t)high - low >= (uint64_t)run->part_rows + rows)
+        run->count + q->count > POULSBACK_FRAME_SEQUENCE)
         return false;
+    if (unlikely((uint64_t)high - low >= (uint64_t)run->part_rows + rows)) {
+        if (!run->spread || list_stays(q) || (run->part_count == 1u && list_stays(&run->parts[0])))
+            return false;
+        run->apart = true;
+    }
     run->parts[run->part_count++] = *q;
     run->list = q->list, run->size = q->size;
     run->low = low, run->high = high;
