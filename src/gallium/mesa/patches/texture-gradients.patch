@@ -1,5 +1,18 @@
-Description: Fold matching coarse derivatives to implicit sampling before the framebuffer Y transform changes the derivative operand.
+Description: Fold matching coarse derivatives to implicit sampling before the framebuffer Y transform changes the derivative operand. A read with a projector keeps its gradients: they are not those of the divided coordinate.
 Forwarded: no
+--- a/src/compiler/nir/nir_lower_tex.c
++++ b/src/compiler/nir/nir_lower_tex.c
+@@ -1547,6 +1547,10 @@
+    if (tex->texture_non_uniform || tex->sampler_non_uniform)
+       return 0;
+ 
++   /* Implicit LOD is that of the coordinate over the projector. */
++   if (nir_tex_instr_src_index(tex, nir_tex_src_projector) >= 0)
++      return 0;
++
+    nir_def *coord = nir_get_tex_src(tex, nir_tex_src_coord);
+    nir_def *ddxy[] = { nir_get_tex_src(tex, nir_tex_src_ddx), nir_get_tex_src(tex, nir_tex_src_ddy) };
+    assert(coord && ddxy[0] && ddxy[0]);
 --- a/src/mesa/state_tracker/st_glsl_to_nir.cpp
 +++ b/src/mesa/state_tracker/st_glsl_to_nir.cpp
 @@ -404,3 +404,9 @@

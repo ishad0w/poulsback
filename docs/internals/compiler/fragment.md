@@ -2131,8 +2131,10 @@ inside control flow of a program with per-pixel flow.
 When both gradients are the coordinate's own coarse derivatives, Mesa's `optimize_txd` can use
 the texture unit's implicit LOD, including its cube face projection. The screen sets
 `coarse_ddx` for the quad derivatives above. `texture-gradients.patch` runs this check before the
-framebuffer Y transform changes the derivative operand. The `poulsback-extensions` fixture checks
-that a cube read takes this path and that scaling one gradient keeps the explicit read.
+framebuffer Y transform changes the derivative operand. A read with a projector
+(`texture2DProjGradARB`) keeps its gradients: GLSL takes them as those of the divided coordinate,
+which the derivatives of the undivided one are not. The `poulsback-extensions` fixture checks
+that a cube read takes this path and that a scaled gradient or a projector keeps the explicit read.
 
 Other reads with gradients of their own (`texture2DGradARB` and the like) become reads at the LOD that
 `nir_lower_tex` makes of the gradients and the texture's size, raised to −30 where it is less:

@@ -16,7 +16,8 @@
  * (test_captable_kernel.c) lists the names of gl-extensions.json, no more and no
  * fewer: all of them without an override, all but the class hidden under ours. Its GL_VENDOR is
  * the driver's name, not the one Mesa gives where a driver names none. Both names for the memory
- * read the kernel's limit and what is free of it now, which a new texture lowers.
+ * read the kernel's limit and what is free of it now, which a new texture lowers. A shader's read
+ * with the gradients of its own coordinate becomes a plain one, but not under a projector.
  *
  * A process under each file name of ioquake3's client gets no GL_ARB_texture_float, one under
  * another name does, and a user's .drirc brings the name back. Each is this program again under
@@ -174,39 +175,45 @@ static bool listed(const char *file, char *override, const char *skip)
     exit(!same);
 }
 
-/* The state tracker can use the cube sampler's own gradients only when both derivatives
- * are of the coordinate. After the window Y transform that identity would be lost. */
-static void cube_gradients(struct pipe_screen *screen)
+/* The state tracker can use the sampler's own gradients only when both derivatives are of the
+ * coordinate it samples: the cube's own here, not a scaled one, and not those of a coordinate that
+ * a projector divides. After the window Y transform that identity would be lost. */
+static void own_gradients(struct pipe_screen *screen)
 {
-    for (unsigned scaled = 0; scaled < 2; scaled++) {
+    enum { OWN, SCALED, PROJECTED, KINDS };
+    for (unsigned kind = OWN; kind < KINDS; kind++) {
+        const unsigned dims = kind == PROJECTED ? 2 : 3;
         nir_builder b = nir_builder_init_simple_shader(
-            MESA_SHADER_FRAGMENT, screen->nir_options[MESA_SHADER_FRAGMENT], "cube gradients");
+            MESA_SHADER_FRAGMENT, screen->nir_options[MESA_SHADER_FRAGMENT], "own gradients");
         nir_def *zero = nir_imm_int(&b, 0);
         nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
-        nir_def *coord = nir_load_interpolated_input(
+        nir_def *varying = nir_load_interpolated_input(
             &b, 3, 32, bary, zero, .dest_type = nir_type_float32,
             .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+        nir_def *coord = nir_trim_vector(&b, varying, dims);
         nir_def *dy = nir_ddy(&b, coord);
-        if (scaled)
+        if (kind == SCALED)
             dy = nir_fmul_imm(&b, dy, 2.0f);
-        nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
+        nir_tex_instr *tex = nir_tex_instr_create(b.shader, kind == PROJECTED ? 4 : 3);
         tex->op = nir_texop_txd;
-        tex->sampler_dim = GLSL_SAMPLER_DIM_CUBE;
-        tex->coord_components = 3;
+        tex->sampler_dim = kind == PROJECTED ? GLSL_SAMPLER_DIM_2D : GLSL_SAMPLER_DIM_CUBE;
+        tex->coord_components = dims;
         tex->dest_type = nir_type_float32;
         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
         tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_ddx, nir_ddx(&b, coord));
         tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_ddy, dy);
+        if (kind == PROJECTED)
+            tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_projector, nir_channel(&b, varying, 2));
         nir_def_init(&tex->instr, &tex->def, 4, 32);
         nir_builder_instr_insert(&b, &tex->instr);
         nir_store_output(&b, &tex->def, zero, .write_mask = 15, .src_type = nir_type_float32,
                          .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
         b.shader->info.io_lowered = true;
-        nir_validate_shader(b.shader, "cube gradients before Y transform");
+        nir_validate_shader(b.shader, "own gradients before Y transform");
         struct gl_program prog = {.Parameters = _mesa_new_parameter_list()};
         st_nir_lower_wpos_ytransform(b.shader, &prog, screen);
-        nir_validate_shader(b.shader, "cube gradients after Y transform");
-        CHECK(tex->op == (scaled ? nir_texop_txd : nir_texop_tex));
+        nir_validate_shader(b.shader, "own gradients after Y transform");
+        CHECK(tex->op == (kind == OWN ? nir_texop_tex : nir_texop_txd));
         _mesa_free_parameter_list(prog.Parameters);
         ralloc_free(b.shader);
     }
@@ -222,7 +229,7 @@ static void memory(void)
         .screen = poulsback_drm_screen_create(captable_device(), NULL)};
     CHECK(frontend.screen);
     struct st_context *st = gl_context_current(&frontend, API_OPENGL_COMPAT, NULL);
-    cube_gradients(frontend.screen);
+    own_gradients(frontend.screen);
     GLint before = 0;
     for (unsigned textures = 0; textures < 2; textures++) {
         const GLint room = limit - (GLint)(captable_bytes() / 1024);
