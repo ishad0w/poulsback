@@ -179,6 +179,8 @@ void poulsback_metrics_compiled(enum poulsback_metrics_compile);
  * refused, or because its value is new and not the program's first. Where the program is refused,
  * too, such a draw is skipped and counts as well. */
 void poulsback_metrics_fold_generic(void);
+/* A draw's resolved state was stored for later draws; or (AGAIN) a draw took a stored one's. */
+void poulsback_metrics_kept(bool again);
 uint64_t poulsback_metrics_clock(void);
 void poulsback_metrics_elapsed(enum poulsback_metrics_stage, uint64_t start);
 /* A context of SCREEN exists, which opens the client's file; or (ALIVE false) SCREEN goes away. */

@@ -94,6 +94,7 @@ struct state {
     enum state_kind kind;
     unsigned refs;
     bool caller;
+    uint64_t made; /* its number among the context's, from 1; 0: a copy for one draw */
     union {
         struct pipe_rasterizer_state raster;
         struct pipe_blend_state blend;
@@ -855,6 +856,7 @@ enum {
     DECLINED_FOLD_ROOM = 16,
     DECLINED_FACES = 32
 };
+#define POULSBACK_KEPT_DRAWS 4u
 struct poulsback_context {
     struct pipe_context base;
     /* POULSBACK_TRACE figures; the clock (ns) is read only while tracing, as on HPET a read is a
@@ -1027,6 +1029,19 @@ struct poulsback_context {
     struct pipe_resource *chain_depth;
     uint8_t chain_zs_entry;
     uint32_t frame_clear;
+    uint64_t states_made;
+    /* The last resolved draws, whose state a later draw may take again (kept_draw): DRAW is NULL
+     * until the first one is stored; ORDER has the last used first. ARMED: the next operation may be
+     * stored. NEXT: what the next operation draws with. PAUSE: so many calls do not search, REST at
+     * the last time, after MISSED searches in a row (kept_missed). */
+    struct {
+        struct poulsback_kept_draw *draw;
+        uint16_t missed, pause, rest;
+        uint8_t order[POULSBACK_KEPT_DRAWS];
+        bool armed;
+        uint32_t generation; /* of all copies' pixel state: never given twice */
+        struct poulsback_kept_use *next;
+    } kept;
     /* the resource layer's callbacks, which the context's own hooks wrap */
     void *(*resource_map)(struct pipe_context *, struct pipe_resource *, unsigned, unsigned,
                           const struct pipe_box *, struct pipe_transfer **);

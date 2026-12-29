@@ -177,7 +177,8 @@ enum program {
     PROGRAMS,
     TABLE, /* a texel x an element of a constant array at a uniform index */
     WORK,  /* a texel x the product of two uniform colours, its alpha x the sum of their reds */
-    GLOW   /* TINT plus the sum of two uniforms */
+    GLOW,  /* TINT plus the sum of two uniforms */
+    SIZED  /* a texel x the product of a uniform colour and the texture's width */
 };
 static nir_def *texel(nir_builder *b, nir_def *uv, unsigned unit)
 {
@@ -263,6 +264,18 @@ static struct poulsback_fragment *try_create(enum program program, const char **
         nir_def *at =
             nir_load_uniform(&b, 1, 32, zero, .base = 0, .range = 1, .dest_type = nir_type_int32);
         out = nir_fmul(&b, t0, nir_replicate(&b, nir_load_array_var(&b, t, at), 4));
+        break;
+    }
+    case SIZED: {
+        nir_tex_instr *size = nir_tex_instr_create(b.shader, 1);
+        size->op = nir_texop_txs;
+        size->sampler_dim = GLSL_SAMPLER_DIM_2D;
+        size->dest_type = nir_type_int32;
+        size->src[0] = nir_tex_src_for_ssa(nir_tex_src_lod, zero);
+        nir_def_init(&size->instr, &size->def, 2, 32);
+        nir_builder_instr_insert(&b, &size->instr);
+        out = nir_i2f32(&b, nir_channel(&b, &size->def, 0));
+        out = nir_fmul(&b, t0, nir_fmul(&b, colour, nir_replicate(&b, out, 4)));
         break;
     }
     case WORK: {
@@ -905,6 +918,37 @@ static void adapter_without_memory(void)
     glsl_type_singleton_decref();
 }
 
+/* A draw's pixel state is kept for another texture only without a word that is the texture's, also
+ * where only the work on the uniforms reads it. */
+static void kept_words(void)
+{
+    static const struct {
+        enum program program;
+        bool kept;
+    } programs[] = {{MODULATE, true}, {WORK, true}, {SIZED, false}};
+    static struct poulsback_fragment_kept kept;
+    for (unsigned p = 0; p < ARRAY_SIZE(programs); p++) {
+        struct poulsback_fragment *f = create(programs[p].program);
+        struct draw d;
+        const char *why = NULL;
+        state(&d, BLEND, 0);
+        for (unsigned c = 0; c < 8; c++)
+            d.cb[c] = 0.25f + 0.0625f * (float)c;
+        d.texture.width = d.texture.height = 64;
+        const struct poulsback_frame_fragment *drawn = poulsback_fragment_draw(f, &d.state, &why);
+        CHECK(drawn && !why);
+        unsigned sizes = 0;
+        for (unsigned i = 0; f->work && i < f->work->inputs; i++)
+            sizes += f->work->input[i].kind == SGX535_FS_CONSTANT_TEXSIZE;
+        CHECK(!f->work == (programs[p].program == MODULATE) && !sizes == programs[p].kept);
+        CHECK(poulsback_fragment_keep(f, drawn, 7, &kept) == programs[p].kept);
+        if (programs[p].kept)
+            CHECK(kept.frame.generation == 7 && kept.frame.constants == kept.sa &&
+                  !memcmp(kept.sa, drawn->constants, drawn->constant_count * 4u));
+        destroy(f);
+    }
+}
+
 int main(void)
 {
     shuffled_draws();
@@ -921,5 +965,6 @@ int main(void)
     work_given_up_in_turn();
     links_of_work();
     adapter_without_memory();
+    kept_words();
     return 0;
 }

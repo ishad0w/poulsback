@@ -1016,6 +1016,33 @@ const struct poulsback_frame_gpu_program *poulsback_vertex_shader_program_biased
     return &v->program;
 }
 
+void poulsback_vertex_shader_keep(const struct poulsback_vertex_shader *vs,
+                                  struct poulsback_vertex_bias *bias)
+{
+    const struct layout *l = &vs->variant[vs->last].layout;
+    if (l->biased || l->scaled)
+        *bias = vs->bias;
+}
+bool poulsback_vertex_shader_again(struct poulsback_vertex_shader *vs,
+                                   const struct poulsback_frame_gpu_program *program, uint64_t id,
+                                   const struct poulsback_vertex_bias *bias)
+{
+    for (unsigned i = 0; i < VARIANTS; i++) {
+        struct variant *v = &vs->variant[i];
+        if (&v->program != program || !v->layout.used || v->program.id != id)
+            continue;
+        vs->use_scratch = v->scratch;
+        vs->use_shorter = v->shorter;
+        vs->biased = v->biased;
+        vs->biased_facts = &v->biased_facts;
+        if (v->layout.biased || v->layout.scaled)
+            vs->bias = *bias;
+        vs->last = i;
+        return true;
+    }
+    return false;
+}
+
 struct sgx535_loop_draw poulsback_vertex_shader_loops(const struct poulsback_vertex_shader *vs,
                                                       const void *cb0, uint32_t bytes,
                                                       uint64_t vertices, uint64_t least,

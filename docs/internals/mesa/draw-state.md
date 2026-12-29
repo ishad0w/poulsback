@@ -359,6 +359,59 @@ summed shift would take past 32 bits, draws the open calls first.
 The `open_*` counters of POULSBACK_METRICS count the joins, the kept and taken
 calls and why a vertex-buffer call ended the open calls.
 
+### Kept draws
+
+A program draws many surfaces under a few states: the same blend, depth and program under one
+texture after another. So the context keeps what the last four draws were resolved to
+(`POULSBACK_KEPT_DRAWS`): the linked vertex and fragment programs, the vertex constants, the pixel
+state with its constants, and the shape. A call that finds its state there (`kept_draw`, before all
+other work on a call) goes straight to its indices and the frame. It captures its textures as every
+draw does and puts their words into the kept pixel state.
+
+A call takes a kept draw when all of these are the same:
+
+- the frame, its job, target and depth buffer, and whether it has a damage region;
+- the bound state objects by their number, not their address, which a new object may have again; the
+  viewport, blend colour, stencil reference, sample mask and minimum samples;
+- the fragment constants by value, up to 256 bytes; past that only while nobody has set them again;
+- the number of vertex buffers, and both programs, which still hold the linked forms that the kept
+  draw names;
+- of each texture its form ([`sgx535_fs_sampler`](../../../src/compiler/sgx535_fs.h)) and, where the
+  vertex program carries the
+  [bias of its coordinates](resources.md#linear-coordinate-bias), its size.
+
+Vertex constants may differ: they are made anew for the same program. Vertices, indices, the scissor
+and the texture's image may differ, too, as the frame reads them for every draw.
+
+Never kept are draws that need more than their state:
+
+- points and lines, polygon modes, both faces apart, stipple, an occlusion query, slices, several
+  colour buffers, a robust context's draws, a viewport past the vertex range;
+- a program that loops, uses memory, reads a texture in the vertex stage or is a variant for its
+  uniforms' values or its texture groups;
+- a fragment constant that is the texture's (a border, a size, a level), also where only the
+  arithmetic on uniforms reads it;
+- a texture whose reads depend on the draw's coordinates (a size that is no power of two under a
+  repeating wrap mode) or that lies in a container;
+- a draw that writes stencil or begins its frame with a load.
+
+They take the whole way, and so does each further operation of a call that is split.
+
+A client whose every draw is new, because it sets another fragment uniform each time for example,
+would pay for the search and the copy and never win. After 16 searches in a row without a kept draw
+the context pauses for 16 calls. Then five searches in a row show whether states come again; if they
+find nothing, the next pause is twice as long, up to 1,024 calls (`kept_missed`). A find halves the
+length that the next pause doubles, so finds in a row bring it back to 16. Draws of a state that is
+never kept count as searches, so a context that has no other pays for none.
+
+The four take 13 KB on a 32-bit system, allocated when a context keeps its first draw.
+`kept_draws` and `kept_stores` of [POULSBACK_METRICS](../../development/diagnostics.md) count the
+draws that took a kept one and those that were kept.
+
+How to check: `poulsback-kept-draws` changes one thing between two draws at a time and compares what
+the frame writer gets with and without kept draws; `poulsback-fragment-bodies` has the constants that
+are the texture's.
+
 ### User-pointer vertices
 
 User-pointer vertices (GL client arrays) are the application's again when the

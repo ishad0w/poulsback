@@ -248,6 +248,12 @@ void poulsback_metrics_fold_generic(void)
     if (poulsback_metrics_active())
         __atomic_fetch_add(&fold_generic, 1u, __ATOMIC_RELAXED);
 }
+static uint64_t kept_stores, kept_draws;
+void poulsback_metrics_kept(bool again)
+{
+    if (poulsback_metrics_active())
+        __atomic_fetch_add(again ? &kept_draws : &kept_stores, 1u, __ATOMIC_RELAXED);
+}
 static uint64_t compiles[POULSBACK_METRICS_COMPILES];
 void poulsback_metrics_compiled(enum poulsback_metrics_compile what)
 {
@@ -481,6 +487,8 @@ static void append_routes(char *line, size_t *used)
     static const char *const compiled[POULSBACK_METRICS_COMPILES] = {"fs_body_compiles", "vs_links",
                                                                      "fs_fold_compiles"};
     append_counts(line, used, compiled, compiles, POULSBACK_METRICS_COMPILES);
+    APPEND(KEY("kept_stores") KEY("kept_draws"), __atomic_load_n(&kept_stores, __ATOMIC_RELAXED),
+           __atomic_load_n(&kept_draws, __ATOMIC_RELAXED));
     APPEND(KEY("fs_fold_generic"), __atomic_load_n(&fold_generic, __ATOMIC_RELAXED));
     /* only the formats that some draw sampled */
     for (unsigned f = 0; f < POULSBACK_METRICS_TEXFORMATS; f++)

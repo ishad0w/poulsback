@@ -490,6 +490,17 @@ if with_tests
   )
   test('poulsback-texture-memory', poulsback_texture_memory_test, suite : 'poulsback')
 
+  # A GL context as above: what the frame writer gets of a draw that takes an earlier one's state.
+  poulsback_kept_draws_test = executable(
+    'poulsback-kept-draws', ['test_kept_draws.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    link_args : ['-Wl,--wrap=poulsback_ws_render_draw_gpu,--wrap=poulsback_metrics_kept,--wrap=poulsback_metrics_fold_generic,--wrap=poulsback_metrics_skipped'],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-kept-draws', poulsback_kept_draws_test, suite : 'poulsback')
+
   # A GL context as above: the rows of flat draws whose colours are computed from the position.
   poulsback_flat_colours_test = executable(
     'poulsback-flat-colours', ['test_flat_colours.c', 'test_captable_kernel.c'],

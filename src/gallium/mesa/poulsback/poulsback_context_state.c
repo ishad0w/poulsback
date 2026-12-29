@@ -45,6 +45,7 @@ static struct state *allocate(struct poulsback_context *c, enum state_kind k)
     s->kind = k;
     s->refs = 1;
     s->caller = true;
+    s->made = ++c->states_made;
     list_add(&s->link, &c->states);
     return s;
 }
