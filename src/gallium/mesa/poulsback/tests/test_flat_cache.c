@@ -114,6 +114,26 @@ int poulsback_resource_buffer_fetch(struct pipe_resource *r, uint64_t seq, uint6
     (void)first, (void)end;
     return poulsback_resource_buffer_get(r, seq, out);
 }
+static const uint32_t in_parts; /* no buffer here is written in parts */
+int poulsback_resource_buffer_copied(struct pipe_resource *r, const uint64_t fetch[2], void *out,
+                                     size_t *bytes)
+{
+    (void)r, (void)fetch, (void)out, (void)bytes;
+    abort();
+}
+/* one buffer at a time, while its rows are copied */
+static const struct pipe_resource *locked;
+const void *poulsback_resource_buffer_lock(struct pipe_resource *r)
+{
+    CHECK(!locked);
+    locked = r;
+    return ((const struct buffer *)r)->storage.cpu;
+}
+void poulsback_resource_buffer_unlock(struct pipe_resource *r)
+{
+    CHECK(locked == r);
+    locked = NULL;
+}
 /* the CPU's reads of vertex rows: the flat scan's (elements prepare fetches, it never borrows) */
 int poulsback_resource_buffer_fetch_borrow(struct pipe_resource *r, uint64_t first, uint64_t end,
                                            const void **out, size_t *bytes)
@@ -293,6 +313,7 @@ static void draw(struct poulsback_context *c, enum mesa_prim mode, uint32_t star
         struct poulsback_vertex_plan inputs;
         struct poulsback_frame_gpu_draw g;
         memset(&g, 0, sizeof(g));
+        c->buffers_in_parts = &in_parts;
         result = poulsback_vertex_elements_prepare(c, arrays ? 0 : bias, slice.low, slice.high,
                                                    slice.first_vertex, slice.gather, slice.span,
                                                    slice.provoking, per,

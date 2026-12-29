@@ -8,6 +8,7 @@
 #include "poulsback_nir.h"
 #include "poulsback_refuse.h"
 #include "util/format/u_format.h"
+#include "util/u_atomic.h"
 #include "util/u_prim.h"
 #include <errno.h>
 #include <float.h>
@@ -1428,8 +1429,9 @@ static bool direct_spans(struct poulsback_vertex_plan *p)
 }
 
 /* Up to four slots of the shader's PA 4I layout fit one PRIMARY DMA span, so all inputs share one
- * stride. Written before anything of the draw is appended: a failure is a capacity miss. The plan
- * owns the reference until poulsback_vertex_elements_release. */
+ * stride. Written before anything of the draw is appended: a failure is a capacity miss, and no job
+ * keeps the buffers' storage yet, so each is locked for its copy. The plan owns the reference until
+ * poulsback_vertex_elements_release. */
 static int coalesced_upload(struct poulsback_context *c, struct poulsback_vertex_plan *p)
 {
     const struct poulsback_element_source *source = p->source;
@@ -1486,7 +1488,10 @@ static int coalesced_upload(struct poulsback_context *c, struct poulsback_vertex
     memset(map, 0, (size_t)p->upload_bytes);
     for (uint32_t i = 0; i < count; i++) {
         const struct poulsback_element_source *s = &source[i];
-        const uint8_t *src = (const uint8_t *)buffer[s->buffer].storage.cpu + (size_t)s->first;
+        const struct poulsback_element_buffer *b = &buffer[s->buffer];
+        const void *cpu =
+            b->resource ? poulsback_resource_buffer_lock(b->resource) : b->storage.cpu;
+        const uint8_t *src = (const uint8_t *)cpu + (size_t)s->first;
         const bool provoking = p->provoking >> i & 1u;
         for (uint32_t k = 0; k < rows; k++) {
             const uint32_t at = provoking ? k - k % p->per + p->per - 1u : k;
@@ -1494,6 +1499,8 @@ static int coalesced_upload(struct poulsback_context *c, struct poulsback_vertex
             memcpy((uint8_t *)map + (size_t)k * row + 16u * i, src + (size_t)source_row * s->stride,
                    s->bytes);
         }
+        if (b->resource)
+            poulsback_resource_buffer_unlock(b->resource);
     }
     if (streamed)
         u_upload_unmap(c->row_uploader);
@@ -1537,6 +1544,34 @@ void poulsback_vertex_elements_release(struct poulsback_vertex_plan *p)
     pipe_resource_reference(&p->upload, NULL);
 }
 
+/* The buffers written in parts whose bytes the draw copies: each is a user pointer to the context's
+ * copy, as no job keeps the storage that another context may replace. */
+static ATTRIBUTE_NOINLINE int copied_buffers(struct poulsback_context *c,
+                                             const struct poulsback_element_source *source,
+                                             uint32_t count, const struct pipe_vertex_buffer *vb,
+                                             uint32_t vb_count,
+                                             struct poulsback_element_buffer *buffer)
+{
+    for (uint32_t k = 0; k < vb_count; k++) {
+        struct pipe_resource *r = vb[k].is_user_buffer ? NULL : vb[k].buffer.resource;
+        uint64_t fetch[2];
+        if (!r || !(p_atomic_read(&r->flags) & POULSBACK_RESOURCE_PARTS))
+            continue;
+        fetch_span(source, count, vb, r, fetch);
+        if (fetch[0] >= fetch[1]) /* no element reads it */
+            continue;
+        const int e =
+            poulsback_resource_buffer_copied(r, fetch, c->copied[k], &buffer[k].storage.bytes);
+        if (e < 0)
+            return e;
+        if (e) {
+            buffer[k].storage.cpu = (const void *)((uintptr_t)c->copied[k] - (uintptr_t)fetch[0]);
+            buffer[k].user = true;
+            buffer[k].from = UINT64_MAX;
+        }
+    }
+    return 0;
+}
 int poulsback_vertex_elements_prepare(struct poulsback_context *c, int32_t bias, uint32_t low,
                                       uint32_t high, uint32_t first_vertex, const uint32_t *gather,
                                       uint32_t gather_span, uint32_t provoking, uint32_t per,
@@ -1594,6 +1629,9 @@ int poulsback_vertex_elements_prepare(struct poulsback_context *c, int32_t bias,
             a->vertex_buffer_index,
             false};
     }
+    if (unlikely(p_atomic_read(c->buffers_in_parts)) &&
+        (e = copied_buffers(c, source, count, vertex_buffer, vb_count, buffer)))
+        return e;
     for (uint32_t i = 0; i < count; i++) {
         const struct pipe_vertex_buffer *vb = &vertex_buffer[source[i].buffer];
         struct poulsback_element_buffer *b = &buffer[source[i].buffer];

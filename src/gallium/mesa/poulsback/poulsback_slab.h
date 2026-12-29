@@ -31,12 +31,15 @@ struct poulsback_slab_ops {
 };
 
 /* One buffer's storage; read-only for the owner. LAST_USE is the newest job that reads it, 0 for
- * none. */
+ * none. With READS_NOTED every job that may still run reads bytes in [READ_FIRST, READ_END) alone;
+ * else it may read any. */
 struct poulsback_slab_entry {
     uint32_t handle;
     uint64_t gpu_va, offset, size;
     uint8_t *cpu;
     uint64_t last_use;
+    uint64_t read_first, read_end;
+    bool reads_noted;
 };
 
 struct poulsback_slab;
@@ -48,6 +51,13 @@ int poulsback_slab_alloc(struct poulsback_slab *, uint32_t bytes,
                          struct poulsback_slab_entry **out);
 void poulsback_slab_free(struct poulsback_slab *, struct poulsback_slab_entry *);
 void poulsback_slab_use(struct poulsback_slab_entry *, uint64_t sequence);
+/* No job reads the idle entry now. With PART, before a write of a part of it, the owner notes what
+ * the next jobs read, unless none has read it yet. */
+void poulsback_slab_note_reads(struct poulsback_slab_entry *, bool part);
+/* A job reads [FIRST, END) of an entry whose reads are noted. */
+void poulsback_slab_read(struct poulsback_slab_entry *, uint64_t first, uint64_t end);
+/* Whether the noted reads spare [FIRST, END), so that a CPU write of it goes in place. */
+bool poulsback_slab_spared(const struct poulsback_slab_entry *, uint64_t first, uint64_t end);
 /* Pins the entry for the open frame SEQUENCE. TRUE when the pin is new; the owner unpins each TRUE
  * once. */
 bool poulsback_slab_pin(struct poulsback_slab_entry *, uint64_t sequence);
@@ -72,7 +82,7 @@ bool poulsback_slab_busy(const struct poulsback_slab *, const struct poulsback_s
 /* Before a CPU write of [offset, offset + bytes): replaces busy storage by new storage with every
  * byte outside the range and frees the old as poulsback_slab_free does. Those inside are zero with
  * ZERO, else whatever the space held before, of any buffer. Idle storage stays. A failure keeps
- * *entry. */
+ * *entry. The reads of new storage are noted when the range is a part of it. */
 int poulsback_slab_rename(struct poulsback_slab *, struct poulsback_slab_entry **entry,
                           uint64_t offset, uint64_t bytes, bool zero);
 #endif

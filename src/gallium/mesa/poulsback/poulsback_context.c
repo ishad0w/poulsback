@@ -4268,6 +4268,7 @@ struct pipe_context *poulsback_context_create(struct pipe_screen *s, void *priv,
     poulsback_lost_view_init(&c->lost);
     c->base.screen = s;
     c->base.priv = priv;
+    c->buffers_in_parts = poulsback_resource_buffers_in_parts(s);
     c->failed_fence = poulsback_fence_create_failed(-EIO);
     c->signalled_fence = poulsback_fence_create_signalled();
     if (!c->failed_fence || !c->signalled_fence)
