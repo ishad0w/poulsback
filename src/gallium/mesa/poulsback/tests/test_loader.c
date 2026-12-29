@@ -95,11 +95,12 @@ struct pipe_context *poulsback_context_create(struct pipe_screen *screen, void *
     return (struct pipe_context *)&context_flags;
 }
 
-/* No screen here is made with driconf options (test_swap_depth.c has them). */
-void poulsback_context_keep_swapped_depth(struct pipe_context *context)
+/* No screen here is made with driconf options, or for a program that has an entry
+ * (test_swap_depth.c has them). */
+void poulsback_context_swapped_depth(struct pipe_context *context, bool keep, bool drop)
 {
     (void)context;
-    assert(!"a context told to keep its swapped depth without the option");
+    assert(!keep && !drop);
 }
 
 /* The screen reads poulsback_vertex_element from vertex.o, whose draw paths

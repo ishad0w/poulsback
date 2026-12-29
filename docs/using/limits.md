@@ -343,6 +343,11 @@ From that moment on the program's context keeps both at every swap, so it happen
 context. Windows that do not cover the whole screen, programs on EGL and framebuffer objects are not
 affected.
 
+For games on the Quake III engine (`ioquake3` and `openarena`) the driver does not wait for clean
+frames, because the engine's tests come out the same whatever an earlier frame left. There only a
+read or copy of depth or stencil ends it, so a game whose 2D pictures use a material with
+`depthFunc equal`, which OpenArena's do not, or with `deformVertexes` can be wrong in every frame.
+
 The driconf option `poulsback_keep_swapped_depth` turns this off, for one run as an environment
 variable (`poulsback_keep_swapped_depth=true program`) or for good in `~/.drirc`:
 
@@ -356,7 +361,9 @@ variable (`poulsback_keep_swapped_depth=true program`) or for good in `~/.drirc`
 </driconf>
 ```
 
-The conditions are in [Frames](../internals/mesa/frames.md#glx-swaps-over-the-whole-screen).
+It goes ahead of `poulsback_drop_swapped_depth`, which has the driver treat another program as it
+does the Quake III engine. The conditions are in
+[Frames](../internals/mesa/frames.md#glx-swaps-over-the-whole-screen).
 
 ## Isolation between clients
 

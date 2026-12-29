@@ -47,7 +47,8 @@ struct poulsback_screen {
     struct poulsback_resource_domain *resources;
     struct disk_cache *programs;
     int fd;
-    bool keep_swapped_depth; /* the driconf option poulsback_keep_swapped_depth */
+    /* the driconf options of these names; the second is also set for swapped_depth_droppers */
+    bool keep_swapped_depth, drop_swapped_depth;
 };
 static const char *name(struct pipe_screen *s)
 {
@@ -375,8 +376,9 @@ static struct pipe_context *published_context_create(struct pipe_screen *base, v
                 "resource error %d)\n",
                 flags, -errno,
                 poulsback_resource_domain_error(((struct poulsback_screen *)base)->resources));
-    else if (((struct poulsback_screen *)base)->keep_swapped_depth)
-        poulsback_context_keep_swapped_depth(c);
+    else
+        poulsback_context_swapped_depth(c, ((struct poulsback_screen *)base)->keep_swapped_depth,
+                                        ((struct poulsback_screen *)base)->drop_swapped_depth);
     return c;
 }
 /* st calls these for GL_DRIVER_UUID_EXT, GL_DEVICE_UUID_EXT and GL_DEVICE_NODE_MASK_EXT without an
@@ -476,6 +478,11 @@ static bool driver_option(const struct pipe_screen_config *config, const char *o
     return cache && cache->info && driCheckOption(cache, option, DRI_BOOL) &&
            driQueryOptionb(cache, option);
 }
+/* The clients of the Quake III engine. Each of their 3D views clears the depth and stencil that it
+ * uses, and their 2D pictures lie at depth 0 and draw where that is not farther than what is there,
+ * so these pass against anything (docs/internals/mesa/frames.md#programs-that-never-need-old-depth). */
+static const char *const swapped_depth_droppers[] = {"ioquake3", "ioquake3_opengl2", "openarena"};
+
 struct pipe_screen *poulsback_drm_screen_create(int fd, const struct pipe_screen_config *config)
 {
     enum poulsback_drm_identity identity = poulsback_drm_identify(fd);
@@ -489,8 +496,12 @@ struct pipe_screen *poulsback_drm_screen_create(int fd, const struct pipe_screen
         return NULL;
     }
     struct pipe_screen *screen = screen_create(fd);
-    if (screen)
-        ((struct poulsback_screen *)screen)->keep_swapped_depth =
-            driver_option(config, "poulsback_keep_swapped_depth");
+    if (screen) {
+        struct poulsback_screen *s = (struct poulsback_screen *)screen;
+        s->keep_swapped_depth = driver_option(config, "poulsback_keep_swapped_depth");
+        s->drop_swapped_depth =
+            driver_option(config, "poulsback_drop_swapped_depth") ||
+            poulsback_program_among(swapped_depth_droppers, ARRAY_SIZE(swapped_depth_droppers));
+    }
     return screen;
 }

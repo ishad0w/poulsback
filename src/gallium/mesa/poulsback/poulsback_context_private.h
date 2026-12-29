@@ -1002,6 +1002,7 @@ struct poulsback_context {
                             * use them, by the draw mask */
         bool covers;       /* the swap in progress shows a window over the whole screen */
         bool keep;         /* every swap stores: the driconf option, or old depth was needed once */
+        bool drop;         /* no test of the program needs old depth: its name, or the option */
         uint16_t depth_frames, stencil_frames; /* swaps in a row whose frame cleared the plane */
         uint64_t drawable; /* the depth buffer that they are of (its serial), 0: none */
         int64_t last;      /* the time of the last of them */

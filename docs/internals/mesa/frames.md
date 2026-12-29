@@ -1060,7 +1060,8 @@ which only a depth attachment uses.
 
 A game clears depth at the start of each frame, so nobody reads what its swap stored. For a
 window that covers the whole screen the driver leaves that store out once it has seen the
-program clear first, frame after frame. That departs from GLX: a program that changes its
+program clear first, frame after frame, and at once for a [program that is known never to need
+it](#programs-that-never-need-old-depth). That departs from GLX: a program that changes its
 habit then finds [depth that is wrong until its next full redraw](../../using/limits.md#depth-after-a-whole-screen-swap).
 [poulsback_context_swap_depth.c](../../../src/gallium/mesa/poulsback/poulsback_context_swap_depth.c)
 decides at clears, at the ends of a frame's parts, at maps and blits and at swaps. A draw does nothing
@@ -1120,6 +1121,35 @@ goes on after it are right, and a program that calls `glFlush` before each swap 
 
 The driconf option `poulsback_keep_swapped_depth`
 ([driinfo_poulsback.h](../../../src/gallium/mesa/poulsback/driinfo_poulsback.h)) turns it off.
+
+#### Programs that never need old depth
+
+Some programs are known whose tests come out the same whatever the frame before left, though their
+frames do not look clean. For them the swaps of a window over the whole screen need no clean frames
+first, and a test without a clear ends nothing. A map, copy or blit of the window's depth after a
+swap still ends it for good. As above, a frame that the program submits before its swap has stored
+its depth by then.
+
+The Quake III engine is one, with both of its renderers. Each of its 3D views, be it the world, a
+mirror or a head in the status bar, clears depth in its own rectangle first, and stencil if it uses
+that. So a frame can have several rectangles far apart, of which only one would be known. Its 2D
+pictures are drawn over that, or without any clear on a loading screen, at depth 0 and with
+`GL_LEQUAL`, which passes against every depth. A frame without a 3D view ends in `glFinish`, so its
+depth is stored all the same. What remains:
+
+- A picture whose material says `depthFunc equal` needs old depth, unless one of the same frame has
+  written depth under it. OpenArena's materials say that of walls and models only.
+- A picture whose material has `deformVertexes` leaves depth 0 and is tested against old depth.
+- `r_flares` and `r_measureOverdraw` read depth or stencil back within the frame, which ends it. The
+  first number of `r_measureOverdraw` can be wrong. `r_postprocess` of OpenArena's own build copies
+  depth in each frame, which ends it as well.
+
+The engine is known by its file name up to the first dot: `ioquake3`, which Debian's `openarena`
+starts too, `ioquake3_opengl2`, or `openarena`, OpenArena's own build. The names stand in
+[poulsback_screen.c](../../../src/gallium/mesa/poulsback/poulsback_screen.c), for the reason given
+for [names hidden from one program](index.md#names-hidden-from-one-program). The driconf option
+`poulsback_drop_swapped_depth` says the same of another program. `poulsback_keep_swapped_depth` goes
+ahead of both.
 
 ## Unchanged depth
 

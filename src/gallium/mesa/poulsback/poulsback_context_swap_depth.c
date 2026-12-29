@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 /* Which GLX swaps leave the window's depth and stencil out of memory: those of a window over the
- * whole screen whose program was seen to clear them before every use
- * (docs/internals/mesa/frames.md#glx-swaps-over-the-whole-screen). */
+ * whole screen whose program was seen to clear them before every use, or is known to need nothing of
+ * an earlier frame (docs/internals/mesa/frames.md#glx-swaps-over-the-whole-screen). */
 #include "poulsback_context_private.h"
 #include "util/os_time.h"
 
@@ -23,9 +23,11 @@ void poulsback_context_swap_depth_init(struct poulsback_context *c)
 {
     c->swap_depth.frame = next_frame();
 }
-void poulsback_context_keep_swapped_depth(struct pipe_context *p)
+void poulsback_context_swapped_depth(struct pipe_context *p, bool keep, bool drop)
 {
-    ((struct poulsback_context *)p)->swap_depth.keep = true;
+    struct poulsback_swap_depth *s = &((struct poulsback_context *)p)->swap_depth;
+    s->keep = keep;
+    s->drop = drop;
 }
 enum { DEPTH_PLANE, STENCIL_PLANE };
 static bool empty(const struct sgx535_rect *r)
@@ -43,14 +45,14 @@ static struct sgx535_rect *cleared(const struct poulsback_context *c,
     return history->cleared;
 }
 /* A use of PLANE in R needs what an earlier frame left there, unless this one has cleared all of
- * R. */
+ * R or the program's tests are known to come out the same against anything. */
 static void use(const struct poulsback_context *c, struct poulsback_depth_history *history,
                 unsigned plane, const struct sgx535_rect *r)
 {
     if (empty(r))
         return;
     history->stencil |= plane == STENCIL_PLANE;
-    history->needed |= !poulsback_rect_holds(&cleared(c, history)[plane], r);
+    history->needed |= !c->swap_depth.drop && !poulsback_rect_holds(&cleared(c, history)[plane], r);
 }
 /* One rectangle is known: R joins it where both together are one, too. Of two apart from each other
  * the first stays, since a box round both would hold pixels that nobody cleared. */
@@ -146,6 +148,8 @@ bool poulsback_context_swap_depth_unneeded(struct poulsback_context *c, bool win
     const int64_t now = os_time_get_nano();
     if (history->needed)
         return false;
+    if (s->drop)
+        return true;
     if (s->drawable != drawable || now - s->last > SWAP_DEPTH_PAUSE_NS)
         s->depth_frames = s->stencil_frames = 0;
     s->drawable = drawable;

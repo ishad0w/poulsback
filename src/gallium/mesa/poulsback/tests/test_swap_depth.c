@@ -14,6 +14,9 @@
  * test that GL defines met unknown stencil, and a read when it returns GL's value. The clock is the
  * test's, too.
  *
+ * Whether a program is one whose swaps leave depth out from the first on is asked of this program
+ * again, under that program's file name.
+ *
  * usage: poulsback-swap-depth */
 #include "test_captable.h"
 #include "poulsback_context_private.h"
@@ -28,6 +31,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define CHECK(x)                                                                                   \
@@ -100,6 +104,8 @@ static bool passes(GLenum func, uint32_t value, uint32_t with)
     switch (func) {
     case GL_LESS:
         return value < with;
+    case GL_LEQUAL:
+        return value <= with;
     case GL_GREATER:
         return value > with;
     case GL_EQUAL:
@@ -499,14 +505,15 @@ static void clean_frames(unsigned n, unsigned *left_out)
         *left_out += swap();
     }
 }
-/* Clean frames until the driver leaves the store out, which takes LEARN of them; from then on a
- * frame has nothing to load. */
+/* Clean frames until the driver leaves the store out, which takes FIRST of them: LEARN, or one for
+ * a program that never needs old depth. From then on a frame has nothing to load. */
+static unsigned first = LEARN;
 static void learn(GLbitfield buffers)
 {
-    for (unsigned i = 1; i <= LEARN + 20; i++) {
+    for (unsigned i = 1; i <= first + 20; i++) {
         clean_frame(buffers);
-        CHECK(swap() == (i >= LEARN));
-        CHECK(frame.jobs == 1 && (i <= LEARN || !frame.loaded));
+        CHECK(swap() == (i >= first));
+        CHECK(frame.jobs == 1 && (i <= first || !frame.loaded));
     }
     CHECK(right() && !poulsback_resource_zs_valid_mask(drawn->depth));
 }
@@ -1563,6 +1570,79 @@ static void switched_off(void)
     never_again();
 }
 
+/* A program that never needs old depth. */
+static void picture(unsigned cells, bool write)
+{
+    limit = SCISSOR;
+    draw(cells, 0, GL_LEQUAL, write);
+    limit = CORNERS;
+}
+/* A Quake III engine: pictures at depth 0, loading screens of nothing else, views that clear their
+ * own rectangle, one of them inside another, and shadows by stencil. */
+static void engine_frames(void)
+{
+    for (unsigned i = 0; i < 400; i++) {
+        const unsigned view = i & 1 ? 0x7770 : BOTH;
+        const GLbitfield stencil = i & 2 ? GL_STENCIL_BUFFER_BIT : 0;
+        if (i % 7 < 3) {
+            picture(BOTH, i & 1);
+            picture(LEFT, false);
+        } else {
+            clear(GL_DEPTH_BUFFER_BIT | stencil, view, 1, 0, 0xff);
+            limit = SCISSOR;
+            draw(view, 0.5, GL_LEQUAL, true);
+            draw(view & 0x0ff0, 0.25, GL_LEQUAL, true);
+            draw(view, 0.25, GL_EQUAL, false);
+            if (stencil) {
+                draw_stencil(view & LEFT, 1, GL_ALWAYS, GL_REPLACE);
+                draw_stencil(view, 1, GL_EQUAL, GL_KEEP);
+            }
+            picture(BOTH, false);
+            clear(GL_DEPTH_BUFFER_BIT, 0x0033, 1, 0, 0xff);
+            limit = SCISSOR;
+            draw(0x0033, 0.75, GL_LEQUAL, true);
+            picture(BOTH, true);
+        }
+        CHECK(swap() && right() && (!i || !frame.loaded));
+    }
+    /* a window that does not cover the screen keeps its depth */
+    clean_frame(0);
+    CHECK(!swap_as(ST_FLUSH_END_OF_FRAME));
+    draw(BOTH, 0.3125, GL_LESS, true);
+    CHECK(swap() && frame.loaded && right());
+}
+/* The word is taken: a test that does need old depth is wrong each time, and ends nothing. A read
+ * after a swap does. */
+static void taken_at_its_word(void)
+{
+    learn(0);
+    for (unsigned i = 0; i < 3; i++) {
+        draw(BOTH, 0.75, GL_LESS, true);
+        CHECK(swap() && !right());
+    }
+    CHECK(!reads_right());
+    never_again();
+}
+/* A copy into the window's depth ends it, too, before the first test. */
+static void drawn_into(void)
+{
+    static uint8_t mask[32 * 32];
+    clean_frame(0);
+    CHECK(swap());
+    GL(WindowPos2i)(0, 0);
+    GL(DrawPixels)(32, 32, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, mask);
+    CHECK(!swap());
+    never_again();
+}
+/* What the first swap of a clean frame does, for named(). */
+static bool left_out_first;
+static void first_swap(void)
+{
+    clean_frame(0);
+    left_out_first = swap();
+    CHECK(right());
+}
+
 static void run(struct pipe_screen *screen, enum pipe_format depth, const char *name,
                 void (*body)(void))
 {
@@ -1586,23 +1666,98 @@ static void run(struct pipe_screen *screen, enum pipe_format depth, const char *
 }
 #define RUN(screen, format, body) run(screen, PIPE_FORMAT_##format, #body " " #format, body)
 
-/* The switch as a loader hands it over: the driver's options, and VALUE from the environment, which
- * driconf puts ahead of its files. */
+/* The options as a loader hands them over: the driver's, with KEEP and DROP from the environment,
+ * which driconf puts ahead of its files. */
+static void option(const char *name, const char *value)
+{
+    CHECK(!(value ? setenv(name, value, 1) : unsetenv(name)));
+}
 static struct pipe_screen *screen_with(driOptionCache *info, driOptionCache *cache,
-                                       const char *value)
+                                       const char *keep, const char *drop)
 {
     static const driOptionDescription options[] = {
 #include "driinfo_poulsback.h"
     };
-    if (value)
-        setenv("poulsback_keep_swapped_depth", value, 1);
-    else
-        unsetenv("poulsback_keep_swapped_depth");
+    option("poulsback_keep_swapped_depth", keep);
+    option("poulsback_drop_swapped_depth", drop);
     *cache = (driOptionCache){0};
     driParseOptionInfo(info, options, ARRAY_SIZE(options));
     const struct pipe_screen_config config = {.options = cache, .options_info = info};
     return poulsback_drm_screen_create(captable_device(), &config);
 }
+/* CASES on a screen with KEEP and DROP. */
+static void with_options(const char *keep, const char *drop, void (*cases)(struct pipe_screen *))
+{
+    driOptionCache info, cache;
+    struct pipe_screen *screen = screen_with(&info, &cache, keep, drop);
+    CHECK(screen);
+    cases(screen);
+    screen->destroy(screen);
+    driDestroyOptionCache(&cache);
+    driDestroyOptionInfo(&info);
+}
+static void learning(struct pipe_screen *screen)
+{
+    RUN(screen, Z24_UNORM_S8_UINT, learns);
+}
+static void keeping(struct pipe_screen *screen)
+{
+    RUN(screen, Z24_UNORM_S8_UINT, switched_off);
+}
+static void dropping(struct pipe_screen *screen)
+{
+    first = 1;
+    RUN(screen, Z24_UNORM_S8_UINT, engine_frames);
+    RUN(screen, Z16_UNORM, learns);
+    RUN(screen, Z24_UNORM_S8_UINT, taken_at_its_word);
+    RUN(screen, Z24_UNORM_S8_UINT, drawn_into);
+    RUN(screen, Z24_UNORM_S8_UINT, egl_as_before);
+    RUN(screen, Z24_UNORM_S8_UINT, copies);
+    RUN(screen, Z24_UNORM_S8_UINT, other_reads);
+    RUN(screen, Z24_UNORM_S8_UINT, flush_in_a_frame);
+    RUN(screen, Z24_UNORM_S8_UINT, other_drawable_anew);
+    RUN(screen, Z24_UNORM_S8_UINT, refused);
+    RUN(screen, Z24_UNORM_S8_UINT, split);
+    RUN(screen, Z24_UNORM_S8_UINT, front_and_back);
+    first = LEARN;
+}
+static void once(struct pipe_screen *screen)
+{
+    RUN(screen, Z24_UNORM_S8_UINT, first_swap);
+}
+
+/* Whether the first swap leaves depth out in a process started as ARGV0. */
+enum { STORES = 10, LEAVES_OUT };
+static int named(const char *argv0)
+{
+    int status;
+    title = argv0;
+    fflush(NULL);
+    const pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        execl("/proc/self/exe", argv0, "first swap", (char *)NULL);
+        _exit(1);
+    }
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status));
+    return WEXITSTATUS(status);
+}
+static void programs(void)
+{
+    static const char *const engines[] = {
+        "/usr/lib/ioquake3/ioquake3", "./ioquake3.x86", "ioquake3.x86_64",
+        "./ioquake3_opengl2.x86",     "openarena",      "./openarena.i386"};
+    static const char *const others[] = {"/usr/bin/glxgears", "/usr/lib/openarena/other",
+                                         "ioquake3-tool", "openarena-demo", "open"};
+    option("poulsback_keep_swapped_depth", NULL);
+    for (unsigned i = 0; i < ARRAY_SIZE(engines); i++)
+        CHECK(named(engines[i]) == LEAVES_OUT);
+    for (unsigned i = 0; i < ARRAY_SIZE(others); i++)
+        CHECK(named(others[i]) == STORES);
+    option("poulsback_keep_swapped_depth", "true");
+    CHECK(named("ioquake3") == STORES);
+}
+
 /* A .drirc with the option for this program, in a home directory of its own. */
 static char home[] = "poulsback-swap-depth-XXXXXX", drirc[sizeof(home) + sizeof("/.drirc")];
 static void home_removed(void)
@@ -1624,9 +1779,16 @@ static void home_with_option(void)
     CHECK(!fclose(f));
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    (void)argv;
     setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
+    unsetenv("MESA_PROCESS_NAME");
+    unsetenv("MESA_DRICONF_EXECUTABLE_OVERRIDE");
+    if (argc > 1) {
+        with_options(getenv("poulsback_keep_swapped_depth"), NULL, once);
+        return left_out_first ? LEAVES_OUT : STORES;
+    }
     struct pipe_screen *screen = poulsback_drm_screen_create(captable_device(), NULL);
     CHECK(screen);
     RUN(screen, Z24_UNORM_S8_UINT, learns);
@@ -1690,21 +1852,15 @@ int main(void)
     RUN(screen, Z24_UNORM_S8_UINT, framebuffer_left_bound);
     screen->destroy(screen);
 
-    /* on and off by the environment, the default, and on by the file */
-    static const char *const values[] = {"true", "false", NULL, NULL};
-    for (unsigned i = 0; i < ARRAY_SIZE(values); i++) {
-        driOptionCache info, cache;
-        if (i == 3)
-            home_with_option();
-        CHECK((screen = screen_with(&info, &cache, values[i])));
-        if (i == 0 || i == 3)
-            RUN(screen, Z24_UNORM_S8_UINT, switched_off);
-        else
-            RUN(screen, Z24_UNORM_S8_UINT, learns);
-        screen->destroy(screen);
-        driDestroyOptionCache(&cache);
-        driDestroyOptionInfo(&info);
-    }
+    with_options(NULL, NULL, learning);
+    with_options("false", "false", learning);
+    with_options("true", NULL, keeping);
+    with_options(NULL, "true", dropping);
+    with_options("true", "true", keeping);
+    programs();
+    home_with_option();
+    with_options(NULL, NULL, keeping);
+    with_options(NULL, "true", keeping);
     title = "the end";
     CHECK(!captable_held());
     puts("poulsback-swap-depth: ok");

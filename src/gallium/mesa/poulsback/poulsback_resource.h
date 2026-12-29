@@ -260,7 +260,7 @@ struct poulsback_depth_history {
     struct sgx535_rect cleared[2];
     bool window;  /* a swap has shown the window it belongs to */
     bool stencil; /* its stencil was cleared, tested or written */
-    bool needed;  /* a frame, map or copy used what an earlier frame had left in it */
+    bool needed;  /* a frame, map or copy needed what an earlier frame had left in it */
 };
 struct poulsback_depth_history *poulsback_resource_depth_history(struct pipe_resource *);
 /* The bounds of the damage region set on a window's back buffer (EGL_KHR_partial_update), from the

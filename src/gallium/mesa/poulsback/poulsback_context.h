@@ -21,6 +21,8 @@ static inline bool poulsback_gma500(const struct pipe_screen *s)
  * render. A frame waits for a free slot without a deadline of its own: the kernel's job timeout ends
  * a hung job. */
 struct pipe_context *poulsback_context_create(struct pipe_screen *, void *, unsigned);
-/* The context's swaps store the window's depth, whatever its frames do with it. */
-void poulsback_context_keep_swapped_depth(struct pipe_context *);
+/* KEEP: the context's swaps store the window's depth, whatever its frames do with it. DROP: no test
+ * of its program needs the depth of an earlier frame, so the swaps that may leave it out do so from
+ * the first one on. Without either it learns that; KEEP goes ahead of DROP. */
+void poulsback_context_swapped_depth(struct pipe_context *, bool keep, bool drop);
 #endif
