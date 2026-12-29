@@ -213,7 +213,8 @@ Optional CPU power controls remained disabled.
 During video output setup, mpv logged an OpenGL framebuffer completeness error (36061)
 and a texture creation error. Error 36061 appeared twice per H.264 clip on both builds,
 including runs with few dropped frames. In all 24 Xfce retest runs, mpv logged
-the error while testing `rgba16f` and then selected `rgba16`.
+the error while testing `rgba16f` and then selected `rgba16`. It is harmless: mpv tries
+`rgba16f` first, and the driver does not render to that format.
 
 Weston 10.0.1 rejected the Firefox ESR 153.9 fullscreen window on both builds with an
 `xdg_surface` geometry error (1×1 against a 0×0 fullscreen size). Windowed mode worked.

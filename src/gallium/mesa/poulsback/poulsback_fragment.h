@@ -245,6 +245,28 @@ int poulsback_fragment_local(struct poulsback_fragment *f, struct poulsback_ws_r
 const struct poulsback_frame_fragment *
 poulsback_fragment_draw(struct poulsback_fragment *f, const struct poulsback_fragment_state *s,
                         const char **refusal);
+/* A copy of a draw's pixel state, whose texture words alone may change. */
+struct poulsback_fragment_kept {
+    struct poulsback_frame_fragment frame; /* its CONSTANTS are SA */
+    uint32_t sa[SGX535_FS_MAX_CONSTANTS];
+    uint32_t units, level0_units;
+    uint8_t unit[POULSBACK_FRAME_FRAGMENT_ITERATIONS]; /* of the iterations in TEXTURE_MASK */
+    bool chained;
+    enum poulsback_fragment_fog fog;
+};
+/* Copies F's last draw DRAWN into K under GENERATION. False: a draw that holds more than its
+ * iterated words of a texture, or an address of its frame. */
+bool poulsback_fragment_keep(const struct poulsback_fragment *f,
+                             const struct poulsback_frame_fragment *drawn, uint32_t generation,
+                             struct poulsback_fragment_kept *k);
+/* Whether F still has the linked program ID, whose words K names, and its body. USE: a draw takes
+ * them, which counts as for its own draws, or others would push them out. */
+bool poulsback_fragment_holds(struct poulsback_fragment *f, uint64_t id, bool use);
+/* Gives K the words of TEXTURES, under a new *GENERATION if they are others. False: more buffers
+ * than a draw's list takes. */
+bool poulsback_fragment_kept_textures(struct poulsback_fragment_kept *k,
+                                      const struct poulsback_fragment_texture *textures,
+                                      uint32_t *generation);
 /* Only for a logically depth-only draw to the context's private PBE sink. */
 const struct poulsback_frame_fragment *
 poulsback_fragment_draw_depth_sink(struct poulsback_fragment *f,

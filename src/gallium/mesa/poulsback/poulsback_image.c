@@ -516,12 +516,15 @@ int poulsback_ws_image_create(struct poulsback_ws *ws, const struct poulsback_ws
 }
 
 int poulsback_ws_image_create_storage(struct poulsback_ws *ws, uint32_t bytes,
+                                      enum poulsback_ws_placement placement,
                                       struct poulsback_ws_image **out)
 {
     const bool private_texture = bytes > POULSBACK_IMAGE_MAX_BYTES;
     if (!ws || !out || !bytes || (bytes & 127u) || bytes > POULSBACK_IMAGE_TOTAL_BYTES)
         return -EINVAL;
-    return create_image(ws, NULL, bytes, 0, private_texture, out);
+    return create_image(ws, NULL, bytes,
+                        placement == POULSBACK_WS_PLACEMENT_WC ? POULSBACK_BO_CPU_WC : 0,
+                        private_texture, out);
 }
 
 /* LAYOUT is NULL for byte backing. */

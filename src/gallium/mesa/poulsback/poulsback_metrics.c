@@ -171,21 +171,27 @@ void poulsback_metrics_rename(enum poulsback_metrics_rename outcome, uint64_t by
     __atomic_fetch_add(&renames[outcome], 1u, __ATOMIC_RELAXED);
     __atomic_fetch_add(&renamed_bytes, bytes, __ATOMIC_RELAXED);
 }
-static uint64_t shadow_copies, shadow_copy_bytes;
-void poulsback_metrics_shadow_copy(uint64_t bytes)
+static void count_copy(uint64_t *copies, uint64_t *copied, uint64_t bytes)
 {
     if (!poulsback_metrics_active())
         return;
-    __atomic_fetch_add(&shadow_copies, 1u, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&shadow_copy_bytes, bytes, __ATOMIC_RELAXED);
+    __atomic_fetch_add(copies, 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_add(copied, bytes, __ATOMIC_RELAXED);
+}
+static uint64_t shadow_copies, shadow_copy_bytes;
+void poulsback_metrics_shadow_copy(uint64_t bytes)
+{
+    count_copy(&shadow_copies, &shadow_copy_bytes, bytes);
+}
+static uint64_t texture_moves[2], texture_moved_bytes[2];
+void poulsback_metrics_texture_move(bool back, uint64_t bytes)
+{
+    count_copy(&texture_moves[back], &texture_moved_bytes[back], bytes);
 }
 static uint64_t target_copies, target_copy_bytes;
 void poulsback_metrics_target_copy(uint64_t bytes)
 {
-    if (!poulsback_metrics_active())
-        return;
-    __atomic_fetch_add(&target_copies, 1u, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&target_copy_bytes, bytes, __ATOMIC_RELAXED);
+    count_copy(&target_copies, &target_copy_bytes, bytes);
 }
 static uint64_t boxes[POULSBACK_METRICS_BOXES], box_vertices;
 void poulsback_metrics_box(enum poulsback_metrics_box outcome, uint32_t units, uint32_t vertices)
@@ -241,6 +247,12 @@ void poulsback_metrics_fold_generic(void)
 {
     if (poulsback_metrics_active())
         __atomic_fetch_add(&fold_generic, 1u, __ATOMIC_RELAXED);
+}
+static uint64_t kept_stores, kept_draws;
+void poulsback_metrics_kept(bool again)
+{
+    if (poulsback_metrics_active())
+        __atomic_fetch_add(again ? &kept_draws : &kept_stores, 1u, __ATOMIC_RELAXED);
 }
 static uint64_t compiles[POULSBACK_METRICS_COMPILES];
 void poulsback_metrics_compiled(enum poulsback_metrics_compile what)
@@ -433,6 +445,10 @@ static void append_routes(char *line, size_t *used)
     APPEND(KEY("shadow_copies") KEY("shadow_copy_bytes"),
            __atomic_load_n(&shadow_copies, __ATOMIC_RELAXED),
            __atomic_load_n(&shadow_copy_bytes, __ATOMIC_RELAXED));
+    static const char *const moves[2] = {"texture_moves", "texture_returns"},
+                             *const moved[2] = {"texture_moved_bytes", "texture_returned_bytes"};
+    append_counts(line, used, moves, texture_moves, 2);
+    append_counts(line, used, moved, texture_moved_bytes, 2);
     APPEND(KEY("target_copies") KEY("target_copy_bytes"),
            __atomic_load_n(&target_copies, __ATOMIC_RELAXED),
            __atomic_load_n(&target_copy_bytes, __ATOMIC_RELAXED));
@@ -471,6 +487,8 @@ static void append_routes(char *line, size_t *used)
     static const char *const compiled[POULSBACK_METRICS_COMPILES] = {"fs_body_compiles", "vs_links",
                                                                      "fs_fold_compiles"};
     append_counts(line, used, compiled, compiles, POULSBACK_METRICS_COMPILES);
+    APPEND(KEY("kept_stores") KEY("kept_draws"), __atomic_load_n(&kept_stores, __ATOMIC_RELAXED),
+           __atomic_load_n(&kept_draws, __ATOMIC_RELAXED));
     APPEND(KEY("fs_fold_generic"), __atomic_load_n(&fold_generic, __ATOMIC_RELAXED));
     /* only the formats that some draw sampled */
     for (unsigned f = 0; f < POULSBACK_METRICS_TEXFORMATS; f++)

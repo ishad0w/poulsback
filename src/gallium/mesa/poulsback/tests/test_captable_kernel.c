@@ -253,6 +253,14 @@ static int no_room(unsigned *count)
     return -1;
 }
 
+uint32_t captable_bo(uint32_t handle, void *out, size_t bytes)
+{
+    if (!handle || handle >= BOS || !bos[handle].live || bytes > bos[handle].bytes ||
+        pread(memory, out, bytes, (off_t)bos[handle].offset) != (ssize_t)bytes)
+        abort();
+    return bos[handle].flags;
+}
+
 static uint64_t refuse_bytes;
 static unsigned refuse_times;
 void captable_refuse(uint64_t bytes, unsigned times)

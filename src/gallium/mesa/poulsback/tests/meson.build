@@ -33,7 +33,8 @@ if with_tests
     link_with : [libpoulsback, libgallium],
     dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
     link_args : ['-Wl,--wrap=poulsback_metrics_rename,--wrap=poulsback_metrics_shadow_copy,--wrap=poulsback_frame_end,--wrap=poulsback_context_utility_sample',
-                 '-Wl,--wrap=poulsback_fragment_draw,--wrap=poulsback_fragment_create_slice,--wrap=sgx535_texture_words'],
+                 '-Wl,--wrap=poulsback_fragment_draw,--wrap=poulsback_fragment_create_slice,--wrap=sgx535_texture_words',
+                 '-Wl,--wrap=poulsback_ws_completed_seen'],
     c_args : [poulsback_selfcheck],
   )
   test('poulsback-private-mip', poulsback_private_mip_test, suite : 'poulsback')
@@ -476,6 +477,29 @@ if with_tests
     c_args : [poulsback_selfcheck],
   )
   test('poulsback-texture-uploads', poulsback_texture_uploads_test, suite : 'poulsback')
+
+  # A GL context as above: the kind of memory of textures and their copies.
+  poulsback_texture_memory_test = executable(
+    'poulsback-texture-memory', ['test_texture_memory.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    link_args : ['-Wl,--wrap=poulsback_ws_image_cpu_begin,--wrap=poulsback_ws_image_cpu_end,--wrap=poulsback_ws_render_submit_engine,--wrap=poulsback_ws_render_copy,--wrap=poulsback_ws_render_publication_prepare,--wrap=poulsback_ws_render_copy_views',
+                 '-Wl,--wrap=poulsback_context_target_texture_capture,--wrap=poulsback_context_slice_texture,--wrap=poulsback_ws_image_gpu_busy'],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-texture-memory', poulsback_texture_memory_test, suite : 'poulsback')
+
+  # A GL context as above: what the frame writer gets of a draw that takes an earlier one's state.
+  poulsback_kept_draws_test = executable(
+    'poulsback-kept-draws', ['test_kept_draws.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    link_args : ['-Wl,--wrap=poulsback_ws_render_draw_gpu,--wrap=poulsback_metrics_kept,--wrap=poulsback_metrics_fold_generic,--wrap=poulsback_metrics_skipped'],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-kept-draws', poulsback_kept_draws_test, suite : 'poulsback')
 
   # A GL context as above: the rows of flat draws whose colours are computed from the position.
   poulsback_flat_colours_test = executable(

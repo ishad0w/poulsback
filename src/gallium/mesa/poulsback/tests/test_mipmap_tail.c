@@ -887,8 +887,6 @@ static void pot_sizes_jobs(struct pipe_screen *screen, struct pipe_context *p)
             struct pipe_resource *r = make_tex(screen, fmts[f], s, s, log2s, binds);
             struct sgx535_texture_layout layout;
             CHECK(!poulsback_resource_texture(r, &layout));
-            const uint32_t handle = res_handle_of(r);
-            const uint64_t bo_va = res_bo_va(handle);
 
             record_count = 0;
             const unsigned before = frame_submits, ro_before = raster_only_submits;
@@ -905,6 +903,9 @@ static void pot_sizes_jobs(struct pipe_screen *screen, struct pipe_context *p)
             CHECK(frame_submits == before + expected_jobs);
             CHECK(raster_only_submits == ro_before + expected_ro);
             CHECK(record_count == expected_jobs);
+            /* the storage that the first pass's read moved the texture to */
+            const uint32_t handle = res_handle_of(r);
+            const uint64_t bo_va = res_bo_va(handle);
             const struct job_record *tail = &records[expected_jobs - 1u];
             CHECK(tail->width == 32u && tail->height == 32u &&
                   !(tail->flags & POULSBACK_SUBMIT_RASTER_ONLY) && tail->draws == 5u &&

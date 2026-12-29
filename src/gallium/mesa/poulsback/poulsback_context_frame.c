@@ -122,6 +122,7 @@ int poulsback_context_ensure_frame(struct poulsback_context *c)
     poulsback_ws_render_frame_start(c->render);
     pipe_resource_reference(&c->scene_target,
                             depth_only ? c->depth_only_sink : poulsback_context_slice_target(c));
+    p_atomic_inc(poulsback_resource_targets(c->scene_target)); /* until the frame closes */
     pipe_resource_reference(&c->scene_depth_target, c->fb.zsbuf.texture);
     c->frame_zs_entry_valid =
         c->scene_depth_target ? poulsback_resource_zs_valid_mask(c->scene_depth_target) : 0u;

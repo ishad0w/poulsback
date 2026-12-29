@@ -69,8 +69,8 @@ Lifetime and refusal rules for handles and FDs:
 ### Private mip chains and storage bounds
 
 Ordinary laid-out textures of any sampled format and target (2D, cube, 3D, one level or a
-chain) whose validated layout exceeds the shared-image bound use private write-back storage in
-the 2D BO class, up to the winsys storage budget.
+chain) whose validated layout exceeds the shared-image bound use private storage in the 2D BO
+class ([its kind of memory](#write-combined-texture-memory)), up to the winsys storage budget.
 
 A mipmapped 2048 x 2048 BGRA8 texture is 21.3 MiB, a 512 RGBA16F cube chain 16.0 MiB, a 2048 x
 2048 RGBA16F level 32 MiB.
@@ -322,7 +322,8 @@ frame samples renames it instead ([CPU routes](index.md#cpu-routes)). A private
 texture is a stride image or one in EMGD's layouts; it is never imported, exported,
 shared or scanout. The rename needs all of these:
 
-- no queued job writes or copies from it;
+- no queued job writes or copies from it, nor does another context's open frame or a copy not yet
+  submitted write it;
 - no slice or transfer owns it;
 - it holds at most 1 MiB, unless the write replaces every byte;
 - the frame's renames stay within 4 MiB.
@@ -334,8 +335,8 @@ later write before the frame samples the texture again goes straight into the ne
 storage.
 
 When the frame holds only the texture's POT shadow or apron copy (a REPEAT read,
-never the image itself) and no queued job writes, copies or samples the image, the
-shadow is given up instead:
+never the image itself), no queued job writes, copies or samples the image and no other
+context's open frame or unsubmitted copy writes it, the shadow is given up instead:
 
 - the frame keeps its reference to it;
 - the write goes into the image in place with no copy;
@@ -346,8 +347,9 @@ A write that replaces the whole image renames it with no copy also when no open 
 samples it but a submitted job still does (`poulsback_resource_sampled_pending`), under the
 same conditions and budget: the job keeps the old storage and the CPU does not wait for it.
 
-The storage before the last rename stays with the texture. The next rename takes it once no frame
-holds it and no job uses it, so a texture that is rewritten every frame alternates between two BOs.
+Write-back storage that a rename replaces stays with the texture; write-combined storage does not
+([below](#write-combined-texture-memory)). The next rename takes it once no frame holds it and no
+job uses it, so a texture that is rewritten every frame alternates between two BOs.
 All textures of a screen keep at most 8 MiB so, the renames of two frames: a rename that would pass
 it first gives back what the others keep. [The reclaim](#buffer-allocation-and-out-of-memory) gives
 back all of it, and a texture's export its own.
@@ -361,14 +363,15 @@ never written in place. The next draw after a write of its texture rebuilds into
 storage, and the job keeps the old one. So the CPU does not wait for the GPU, and each
 texture's shadows stay bounded by the jobs in flight plus one.
 
-The given-up shadows stay with the texture as spares (at most the engine's frame
-slots plus one). Fresh storage is a spare that no reference other than the spare's
+The given-up write-back shadows stay with the texture as spares (at most the engine's
+frame slots plus one). Fresh storage is a spare that no reference other than the spare's
 and no submitted job holds, so once the versions in flight exist a rebuild makes no
 BO.
 
 When only boxes of a one-level stride image's texels changed since the last build (an apron copy:
-rows that do not wrap), the rebuild refreshes only their part: in place when no job samples
-the shadow, else in a copy of it.
+rows that do not wrap), the rebuild refreshes only their part of a write-back shadow: in place when
+no job samples the shadow, else in a copy of it. A write-combined one, the first, is given up and
+built again whole.
 
 That copy is one memcpy between the two maps, both open at once (one CPU access per image). A POT
 stride image's rows go from its own map into the shadow, with no staging.
@@ -391,6 +394,68 @@ A nearest-filtered NPOT chain refused its container is read by its stride levels
 form (BGRA8), and takes no POT shadow in its place: one that stands keeps the container away, and
 its texels are resampled. A chain of another format takes the shadow, as its draw would be refused
 without one, and keeps it.
+
+#### Write-combined texture memory
+
+The chip reaches a write-back page through a snoop of the processor's cache, and a write-combined
+one without. Texels that the CPU has finished with are therefore write-combined. The CPU reads such
+memory at about a sixth of the speed, and with musl on the Atom Z5xx at a seventeenth or less
+([why](../kernel/memory.md#reading-gpu-memory-on-atom)), so the driver reads a texture's there once
+at most.
+
+Frames per second over the whole screen, beside the same driver with every texture write-back:
+
+| Chip | OpenArena | Quake, lava | Quake | Doom | DarkPlaces |
+| --- | --- | --- | --- | --- | --- |
+| GMA 500 | +5 to +15 % | +8 to +19 % | +2 to +7 % | +1 to +3 % | 0 to +1 % |
+| GMA 600 | +14 % | +13 % | +3 % | +3 % | 0 to +1 % |
+| Tunnel Creek | +8 % | +6 % | +2 % | no difference | 0 to +1 % |
+
+A window gains less. One whose speed the processor limits can lose: up to 3 % in OpenArena on one
+GMA 500 machine.
+
+| Storage | Memory |
+| --- | --- |
+| A texture's POT shadow, container or apron copy | Write-combined until the texels change. Every later one is write-back, as a refresh of parts reads the shadow before it. The write-combined one is no spare and ends with the last job that samples it, so a texture holds the two at once no longer than it holds two versions of a write-back copy |
+| Own storage of a laid-out colour texture | Write-back as made. It moves to write-combined memory in the second picture that draws it, and back at the CPU's next use (below) |
+| The levels of a mipmapped depth texture | Write-back: nothing moves them |
+| The rows of a stride image | Write-back: the CPU reads them for each shadow |
+| The copy of an import with a foreign pitch | Write-back: it is written again in each frame |
+| Any of these up to 16 KiB | Write-back: a BO of its own and its pages' attributes cost some 0.1 ms, and so few texels save a few microseconds a frame (estimated: a move pays after about 20 frames at 16 KiB, after 12 to 14 from 256 KiB on) |
+
+A new copy for which there is no memory leaves the draw to the texture's rows, as above. The rule is
+the same for every chip.
+
+**Own storage moves once** (`poulsback_resource_texture_move`): in the second picture that draws
+from it, when texture words are derived, or when it is bound as a target that the chip itself
+writes. A texture of one picture would never pay for its move. A target does not wait, as each later
+picture may find a job that writes it. A picture ends at its swap, or after 64 frames without one. A
+pass that makes the texture's levels does not count as a draw of it.
+
+New storage takes every byte. The open frame and the jobs that read the old storage keep it until
+they end, and it is no spare. So loading a texture and making its levels on the CPU cost what they
+cost in write-back memory.
+
+- A picture moves 3 MiB at most, or one larger texture of up to 6 MiB. A small one counts as 64 KiB.
+  A target counts, but moves in any case. The rest is drawn from where it is: the words of a texture
+  that still has to move last until the picture ends, and the next picture asks again.
+- During the copy both kinds of storage exist: 6 MiB more for one texture, else 3 MiB for each
+  picture whose jobs have not ended.
+- A texture does not move while a transfer is open, or while a frame, a slice or a 2D copy writes
+  it. That counts from before the frame or the slice takes the storage's address, for the draw that
+  loads the old texels, until its last job has ended. In that time no context gives the texture other
+  storage, by a move, a return or a rename. Else the frame would load from one storage and store into
+  another, and what a second context uploads between the two would be lost.
+- A texture never moves if it is shared or exported, if the kernel had no memory for the move, or
+  once the CPU has read it, or changed storage of up to 1 MiB, after its first draw: through a map,
+  to make its levels, as the source of a copy, or as a level that is drawn through a stride image.
+
+**It comes back for good**, with one slow read, before the CPU reads it (a read map, a write map
+that does not discard its box, levels made on the CPU, a copy made from it) or writes storage of up
+to 1 MiB. A write that replaces every texel takes new write-back storage without that read. The CPU
+writes larger storage where it is, which reads nothing. Returns have no limit for a picture, as an
+access of the CPU waits for each. A move or a return that finds no memory leaves the texture as it
+was.
 
 ## Surface and sampler ownership
 
@@ -706,6 +771,8 @@ Ordering and failure handling:
 - All jobs' userspace owners, programs and scratch storage and the first band's frame
   are prepared before accepting the application frame. Each later band's frame
   follows its predecessor's submission.
+- The slice owns the volume before its programs take the address of the volume's storage, so
+  that storage stays until the copy into it is submitted.
 - Kernel capacity refusals retain the unpublished phase (and band); only that phase
   retries. A possible publication retains the complete graph in
   [HOLD](../../reference/glossary.md#hold).

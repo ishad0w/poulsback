@@ -21,6 +21,8 @@
  * sequence (open_lists);
  * calls from user pointers, copied when made and drawn at the hook as one indexed call of those
  * copies (open_user);
+ * calls of user indices into buffers, whose indices alone are copied, and runs of rows far apart
+ * (open_indexed);
  * a call the GPU path refuses or has no room for is skipped alone, the open calls around it drawn,
  * and an error that stops the context ends the open draw;
  * draw()'s answers to a call's arguments over an open call (indirect, instanced or no list
@@ -1600,6 +1602,195 @@ static void open_user(struct poulsback_context *c)
     c->bound[ELEMENTS]->u.ve.bytes[0] = 0;
     drawing = NULL;
 }
+/* Calls whose vertices are in buffers and whose indices are the application's own: the indices are
+ * copied when a call is made, moved by its bias and by the vertices its binding moved, so the open
+ * calls are drawn at the hook as one indexed call of the opening binding, each naming the vertices
+ * it names alone. The rows the GPU reads in place may lie anywhere: calls far apart are one run,
+ * unless the CPU would copy the span. */
+static void open_indexed(struct poulsback_context *c)
+{
+    drawing = c;
+    c->supported =
+        (struct poulsback_supported){.serial = c->state_serial, .valid = true, .ok = true};
+    c->bound[RASTER]->u.raster.line_width = 1.0f;
+    struct state *ve = c->bound[ELEMENTS];
+    const struct state elements_was = *ve;
+    ve->u.ve.count = 1, ve->u.ve.bytes[0] = 12;
+    ve->u.ve.element[0] = (struct pipe_vertex_element){.src_stride = 16};
+    bind_vb(c, 1, 0, 0, false);
+    static const uint8_t bytes[3] = {9, 7, 8};
+    static const uint32_t words[4] = {77, 2, 1, 0};
+
+    /* 16-bit, 8-bit and 32-bit indices, a start, a bias and a binding moved by 5 vertices, far
+     * apart: one GPU draw; a write after a call returns is not drawn */
+    uint16_t far[6] = {0, 1, 2, 2, 1, 3};
+    reset(c);
+    user_call(c, 2, far, 0, 6, 0);
+    far[0] = 60;
+    user_call(c, 1, bytes, 0, 3, 40000);
+    bind_vb(c, 1, 0, 80, false);
+    user_call(c, 4, words, 1, 3, 10);
+    CHECK(!got.draws && c->open.count == 3 && c->open.indexed && !c->open.user &&
+          c->open.shift == 5 && c->open.bounds[1].low == 40007 && c->open.bounds[1].high == 40009 &&
+          c->open.hull[0][0] == 0 && c->open.hull[0][1] == 40009u * 16u + 12u &&
+          c->open.indices == 12);
+    hook(c);
+    static const uint32_t named[12] = {0, 1, 2, 2, 1, 3, 40009, 40007, 40008, 17, 16, 15};
+    CHECK(got.draws == 1 && got.count[0] == 12 && !memcmp(got.value, named, sizeof(named)) &&
+          element_low == 0 && element_high == 40009 && !element_bias && !c->open.count &&
+          !c->open.indexed && c->vb[0].buffer_offset == 80);
+    bind_vb(c, 1, 0, 0, false);
+
+    /* the same calls where the CPU copies the rows: the far one goes alone. A user pointer beside
+     * the buffer keeps the calls from waiting at all. */
+    static const struct {
+        unsigned stride, offset, bytes;
+    } copied[] = {{18, 0, 12}, {16, 2, 12}, {16, 0, 6}};
+    for (unsigned i = 0; i < ARRAY_SIZE(copied); i++) {
+        ve->u.ve.element[0].src_stride = copied[i].stride;
+        ve->u.ve.element[0].src_offset = copied[i].offset;
+        ve->u.ve.bytes[0] = copied[i].bytes;
+        reset(c);
+        user_call(c, 4, words, 1, 3, 0);
+        user_call(c, 4, words, 1, 3, 3);
+        user_call(c, 4, words, 1, 3, 500);
+        hook(c);
+        CHECK(got.draws == 2 && got.count[0] == 6 && got.value[3] == 5 && got.count[1] == 3 &&
+              got.value[6] == 502);
+    }
+    ve->u.ve.element[0] = (struct pipe_vertex_element){.src_stride = 16};
+    ve->u.ve.bytes[0] = 12;
+    /* five strides: more than the vertex fetch holds, so the rows are copied */
+    ve->u.ve.count = 5;
+    for (unsigned i = 0; i < 5; i++) {
+        ve->u.ve.element[i] = (struct pipe_vertex_element){.src_stride = (uint16_t)(16 + 4 * i)};
+        ve->u.ve.bytes[i] = 12;
+    }
+    CHECK(!poulsback_vertex_rows_in_place(c));
+    ve->u.ve.count = 4;
+    CHECK(poulsback_vertex_rows_in_place(c));
+    ve->u.ve.count = 1;
+
+    /* one call's lists apart: short ones are a run, one that the GPU reads where it lies and that is
+     * too long to copy stays alone, first or later; a bad one leaves those before it drawn */
+    {
+        const struct pipe_draw_info arrays = {.mode = MESA_PRIM_TRIANGLES, .instance_count = 1};
+        const unsigned most = POULSBACK_OPEN_SEQUENCE / 3u * 3u;
+        const struct pipe_draw_start_count_bias lists[4] = {
+            {0, most, 0}, {5000, 3, 0}, {9000, most + 3u, 0}, {20000, 3, 0}};
+        const struct pipe_draw_start_count_bias front[2] = {{0, most + 3u, 0}, {5000, 3, 0}};
+        reset(c);
+        CHECK(gpu_draw(c, &arrays, NULL, lists, 4, false) == 1);
+        CHECK(got.draws == 3 && got.count[0] == most + 3u && got.count[1] == most + 3u &&
+              got.count[2] == 3);
+        reset(c);
+        CHECK(gpu_draw(c, &arrays, NULL, front, 2, false) == 1 && got.draws == 2);
+        const struct pipe_draw_start_count_bias bad[3] = {{0, 3, 0}, {300, 3, 0}, {600, 3, 0}};
+        buffer_rows = 500;
+        reset(c);
+        CHECK(gpu_draw(c, &arrays, NULL, bad, 3, false) == -EOPNOTSUPP && got.draws == 2 &&
+              got.value[3] == 300);
+        buffer_rows = UINT32_MAX;
+        c->refusal = NULL;
+        /* the same of lists in an index buffer, which the GPU reads itself */
+        for (unsigned i = 0; i < 2; i++) {
+            struct poulsback_index_plan parts[POULSBACK_MERGE_PARTS],
+                run = {.parts = parts, .spread = true},
+                small = {.direct = true, .size = 2, .count = POULSBACK_OPEN_SEQUENCE, .high = 9},
+                large = {.direct = true,
+                         .size = 2,
+                         .count = POULSBACK_OPEN_SEQUENCE + 1u,
+                         .low = 900,
+                         .high = 999};
+            CHECK(poulsback_vertex_indices_join(&run, i ? &large : &small));
+            CHECK(!poulsback_vertex_indices_join(&run, i ? &small : &large) && !run.apart);
+            large.count--;
+            CHECK(i || (poulsback_vertex_indices_join(&run, &large) && run.apart));
+        }
+    }
+
+    /* a vertex past 16 bits or before the first is drawn at once, with its own bias; one that comes
+     * later draws the open calls first */
+    reset(c);
+    user_call(c, 4, words, 1, 3, 65534);
+    CHECK(got.draws == 1 && !c->open.count && !c->open.indexed && got.bias[0] == 65534);
+    reset(c);
+    user_call(c, 4, words, 1, 3, 65533);
+    CHECK(!got.draws && c->open.count == 1 && c->open.bounds[0].high == 65535);
+    user_call(c, 4, words, 1, 3, 65534);
+    CHECK(got.draws == 2 && !c->open.count);
+
+    /* copies that turn out not to fit rest, too, after as many */
+    static const uint16_t rising[3] = {0, 1, 3};
+    reset(c);
+    for (unsigned i = 0; i < POULSBACK_USER_LONE; i++) {
+        CHECK(!c->user_rest);
+        user_call(c, 2, rising, 0, 3, 65533);
+    }
+    CHECK(c->user_rest == POULSBACK_USER_REST && got.draws == POULSBACK_USER_LONE);
+    /* one whose first vertex is past the end is not even copied */
+    reset(c);
+    c->open.index[0] = 4711;
+    static const uint32_t past[3] = {65536, 65537, 65538};
+    user_call(c, 4, past, 0, 3, 0);
+    user_call(c, 4, words, 1, 3, 65534);
+    user_call(c, 4, words, 1, 3, -3);
+    CHECK(got.draws == 3 && c->open.index[0] == 4711 && c->user_lone == 3);
+
+    /* arrays do not join them nor they arrays: each opens anew */
+    reset(c);
+    user_call(c, 4, words, 1, 3, 0);
+    user_call(c, 0, NULL, 0, 3, 0);
+    CHECK(got.draws == 1 && c->open.count == 1 && !c->open.indexed);
+    user_call(c, 4, words, 1, 3, 0);
+    CHECK(got.draws == 2 && c->open.count == 1 && c->open.indexed);
+    hook(c);
+    CHECK(got.draws == 3);
+
+    /* a transfer open on bytes only the joining call reads: it does not join */
+    reset(c);
+    user_call(c, 4, words, 1, 3, 0);
+    transfer[0] = (struct fake_transfer){&vbo[0], PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED,
+                                         100u * 16u, 101u * 16u};
+    transfers = 1;
+    CHECK(!open_widen(c, 100, 102) && c->open.hull[0][1] == 2u * 16u + 12u);
+    transfers = 0;
+    CHECK(open_widen(c, 100, 102) && c->open.hull[0][1] == 102u * 16u + 12u);
+    hook(c);
+
+    /* indices from a buffer, none at all, and a robust context: drawn at once */
+    const struct pipe_draw_info none = {.mode = MESA_PRIM_TRIANGLES,
+                                        .instance_count = 1,
+                                        .index_size = 2,
+                                        .has_user_indices = true};
+    reset(c);
+    draw(&c->base, &none, 0, NULL, &(const struct pipe_draw_start_count_bias){0, 6, 0}, 1);
+    CHECK(!c->open.count && !c->open.indexed);
+    c->error = 0, c->refusal = NULL;
+    c->robust_access = true;
+    reset(c);
+    user_call(c, 4, words, 1, 3, 0);
+    CHECK(got.draws == 1 && !c->open.count && !c->open.indexed);
+    c->robust_access = false;
+
+    /* lone calls rest as those of user pointers do */
+    reset(c);
+    for (unsigned i = 0; i < POULSBACK_USER_LONE; i++) {
+        CHECK(!c->user_rest);
+        user_call(c, 4, words, 1, 3, 0);
+        CHECK(c->open.indexed);
+        hook(c);
+    }
+    CHECK(c->user_rest == POULSBACK_USER_REST);
+    user_call(c, 4, words, 1, 3, 0);
+    CHECK(!c->open.count && c->user_rest == POULSBACK_USER_REST - 1u);
+    user_call(c, 4, words, 1, 3, 0); /* would have joined it */
+    CHECK(c->open.indexed && !c->user_rest);
+    hook(c);
+
+    *ve = elements_was;
+    drawing = NULL;
+}
 /* index I of a list of SIZE-byte indices at AT, which has no alignment */
 static uint32_t index_of(const uint8_t *at, unsigned size, unsigned i)
 {
@@ -2002,6 +2193,8 @@ static void open_refusals(struct poulsback_context *c)
     /* an error that stops the context is no refusal: the second call's fetch fails with -EIO,
      * the open draw ends there with the first call drawn and the third not */
     lost_row = 67;
+    const uint32_t bytes_was = c->bound[ELEMENTS]->u.ve.bytes[0];
+    c->bound[ELEMENTS]->u.ve.bytes[0] = 6; /* rows that are copied: calls apart are no run */
     reset(c);
     for (unsigned i = 0; i < 3; i++)
         draw(&c->base, &polygon, 0, NULL, &apart[i], 1);
@@ -2012,6 +2205,7 @@ static void open_refusals(struct poulsback_context *c)
         CHECK(got.value[i] < 4);
     CHECK(c->error == -EIO && !c->open.count && !states[FS].u.fs.skipped.count);
     lost_row = UINT32_MAX;
+    c->bound[ELEMENTS]->u.ve.bytes[0] = bytes_was;
     c->error = 0;
     c->refusal = NULL;
     drawing = NULL;
@@ -6051,6 +6245,7 @@ int main(void)
     open_draws(c);
     open_rebinds(c);
     open_user(c);
+    open_indexed(c);
     index_scan();
     index_race();
     open_bounds(c);

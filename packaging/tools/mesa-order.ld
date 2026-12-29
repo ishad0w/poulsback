@@ -591,7 +591,7 @@ SECTIONS
     *(.text.index_range .text.index_range.*)
     *(.text._mesa_Scissor .text._mesa_Scissor.*)
     *(.text.target_refusal .text.target_refusal.*)
-    *(.text.whole_write .text.whole_write.*)
+    *(.text.poulsback_resource_whole_write .text.poulsback_resource_whole_write.*)
     *(.text.st_update_depth_stencil_alpha .text.st_update_depth_stencil_alpha.*)
     *(.text.poulsback_context_chain_given_up .text.poulsback_context_chain_given_up.*)
     *(.text.poulsback_fragment_unit_slots .text.poulsback_fragment_unit_slots.*)

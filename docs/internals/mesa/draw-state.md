@@ -245,7 +245,13 @@ A run takes at most 32 sub-draws and 65,536 indices. Each of its sub-draws:
 
 - needs no origin subtraction and no canonical indices;
 - has the same index size as the others and, when indexed, the same bias;
-- and the run's vertex rows are no more than its sub-draws' own spans.
+- and the run's vertex rows are no more than its sub-draws' own spans, unless the
+  GPU reads the rows in place: from buffers, with offsets, strides and sizes of
+  whole words, at most eight inputs and four strides. It then fetches only the
+  rows that an index names, so the sub-draws' rows may lie anywhere within 16
+  bits. Rows that the CPU copies are copied from the lowest to the highest. A list
+  of more than 512 indices that the GPU would read from its index buffer or the
+  shared sequence joins no rows apart: the run would copy it into the stream.
 
 These calls are not merged and go alone:
 
@@ -257,7 +263,8 @@ These calls are not merged and go alone:
 
 A run is one operation: a refusal refuses all of it. So a vertex fetch past its
 buffer skips the sub-draws of the run before the bad one too, which drawn alone
-would have been drawn. A run with no room after one reclaim, or refused with
+would have been drawn. Only a run whose rows lie apart then goes as its sub-draws,
+up to the bad one. A run with no room after one reclaim, or refused with
 `E2BIG` (no reclaim cures that), goes as its sub-draws, each with its own split.
 A run of [open calls](#open-calls) that holds unindexed lists goes first as those
 lists and the runs between them.
@@ -285,7 +292,7 @@ the hooks that change neither state nor what a pending command reads:
 
 A call opens or joins only when all of these hold:
 
-- it draws arrays (no indices) from buffers, or arrays or user-pointer indices
+- it draws arrays (no indices) or user-pointer indices from buffers, or either
   from user-pointer vertices (below);
 - its state would merge (not per face, no edge list, no fragment program that
   loops or was unrolled) and its vertex program does not loop;
@@ -308,7 +315,19 @@ jobs](../compiler/index.md#splitting-a-frame-into-jobs)).
 
 A frame with runs holds at most 1,086 sub-draws, one without runs what the TA
 window takes ([writer limits](frames.md#writer-limits)). So a frame of some 1,087
-to 1,480 short lists needs a second batch only when they join.
+to 1,480 short lists or calls of user indices needs a second batch only when they
+join.
+
+User-pointer indices into buffers, which are the application's again when the
+call returns, are copied as u16 when a call opens or joins, with the call's index
+bias and the vertices its binding has moved (below) added. The open calls are
+then one indexed call with bias 0, and the vertices stay in their buffers. Such a
+call is drawn at once when one of its vertices is past 65,535 or before the
+binding's first, or when the open calls would hold more than 196,608 indices. A
+call without indices does not join them, nor do they join open arrays. Lone calls
+[back off](#user-pointer-vertices) as those of user-pointer vertices do, and so do
+calls whose copied indices turn out not to fit. A robust context's are drawn at
+once.
 
 A refused sub-draw of the open calls is skipped and counted by its own name; the
 others are drawn. An error that stops the context ends them.
@@ -339,6 +358,59 @@ summed shift would take past 32 bits, draws the open calls first.
 
 The `open_*` counters of POULSBACK_METRICS count the joins, the kept and taken
 calls and why a vertex-buffer call ended the open calls.
+
+### Kept draws
+
+A program draws many surfaces under a few states: the same blend, depth and program under one
+texture after another. So the context keeps what the last four draws were resolved to
+(`POULSBACK_KEPT_DRAWS`): the linked vertex and fragment programs, the vertex constants, the pixel
+state with its constants, and the shape. A call that finds its state there (`kept_draw`, before all
+other work on a call) goes straight to its indices and the frame. It captures its textures as every
+draw does and puts their words into the kept pixel state.
+
+A call takes a kept draw when all of these are the same:
+
+- the frame, its job, target and depth buffer, and whether it has a damage region;
+- the bound state objects by their number, not their address, which a new object may have again; the
+  viewport, blend colour, stencil reference, sample mask and minimum samples;
+- the fragment constants by value, up to 256 bytes; past that only while nobody has set them again;
+- the number of vertex buffers, and both programs, which still hold the linked forms that the kept
+  draw names;
+- of each texture its form ([`sgx535_fs_sampler`](../../../src/compiler/sgx535_fs.h)) and, where the
+  vertex program carries the
+  [bias of its coordinates](resources.md#linear-coordinate-bias), its size.
+
+Vertex constants may differ: they are made anew for the same program. Vertices, indices, the scissor
+and the texture's image may differ, too, as the frame reads them for every draw.
+
+Never kept are draws that need more than their state:
+
+- points and lines, polygon modes, both faces apart, stipple, an occlusion query, slices, several
+  colour buffers, a robust context's draws, a viewport past the vertex range;
+- a program that loops, uses memory, reads a texture in the vertex stage or is a variant for its
+  uniforms' values or its texture groups;
+- a fragment constant that is the texture's (a border, a size, a level), also where only the
+  arithmetic on uniforms reads it;
+- a texture whose reads depend on the draw's coordinates (a size that is no power of two under a
+  repeating wrap mode) or that lies in a container;
+- a draw that writes stencil or begins its frame with a load.
+
+They take the whole way, and so does each further operation of a call that is split.
+
+A client whose every draw is new, because it sets another fragment uniform each time for example,
+would pay for the search and the copy and never win. After 16 searches in a row without a kept draw
+the context pauses for 16 calls. Then five searches in a row show whether states come again; if they
+find nothing, the next pause is twice as long, up to 1,024 calls (`kept_missed`). A find halves the
+length that the next pause doubles, so finds in a row bring it back to 16. Draws of a state that is
+never kept count as searches, so a context that has no other pays for none.
+
+The four take 13 KB on a 32-bit system, allocated when a context keeps its first draw.
+`kept_draws` and `kept_stores` of [POULSBACK_METRICS](../../development/diagnostics.md) count the
+draws that took a kept one and those that were kept.
+
+How to check: `poulsback-kept-draws` changes one thing between two draws at a time and compares what
+the frame writer gets with and without kept draws; `poulsback-fragment-bodies` has the constants that
+are the texture's.
 
 ### User-pointer vertices
 
@@ -375,9 +447,9 @@ Limits:
 - Elements whose bytes span more than their stride (overlapping rows) and missing
   user indices are drawn at once too.
 
-Backing off. After 8 such open draws in a row that each took one call (a client
-drawing one call a frame), the next 63 user calls are drawn at once without the
-copy, then merging is tried again. Two events clear the count:
+Backing off. A client may draw one call a frame. So after 8 open draws in a row
+that each copied rows or indices for one call alone, the next 63 calls that would
+copy are drawn at once, then merging is tried again. Two events clear the count:
 
 - a draw that took more than one call;
 - a second skipped call on the same state within one frame (it would have joined

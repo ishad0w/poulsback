@@ -45,6 +45,7 @@ static struct state *allocate(struct poulsback_context *c, enum state_kind k)
     s->kind = k;
     s->refs = 1;
     s->caller = true;
+    s->made = ++c->states_made;
     list_add(&s->link, &c->states);
     return s;
 }
@@ -757,8 +758,13 @@ static void framebuffer(struct pipe_context *p, const struct pipe_framebuffer_st
     }
     if (!e) {
         if (!mip_target)
-            for (unsigned i = 0; i < fb->nr_cbufs; i++)
-                poulsback_resource_shadow_disqualify(fb->cbufs[i].texture);
+            for (unsigned i = 0; i < fb->nr_cbufs; i++) {
+                struct pipe_resource *target = fb->cbufs[i].texture;
+                poulsback_resource_shadow_disqualify(target);
+                /* not one that the CPU copies to and from the stride copy */
+                if (target && !c->colour_copy.image)
+                    (void)poulsback_resource_texture_move(target, &c->moves, true);
+            }
         util_unreference_framebuffer_state(&c->pending_fb);
         memset(&c->pending_fb, 0, sizeof(c->pending_fb));
         c->framebuffer_pending = false;
@@ -908,8 +914,13 @@ static void destroy_sampler_view(struct pipe_context *p, struct pipe_sampler_vie
     if (e)
         fail(ctx(p), e);
 }
+/* more than a picture of many passes and mipmap levels has */
+#define PICTURE_FRAMES 64u
 void poulsback_context_frame_closed(struct poulsback_context *c)
 {
+    c->picture_frames += c->frame;
+    if (c->picture_frames >= PICTURE_FRAMES)
+        poulsback_context_picture_ended(c);
     c->frame = c->frame_cleared = c->frame_cover = c->frame_refused = false;
     c->clear_only = false;
     c->frame_renamed_bytes = 0;
@@ -919,6 +930,8 @@ void poulsback_context_frame_closed(struct poulsback_context *c)
     c->loop_job = 0;
     c->run_extra = 0;
     c->user_skipped = false;
+    if (c->scene_target)
+        p_atomic_dec(poulsback_resource_targets(c->scene_target));
     pipe_resource_reference(&c->scene_target, NULL);
     pipe_resource_reference(&c->scene_depth_target, NULL);
     c->scene_depth_ready = false;
@@ -1109,18 +1122,10 @@ static bool frame_holds_current(const struct poulsback_context *c, struct pipe_r
             return true;
     return false;
 }
-static bool whole_write(const struct pipe_resource *r, unsigned level, unsigned usage,
-                        const struct pipe_box *box)
-{
-    return (usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE) ||
-           (!r->last_level && !level && !box->x && !box->y && !box->z &&
-            box->width == (int)r->width0 && box->height == (int)r->height0 && box->depth == 1 &&
-            r->depth0 == 1 && r->array_size == 1);
-}
 static void sampled_write(struct poulsback_context *c, struct pipe_resource *r, unsigned level,
                           unsigned usage, const struct pipe_box *box)
 {
-    const bool discard = whole_write(r, level, usage, box);
+    const bool discard = poulsback_resource_whole_write(r, level, usage, box);
     const uint64_t budget = FRAME_RENAME_BYTES - c->frame_renamed_bytes;
     uint64_t charged = 0;
     int ret;
@@ -1196,11 +1201,13 @@ int poulsback_context_image_job(struct poulsback_context *c, struct pipe_resourc
     struct poulsback_ws_image *to = NULL, *from = NULL;
     struct pipe_fence_handle *fence = NULL;
     *publication = POULSBACK_PUBLICATION_NOT;
+    p_atomic_inc(poulsback_resource_targets(dst));
     int e = poulsback_resource_image_acquire(dst, &to);
     if (!e)
         e = poulsback_resource_image_acquire(src, &from);
     if (!e)
         e = poulsback_ws_render_copy(c->render, to, from, copy, &fence, publication);
+    p_atomic_dec(poulsback_resource_targets(dst));
     for (unsigned i = 0; i < 2; i++) {
         struct poulsback_ws_image *image = i ? from : to;
         const int cleanup = image ? poulsback_ws_image_unref(image) : 0;
@@ -1334,7 +1341,8 @@ static void *map_texture(struct pipe_context *p, struct pipe_resource *r, unsign
     else if (scene_access(p, r))
         return NULL;
     else if (r && r->target != PIPE_BUFFER && !(usage & PIPE_MAP_READ) &&
-             whole_write(r, level, usage, box) && poulsback_resource_sampled_pending(r)) {
+             poulsback_resource_whole_write(r, level, usage, box) &&
+             poulsback_resource_sampled_pending(r)) {
         /* Fresh storage instead of a wait for the submitted readers; a refusal waits. */
         uint64_t charged = 0;
         if (!poulsback_resource_texture_rename(r, FRAME_RENAME_BYTES - c->frame_renamed_bytes, true,

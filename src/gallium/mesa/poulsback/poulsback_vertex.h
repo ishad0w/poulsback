@@ -87,6 +87,13 @@ struct poulsback_vertex_bias {
     uint32_t scale[SGX535_VERTEX_TCS][2];
     uint32_t scaled;
 };
+/* The words that PROGRAM, the program returned last, was asked for with. */
+void poulsback_vertex_shader_keep(const struct poulsback_vertex_shader *,
+                                  struct poulsback_vertex_bias *bias);
+/* Makes PROGRAM of identity ID the one returned last, with BIAS. False: it has been replaced. */
+bool poulsback_vertex_shader_again(struct poulsback_vertex_shader *,
+                                   const struct poulsback_frame_gpu_program *program, uint64_t id,
+                                   const struct poulsback_vertex_bias *bias);
 /* The program for elements of COMPONENTS, texture coordinates TC and user clip planes CLIP_PLANES
  * (a mask); NULL: it does not link. FORMS NULL: a shader that reads no texture. BIAS NULL: none; a
  * variant depends on which coordinates carry one, not on the words. The constants, scratch, memory

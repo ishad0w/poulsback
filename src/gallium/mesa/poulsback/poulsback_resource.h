@@ -9,6 +9,7 @@
 #include <errno.h>
 #include "sgx535_draw_mask.h"
 
+struct pipe_box;
 struct pipe_scissor_state;
 struct pipe_screen;
 struct pipe_context;
@@ -19,10 +20,12 @@ struct pipe_fence_handle;
 #define POULSBACK_BUFFER_MAX_BYTES (64U * 1024U * 1024U)
 
 /* The one writer of a volume whose slice is rendered through staging images
- * (docs/internals/mesa/resources.md#rendering-into-volume-slices). access returns 0 without a
- * writer, 1 when the caller is the writer, -EBUSY for another one and -EIO for a held outcome. end
- * drops the writer, after the copy into the volume or without one: until that copy only the staging
- * and scratch images are written. A held writer stays. */
+ * (docs/internals/mesa/resources.md#rendering-into-volume-slices). begin waits for another thread's
+ * open transfer, as poulsback_resource_image_acquire does; from then on until end the volume keeps
+ * its storage. access returns 0 without a writer, 1 when the caller is the writer, -EBUSY for
+ * another one and -EIO for a held outcome. end drops the writer, after the copy into the volume or
+ * without one: until that copy only the staging and scratch images are written. A held writer
+ * stays. */
 int poulsback_resource_slice_begin(struct pipe_resource *, struct pipe_context *);
 int poulsback_resource_slice_access(struct pipe_resource *, struct pipe_context *);
 void poulsback_resource_slice_hold(struct pipe_resource *, struct pipe_context *);
@@ -194,15 +197,36 @@ int poulsback_resource_image_acquire(struct pipe_resource *, struct poulsback_ws
 /* OFFSET: where the resource's texels start in the image (an imported video plane's; else 0). */
 int poulsback_resource_image_acquire_at(struct pipe_resource *, struct poulsback_ws_image **,
                                         uint32_t *offset);
+/* Counts the open frames and the jobs not yet submitted that write the resource's image. Each counts
+ * from before it takes the image or its address, to load it or as the target, until its job is
+ * submitted, whose fence shows the write from then on. No context gives the resource other storage
+ * meanwhile: what the CPU wrote there would not be in the job's load, or its store would miss that
+ * storage. Access is atomic. */
+uint32_t *poulsback_resource_targets(struct pipe_resource *);
 /* Whether IMAGE is the resource's current storage or its shadow. */
 bool poulsback_resource_current_image(struct pipe_resource *, const struct poulsback_ws_image *);
 /* Whether submitted jobs still use R's image, so that a write map would wait for them. */
 bool poulsback_resource_sampled_pending(struct pipe_resource *);
+/* Whether a write of BOX without a read replaces every texel of R. */
+bool poulsback_resource_whole_write(const struct pipe_resource *, unsigned level, unsigned usage,
+                                    const struct pipe_box *box);
 /* Gives a private texture that jobs and open frames only read new storage of at most BUDGET bytes,
  * with the same bytes unless DISCARD (the write replaces them all). Holders of the old image keep
  * it. *CHARGED is the new storage's size. -EOPNOTSUPP when it may not be renamed. */
 int poulsback_resource_texture_rename(struct pipe_resource *, uint64_t budget, bool discard,
                                       uint64_t *charged);
+/* A context's pictures, counted from 1, and what the present one has moved. */
+struct poulsback_texture_moves {
+    uint32_t picture;
+    uint64_t bytes;
+};
+/* Before a draw reads a laid-out texture's own storage, or writes into it (TARGET): moves it, once,
+ * with every byte to memory that the chip reaches without a snoop
+ * (docs/internals/mesa/resources.md#write-combined-texture-memory). True: not now, as this is the
+ * first picture that reads it, others have moved enough or a transfer, an open frame or a job writes
+ * it; it asks again in the next picture. */
+bool poulsback_resource_texture_move(struct pipe_resource *, struct poulsback_texture_moves *,
+                                     bool target);
 /* Gives back the storage that the screen keeps idle: what renamed textures keep for their next
  * rename, what buffers freed before their jobs ended, and empty slabs. Called before the one retry
  * of what the kernel refused for room. It waits for no job: a context waits for its own first. */

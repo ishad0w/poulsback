@@ -2210,6 +2210,98 @@ poulsback_fragment_draw(struct poulsback_fragment *f, const struct poulsback_fra
     return &f->frame;
 }
 
+/* The kinds that neither a texture, nor the frame, nor a loop fills; COMPUTED as its work's inputs. */
+static bool lasting_constant(uint32_t kind)
+{
+#define KIND(name) (UINT64_C(1) << SGX535_FS_CONSTANT_##name)
+    static const uint64_t uniform = KIND(UNIFORM) | KIND(UNIFORM_INT) | KIND(UNIFORM_BOOL) |
+                                    KIND(UNIFORM_U8X4) | KIND(UNIFORM_U8X1) | KIND(UNIFORM_F16X2),
+                          other = KIND(NONE) | KIND(LITERAL) | KIND(COMPUTED) | KIND(EPILOGUE) |
+                                  KIND(FACING) | KIND(FRAG_X) | KIND(FRAG_Y) | KIND(FRAG_YSIGN);
+#undef KIND
+    return kind < 64u && (uniform | other) >> kind & 1u;
+}
+bool poulsback_fragment_keep(const struct poulsback_fragment *f,
+                             const struct poulsback_frame_fragment *drawn, uint32_t generation,
+                             struct poulsback_fragment_kept *k)
+{
+    const struct sgx535_fs_variant *v = f->last_variant;
+    if (drawn != &f->frame || !f->last_valid || f->ir.trips.count || f->loop || f->witness ||
+        f->local.slot || f->memory_mask || f->ir.memory_words || f->ir.cb_words)
+        return false;
+    for (uint32_t c = 0; c < drawn->constant_count; c++)
+        if (!lasting_constant(v->constant[c].kind))
+            return false;
+    for (uint32_t i = 0; f->work && i < f->work->inputs; i++)
+        if (!lasting_constant(f->work->input[i].kind))
+            return false;
+    k->frame = *drawn;
+    k->frame.generation = generation;
+    k->frame.constants = k->sa;
+    memcpy(k->sa, f->sa, drawn->constant_count * sizeof(k->sa[0]));
+    k->units = f->ir.sampler_mask;
+    k->level0_units = f->level0_units;
+    for (uint32_t i = 0; i < drawn->iteration_count; i++)
+        k->unit[i] = drawn->texture_mask >> i & 1u ? (uint8_t)v->iteration[i].sampler : 0u;
+    k->chained = poulsback_fragment_chained(f);
+    k->fog = poulsback_fragment_fog(f);
+    return true;
+}
+
+/* Whether ID is B or one of its forms. */
+static bool body_has(const struct body *b, uint64_t id)
+{
+    return b && (b->id == id || body_has(b->whole, id) || body_has(b->dead, id));
+}
+bool poulsback_fragment_holds(struct poulsback_fragment *f, uint64_t id, bool use)
+{
+    for (uint32_t k = 0; k < VARIANTS; k++) {
+        const uint32_t slot = (f->variant_at + k) % VARIANTS;
+        struct variant *v = f->variant[slot];
+        if (!v || v->id != id)
+            continue;
+        for (uint32_t i = 0; i < BODIES; i++) {
+            const uint32_t at = (f->body_at + i) % BODIES;
+            if (!f->body[at].id || !body_has(&f->body[at], v->body))
+                continue;
+            if (use) {
+                f->body[at].used = ++f->uses, f->body_at = at;
+                v->used = ++f->uses, f->variant_at = slot;
+            }
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+bool poulsback_fragment_kept_textures(struct poulsback_fragment_kept *k,
+                                      const struct poulsback_fragment_texture *textures,
+                                      uint32_t *generation)
+{
+    const struct poulsback_fragment_texture *t[SGX535_FS_MAX_SAMPLERS] = {NULL};
+    uint32_t bos[POULSBACK_FRAME_FRAGMENT_TEXTURES] = {0}, count = 0;
+    for (uint32_t m = k->units; m; m &= m - 1u)
+        t[__builtin_ctz(m)] = &textures[__builtin_ctz(m)];
+    if (!fill_texture_bos(k->units, t, bos, &count))
+        return false;
+    bool changed = count != k->frame.texture_bo_count ||
+                   memcmp(bos, k->frame.texture_bo, count * sizeof(bos[0]));
+    for (uint32_t m = k->frame.texture_mask; m; m &= m - 1u) {
+        const uint32_t i = (uint32_t)__builtin_ctz(m), *w = textures[k->unit[i]].words;
+        if (memcmp(k->frame.texture[i], w, sizeof(k->frame.texture[i]))) {
+            memcpy(k->frame.texture[i], w, sizeof(k->frame.texture[i]));
+            changed = true;
+        }
+    }
+    if (!changed)
+        return true;
+    k->frame.texture_bo_count = count;
+    memcpy(k->frame.texture_bo, bos, sizeof(bos));
+    k->frame.generation = ++*generation;
+    return true;
+}
+
 bool poulsback_fragment_chained(const struct poulsback_fragment *f)
 {
     return f->chained;

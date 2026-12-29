@@ -752,9 +752,9 @@ static float below_half(float lod)
  * hardware's on a twiddled texture (a padded cube's clamped to its edges), a stride one's as a
  * stride surface's. MIXED_FILTERS: the program's sampler has two filters, of which clamped_filter()
  * may have left one. */
-static int laid_out_texture(struct poulsback_texture_capture *cap, mesa_shader_stage stage,
-                            const struct poulsback_sampler_binding *b, bool mixed_filters,
-                            const struct sgx535_texture_layout *layout,
+static int laid_out_texture(struct poulsback_context *c, struct poulsback_texture_capture *cap,
+                            mesa_shader_stage stage, const struct poulsback_sampler_binding *b,
+                            bool mixed_filters, const struct sgx535_texture_layout *layout,
                             struct sgx535_texture_sampler *sampler,
                             struct poulsback_fragment_texture *t, const char **refusal)
 {
@@ -1116,6 +1116,9 @@ static int laid_out_texture(struct poulsback_texture_capture *cap, mesa_shader_s
                    "clamps leave one of two filters and more than its words hold";
         return -EOPNOTSUPP;
     }
+    /* a pass that makes the levels is no draw of the texture yet */
+    cap->move_due = !pot_image && (c->mipmap_pass ||
+                                   poulsback_resource_texture_move(b->resource, &c->moves, false));
     int e = texture_words_image(cap, b->resource, 0, layout, sampler, &view, pot_image,
                                 pot_image != NULL, pot_gen, t, refusal);
     if (!e && t->form.stride_mip_linear)
@@ -1415,7 +1418,7 @@ bool poulsback_context_stride_bias_texture(const struct poulsback_sampler_bindin
 }
 
 /* BOX: every coordinate lies in the texel-centre box (poulsback_context_box_texture). */
-static int colour_texture(const struct poulsback_context *c, struct poulsback_texture_capture *cap,
+static int colour_texture(struct poulsback_context *c, struct poulsback_texture_capture *cap,
                           mesa_shader_stage stage, const struct poulsback_sampler_binding *b,
                           bool mixed_filters, bool box, struct poulsback_fragment_texture *t,
                           const char **refusal)
@@ -1504,8 +1507,9 @@ static int colour_texture(const struct poulsback_context *c, struct poulsback_te
     }
     if (!laid_out && linear)
         bilinear_form(&sampler, t, false);
-    return laid_out ? laid_out_texture(cap, stage, b, mixed_filters, &layout, &sampler, t, refusal)
-                    : image_texture(c, cap, r, &sampler, t, refusal);
+    return laid_out
+               ? laid_out_texture(c, cap, stage, b, mixed_filters, &layout, &sampler, t, refusal)
+               : image_texture(c, cap, r, &sampler, t, refusal);
 }
 
 static int texture(struct poulsback_context *c, mesa_shader_stage stage,
@@ -2008,6 +2012,7 @@ static void unit_keep(struct poulsback_context *c, uint32_t u, uint32_t binds, b
     const struct poulsback_texture_kept kept = {
         .shadow = cap->shadow[i],
         .box = box,
+        .move_due = cap->move_due,
         .shadow_gen = cap->shadow_gen[i],
         .va = va,
         .image = cap->shadow[i] ? NULL : cap->image[i],
@@ -2015,6 +2020,7 @@ static void unit_keep(struct poulsback_context *c, uint32_t u, uint32_t binds, b
     };
     unit_take(c, u, binds, b->resource, &kept);
     c->container_seen |= t->form.apron == SGX535_FS_APRON_CONTAINER;
+    c->texture_move_due |= kept.move_due;
     struct poulsback_texture_cache_entry *e = &c->texture_cache[texture_cache_index(b->resource)];
     e->valid = true;
     e->resource_serial = poulsback_resource_serial(b->resource);
@@ -2163,6 +2169,7 @@ int poulsback_context_textures_capture(struct poulsback_context *c, mesa_shader_
                 return e;
         }
         memset(&t[u], 0, sizeof(t[u]));
+        cap->move_due = false;
         if (stage == MESA_SHADER_VERTEX)
             settle_lod(&b);
         const char *why = stage == MESA_SHADER_VERTEX ? vertex_texture_refusal(&b) : NULL;
@@ -2215,6 +2222,21 @@ void poulsback_context_texture_units_release(struct poulsback_context *c)
 {
     for (uint32_t u = 0; u < SGX535_FS_MAX_SAMPLERS; u++)
         pipe_resource_reference(&c->texture_unit[u].resource, NULL);
+}
+
+void poulsback_context_picture_ended(struct poulsback_context *c)
+{
+    c->moves.picture++;
+    c->moves.bytes = 0;
+    c->picture_frames = 0;
+    if (!c->texture_move_due)
+        return;
+    for (uint32_t u = 0; u < SGX535_FS_MAX_SAMPLERS; u++)
+        if (c->texture_unit[u].kept.move_due)
+            pipe_resource_reference(&c->texture_unit[u].resource, NULL);
+    for (uint32_t i = 0; i < POULSBACK_TEXTURE_CACHE_SIZE; i++)
+        c->texture_cache[i].valid &= !c->texture_cache[i].kept.move_due;
+    c->texture_move_due = false;
 }
 
 int poulsback_context_textures_release(struct poulsback_context *c)

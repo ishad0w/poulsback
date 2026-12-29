@@ -85,7 +85,9 @@ enum poulsback_metrics_stage {
  * (docs/internals/mesa/resources.md#cpu-maps-of-textures-in-the-open-frame). */
 enum poulsback_metrics_rename {
     POULSBACK_METRICS_RENAMED,
-    POULSBACK_METRICS_RENAME_BUSY,     /* a queued job writes or copies it, or a slice owns it */
+    /* a queued job writes or copies it, a slice owns it, or another context's open frame or copy
+     * not yet submitted writes it */
+    POULSBACK_METRICS_RENAME_BUSY,
     POULSBACK_METRICS_RENAME_SIZE,     /* over 1 MiB, or past the frame's rename budget */
     POULSBACK_METRICS_RENAME_TRANSFER, /* a transfer is open on it */
     POULSBACK_METRICS_RENAME_ALLOC,    /* no new storage without a wait */
@@ -98,6 +100,8 @@ void poulsback_metrics_rename(enum poulsback_metrics_rename, uint64_t bytes);
 void poulsback_metrics_shadow_copy(uint64_t bytes);
 /* A colour level without target words, loaded into or stored from its stride image. */
 void poulsback_metrics_target_copy(uint64_t bytes);
+/* a texture's storage moved to write-combined memory, or BACK to write-back memory */
+void poulsback_metrics_texture_move(bool back, uint64_t bytes);
 /* The verdict for UNITS fragment units
  * (docs/internals/mesa/resources.md#npot-repeat-inside-the-box and
  * #npot-chain-within-one-period); VERTICES are those the scans read. A draw that is prepared again,
@@ -175,6 +179,8 @@ void poulsback_metrics_compiled(enum poulsback_metrics_compile);
  * refused, or because its value is new and not the program's first. Where the program is refused,
  * too, such a draw is skipped and counts as well. */
 void poulsback_metrics_fold_generic(void);
+/* A draw's resolved state was stored for later draws; or (AGAIN) a draw took a stored one's. */
+void poulsback_metrics_kept(bool again);
 uint64_t poulsback_metrics_clock(void);
 void poulsback_metrics_elapsed(enum poulsback_metrics_stage, uint64_t start);
 /* A context of SCREEN exists, which opens the client's file; or (ALIVE false) SCREEN goes away. */

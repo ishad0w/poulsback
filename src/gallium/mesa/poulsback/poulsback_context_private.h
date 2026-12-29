@@ -94,6 +94,7 @@ struct state {
     enum state_kind kind;
     unsigned refs;
     bool caller;
+    uint64_t made; /* its number among the context's, from 1; 0: a copy for one draw */
     union {
         struct pipe_rasterizer_state raster;
         struct pipe_blend_state blend;
@@ -203,7 +204,9 @@ struct poulsback_texture_capture {
     struct poulsback_ws_depth *depth[POULSBACK_OPERATION_TEXTURES];
     bool shadow[POULSBACK_OPERATION_TEXTURES]; /* the image is the resource's POT or apron copy */
     uint64_t shadow_gen[POULSBACK_OPERATION_TEXTURES];
-    bool no_memory; /* a form was chosen because memory for the resource's copy was refused */
+    /* memory for the resource's copy was refused: the form serves this frame */
+    bool no_memory;
+    bool move_due; /* the last texture's words are for this picture alone, as below */
 };
 /* Whether B is an NPOT one-level 2D BGRA8 or BGRX8 stride image under REPEAT and LINEAR, or two
  * filters of which the LOD clamps leave LINEAR, which a draw that stays inside the texel-centre box
@@ -467,17 +470,20 @@ struct poulsback_index_plan {
     struct poulsback_flat_entry *flat;
     bool canonical_kept;
     /* A merged plan's sub-draws, borrowed: their lists one after another. PART_ROWS: the sum of
-     * their vertex spans. */
+     * their vertex spans. SPREAD: these may lie apart, as the GPU reads the rows in place
+     * (poulsback_vertex_rows_in_place). APART: they do. */
     struct poulsback_index_plan *parts;
     uint32_t part_count, part_rows;
+    bool spread, apart;
 };
 #define POULSBACK_MERGE_PARTS 32u
 /* The open draw: sub-draws of draw_vbo calls since the last pipe hook, not drawn yet
  * (docs/internals/mesa/draw-state.md#open-calls). ctx() draws it before any state changes. */
 #define POULSBACK_OPEN_DRAWS 128u
 /* The longest list that an open draw's run copies into the stream though the shared index sequence
- * would take it alone. A frame with runs holds POULSBACK_FRAME_WINDOW_DRAWS sub-draws: that many
- * such lists are about the stream's 1 MiB. */
+ * would take it alone, and that a run of rows apart copies though the GPU would read it from that
+ * sequence or its index buffer. A frame with runs holds POULSBACK_FRAME_WINDOW_DRAWS sub-draws: that
+ * many such lists are about the stream's 1 MiB. */
 #define POULSBACK_OPEN_SEQUENCE 512u
 /* An open draw of user pointers holds at most this many rows (its indices are u16) and indices. A
  * call joins only when its copy is cheap: rows within 4 per index plus 32, and
@@ -496,10 +502,11 @@ struct poulsback_open_draw {
      * the latest offsets, are bound by poulsback_context_draw_close */
     unsigned shift;
     unsigned vb_offset[PB_VERTEX_BUFFERS];
-    /* Vertices from user pointers, valid only during their call: the rows (ROW[i], ROWS rows of
-     * buffer i) and u16 indices are copied when a call joins, and drawn as one indexed call.
-     * LATEST, the latest binding, is bound afterwards. The copies stay allocated. */
-    bool user;
+    /* INDEXED: user indices, valid only during their call, are copied as u16 when a call joins, and
+     * drawn as one indexed call. USER: the vertices are user pointers, too: their rows (ROW[i],
+     * ROWS rows of buffer i) are copied, always INDEXED, and LATEST, the latest binding, is bound
+     * afterwards. The copies stay allocated. */
+    bool user, indexed;
     uint32_t rows, indices, calls;
     struct pipe_vertex_buffer latest[PB_VERTEX_BUFFERS];
     uint8_t *row[PB_VERTEX_BUFFERS];
@@ -508,7 +515,7 @@ struct poulsback_open_draw {
     size_t index_room;
     /* Of the members from here on poulsback_context_draw_close copies the COUNT sub-draws alone. */
     uint8_t mode[POULSBACK_OPEN_DRAWS];
-    /* USER: the lowest and highest of each sub-draw's indices, both among them */
+    /* INDEXED: the lowest and highest of each sub-draw's indices, both among them */
     struct {
         uint16_t low, high;
     } bounds[POULSBACK_OPEN_DRAWS];
@@ -623,9 +630,13 @@ void poulsback_index_take(uint16_t *out, const void *indices, unsigned size, uns
 int poulsback_vertex_indices_prepare(struct poulsback_context *, const struct pipe_draw_info *,
                                      const struct pipe_draw_start_count_bias *,
                                      struct poulsback_index_plan *);
-/* Appends the prepared sub-draw Q to RUN (zero but for PARTS, which holds POULSBACK_MERGE_PARTS)
- * when one list takes them all and fetches no more rows than the parts alone. False leaves RUN
- * unchanged. The caller keeps one bias per run and joins no edge list. */
+/* Whether the GPU will read the bound vertices in place, so that rows no index names cost nothing. A
+ * forecast of poulsback_vertex_elements_prepare: where it copies after all, it copies the span. */
+bool poulsback_vertex_rows_in_place(const struct poulsback_context *);
+/* Appends the prepared sub-draw Q to RUN (zero but for SPREAD and PARTS, which holds
+ * POULSBACK_MERGE_PARTS) when one list takes them all and, unless SPREAD, spans no more rows than
+ * the parts alone. False leaves RUN unchanged. The caller keeps one bias per run and joins no edge
+ * list. */
 bool poulsback_vertex_indices_join(struct poulsback_index_plan *run,
                                    const struct poulsback_index_plan *q);
 int poulsback_vertex_indices_emit(struct poulsback_context *, const struct poulsback_index_plan *,
@@ -705,6 +716,9 @@ struct poulsback_slice;
  * apron copy, SHADOW, its generation SHADOW_GEN instead) and for box verdict BOX. */
 struct poulsback_texture_kept {
     bool shadow, box;
+    /* The words last until the picture ends: the storage may move in a later one, or a mipmap pass
+     * derived them, which does not ask for a move. */
+    bool move_due;
     uint64_t shadow_gen, va;
     struct poulsback_ws_image *image;
     struct poulsback_fragment_texture t;
@@ -842,6 +856,7 @@ enum {
     DECLINED_FOLD_ROOM = 16,
     DECLINED_FACES = 32
 };
+#define POULSBACK_KEPT_DRAWS 4u
 struct poulsback_context {
     struct pipe_context base;
     /* POULSBACK_TRACE figures; the clock (ns) is read only while tracing, as on HPET a read is a
@@ -976,9 +991,10 @@ struct poulsback_context {
     uint8_t *index_scratch;
     size_t index_scratch_room;
     struct poulsback_flat_cache *flat;
-    /* Copying a call nothing joins costs a second pass over its rows: after POULSBACK_USER_LONE
-     * user-pointer open draws of one call each (USER_LONE) the next POULSBACK_USER_REST calls are
-     * drawn at once (USER_REST). A second skipped call on USER_SKIP_SERIAL's state would have
+    /* Copying a call nothing joins costs a second pass over its rows or indices: after
+     * POULSBACK_USER_LONE INDEXED open draws of one call each (USER_LONE) the next
+     * POULSBACK_USER_REST such calls are drawn at once (USER_REST). Indices copied for a call that
+     * then cannot open count, too. A second skipped call on USER_SKIP_SERIAL's state would have
      * joined the first, so it opens a draw. */
     uint32_t user_lone, user_rest, user_skip_serial;
     bool user_skipped;
@@ -1013,6 +1029,19 @@ struct poulsback_context {
     struct pipe_resource *chain_depth;
     uint8_t chain_zs_entry;
     uint32_t frame_clear;
+    uint64_t states_made;
+    /* The last resolved draws, whose state a later draw may take again (kept_draw): DRAW is NULL
+     * until the first one is stored; ORDER has the last used first. ARMED: the next operation may be
+     * stored. NEXT: what the next operation draws with. PAUSE: so many calls do not search, REST at
+     * the last time, after MISSED searches in a row (kept_missed). */
+    struct {
+        struct poulsback_kept_draw *draw;
+        uint16_t missed, pause, rest;
+        uint8_t order[POULSBACK_KEPT_DRAWS];
+        bool armed;
+        uint32_t generation; /* of all copies' pixel state: never given twice */
+        struct poulsback_kept_use *next;
+    } kept;
     /* the resource layer's callbacks, which the context's own hooks wrap */
     void *(*resource_map)(struct pipe_context *, struct pipe_resource *, unsigned, unsigned,
                           const struct pipe_box *, struct pipe_transfer **);
@@ -1051,6 +1080,9 @@ struct poulsback_context {
      * planes. */
     uint32_t frame_texture_count;
     uint64_t frame_renamed_bytes; /* storage its texture renames took */
+    /* A picture ends at its swap, or after PICTURE_FRAMES frames without one. */
+    struct poulsback_texture_moves moves;
+    uint32_t picture_frames;
     struct pipe_resource *frame_texture[POULSBACK_CONTEXT_FRAME_TEXTURES];
     struct poulsback_ws_image *frame_image[POULSBACK_CONTEXT_FRAME_TEXTURES];
     struct poulsback_ws_depth *frame_depth[POULSBACK_CONTEXT_FRAME_TEXTURES];
@@ -1072,8 +1104,9 @@ struct poulsback_context {
         struct poulsback_texture_kept kept;
     } texture_cache[POULSBACK_TEXTURE_CACHE_SIZE];
     /* Some of these words read a texture without the copy it had no memory for: they last until the
-     * frame ends, and the next frame asks for the copy again. */
+     * frame ends, and the next frame asks again. */
     bool texture_no_memory;
+    bool texture_move_due; /* some of them are kept with MOVE_DUE */
     /* A container was read (SGX535_FS_APRON_CONTAINER): only then do draws look for one that they
      * read within one period (docs/internals/mesa/resources.md#npot-chain-within-one-period). */
     bool container_seen;
@@ -1358,6 +1391,7 @@ int poulsback_context_inert_object(struct poulsback_context *c);
 /* Whether the open frame samples R. */
 bool poulsback_context_samples(const struct poulsback_context *c, const struct pipe_resource *r);
 int poulsback_context_textures_release(struct poulsback_context *c);
+void poulsback_context_picture_ended(struct poulsback_context *c);
 void poulsback_context_texture_units_release(struct poulsback_context *c);
 /* Occlusion queries. _peek: a draw's counter (ISPB VISTEST and VISREG + 1; 0 outside a query)
  * without its side effects. The frame's query slot is UINT32_MAX without one. After the submit only
