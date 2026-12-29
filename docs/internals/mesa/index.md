@@ -472,7 +472,8 @@ Some names stay visible regardless:
 - GL_ARB_shader_texture_lod is visible on the host fixtures that draw its functions (class
   `host-tested`). On the VAIO P (GMA 500), both `arb_shader_texture_lod-texgrad` and
   `arb_shader_texture_lod-texgradcube` pass, as do the eleven execution shaders tested with
-  Debian i386 Piglit 124bca3c9. The separate `tex-miplevel-selection` cases with known limits
+  Debian's i386 package `piglit 0~git20220119-124bca3c9-1`. The separate
+  `tex-miplevel-selection` cases with known limits
   are under `known_failures` in the file below.
 - GL_NVX_gpu_memory_info and GL_ATI_meminfo follow the kernel's answer (class `memory-size`,
   [video memory](#video-memory)).
