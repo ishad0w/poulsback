@@ -470,8 +470,11 @@ Some names stay visible regardless:
   is listed, and its programs start sooner with their own drawing. A user's
   `+GL_OES_vertex_half_float` lists it. The `poulsback-half-floats` fixture checks both.
 - GL_ARB_shader_texture_lod is visible on the host fixtures that draw its functions (class
-  `host-tested`). Of its 44 piglit tests 17 pass on GMA 500; the others, with the reason for each
-  where it is known, are under `known_failures` in the file below.
+  `host-tested`). On the VAIO P (GMA 500), both `arb_shader_texture_lod-texgrad` and
+  `arb_shader_texture_lod-texgradcube` pass, as do the eleven execution shaders tested with
+  Debian's i386 package `piglit 0~git20220119-124bca3c9-1`. The separate
+  `tex-miplevel-selection` cases with known limits
+  are under `known_failures` in the file below.
 - GL_NVX_gpu_memory_info and GL_ATI_meminfo follow the kernel's answer (class `memory-size`,
   [video memory](#video-memory)).
 - GL_EXT_EGL_image_storage (with GL_EXT_EGL_image_storage_compression, which shares its enable) is

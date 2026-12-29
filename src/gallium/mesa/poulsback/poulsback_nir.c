@@ -18,6 +18,7 @@
 /* The lowerings the fragment compiler's reader takes (nir_lowering.h). */
 #define LOWERED(field) .field = true,
 static const nir_shader_compiler_options fragment_options = {
+    .coarse_ddx = true,
     SGX535_NIR_FRAGMENT_LOWERING(LOWERED).io_options = nir_io_has_intrinsics,
 };
 #undef LOWERED

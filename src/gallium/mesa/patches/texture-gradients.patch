@@ -1,0 +1,14 @@
+Description: Fold matching coarse derivatives to implicit sampling before the framebuffer Y transform changes the derivative operand.
+Forwarded: no
+--- a/src/mesa/state_tracker/st_glsl_to_nir.cpp
++++ b/src/mesa/state_tracker/st_glsl_to_nir.cpp
+@@ -404,3 +404,9 @@
++   if (nir->options->coarse_ddx) {
++      nir_lower_tex_options tex = {};
++      tex.optimize_txd = true;
++      NIR_PASS(progress, nir, nir_lower_tex, &tex);
++   }
++
+    static const gl_state_index16 wposTransformState[STATE_LENGTH] = {
+       STATE_FB_WPOS_Y_TRANSFORM
+    };

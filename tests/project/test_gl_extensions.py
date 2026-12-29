@@ -86,7 +86,7 @@ class GlExtensions(unittest.TestCase):
     def test_every_known_failure_is_of_a_visible_name_and_says_what_fails(self):
         named, unnamed = (POLICY["known_failures"][key] for key in ("named", "unnamed"))
         # A failure that is gone leaves the file and these counts in one change.
-        self.assertEqual((sum(map(len, named.values())), len(unnamed)), (6, 10))
+        self.assertEqual((sum(map(len, named.values())), len(unnamed)), (5, 10))
         for name in (*named, *unnamed):
             self.assertNotEqual(POLICY["extensions"][name], "hidden", name)
         for name in named:

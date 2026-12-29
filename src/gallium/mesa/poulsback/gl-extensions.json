@@ -208,7 +208,6 @@
     "fbo-attachments-blit-scaled-linear": "a linear scaled blit from a rectangle texture against the same blit from a 2D renderbuffer: 8 of 25 scales (0.7, 1.3, 1.7, 1.8, 2.2, 2.3, 2.4, 2.5) differ, each at one pixel by at most 4/255 (GMA 500). Cause unknown. Ruled out: FRCP, which rounded 14 of 15 values correctly and one an ulp low (docs/internals/compiler/vertex.md); the coordinate bias, since a constant shift of 2/4096 texel would fail 18 to 22 scales; a hardware limit"
    },
    "ARB_shader_texture_lod": {
-    "arb_shader_texture_lod-texgradcube": "one pixel beside the quad's far edge: the test asks that a read with gradients equal a plain read, whose LOD the texture unit makes itself; GL lets the two differ",
     "tex-miplevel-selection *gradarb, *lod, *projgradarb and *projlod with 1d, 2d, cube, 1d_projvec4 and 2d_projvec4": "60 of 58212 combinations each, all with a sampler LOD bias of 5 or -5: GL clamps it to GL_MAX_TEXTURE_LOD_BIAS, which is 3.875",
     "tex-miplevel-selection *gradarb, *lod, *projgradarb and *projlod with 3d": "1368 of 58212 draws are refused: a named level under a minimum LOD of 1 or more whose distance from the bias the words do not hold (docs/using/limits.md); the test compares no further than its hundredth failure",
     "tex-miplevel-selection *gradarb, *lod, *projgradarb and *projlod with 1dshadow and 2dshadow": "no end within 60 seconds; cause unknown"
