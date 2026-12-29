@@ -224,7 +224,7 @@ int __wrap_poulsback_ws_render_submit_engine(struct poulsback_ws_render *r,
     frame.left_out = place->no_depth_store;
     if (split)
         memcpy(scratch, tile, sizeof(tile));
-    else if (!place->no_depth_store && !place->zfree)
+    else if (!place->no_depth_store && (!place->zfree || split_open)) /* no chain ends Z-free */
         memory(r, depth, place, tile);
     split_open = split;
     memmove(steps, &steps[step_count], under_way * sizeof(*steps));
@@ -1479,8 +1479,8 @@ static void refused(void)
     never_again();
 }
 /* A frame in two jobs of a split, whose depth goes from one to the next in the engine's scratch:
- * the last one stores at a learnt swap. A program that drops from its first swap can
- * leave that store out, but the next frame must not load the old attachment. */
+ * the last one leaves the store out as an unsplit frame does, also where it draws without depth,
+ * and the next frame must not load the old attachment. */
 static void split(void)
 {
     learn(0);
@@ -1493,12 +1493,10 @@ static void split(void)
         CHECK(!poulsback_ws_render_split_ready(context->render, depth, &place, true));
         CHECK(!poulsback_ws_depth_unref(depth));
         CHECK(!poulsback_context_split_frame(context) && split_open);
-        draw(BOTH, 0.4375, GL_LESS, true);
-        draw(BOTH, 0.3125, GL_LESS, true);
-        const bool drop = first == 1;
-        CHECK(swap() == drop && !split_open && frame.jobs == 1 && right());
-        const unsigned valid = poulsback_resource_zs_valid_mask(mine->depth);
-        CHECK(drop ? !valid : (valid & POULSBACK_ZS_VALID_DEPTH));
+        draw(BOTH, 0.4375, i == 1 ? 0 : GL_LESS, i != 1);
+        draw(BOTH, 0.3125, i == 1 ? 0 : GL_LESS, i != 1);
+        CHECK(swap() && !split_open && frame.jobs == 1 && right());
+        CHECK(!poulsback_resource_zs_valid_mask(mine->depth));
         clean_frame(0);
         CHECK(swap() && right());
     }

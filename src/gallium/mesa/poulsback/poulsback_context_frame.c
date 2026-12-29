@@ -576,16 +576,15 @@ static int flush(struct poulsback_context *c, bool split)
         place.mask_cut = c->job_mask_cut;
         frame_region(c, &use, &place);
         /* At a swap that discards the planes the job stores no depth or stencil, on a kernel that
-         * splits such a job (docs/internals/mesa/frames.md#discarded-window-depth). */
+         * splits such a job (docs/internals/mesa/frames.md#discarded-window-depth). Nor does the
+         * last part of a chain, whose depth came from the scratch, and which the engine never ends
+         * Z-free; a part before it owes the next one its planes. */
         const bool window = ephemeral_window_zs(c);
         poulsback_context_swap_depth_used(c);
         unneeded = c->swap_flush && !split && poulsback_context_swap_depth_unneeded(c, window);
-        /* A program that drops swapped depth can also finish a chain without copying
-         * the scratch back. A learned skip alone never discards a chain's last store. */
-        const bool drop_chain =
-            unneeded && c->swap_depth.drop && c->chain_depth == c->scene_depth_target;
-        zs_skip = !split && (c->chain_depth ? drop_chain : discard || unneeded) && !place.zfree &&
-                  window && poulsback_ws_render_nostore_split(c->render);
+        zs_skip = !split && (discard || unneeded) && window &&
+                  (c->chain_depth ? c->chain_depth == c->scene_depth_target : !place.zfree) &&
+                  poulsback_ws_render_nostore_split(c->render);
         place.no_depth_store = zs_skip;
     }
     if (!e)

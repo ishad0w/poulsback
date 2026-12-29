@@ -130,7 +130,7 @@ struct poulsback_frame_buffer {
     uint8_t format; /* a target's enum poulsback_frame_target */
     bool no_depth_load;
     /* A depth buffer's: its job stores neither plane, its contents discarded (ZLSCTL without
-     * its store bits, FORCEZSTORE among them). Never set on a chain's job. */
+     * its store bits, FORCEZSTORE among them). Of a chain's jobs only the last may set it. */
     bool no_depth_store;
     /* A depth buffer's: the kernel splits a job without store bits
      * (POULSBACK_BO_FEATURE_NOSTORE_SPLIT). Without it every job stores. */
@@ -192,8 +192,8 @@ uint64_t poulsback_frame_program_at(const struct poulsback_frame_writer *, uint3
                                     uint64_t offset, uint32_t *instruction);
 
 /* Opens a frame into one frame slot's buffers (PDS class, POULSBACK_FRAME_PDS_BYTES;
- * GENERAL, POULSBACK_FRAME_VERTEX_BYTES), which no running job reads. Smaller buffers (at least
- * POULSBACK_FRAME_GPU_PDS of PDS) bound the frame by their sizes (poulsback_frame_room). */
+ * GENERAL, up to POULSBACK_FRAME_VERTEX_BYTES), which no running job reads. Smaller buffers (at
+ * least POULSBACK_FRAME_GPU_PDS of PDS) bound the frame by their sizes (poulsback_frame_room). */
 void poulsback_frame_begin(struct poulsback_frame_writer *, const struct poulsback_frame_bo *pds,
                            const struct poulsback_frame_bo *vertices,
                            const struct poulsback_frame_bo *background_code,

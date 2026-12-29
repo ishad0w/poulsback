@@ -484,8 +484,7 @@ Register setup:
 
 - ISP_ZLSCTL loads the attachment or scratch when the job needs it. Every
   intermediate job stores the scratch. The final job stores the attachment
-  unless the [whole-screen swap policy](#programs-that-never-need-old-depth)
-  explicitly allows dropping it.
+  unless it ends at a swap that [discards the window's depth](#discarded-window-depth).
 - The side that is the scratch has ZLOADFORMAT or ZSTOREFORMAT F32Z, the other the
   attachment's format, and the extent is the attachment's row pitch.
 - The load and store bases (0x484 to 0x490) name the scratch on that side, the stencil
@@ -1079,7 +1078,8 @@ no forced load meets an empty tile with PROCESSEMPTY clear), the attachment stay
 and the planes stay invalid. So the next frame loads nothing and keeps its TA depth
 clear.
 
-A split, a chain's part, a slice frame and a Z-free part do not take this skip.
+A split, a slice frame and a Z-free part do not take this skip. Of a chain only the last part
+does: it loads the scratch and stores nothing, also where none of its draws uses depth.
 
 ### GLX and other flushes
 
@@ -1217,23 +1217,22 @@ on GLX and EGL windows and FBOs alike.
 
 The record starts afresh with each frame part (a split's continuation is a frame of its
 own), so it covers that part's draws alone. Every part after a split loads the chain's
-scratch, so it cannot skip a store on account of unchanged depth. Only the last part
-at a whole-screen swap for a program that drops swapped depth can leave the attachment
-invalid and skip its store. A learnt skip alone keeps the store. An intermediate part
-always stores the scratch for its successor. When a frame stores either plane to the
-attachment it stores both because the attachment is packed D24S8.
+scratch, so it cannot skip a store on account of unchanged depth. The last part can still
+leave the store out at a swap that [discards the window's depth](#discarded-window-depth).
+An intermediate part always stores the scratch for its successor. When a frame stores either
+plane to the attachment it stores both because the attachment is packed D24S8.
 
 A job without store bits still splits through the planes its store format holds
 ([split scenes](../kernel/execution.md)), its partial renders storing and reloading the
-same bytes.
+same bytes. A chain's last part does so with the attachment, in its own format.
 
 ### Depthless and Z-free jobs
 
 A frame without a depth attachment and a [Z-free](#z-free-frames) part bind the
 engine's scratch as their depth, which no later job loads, and store nothing into it
 either (the writer's `no_depth`, the engine's `no_depth_store`); their partial renders
-still store and reload it. Chain parts keep their stores, and so does every job that a
-later one loads from.
+still store and reload it. Every job that a later one loads from keeps its stores, and so do
+all parts of a chain but the last.
 
 ### Kernel support
 

@@ -12748,10 +12748,10 @@ static void err_end(char *text, size_t size)
  * or stencil (no ZLS store bit, FORCEZSTORE among them), the attachment still bound, and the
  * planes stay invalid, so the next frame loads nothing. GLX's swap (no invalidate), a flush
  * without END_OF_FRAME after an invalidate, an invalidate followed by a clear or a draw, one of
- * the colour buffer, a Z-free part that keeps its attachment, a split chain's last part and an
- * FBO's depth all store as before. NOSTORE: the kernel splits a job without store bits
- * (POULSBACK_BO_FEATURE_NOSTORE_SPLIT); without it EGL's swap stores too, its ZLSCTL GLX's word,
- * and the planes stay valid. */
+ * the colour buffer, a Z-free part that keeps its attachment and an FBO's depth all store as
+ * before. A split chain's last part stores nothing, either. NOSTORE: the kernel splits a job
+ * without store bits (POULSBACK_BO_FEATURE_NOSTORE_SPLIT); without it EGL's swap stores too, its
+ * ZLSCTL GLX's word, and the planes stay valid. */
 static void window_zs_discard(int fd, bool nostore)
 {
     enum { LOAD = 0x00200026, STORE = 0x004000d0, FORCE_STORE = 0x40 };
@@ -12885,17 +12885,29 @@ static void window_zs_discard(int fd, bool nostore)
     p->flush(p, NULL, PIPE_FLUSH_END_OF_FRAME);
     CHECK(!c->error && !use_submitted.zs && submit_listed && !(submit_zls & LOAD) &&
           (submit_zls & STORE) == STORE);
-    /* A split chain's last part at EGL's swap loads the chain's scratch and stores the
-     * attachment, which ends the chain with its planes valid. */
-    p->clear(p, all, 0xf, 0xff, NULL, &grey, 1.0, 0);
-    p->clear(p, PIPE_CLEAR_DEPTH, 0, 0, &small, &grey, 0.5, 0);
-    CHECK(!entry_split(c, zs, true) && c->chain_depth);
-    p->clear(p, PIPE_CLEAR_DEPTH, 0, 0, &small, &grey, 0.25, 0);
-    p->invalidate_resource(p, zs);
-    submit_zls = 0;
-    p->flush(p, NULL, PIPE_FLUSH_END_OF_FRAME);
-    CHECK(!c->error && !c->chain_depth && (submit_zls & STORE) == STORE &&
-          poulsback_resource_zs_valid_mask(zs) == valid);
+    /* A split chain's last part at EGL's swap loads the chain's scratch, ends the chain and stores
+     * as an unsplit frame's job does: nothing with NOSTORE. So does one that draws without depth
+     * (FLAT), which the engine does not end Z-free in a chain. Where the planes stay invalid the
+     * next frame loads nothing. */
+    for (unsigned flat = 0; flat < 2; flat++) {
+        p->clear(p, all, 0xf, 0xff, NULL, &grey, 1.0, 0);
+        p->clear(p, PIPE_CLEAR_DEPTH, 0, 0, &small, &grey, 0.5, 0);
+        CHECK(!entry_split(c, zs, true) && c->chain_depth);
+        p->clear(p, flat ? PIPE_CLEAR_COLOR0 : PIPE_CLEAR_DEPTH, flat ? 0xf : 0, 0, &small, &grey,
+                 0.25, 0);
+        p->invalidate_resource(p, zs);
+        submit_zls = nostore ? ~0u : 0u;
+        p->flush(p, NULL, PIPE_FLUSH_END_OF_FRAME);
+        CHECK(!c->error && !c->chain_depth && (submit_zls & LOAD) == LOAD &&
+              (submit_zls & STORE) == (nostore ? 0u : STORE) &&
+              poulsback_resource_zs_valid_mask(zs) == (nostore || flat ? 0u : valid));
+        if (poulsback_resource_zs_valid_mask(zs))
+            continue;
+        p->clear(p, PIPE_CLEAR_DEPTH, 0, 0, &small, &grey, 0.25, 0);
+        submit_zls = ~0u;
+        p->flush(p, NULL, 0);
+        CHECK(!c->error && !(submit_zls & LOAD) && poulsback_resource_zs_valid_mask(zs) == valid);
+    }
     /* an FBO's colour with the same depth: not a window's, so an invalidate leaves the swap's
      * job storing */
     fb.cbufs[0] = (struct pipe_surface){.texture = fbo, .format = fbo->format};
@@ -12922,7 +12934,7 @@ static void window_zs_discard(int fd, bool nostore)
     frame_submits = previous;
     engine_features = POULSBACK_BO_FEATURE_NOSTORE_SPLIT | POULSBACK_BO_FEATURE_CODE_WRITE;
     CHECK((code_writes != codes) == nostore);
-    printf("window depth discard%s: EGL's swap stores %s; GLX, FBOs, Z-free and chain parts and "
+    printf("window depth discard%s: EGL's swap stores %s; GLX, FBOs, Z-free parts and "
            "redefined planes store\n",
            nostore ? "" : " (older kernel)", nostore ? "no depth or stencil" : "as GLX's");
 }

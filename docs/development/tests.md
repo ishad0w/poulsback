@@ -1154,8 +1154,8 @@ A NIR/model comparison has host scope, separate from device execution or API con
 - a container held for every operation of a call;
 - the depth entry's validity across a window frame's parts and after a split chain given up;
 - the [discarded window depth](../internals/mesa/frames.md#discarded-window-depth) at EGL's swap
-  and at GLX's over the whole screen (Z-free and chain parts store; on a kernel without
-  `NOSTORE_SPLIT` the swap's ZLSCTL is GLX's);
+  and at GLX's over the whole screen (a split chain's last part, too; a Z-free part that keeps its
+  attachment stores; on a kernel without `NOSTORE_SPLIT` the swap's ZLSCTL is GLX's);
 - the fence system calls a job costs;
 - a GPU loss counted by whichever call reads the failed job first, a CPU map's wait too, not again
   for a context that has stopped for it or reported it, and not by the release of a destroyed
