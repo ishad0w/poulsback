@@ -379,6 +379,34 @@ static void two_transfers(struct pipe_context *ctx, struct pipe_screen *screen,
               ((const uint8_t *)g.cpu)[1024 + 32] != 0x33);
         pipe_resource_reference(&ib, NULL);
     }
+    /* Stream through a fully initialised buffer. A later, shorter fetch must not
+     * hide the end of an earlier one. A write over the last byte still renames. */
+    {
+        struct pipe_resource *vb = screen->resource_create(screen, &t);
+        struct poulsback_resource *vr = (struct poulsback_resource *)vb;
+        struct poulsback_resource_gpu g;
+        const uint64_t seq = poulsback_ws_render_frame_sequence(b);
+        CHECK(vb && seq);
+        ctx->buffer_subdata(ctx, vb, 0, 0, BUFFER_BYTES, fresh);
+        CHECK(!poulsback_resource_buffer_fetch(vb, seq, 64, 128, &g));
+        CHECK(!poulsback_resource_buffer_fetch(vb, seq, 0, 64, &g));
+        memset(model, 0x55, 16);
+        ctx->buffer_subdata(ctx, vb, 0, 128, 16, model);
+        CHECK(vr->cpu == g.cpu && !d->error && !memcmp(vr->cpu + 128, model, 16));
+        ctx->buffer_subdata(ctx, vb, 0, 127, 16, model);
+        CHECK(vr->cpu != g.cpu && !d->error && ((const uint8_t *)g.cpu)[127] == 0xaa &&
+              vr->cpu[127] == 0x55 && vr->cpu[143] == 0x55);
+        CHECK(!poulsback_resource_buffer_fetch(vb, seq, 0, 32, &g));
+        ctx->buffer_subdata(ctx, vb, 0, 32, 16, model);
+        CHECK(vr->cpu == g.cpu && !d->error);
+        /* A direct index list in the same storage also keeps its bytes. */
+        CHECK(!poulsback_resource_buffer_read(vb, seq, 256, 64, &g));
+        CHECK(!poulsback_resource_buffer_fetch(vb, seq, 0, 32, &g));
+        ctx->buffer_subdata(ctx, vb, 0, 256, 16, model);
+        CHECK(vr->cpu != g.cpu && !d->error && ((const uint8_t *)g.cpu)[256] == 0xaa &&
+              vr->cpu[256] == 0x55);
+        pipe_resource_reference(&vb, NULL);
+    }
     ws->renders = b->next;
     free(b);
     for (unsigned i = 0; i < 3; i++)

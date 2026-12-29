@@ -59,6 +59,8 @@ struct poulsback_resource {
     /* The hull of the bytes ever written; a write elsewhere needs no rename or wait. WRITES counts
      * a buffer's CPU writes, and RANGES are the index ranges scanned since the last. */
     struct util_range valid;
+    /* Exclusive upper bound of GPU reads on this storage, including vertex DMA padding. */
+    uint64_t read_end;
     uint32_t writes;
     /* An invalidation could not replace busy storage: until a write does, or finds it idle,
      * unsynchronized writes are synchronized. */
@@ -2080,23 +2082,29 @@ static int buffer_rename(struct poulsback_resource_domain *d, struct poulsback_r
         reclaim(d);
         ret = poulsback_slab_rename(d->slab, &r->storage, offset, bytes, zero);
     }
+    if (!ret)
+        r->read_end = 0;
     return ret;
 }
-/* Before a CPU write of [offset, offset + bytes): storage that a job may still read is replaced,
- * so the write neither waits for it nor flushes. Where the new storage was refused, the retry after
- * the reclaim may wait in the kernel, up to 2 s. */
+/* Replace storage if a job may still read bytes in [offset, offset + bytes). A zero byte
+ * count requests a full copy. After a reclaim the retry may wait in the kernel up to 2 s. */
 static int buffer_write(struct poulsback_resource_domain *d, struct poulsback_resource *r,
                         uint64_t offset, uint64_t bytes)
 {
-    int ret;
-    /* bytes never written hold nothing a job could read */
-    const bool fresh =
-        bytes && !util_ranges_intersect(&r->valid, (unsigned)offset, (unsigned)(offset + bytes));
+    int ret = 0;
+    /* A stream can append past every fetch even if the whole buffer was initialised. */
+    const bool spare =
+        bytes && (offset >= r->read_end ||
+                  !util_ranges_intersect(&r->valid, (unsigned)offset, (unsigned)(offset + bytes)));
     buffer_written(r);
-    buffers_completed(d);
-    ret = fresh ? 0 : buffer_rename(d, r, offset, bytes, false);
-    r->cpu = r->storage->cpu;
-    r->kept_busy &= fresh || ret;
+    if (!spare) {
+        buffers_completed(d);
+        ret = buffer_rename(d, r, offset, bytes, false);
+        if (!ret) {
+            r->cpu = r->storage->cpu;
+            r->kept_busy = false;
+        }
+    }
     if (bytes)
         util_range_add(&r->base, &r->valid, (unsigned)offset, (unsigned)(offset + bytes));
     return ret;
@@ -2358,8 +2366,13 @@ static int buffer_use(struct pipe_resource *base, uint64_t sequence, size_t offs
     if (!ret && sequence)
         ret = pin(d, sequence, r->storage);
     if (!ret) {
-        if (sequence)
+        if (sequence) {
             poulsback_slab_use(r->storage, sequence);
+            if (!fetch)
+                r->read_end = r->cpu_bytes;
+            else if (fetch[1] > r->read_end)
+                r->read_end = fetch[1];
+        }
         if (bytes)
             util_range_add(base, &r->valid, (unsigned)offset, (unsigned)(offset + bytes));
         *out = (struct poulsback_resource_gpu){r->storage->handle, r->storage->gpu_va, r->cpu_bytes,

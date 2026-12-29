@@ -249,14 +249,17 @@ The GPU only reads these buffers, so CPU reads need no GPU wait.
 
 A write must not overwrite bytes that a GPU job can still read.
 
-- **Rename.** Writes to busy storage by subdata, discard maps, clear or copy
-  destination rename it and preserve bytes outside the write. The old span lives
+- **Rename.** Subdata, discard maps, clear and copy destinations that may overlap a GPU
+  read rename busy storage and preserve bytes outside the write. The old span lives
   through its reader's completion. Without room for the new one, also after
   [the retry](#buffer-allocation-and-out-of-memory), a map returns `NULL` and the buffer
   keeps its storage.
-- **In place.** `UNSYNCHRONIZED` range writes stay in place, and so do writes of bytes
-  that nothing has written before. The exception is a buffer whose
-  [invalidation](#invalidated-buffers) kept busy storage.
+- **In place.** Writes of bytes that nothing has written before stay in place. A subdata,
+  range discard or copy can also append after every vertex fetch on this storage, even
+  when the application initialised the entire buffer. The driver keeps the highest
+  exclusive fetch end, including DMA padding, across all readers until it replaces the
+  storage. Other GPU reads conservatively cover the whole buffer. `UNSYNCHRONIZED` range
+  writes stay in place unless an [invalidation](#invalidated-buffers) kept busy storage.
 - **Wait.** Other synchronized write maps flush, then wait without a deadline on the
   fences the storage's BO reservation holds (`DMA_BUF_IOCTL_EXPORT_SYNC_FILE`), so
   jobs of every context and process count. A hung job ends at the kernel's job
