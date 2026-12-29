@@ -585,9 +585,12 @@ by HOLD.
 ## Reading GPU memory on Atom
 
 **What.** `CPU_WC` BOs are write-combined: the X front and the scanout images, the window back
-buffers Mesa places there, imports of such BOs, native depth planes, Mesa's engine streams, video
-surfaces, the VA bitstream ring and the Xv overlay ring. The CPU writes them freely: writes combine
-into bus bursts. It avoids reading them:
+buffers Mesa places there, imports of such BOs, textures that the CPU has finished with
+([which](../mesa/resources.md#write-combined-texture-memory)), native depth planes, Mesa's engine
+streams, video surfaces, the VA bitstream ring and the Xv overlay ring. The CPU writes them freely:
+writes combine into bus bursts, and the `wmb()` before the write that wakes the microkernel
+(`mk_ring_kick_locked`) empties the CPU's combining buffers, so a job reads what was stored before
+its submit. It avoids reading them:
 
 - the 2D core copies the box into write-back memory first, and the CPU reads that: Mesa's
   [staged reads](../mesa/index.md#staged-reads-of-write-combined-images) and the DDX's
@@ -654,6 +657,10 @@ is chosen:
   to WC: about 47 ms for a 1080p surface with glibc and 145 ms with musl on the VAIO P.
 - Mesa image reads the 2D core does not stage read the WC pages: boxes under 4,096 pixels, maps for
   both reading and writing, and stages the 2D core refuses.
+- A laid-out texture that moved to write-combined memory is read once, by the copy that brings it
+  back ([when](../mesa/resources.md#write-combined-texture-memory)): up to 6 MiB for a read, 1 MiB
+  for a write, unless that replaces every texel. Without memory for that copy, or while a frame of
+  another context draws into it, the CPU reads it where it is.
 - A `GetImage` under 4,096 pixels reads the WC pixmap through fb's `memcpy`: the glibc rate, or on
   the Atom Z5xx a third of it with musl.
 - glReadPixels of depth or stencil reads the WC depth plane per pixel and is never staged; the
@@ -667,7 +674,7 @@ is chosen:
 
 Large buffers still allocated per operation: VA copies each client buffer, slice data included,
 into its own allocation; Mesa's CPU copies into unreachable levels, staged copies into twiddled
-levels, texture renames, DXT decodes and depth detiles allocate per call.
+levels, DXT decodes and depth detiles allocate per call.
 
 fbcon reads nothing back: the kernel configuration leaves `FRAMEBUFFER_CONSOLE_LEGACY_ACCELERATION`
 off, so the console redraws text when it scrolls.

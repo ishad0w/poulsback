@@ -3569,6 +3569,8 @@ static void flush(struct pipe_context *p, struct pipe_fence_handle **f, unsigned
     if (c->swap_flush)
         poulsback_context_swapped(c);
     c->swap_flush = false;
+    if (flags & PIPE_FLUSH_END_OF_FRAME)
+        poulsback_context_picture_ended(c);
     poulsback_metrics_elapsed(POULSBACK_METRICS_NS_FRAME_WRITER, written);
     if (e && !poulsback_context_capacity(e))
         fail(c, e);
@@ -3796,6 +3798,7 @@ struct pipe_context *poulsback_context_create(struct pipe_screen *s, void *priv,
     if (!c->failed_fence || !c->signalled_fence)
         return not_created(c, -ENOMEM);
     c->sample_mask = UINT_MAX;
+    c->moves.picture = 1;
     c->robust_access = flags & PIPE_CONTEXT_ROBUST_BUFFER_ACCESS;
     c->base.stream_uploader = u_upload_create_default(&c->base);
     if (!c->base.stream_uploader)

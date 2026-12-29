@@ -5,6 +5,7 @@
 #ifndef POULSBACK_TEST_CAPTABLE_H
 #define POULSBACK_TEST_CAPTABLE_H
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 /* What the kernel was asked for since the table last cleared it. */
@@ -21,6 +22,8 @@ extern struct captable_kernel captable_kernel;
 int captable_device(void);
 /* The BOs whose memory the kernel still has: a handle, a view or a dma-buf holds each. */
 unsigned captable_held(void);
+/* The flags of the BO HANDLE, and its first BYTES bytes into OUT. */
+uint32_t captable_bo(uint32_t handle, void *out, size_t bytes);
 /* The next TIMES creations of a BO of BYTES or more are refused for want of memory. */
 void captable_refuse(uint64_t bytes, unsigned times);
 /* So are the next TIMES jobs. */

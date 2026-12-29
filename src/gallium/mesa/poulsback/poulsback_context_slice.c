@@ -213,21 +213,22 @@ int poulsback_context_slice_prepare(struct poulsback_context *c)
     if (!e)
         e = poulsback_resource_render_create(c->base.screen, &s->render);
     if (!e)
-        e = poulsback_resource_image_acquire(r, &s->canonical_image);
-    if (!e)
         e = poulsback_resource_image_acquire(s->scratch, &s->scratch_image);
+    /* from here on the volume keeps the storage that the programs' words name */
+    if (!e) {
+        e = poulsback_resource_slice_begin(r, &c->base);
+        s->owned = !e;
+    }
+    if (!e)
+        e = poulsback_resource_image_acquire(r, &s->canonical_image);
     if (!e)
         e = raw_programs(c, s, px, py, pz);
     if (!e)
         e = raw_prepare(c, s);
     if (!e)
         e = poulsback_ws_render_publication_prepare(c->render, false);
-    if (!e)
-        e = poulsback_resource_slice_begin(r, &c->base);
-    if (!e)
-        s->owned = true;
     if (e) {
-        const int cleanup = slice_release(c);
+        const int cleanup = poulsback_context_slice_destroy(c);
         return e ? e : cleanup;
     }
     return 0;

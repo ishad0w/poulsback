@@ -73,9 +73,10 @@ static inline enum poulsback_ws_placement poulsback_ws_window_placement(bool fli
 int poulsback_ws_image_create(struct poulsback_ws *ws, const struct poulsback_ws_layout *layout,
                               enum poulsback_ws_placement placement,
                               struct poulsback_ws_image **out);
-/* Byte backing for textures, without an image layout. Above POULSBACK_IMAGE_MAX_BYTES it cannot be
- * exported. */
+/* Byte backing for textures, WB or WC, without an image layout. Above POULSBACK_IMAGE_MAX_BYTES it
+ * cannot be exported. */
 int poulsback_ws_image_create_storage(struct poulsback_ws *ws, uint32_t bytes,
+                                      enum poulsback_ws_placement placement,
                                       struct poulsback_ws_image **out);
 /* Whether LAYOUT is that of the mode shown now. */
 bool poulsback_ws_scanout_matches(const struct poulsback_ws *ws,

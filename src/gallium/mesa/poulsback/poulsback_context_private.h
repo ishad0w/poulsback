@@ -203,7 +203,9 @@ struct poulsback_texture_capture {
     struct poulsback_ws_depth *depth[POULSBACK_OPERATION_TEXTURES];
     bool shadow[POULSBACK_OPERATION_TEXTURES]; /* the image is the resource's POT or apron copy */
     uint64_t shadow_gen[POULSBACK_OPERATION_TEXTURES];
-    bool no_memory; /* a form was chosen because memory for the resource's copy was refused */
+    /* memory for the resource's copy was refused: the form serves this frame */
+    bool no_memory;
+    bool move_due; /* the last texture's words are for this picture alone, as below */
 };
 /* Whether B is an NPOT one-level 2D BGRA8 or BGRX8 stride image under REPEAT and LINEAR, or two
  * filters of which the LOD clamps leave LINEAR, which a draw that stays inside the texel-centre box
@@ -705,6 +707,9 @@ struct poulsback_slice;
  * apron copy, SHADOW, its generation SHADOW_GEN instead) and for box verdict BOX. */
 struct poulsback_texture_kept {
     bool shadow, box;
+    /* The words last until the picture ends: the storage may move in a later one, or a mipmap pass
+     * derived them, which does not ask for a move. */
+    bool move_due;
     uint64_t shadow_gen, va;
     struct poulsback_ws_image *image;
     struct poulsback_fragment_texture t;
@@ -1051,6 +1056,9 @@ struct poulsback_context {
      * planes. */
     uint32_t frame_texture_count;
     uint64_t frame_renamed_bytes; /* storage its texture renames took */
+    /* A picture ends at its swap, or after PICTURE_FRAMES frames without one. */
+    struct poulsback_texture_moves moves;
+    uint32_t picture_frames;
     struct pipe_resource *frame_texture[POULSBACK_CONTEXT_FRAME_TEXTURES];
     struct poulsback_ws_image *frame_image[POULSBACK_CONTEXT_FRAME_TEXTURES];
     struct poulsback_ws_depth *frame_depth[POULSBACK_CONTEXT_FRAME_TEXTURES];
@@ -1072,8 +1080,9 @@ struct poulsback_context {
         struct poulsback_texture_kept kept;
     } texture_cache[POULSBACK_TEXTURE_CACHE_SIZE];
     /* Some of these words read a texture without the copy it had no memory for: they last until the
-     * frame ends, and the next frame asks for the copy again. */
+     * frame ends, and the next frame asks again. */
     bool texture_no_memory;
+    bool texture_move_due; /* some of them are kept with MOVE_DUE */
     /* A container was read (SGX535_FS_APRON_CONTAINER): only then do draws look for one that they
      * read within one period (docs/internals/mesa/resources.md#npot-chain-within-one-period). */
     bool container_seen;
@@ -1358,6 +1367,7 @@ int poulsback_context_inert_object(struct poulsback_context *c);
 /* Whether the open frame samples R. */
 bool poulsback_context_samples(const struct poulsback_context *c, const struct pipe_resource *r);
 int poulsback_context_textures_release(struct poulsback_context *c);
+void poulsback_context_picture_ended(struct poulsback_context *c);
 void poulsback_context_texture_units_release(struct poulsback_context *c);
 /* Occlusion queries. _peek: a draw's counter (ISPB VISTEST and VISREG + 1; 0 outside a query)
  * without its side effects. The frame's query slot is UINT32_MAX without one. After the submit only
