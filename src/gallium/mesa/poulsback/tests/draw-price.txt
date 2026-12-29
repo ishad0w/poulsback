@@ -2,7 +2,7 @@
 # tools/draw_price.py in make check-gallium, for the GCC version of tools/ci/check-image.sh.
 gcc 12.2.0
 arrays 29195
-begin 22925
+begin 22017
 joined 2267
 plain 12299
 pointruns 2216

@@ -459,9 +459,10 @@ The copies are the context's, kept for the next open calls.
 
 ### Maps beside open calls
 
-Between two such calls Mesa's vbo maps the tail of the vertex buffer it has just
-drawn from, unsynchronized and write-only, starting at the first byte past the
-vertices it drew, and writes the next vertices there.
+Mesa's vbo keeps the buffer of `glBegin` vertices mapped, unsynchronized and
+write-only, until its 512 KiB are used (`vertex-buffer-mapped.patch`). It writes the
+next vertices past those it has drawn and names them with an explicit flush before
+their draw. Mapping the buffer anew for each draw would cost more than the flush.
 
 The open calls record, per vertex buffer, the hull of the bytes their elements
 fetch (the DMA's padding of a row included; the bindings of one buffer share one
@@ -501,9 +502,13 @@ So no byte an open or queued draw reads lies in the box of an open transfer, unl
 writes with explicit flushes: checked at the map, at each join and at the fetch. An unmap ends a
 transfer's claim on its box, and a later map is checked again.
 
+A map that only reads may lie over one that discards nothing and whose writes are
+unsynchronized and flushed explicitly. Mesa's feedback and selection read the `glBegin` vertices so.
+
 The `open_map_*`, `open_join_closed_transfer` and `fetch_*` counters count the
-kept maps, each refusal by its reason, and the fetches served or held up beside a
-map.
+kept maps, each refusal by its reason, and the fetches served beside a map of other
+bytes or held up. A fetch beside maps that all name their writes is served without a
+look at each, and is not counted.
 
 ### Constants, flat shading and ownership
 

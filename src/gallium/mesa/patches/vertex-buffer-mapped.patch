@@ -1,0 +1,100 @@
+Description: Keep the glBegin vertex buffer mapped across draws on a driver without persistent maps, and name each draw's writes with a flush.
+Forwarded: not-needed
+--- a/src/mesa/vbo/vbo_exec_draw.c
++++ b/src/mesa/vbo/vbo_exec_draw.c
+@@ -158,7 +158,42 @@
+ 
+ 
+ /**
+- * Unmap the VBO.  This is called before drawing.
++ * Whether the VBO stays mapped while draws read what was written before. A
++ * driver without persistent maps then takes maps that name their writes, as
++ * poulsback does, unless an option makes every map wait for the GPU.
++ */
++static bool
++vbo_exec_vtx_stays_mapped(const struct gl_context *ctx)
++{
++   return ctx->Extensions.ARB_buffer_storage ||
++          !ctx->Const.ForceMapBufferSynchronized;
++}
++
++/**
++ * Name what was written since the last draw to a driver without persistent
++ * maps.
++ */
++static void
++vbo_exec_vtx_flush_mapped(struct vbo_exec_context *exec)
++{
++   struct gl_context *ctx = gl_context_from_vbo_exec(exec);
++
++   if (!ctx->Extensions.ARB_buffer_storage) {
++      GLintptr offset = exec->vtx.buffer_used -
++                        exec->vtx.bufferobj->Mappings[MAP_INTERNAL].Offset;
++      GLsizeiptr length = (exec->vtx.buffer_ptr - exec->vtx.buffer_map) *
++                          sizeof(float);
++
++      if (length)
++         _mesa_bufferobj_flush_mapped_range(ctx, offset, length,
++                                            exec->vtx.bufferobj,
++                                            MAP_INTERNAL);
++   }
++}
++
++/**
++ * Unmap the VBO.  This is called when it is full, and before drawing if it
++ * does not stay mapped.
+  */
+ static void
+ vbo_exec_vtx_unmap(struct vbo_exec_context *exec)
+@@ -166,17 +201,7 @@
+    if (exec->vtx.bufferobj) {
+       struct gl_context *ctx = gl_context_from_vbo_exec(exec);
+ 
+-      if (!ctx->Extensions.ARB_buffer_storage) {
+-         GLintptr offset = exec->vtx.buffer_used -
+-                           exec->vtx.bufferobj->Mappings[MAP_INTERNAL].Offset;
+-         GLsizeiptr length = (exec->vtx.buffer_ptr - exec->vtx.buffer_map) *
+-                             sizeof(float);
+-
+-         if (length)
+-            _mesa_bufferobj_flush_mapped_range(ctx, offset, length,
+-                                               exec->vtx.bufferobj,
+-                                               MAP_INTERNAL);
+-      }
++      vbo_exec_vtx_flush_mapped(exec);
+ 
+       exec->vtx.buffer_used += (exec->vtx.buffer_ptr -
+                                 exec->vtx.buffer_map) * sizeof(float);
+@@ -219,6 +244,11 @@
+       accessRange |= GL_MAP_PERSISTENT_BIT |
+                      GL_MAP_COHERENT_BIT |
+                      GL_MAP_READ_BIT;
++   } else if (vbo_exec_vtx_stays_mapped(ctx)) {
++      /* It discards nothing that a draw may read, and waits where the driver
++       * has to.
++       */
++      accessRange |= GL_MAP_FLUSH_EXPLICIT_BIT;
+    } else {
+       accessRange |= GL_MAP_INVALIDATE_RANGE_BIT |
+                      GL_MAP_FLUSH_EXPLICIT_BIT |
+@@ -309,8 +339,7 @@
+ {
+    struct gl_context *ctx = gl_context_from_vbo_exec(exec);
+ 
+-   /* Only unmap if persistent mappings are unsupported. */
+-   bool persistent_mapping = ctx->Extensions.ARB_buffer_storage &&
++   bool persistent_mapping = vbo_exec_vtx_stays_mapped(ctx) &&
+                              exec->vtx.bufferobj &&
+                              exec->vtx.buffer_map;
+ 
+@@ -332,7 +361,9 @@
+          if (ctx->NewState)
+             _mesa_update_state(ctx);
+ 
+-         if (!persistent_mapping)
++         if (persistent_mapping)
++            vbo_exec_vtx_flush_mapped(exec);
++         else
+             vbo_exec_vtx_unmap(exec);
+ 
+          assert(ctx->NewState == 0);

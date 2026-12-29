@@ -17088,8 +17088,38 @@ static void transfer_waits(int fd)
     struct poulsback_ws_image *image = NULL;
     CHECK(!poulsback_resource_image_acquire(r, &image) && image && atomic_load(&h.state) == 2);
     CHECK(!pthread_join(thread, NULL) && !poulsback_ws_image_unref(image));
-    const struct pipe_box box = {.width = 4, .height = 4, .depth = 1};
+    /* also while this thread has a buffer mapped that names its writes, as Mesa's glBegin buffer
+     * stays; beside any other map of its own it does not wait */
+    const struct pipe_resource bytes = {.target = PIPE_BUFFER,
+                                        .format = PIPE_FORMAT_R8_UNORM,
+                                        .width0 = 4096,
+                                        .height0 = 1,
+                                        .depth0 = 1,
+                                        .array_size = 1};
+    struct pipe_resource *buffer = screen.resource_create(&screen, &bytes);
+    const struct pipe_box whole = {.width = 4096, .height = 1, .depth = 1};
     struct pipe_transfer *t = NULL;
+    CHECK(buffer);
+    for (unsigned named = 0; named < 2; named++) {
+        CHECK(other.buffer_map(&other, buffer, 0,
+                               PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED |
+                                   (named ? PIPE_MAP_FLUSH_EXPLICIT : PIPE_MAP_DISCARD_RANGE),
+                               &whole, &t) &&
+              t);
+        atomic_store(&h.state, 0);
+        CHECK(!pthread_create(&thread, NULL, transfer_holder_run, &h));
+        while (atomic_load(&h.state) < 1)
+            usleep(1000);
+        image = NULL;
+        CHECK(poulsback_resource_image_acquire(r, &image) == (named ? 0 : -EBUSY) &&
+              !image == !named);
+        CHECK(!named || atomic_load(&h.state) == 2);
+        CHECK(!pthread_join(thread, NULL) && (!image || !poulsback_ws_image_unref(image)));
+        other.buffer_unmap(&other, t);
+    }
+    pipe_resource_reference(&buffer, NULL);
+    const struct pipe_box box = {.width = 4, .height = 4, .depth = 1};
+    t = NULL;
     CHECK(other.texture_map(&other, r, 0, PIPE_MAP_READ, &box, &t) && t);
     image = NULL;
     CHECK(poulsback_resource_image_acquire(r, &image) == -EBUSY && !image);
