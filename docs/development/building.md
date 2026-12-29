@@ -1389,6 +1389,7 @@ the pinned Mesa contains that commit.
 | `late-cached-program.patch` | a program from the on-disk cache or a program binary that contexts share is compiled for the GPU at its first draw instead of at its link | no |
 | `whole-screen-swap.patch` | tells the driver at a GLX swap that the window covers the whole screen | not-needed |
 | `display-list-pool.patch` | keeps one shared buffer of display lists for new lists, whatever memory size the driver reports | not-needed |
+| `texture-gradients.patch` | a texture read with the derivatives of its own coordinate becomes a plain read for a driver whose derivatives are one per quad, but not under a projector | no |
 
 The libglvnd build configures `poulsback` as the vendor and the sole Gallium driver. Alpine instead
 builds the system Mesa layout with the Poulsback driver and softpipe.

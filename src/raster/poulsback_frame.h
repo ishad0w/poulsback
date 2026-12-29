@@ -36,7 +36,9 @@
  * converted indices, constant blocks). */
 #define POULSBACK_FRAME_PDS_BYTES 524288u
 #define POULSBACK_FRAME_GPU_PDS 65536u
-#define POULSBACK_FRAME_VERTEX_BYTES (1u << 20)
+/* Upper bound for a regular slot; its allocation may be smaller. */
+#define POULSBACK_FRAME_VERTEX_BYTES (4u << 20)
+#define POULSBACK_FRAME_STREAM_STEP (512u << 10)
 /* glDrawArrays' indices: 0, 1, ... in the writer's u16 sequence. */
 #define POULSBACK_FRAME_SEQUENCE 65536u
 
@@ -128,7 +130,7 @@ struct poulsback_frame_buffer {
     uint8_t format; /* a target's enum poulsback_frame_target */
     bool no_depth_load;
     /* A depth buffer's: its job stores neither plane, its contents discarded (ZLSCTL without
-     * its store bits, FORCEZSTORE among them). Never set on a chain's job. */
+     * its store bits, FORCEZSTORE among them). Of a chain's jobs only the last may set it. */
     bool no_depth_store;
     /* A depth buffer's: the kernel splits a job without store bits
      * (POULSBACK_BO_FEATURE_NOSTORE_SPLIT). Without it every job stores. */
@@ -155,6 +157,7 @@ struct poulsback_frame_buffer {
 /* SUBMIT's variable part: the BO list and both register tables. */
 struct poulsback_frame_job {
     uint32_t width, height, bo_count, ta_count, raster_count;
+    uint32_t stream_bytes; /* bytes consumed by this job in the slot's vertex stream */
     /* SUBMIT's continuation: the background that loads the target in the
      * renders after a partial render; 0 when the frame cannot provide one. */
     uint32_t continuation;
@@ -189,8 +192,8 @@ uint64_t poulsback_frame_program_at(const struct poulsback_frame_writer *, uint3
                                     uint64_t offset, uint32_t *instruction);
 
 /* Opens a frame into one frame slot's buffers (PDS class, POULSBACK_FRAME_PDS_BYTES;
- * GENERAL, POULSBACK_FRAME_VERTEX_BYTES), which no running job reads. Smaller buffers (at least
- * POULSBACK_FRAME_GPU_PDS of PDS) bound the frame by their sizes (poulsback_frame_room). */
+ * GENERAL, up to POULSBACK_FRAME_VERTEX_BYTES), which no running job reads. Smaller buffers (at
+ * least POULSBACK_FRAME_GPU_PDS of PDS) bound the frame by their sizes (poulsback_frame_room). */
 void poulsback_frame_begin(struct poulsback_frame_writer *, const struct poulsback_frame_bo *pds,
                            const struct poulsback_frame_bo *vertices,
                            const struct poulsback_frame_bo *background_code,
@@ -223,7 +226,8 @@ int poulsback_frame_end(struct poulsback_frame_writer *,
                         const struct poulsback_frame_buffer *target,
                         const struct poulsback_frame_buffer *depth, struct poulsback_frame_job *);
 /* A GPU-shaded draw. Addresses lie in BOs the caller names: the writer lists
- * them in the frame's SUBMIT (at most POULSBACK_FRAME_EXTRA_BOS per frame: SUBMIT's places less
+ * them in the frame's SUBMIT (POULSBACK_FRAME_EXTRA_BOS always available, plus unused template
+ * arena places after the first draw when no template needs building: SUBMIT's places less
  * the frame's own, its continuation's two, the engine's query BO and its slot's witness BO). */
 #define POULSBACK_FRAME_GPU_ELEMENTS 8u
 #define POULSBACK_FRAME_VERTEX_TEXTURES 16u
@@ -269,6 +273,11 @@ bool poulsback_frame_room(const struct poulsback_frame_writer *,
 bool poulsback_frame_room_in(const struct poulsback_frame_writer *,
                              const struct poulsback_frame_space *, uint64_t pds_bytes,
                              uint64_t vertex_bytes);
+/* After NO_FIT in a regular slot, report the stream demand if it was the only limit.
+ * Only an empty stream with no prepared work may be replaced. Zero means retry preparation. */
+int poulsback_frame_stream_miss(struct poulsback_frame_writer *,
+                                const struct poulsback_frame_space *,
+                                struct poulsback_frame_bo *slot, uint32_t *need);
 struct poulsback_frame_gpu_element {
     uint32_t handle;  /* the BO holding the data */
     uint64_t address; /* vertex 0's first dword: vertex I's at + I × stride */

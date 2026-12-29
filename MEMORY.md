@@ -32,6 +32,8 @@ What the driver does today, and where each limit is explained.
   logic operations, alpha/discard and depth feedback into GPU draws. The source
   also connects bounded 2D sampling, scissor objects and target preservation;
   full texture/FBO and API qualification remain open.
+- [Regular frame slots](docs/internals/mesa/frames.md#vertex-stream-sizing) adapt their
+  vertex streams to recent demand. A stream with live addresses never moves.
 - [Graphics](docs/internals/mesa/index.md) owns exact integration limits;
   [Compiler](docs/internals/compiler/index.md) owns shader limits. Source
   integration and device qualification have separate evidence scopes.

@@ -2128,7 +2128,15 @@ does. It is refused by name where the words lack its bias, as above, and the sam
 words: under CLAMP_TO_BORDER, for RGBA16F and for a volume, in a program without room for them, and
 inside control flow of a program with per-pixel flow.
 
-Its reads with gradients of their own (`texture2DGradARB` and the like) become reads at the LOD that
+When both gradients are the coordinate's own coarse derivatives, Mesa's `optimize_txd` can use
+the texture unit's implicit LOD, including its cube face projection. The screen sets
+`coarse_ddx` for the quad derivatives above. `texture-gradients.patch` runs this check before the
+framebuffer Y transform changes the derivative operand. A read with a projector
+(`texture2DProjGradARB`) keeps its gradients: GLSL takes them as those of the divided coordinate,
+which the derivatives of the undivided one are not. The `poulsback-extensions` fixture checks
+that a cube read takes this path and that a scaled gradient or a projector keeps the explicit read.
+
+Other reads with gradients of their own (`texture2DGradARB` and the like) become reads at the LOD that
 `nir_lower_tex` makes of the gradients and the texture's size, raised to −30 where it is less:
 gradients of zero would make it minus infinity. That costs one instruction for each read, and none
 where the gradients are the constant zero. The size is that of the view's first level (`TEXSIZE`),
@@ -2388,8 +2396,8 @@ shape.
 
 A program with derivatives reads textures of every dimension, with an implicit or an explicit LOD, a
 bias or a shadow reference, at any coordinate. The coordinate and the LOD may be another texel or
-hold a derivative, and a derivative may be a texel's. A read with gradients of its own is one at the
-level made of them, so those may be the coordinate's `dFdx` and `dFdy`. The texel may have any
+hold a derivative, and a derivative may be a texel's. The coordinate's own `dFdx` and `dFdy` can
+give an implicit read. Other gradients supply the explicit level. The texel may have any
 format, and what USE makes of it (the unpacking, a wrap, a border, a filter, a comparison, the
 choice of the level) runs in the quad's invalid pixels too where a gradient takes it. A program whose
 reads need more registers than it has [spills](#temporaries-by-spill) for that draw, its stores and

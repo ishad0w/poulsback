@@ -576,11 +576,14 @@ static int flush(struct poulsback_context *c, bool split)
         place.mask_cut = c->job_mask_cut;
         frame_region(c, &use, &place);
         /* At a swap that discards the planes the job stores no depth or stencil, on a kernel that
-         * splits such a job (docs/internals/mesa/frames.md#discarded-window-depth). */
+         * splits such a job (docs/internals/mesa/frames.md#discarded-window-depth). Nor does the
+         * last part of a chain, whose depth came from the scratch, and which the engine never ends
+         * Z-free; a part before it owes the next one its planes. */
         const bool window = ephemeral_window_zs(c);
         poulsback_context_swap_depth_used(c);
         unneeded = c->swap_flush && !split && poulsback_context_swap_depth_unneeded(c, window);
-        zs_skip = (discard || unneeded) && !c->chain_depth && !place.zfree && window &&
+        zs_skip = !split && (discard || unneeded) && window &&
+                  (c->chain_depth ? c->chain_depth == c->scene_depth_target : !place.zfree) &&
                   poulsback_ws_render_nostore_split(c->render);
         place.no_depth_store = zs_skip;
     }
@@ -632,7 +635,7 @@ static int flush(struct poulsback_context *c, bool split)
     /* Only publication NOT may discard what the frame holds. */
     if (e && publication == POULSBACK_PUBLICATION_NOT && (!slice_frame || given_up))
         frame_discard(c);
-    /* The chain's last part loaded the scratch and stored it into the attachment. */
+    /* The chain's last part loaded the scratch. A dropped store invalidates the planes below. */
     if (publication != POULSBACK_PUBLICATION_NOT && !split && c->chain_depth) {
         if (c->chain_depth == c->scene_depth_target)
             pipe_resource_reference(&c->chain_depth, NULL);
@@ -1010,6 +1013,10 @@ int poulsback_context_batch_continue(struct poulsback_context *c, unsigned attem
     const bool utility = poulsback_ws_render_utility_open(c->render);
     if (attempt || c->mipmap_pass || (!utility && !poulsback_ws_render_draws(c->render)))
         return -E2BIG;
+    /* As at the loop budget, keep depth exact across an internal job boundary.
+     * A later draw of the same geometry can test for equality. */
+    if (!utility && !c->wide.active && !c->banded && c->fb.zsbuf.texture && depth_split_ready(c))
+        return poulsback_context_split_frame(c);
     const int e = poulsback_context_flush_frame(c);
     if (!e && poulsback_ws_render_utility_open(c->render))
         frame_discard(c);
