@@ -144,6 +144,23 @@ int poulsback_resource_buffer_fetch(struct pipe_resource *r, uint64_t seq, uint6
     (void)first, (void)end;
     return poulsback_resource_buffer_get(r, seq, out);
 }
+/* asked for a buffer written in parts, and none here is */
+int poulsback_resource_buffer_copied(struct pipe_resource *r, const uint64_t fetch[2], void *out,
+                                     size_t *bytes)
+{
+    (void)r, (void)fetch, (void)out, (void)bytes;
+    abort();
+}
+const void *poulsback_resource_buffer_lock(struct pipe_resource *r)
+{
+    (void)r;
+    abort(); /* loader construction copies no rows */
+}
+void poulsback_resource_buffer_unlock(struct pipe_resource *r)
+{
+    (void)r;
+    abort();
+}
 int poulsback_resource_buffer_fetch_borrow(struct pipe_resource *r, uint64_t first, uint64_t end,
                                            const void **out, size_t *bytes)
 {

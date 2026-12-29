@@ -179,6 +179,26 @@ int poulsback_resource_buffer_fetch(struct pipe_resource *r, uint64_t seq, uint6
     (void)first, (void)end;
     return poulsback_resource_buffer_get(r, seq, out);
 }
+static const uint32_t in_parts; /* no buffer here is written in parts */
+int poulsback_resource_buffer_copied(struct pipe_resource *r, const uint64_t fetch[2], void *out,
+                                     size_t *bytes)
+{
+    (void)r, (void)fetch, (void)out, (void)bytes;
+    abort();
+}
+/* one buffer at a time, while its rows are copied */
+static const struct pipe_resource *locked;
+const void *poulsback_resource_buffer_lock(struct pipe_resource *r)
+{
+    CHECK(!locked);
+    locked = r;
+    return ((const struct buffer *)r)->storage.cpu;
+}
+void poulsback_resource_buffer_unlock(struct pipe_resource *r)
+{
+    CHECK(locked == r);
+    locked = NULL;
+}
 int poulsback_resource_buffer_fetch_borrow(struct pipe_resource *r, uint64_t first, uint64_t end,
                                            const void **out, size_t *bytes)
 {
@@ -593,6 +613,7 @@ static void run(struct draw_case *d)
     for (unsigned s = 0; !result && !bad && s < d->splits; s++)
         if (poulsback_vertex_indices_split(&indices, &info))
             break;
+    c->buffers_in_parts = &in_parts;
     uint32_t offset_i = 0;
     unsigned slices = 0;
     while (!result && !bad) {
@@ -1451,6 +1472,7 @@ static void read_list(struct poulsback_context *c, const struct pipe_draw_info *
     struct poulsback_frame_gpu_draw g;
     memset(&g, 0, sizeof(g));
     stream_left = POULSBACK_FRAME_VERTEX_BYTES;
+    c->buffers_in_parts = &in_parts;
     CHECK(p->high <= 0xffffu && !p->first_vertex && !p->gather);
     CHECK(!poulsback_vertex_elements_prepare(c, info->index_size ? bias : 0, p->low, p->high, 0,
                                              NULL, 0, 0, 0, NULL, &inputs));
@@ -1807,6 +1829,7 @@ static void test_robust_indices(void)
                 memcpy(index_bytes + j * size, &v, size);
             }
             c->robust_access = robust;
+            c->buffers_in_parts = &in_parts;
             stream_left = POULSBACK_FRAME_VERTEX_BYTES;
             read_offset = read_bytes = 0;
             CHECK(!poulsback_vertex_indices_prepare(c, &info, &draw, &p));
@@ -1856,6 +1879,7 @@ static int bounded_draw(struct poulsback_context *c, const struct pipe_draw_info
     struct poulsback_index_plan p = {0}; /* as gpu_draw's */
     int e = poulsback_vertex_indices_prepare(c, info, draw, &p);
     *drawn = 0;
+    c->buffers_in_parts = &in_parts;
     for (uint32_t offset = 0; !e;) {
         struct poulsback_index_plan slice;
         struct poulsback_vertex_plan inputs;

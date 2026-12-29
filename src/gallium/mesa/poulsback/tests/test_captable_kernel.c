@@ -46,6 +46,7 @@ static struct bo {
     uint64_t size, offset, gpu_va, bytes;
     uint32_t bo_class, flags, base;
     unsigned refs; /* a base's: its handle, its views' handles and its dma-bufs */
+    unsigned job;  /* a base's: the last job that lists it */
     bool live;
 } bos[BOS];
 static uint32_t syncobjs;
@@ -238,6 +239,10 @@ void captable_jobs_run(bool run)
     if (!run)
         jobs_ended = jobs;
 }
+unsigned captable_jobs_ended(void)
+{
+    return jobs_ended;
+}
 void captable_jobs_lost(void)
 {
     jobs_lost = jobs_ended + 1u;
@@ -392,6 +397,8 @@ static int submit(const struct poulsback_submit *job)
         jobs_ended = jobs;
     if (job->out_syncobj < SYNCOBJS)
         syncobj_job[job->out_syncobj] = jobs;
+    for (uint32_t i = 0; i < job->bo_count; i++)
+        bos[bos[list[i].handle].base].job = jobs;
     return 0;
 }
 
@@ -473,6 +480,8 @@ static int kernel(int fd, unsigned long request, void *arg)
     case DMA_BUF_IOCTL_EXPORT_SYNC_FILE: {
         struct dma_buf_export_sync_file *fence = arg;
         fence->fd = fcntl(memory, F_DUPFD_CLOEXEC, 0);
+        if (fence->fd >= 0 && fence->fd < FDS && fd < FDS && fd_bo[fd].used)
+            fd_job[fence->fd] = bos[fd_bo[fd].bo.base].job;
         return fence->fd < 0 ? -1 : 0;
     }
     case DRM_IOCTL_PB_CONTEXT_CREATE:

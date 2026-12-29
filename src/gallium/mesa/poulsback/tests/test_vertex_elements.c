@@ -114,6 +114,26 @@ int poulsback_resource_buffer_fetch(struct pipe_resource *r, uint64_t seq, uint6
     fetch_note(r, seq, first, end);
     return poulsback_resource_buffer_get(r, seq, out);
 }
+static const uint32_t in_parts; /* no buffer here is written in parts */
+int poulsback_resource_buffer_copied(struct pipe_resource *r, const uint64_t fetch[2], void *out,
+                                     size_t *bytes)
+{
+    (void)r, (void)fetch, (void)out, (void)bytes;
+    abort();
+}
+/* one buffer at a time, while its rows are copied */
+static const struct pipe_resource *locked;
+const void *poulsback_resource_buffer_lock(struct pipe_resource *r)
+{
+    CHECK(!locked);
+    locked = r;
+    return ((const struct buffer *)r)->storage.cpu;
+}
+void poulsback_resource_buffer_unlock(struct pipe_resource *r)
+{
+    CHECK(locked == r);
+    locked = NULL;
+}
 int poulsback_resource_buffer_fetch_borrow(struct pipe_resource *r, uint64_t first, uint64_t end,
                                            const void **out, size_t *bytes)
 {
@@ -144,6 +164,7 @@ static int prepare(struct poulsback_context *c, int32_t bias, uint32_t low, uint
     struct state *ve = c->bound[ELEMENTS];
     for (uint32_t i = 0; ve && i < ve->u.ve.count; i++)
         ve->u.ve.bytes[i] = (uint8_t)util_format_get_blocksize(ve->u.ve.element[i].src_format);
+    c->buffers_in_parts = &in_parts;
     return poulsback_vertex_elements_prepare(
         c, bias, low, high, first_vertex, gather,
         gather ? gather_span(gather, high - low + 1u, first_vertex) : 0, 0, 0, NULL, p);
@@ -537,7 +558,7 @@ static void no_inputs(bool gather)
 {
     static const uint32_t rows[6] = {0, 1, 2, 2, 1, 0};
     static const uint8_t zero[16];
-    struct poulsback_context c = {0}, listed = {0}, before;
+    struct poulsback_context c = {.buffers_in_parts = &in_parts}, listed = {0}, before;
     struct state ve = {.kind = ELEMENTS}, one_ve = {.kind = ELEMENTS, .u.ve.count = 1};
     uint8_t data[64], dummy_row[16], listed_row[16];
     struct buffer stale = {.storage = {123, 0x40000000u, sizeof(data), data}};

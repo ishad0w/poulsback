@@ -36,6 +36,8 @@ void captable_budget(uint64_t bytes);
 void captable_scene(uint64_t bytes);
 /* The jobs submitted from now on run until something waits for them, or for a later one. */
 void captable_jobs_run(bool run);
+/* How many jobs have ended, in the order of their submission. */
+unsigned captable_jobs_ended(void);
 /* The jobs that run and the later ones end with -EIO. */
 void captable_jobs_lost(void);
 /* The PCI device id the screens made next read. */

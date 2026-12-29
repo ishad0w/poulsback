@@ -692,7 +692,12 @@ if with_tests
     include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
     link_with : [libpoulsback, libmesa, libglapi, libgallium],
     dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
-    link_args : ['-Wl,--wrap=poulsback_slab_rename'],
+    link_args : ['-Wl,--wrap=poulsback_slab_rename',
+                 '-Wl,--wrap=poulsback_resource_buffer_fetch',
+                 '-Wl,--wrap=poulsback_resource_buffer_read',
+                 '-Wl,--wrap=poulsback_vertex_elements_emit',
+                 '-Wl,--wrap=poulsback_ws_render_stream',
+                 '-Wl,--wrap=u_upload_alloc_ref'],
     c_args : [poulsback_selfcheck],
   )
   test('poulsback-buffer-writes', poulsback_buffer_writes_test, suite : 'poulsback')

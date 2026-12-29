@@ -224,6 +224,26 @@ void poulsback_slab_use(struct poulsback_slab_entry *e, uint64_t sequence)
     if (e->last_use < sequence)
         e->last_use = sequence;
 }
+static void note_reads(struct poulsback_slab_entry *e, bool note)
+{
+    e->reads_noted = note;
+    e->read_first = UINT64_MAX, e->read_end = 0;
+}
+void poulsback_slab_note_reads(struct poulsback_slab_entry *e, bool part)
+{
+    note_reads(e, part && e->last_use);
+}
+void poulsback_slab_read(struct poulsback_slab_entry *e, uint64_t first, uint64_t end)
+{
+    if (e->read_first > first)
+        e->read_first = first;
+    if (e->read_end < end)
+        e->read_end = end;
+}
+bool poulsback_slab_spared(const struct poulsback_slab_entry *e, uint64_t first, uint64_t end)
+{
+    return e->reads_noted && (end <= e->read_first || first >= e->read_end);
+}
 bool poulsback_slab_pin(struct poulsback_slab_entry *base, uint64_t sequence)
 {
     struct entry *e = (struct entry *)base;
@@ -310,6 +330,7 @@ int poulsback_slab_rename(struct poulsback_slab *s, struct poulsback_slab_entry 
     memcpy(renamed->cpu, old->cpu, (size_t)(offset < old->size ? offset : old->size));
     if (end < old->size)
         memcpy(renamed->cpu + end, old->cpu + end, (size_t)(old->size - end));
+    note_reads(renamed, bytes < old->size);
     poulsback_slab_free(s, old);
     *entry = renamed;
     return 0;

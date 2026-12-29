@@ -521,8 +521,9 @@ struct poulsback_open_draw {
     } bounds[POULSBACK_OPEN_DRAWS];
     struct pipe_draw_start_count_bias draw[POULSBACK_OPEN_DRAWS];
     /* per vertex buffer the bytes [hull[i][0], hull[i][1]) every sub-draw's fetch lies in (empty:
-     * none). No open transfer's box may meet it: checked by map_buffer, by a joining call and by
-     * the draw. Aligned, as every joined call reads and writes them whole and i386 aligns a
+     * none). No open transfer's box may meet it, unless the transfer names its writes
+     * (POULSBACK_RESOURCE_MAP_FLUSHES): checked by map_buffer, by a joining call and by the draw.
+     * Aligned, as every joined call reads and writes them whole and i386 aligns a
      * uint64_t to 4. */
     _Alignas(16) uint64_t hull[PB_VERTEX_BUFFERS][2];
 };
@@ -1186,6 +1187,10 @@ struct poulsback_context {
     } colour_copy;
     struct pipe_resource *read_stage; /* the staged read's write-back image, grow-only */
     struct poulsback_wide wide;
+    const uint32_t *buffers_in_parts; /* poulsback_resource_buffers_in_parts */
+    /* per vertex buffer the bytes a draw fetches of one written in parts (copied_buffers), from its
+     * preparation until it is in the frame */
+    uint8_t copied[PB_VERTEX_BUFFERS][POULSBACK_COPIED_BYTES];
 };
 /* Binds the stage for a wide drawable of FB, the framebuffer to use into *STAGED: 1; 0 unbinds it
  * for any other framebuffer; negative without a stage or plane image. */

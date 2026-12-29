@@ -254,9 +254,10 @@ A write must not overwrite bytes that a GPU job can still read.
   through its reader's completion. Without room for the new one, also after
   [the retry](#buffer-allocation-and-out-of-memory), a map returns `NULL` and the buffer
   keeps its storage.
-- **In place.** `UNSYNCHRONIZED` range writes stay in place, and so do writes of bytes
-  that nothing has written before. The exception is a buffer whose
-  [invalidation](#invalidated-buffers) kept busy storage.
+- **In place.** `UNSYNCHRONIZED` range writes stay in place. The exception is a buffer
+  whose [invalidation](#invalidated-buffers) kept busy storage. Writes of bytes that no
+  job reads stay in place too, a map's without a wait: bytes that nothing has written
+  before, and others of a [buffer written in parts](#buffers-written-in-parts).
 - **Wait.** Other synchronized write maps flush, then wait without a deadline on the
   fences the storage's BO reservation holds (`DMA_BUF_IOCTL_EXPORT_SYNC_FILE`), so
   jobs of every context and process count. A hung job ends at the kernel's job
@@ -266,6 +267,29 @@ A write must not overwrite bytes that a GPU job can still read.
 - **Open transfer.** A buffer with an open transfer is never renamed (the transfer's
   pointer stays valid). A second write map beside it, a discard included, waits the
   same way and is refused with `-EBUSY` while the storage stays busy.
+
+#### Buffers written in parts
+
+A program may write a few bytes into a large buffer before each draw and draw those, as
+Direct3D programs do. Each write finds the storage busy, though no job reads the bytes. A
+renaming would copy the whole buffer at each draw, and a map would wait.
+
+The first such write still renames the storage or waits, unless it is idle. From then on the
+storage notes what jobs read, and a write of other bytes goes in place:
+
+- **Small fetches are copied.** A draw that fetches at most `POULSBACK_COPIED_BYTES` bytes takes a
+  copy as it is planned, and puts that into the frame's stream as it does a user pointer's bytes.
+  No job then reads the storage. The copy is made under the lock of the screen's buffers, as
+  another context may replace storage that no job reads at any other moment. After
+  `COPIED_FETCHES` fetches without a write this ends until the next one.
+- **The hull of the others is noted**, `read_first` to `read_end` in
+  [poulsback_slab.h](../../../src/gallium/mesa/poulsback/poulsback_slab.h): a larger fetch, a
+  direct index list, or everything for any other use. A write inside it renames or waits as
+  before, and the hull starts empty again, as it also does when a write finds the storage idle.
+
+Nothing is noted for a buffer that is not written again in part once a job has read it, nor
+for one that is always written or invalidated whole. The screen counts the buffers whose fetches may
+be copied, and a draw looks at its own only while there are some.
 
 #### Invalidated buffers
 

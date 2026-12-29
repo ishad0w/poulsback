@@ -328,6 +328,10 @@ static void rename_cases(void)
     /* Idle storage is written in place. */
     old = e;
     CHECK(!poulsback_slab_rename(s, &e, 100, 50, false) && e == old && fake_allocs == 1);
+    /* What a job reads is noted from a write of a part on, once one has read the storage. */
+    CHECK(!poulsback_slab_spared(e, 0, 1));
+    poulsback_slab_note_reads(e, true);
+    CHECK(!e->reads_noted);
     /* A range write into busy storage: new storage with every other byte;
      * the old storage stays readable until its job completes. */
     poulsback_slab_use(e, 7);
@@ -335,6 +339,12 @@ static void rename_cases(void)
     CHECK(!poulsback_slab_rename(s, &e, 100, 50, false) && e != old);
     described(e, 10000);
     CHECK(!poulsback_slab_busy(s, e) && e->handle == old->handle);
+    CHECK(e->reads_noted && poulsback_slab_spared(e, 0, 10000));
+    poulsback_slab_read(e, 200, 300);
+    poulsback_slab_read(e, 250, 260);
+    CHECK(poulsback_slab_spared(e, 0, 200) && poulsback_slab_spared(e, 300, 301));
+    CHECK(!poulsback_slab_spared(e, 0, 201) && !poulsback_slab_spared(e, 299, 400) &&
+          !poulsback_slab_spared(e, 240, 241) && !poulsback_slab_spared(e, 0, 10000));
     CHECK(filled(e->cpu, 100, 0x11) && filled(e->cpu + 150, 10000 - 150, 0x11));
     CHECK(filled(old_bytes, 10000, 0x11));
     /* A write that reaches the end, and a whole discard. */
@@ -344,6 +354,7 @@ static void rename_cases(void)
     poulsback_slab_use(e, 8);
     old = e;
     CHECK(!poulsback_slab_rename(s, &e, 0, 10000, false) && e != old);
+    CHECK(!e->reads_noted && !poulsback_slab_spared(e, 0, 1));
     /* The three old storages and e fill the slab from 0; the rest is taken,
      * so a rename needs a new BO. When that fails the busy storage stays. */
     CHECK(fake_live == 1 && e->offset == 3u * round_up(10000, ALIGN));
@@ -356,7 +367,7 @@ static void rename_cases(void)
     fail_alloc = -ENOMEM;
     CHECK(poulsback_slab_rename(s, &e, 0, 1, false) == -ENOMEM && e == old);
     CHECK(fake_allocs == allocs && fake_live == 1);
-    CHECK(poulsback_slab_busy(s, e) && filled(e->cpu, 10000, 0x33));
+    CHECK(poulsback_slab_busy(s, e) && filled(e->cpu, 10000, 0x33) && !e->reads_noted);
     /* With BOs to be had, the rename takes a new slab. */
     CHECK(!poulsback_slab_rename(s, &e, 0, 1, false) && e != old && fake_live == 2);
     CHECK(filled(e->cpu + 1, 9999, 0x33));

@@ -1150,7 +1150,7 @@ static void sampled_write(struct poulsback_context *c, struct pipe_resource *r, 
     c->base.flush(&c->base, NULL, 0);
 }
 /* KEPT or OPENS (not a buffer of theirs): the calls stay open. Only an unsynchronised write-only
- * map outside the bytes they fetch (open.hull) leaves them open. */
+ * map outside the bytes they fetch (open.hull), or one that flushes explicitly, leaves them open. */
 static enum poulsback_metrics_open open_map(const struct poulsback_context *c,
                                             const struct pipe_resource *r, unsigned usage,
                                             const struct pipe_box *box)
@@ -1165,8 +1165,9 @@ static enum poulsback_metrics_open open_map(const struct poulsback_context *c,
             continue;
         if ((usage & (PIPE_MAP_READ | PIPE_MAP_WRITE)) != PIPE_MAP_WRITE)
             return POULSBACK_METRICS_OPEN_MAP_USAGE;
-        if (!box || box->x < 0 || box->width <= 0 ||
-            ((uint64_t)box->x < hull[1] && hull[0] < (uint64_t)box->x + (uint64_t)box->width))
+        if (!POULSBACK_RESOURCE_MAP_FLUSHES(usage) &&
+            (!box || box->x < 0 || box->width <= 0 ||
+             ((uint64_t)box->x < hull[1] && hull[0] < (uint64_t)box->x + (uint64_t)box->width)))
             return POULSBACK_METRICS_OPEN_MAP_OVERLAP;
         why = POULSBACK_METRICS_OPEN_MAP_KEPT;
     }
