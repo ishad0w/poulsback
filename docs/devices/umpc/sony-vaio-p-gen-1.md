@@ -39,8 +39,8 @@ model-specific kernel parameters. Xorg selects the Poulsback driver automaticall
 | Internal display | Works | Native 1600×768 on LVDS |
 | External outputs | Untested | VGA disconnected |
 | Backlight | Works | Visible dimming and brightening through `acpi_video0` |
-| 2D and 3D | Works | X11 copies and scrolling, windowed GLX gears and Poulscube |
-| Video decode (VA-API) | Partial | Four codecs decoded in hardware, early frame drops in [mpv](#video) |
+| 2D and 3D | Works | X11 copies, scrolling and GLX gears, [Poulscube on X11 and Wayland](#desktop-comparison) |
+| Video decode (VA-API) | Partial | Four codecs decoded in hardware, [dropped frames with Xfce compositing](#desktop-comparison) |
 | Sleep (S3) | Works | 5/5 suspend-to-RAM cycles with RTC wake |
 | Hibernation (S4) | Works | 5/5 image restores in reboot mode, platform power-off untested |
 | CPU power controls | Untested | Optional controls disabled |
@@ -70,6 +70,53 @@ swap interval 0.
 | `gfx.2d.x11-copy` | `VGN-P698E` | `367` | ops/s | Debian 12 (Xorg) | `governor=schedutil, operation=scroll500, polling=on` | `0.20261222.1832` | 500×500 scrolls, 349–369 |
 | `gfx.3d.gears-metrics` | `VGN-P698E` | `101.748` | fps | Debian 12 (Xorg) | `governor=schedutil, polling=on` | `0.20261222.1832` | 10 s, 98.102–102.098 |
 | `gfx.3d.poulscube-timed` | `VGN-P698E` | `109.116` | fps | Debian 12 (Xorg) | `governor=schedutil, polling=on` | `0.20261222.1832` | 24 s, 108.242–110.138 |
+
+### Desktop comparison
+
+Each pair shows the beta `0.20261222.1832` → development build `0.20261229.7848`.
+Both used the same panel mode, benchmark binaries and H.264 clips. Weston and Sway ran
+native Wayland clients on the SGX535. The other sessions used Xorg.
+
+| Desktop | Poulscube (fps) | p99 frame time (ms) | 720p drops | 1080p drops |
+| --- | ---: | ---: | ---: | ---: |
+| JWM | 110.2 → 109.4 | 12.6 → 13.6 | 1 → 5 | 3 → 5 |
+| Xfce, compositing off | 110.1 → 112.2 | 20.6 → 17.7 | 1 → 5 | 5 → 3 |
+| Xfce, compositing on | 54.1 → 53.1 | 39.4 → 73.2 | 133 → 133 | 162 → 163 |
+| LXQt with Openbox | 109.8 → 114.4 | 19.6 → 14.4 | 3 → 2 | 12 → 4 |
+| Weston | 189.1 → 272.1 | 16.1 → 11.9 | 6 → 5 | 4 → 8 |
+| Sway | 146.3 → 180.2 | 20.1 → 14.6 | 6 → 8 | 7 → 4 |
+
+Poulscube ran three times for 6 s at 640×640 with swap interval 0, separately from the
+24 s [graphics benchmark](#graphics). The table gives the median swap rate and median of
+the three 99th-percentile frame times. The panel refreshes at 59.89 Hz.
+
+Weston showed the largest change in swap rate, though the two sets of runs overlapped
+and median system CPU use rose from 67% to 76%. All three Sway runs on the development
+build exceeded the fastest beta run. The same desktops showed smaller changes in
+glmark2 ES 2.0 (2023.01). The rates below are medians of three 3 s runs at 640×480.
+
+| Desktop | Build, VBO (fps) | Texture, nearest (fps) | Shading, Gouraud (fps) |
+| --- | ---: | ---: | ---: |
+| JWM | 111 → 111 | 123 → 122 | 80 → 81 |
+| Xfce, compositing off | 104 → 104 | 118 → 122 | 83 → 83 |
+| Xfce, compositing on | 53 → 53 | 68 → 69 | 52 → 52 |
+| LXQt with Openbox | 116 → 118 | 127 → 136 | 86 → 86 |
+| Weston | 155 → 159 | 178 → 181 | 92 → 92 |
+| Sway | 115 → 119 | 131 → 129 | 78 → 81 |
+
+mpv played each 300-frame H.264 clip once per session with the
+[fullscreen settings](#video). Every clip reached the end with VA-API active and
+zero decoder drops. With xfwm4 compositing enabled, mpv dropped over half the frames
+at 1080p on both builds. With it disabled, mpv dropped at most five frames per clip.
+
+The composited Xfce tests started 72 s after a fresh login. Each build had only one
+such session, so the increase in p99 frame time needs a repeat across boots.
+
+In a separate IceWM 3.3.1 test, `x11perf -scroll500` gave 23.6 scrolls/s on stock
+Debian 12, 376 and 375 on the beta, and 372 and 376 on the development build. Each
+pass combined three 1 s trials. With vblank disabled, 300×300 `glxgears` medians
+over three 5 s samples were 45.0 fps on stock Mesa 22.3.6 (llvmpipe), 178.3 and
+149.7 fps on the beta, and 212.6 and 217.8 fps on the development build.
 
 ## Video
 
@@ -113,11 +160,18 @@ Optional CPU power controls remained disabled.
 ## Quirks
 
 During video output setup, mpv logged an OpenGL framebuffer completeness error (36061)
-and a texture creation error. Playback continued to the end of each clip.
+and a texture creation error. Error 36061 appeared twice per H.264 clip on both builds,
+including runs with few dropped frames.
+
+Weston 10.0.1 rejected the Firefox ESR 153.9 fullscreen window on both builds with an
+`xdg_surface` geometry error (1×1 against a 0×0 fullscreen size). Windowed mode worked.
 
 ## Verification
 
-Debian 12 i386 with Poulsback `0.20261222.1832`, Linux 6.1.193, Xorg 21.1.7 and Mesa 26.3.1.
-The desktop checks used IceWM 3.3.1 and JWM 2.4.3 on the internal panel. The measurements
-used JWM, AC power, stock clocks and `debug=0`, with the `schedutil` governor and background
-polling active.
+Both builds ran on Debian 12 i386 with Xorg 21.1.7, AC power, stock clocks, `debug=0`,
+the `schedutil` governor and background polling active.
+
+- `0.20261222.1832` (Linux 6.1.193, Mesa 26.3.1) was used for the JWM 2.4.3
+  benchmark collection, backlight, codec checksums and sleep cycles.
+- `0.20261229.7848` (Linux 6.1.196, Mesa 26.3.3) was tested alongside the beta
+  in the desktop comparison only.
