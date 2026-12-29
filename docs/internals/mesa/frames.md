@@ -1063,8 +1063,9 @@ window that covers the whole screen the driver leaves that store out once it has
 program clear first, frame after frame. That departs from GLX: a program that changes its
 habit then finds [depth that is wrong until its next full redraw](../../using/limits.md#depth-after-a-whole-screen-swap).
 [poulsback_context_swap_depth.c](../../../src/gallium/mesa/poulsback/poulsback_context_swap_depth.c)
-decides at clears, at the ends of a frame's parts, at maps and blits and at swaps; a draw does nothing
-for it unless it tests stencil.
+decides at clears, at the ends of a frame's parts, at maps and blits and at swaps. A draw does nothing
+for it unless it tests stencil, or the frame has cleared only a rectangle and the draw changes the
+draw mask.
 
 **The window.** Mesa's X11 loader says with the swap whether the window covers the whole screen
 (`PIPE_FLUSH_POULSBACK_WHOLE_SCREEN`, [whole-screen-swap.patch](../../development/building.md#mesa)):
@@ -1074,21 +1075,31 @@ else: a window that something covers, whose parent moves or whose root window ta
 ends it with the first swap after the server has reported a copied frame, one to three frames later.
 A window over one of several monitors does not count.
 
-**What is learnt.** A frame is clean when it clears all of the depth buffer before anything in it
-uses depth or stencil. The swap of the 300th clean frame in a row leaves the store out, and so does
-each after it. The count starts anew when the window does not cover the screen, after more than
-250 ms between two swaps, and with another depth buffer: a new size or another drawable. A frame
-that touches neither plane, such as a menu's, counts neither way and leaves the stored depth as it
-was.
+**What is learnt.** A frame is clean when it clears depth and each of its uses of depth or stencil
+lies inside what it has cleared before that use. The swap of the 300th clean frame in a row leaves
+the store out, and so does each after it. The count starts anew when the window does not cover the
+screen, after more than 250 ms between two swaps, and with another depth buffer: a new size or
+another drawable. A frame that touches neither plane, such as a menu's, counts neither way and
+leaves the stored depth as it was.
 
-**Stencil** shares a word with depth. If the window's stencil was ever cleared, tested or written, it
-has to be cleared whole in 300 frames in a row as well; if a frame leaves it alone, the swap stores.
+**What is cleared.** One rectangle of depth and one of stencil is known for each frame. A clear
+under a scissor, as a game makes whose view leaves room for a status bar, adds its rectangle if the
+two together are one, or if it holds the known one. Otherwise the known one stays: a box round both
+would hold pixels that nobody cleared. A draw counts with the rectangle of its [draw
+mask](draw-state.md#the-box-of-a-draw-mask), scissor and viewport together, with how far wide points
+and lines reach past the viewport. Where its corners lie is not known: a draw under the whole
+viewport uses depth everywhere. What the swap leaves out includes the pixels outside the cleared
+rectangle, which an earlier frame may have written.
+
+**Stencil** shares a word with depth. If the window's stencil was ever cleared, tested or written,
+stencil has to be cleared in 300 frames in a row as well; if a frame leaves it alone, the swap
+stores.
 
 **The end of it.** A use of either plane that the frame has not cleared ends this for the context, for
 good, whether or not it had learnt: each later swap stores. Such uses are:
 
-- a depth or stencil test or write before the clear, a clear with a scissor smaller than the window
-  and a stencil clear through a mask;
+- a depth or stencil test or write before the clear or past the cleared rectangle, and a stencil
+  clear through a mask, which Mesa draws as a quad under the whole viewport;
 - a map, copy or blit from or into the window's depth buffer after its first swap: `glReadPixels`,
   `glCopyPixels`, `glBlitFramebuffer` and `glCopyTexImage2D` of depth or stencil, and `glDrawPixels`
   of stencil (of depth alone it is a draw);
@@ -1097,14 +1108,15 @@ good, whether or not it had learnt: each later swap stores. Such uses are:
 - a use by another context, which the depth buffer remembers: a clear counts for the context that
   made it, and only until its next swap.
 
-A part of a frame records its use of depth and stencil together. So a stencil clear or test before the
-depth clear counts as a use of depth, too.
+A part of a frame records its use of depth and stencil together. So a stencil test counts as a use of
+depth, too; a clear counts for its own planes alone.
 
 A swap that leaves the store out takes the path of EGL's with its conditions, and marks the planes
-invalid. The next frame loads nothing; without a clear its depth tests see 1.0, and its stencil tests
-an undefined value, which the background [does not set](../../hardware/3d.md#pixel-pds-and-isp-words) and which that frame
-stores. A CPU read finds what the last stored frame left. A flush inside a frame stores as ever, so the parts of a frame that goes
-on after it are right, and a program that calls `glFlush` before each swap gains nothing.
+invalid. The next frame loads nothing; where it has not cleared, its depth tests see 1.0, and its
+stencil tests an undefined value, which the background [does not
+set](../../hardware/3d.md#pixel-pds-and-isp-words) and which that frame stores. A CPU read finds
+what the last stored frame left. A flush inside a frame stores as ever, so the parts of a frame that
+goes on after it are right, and a program that calls `glFlush` before each swap gains nothing.
 
 The driconf option `poulsback_keep_swapped_depth`
 ([driinfo_poulsback.h](../../../src/gallium/mesa/poulsback/driinfo_poulsback.h)) turns it off.

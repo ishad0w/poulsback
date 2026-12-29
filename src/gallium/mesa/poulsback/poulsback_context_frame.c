@@ -403,13 +403,17 @@ static void clear(struct pipe_context *p, unsigned buffers, uint32_t colors, uin
     const bool whole = full && (!(buffers & PIPE_CLEAR_COLOR0) ||
                                 ((colors & PIPE_MASK_RGBA) == PIPE_MASK_RGBA && value));
     poulsback_context_swap_depth_used(c);
+    /* the clear's own objects use nothing of an earlier frame */
+    const bool partial = c->swap_depth.partial;
+    c->swap_depth.partial = false;
     int e = clear_operation(c, whole, buffers, colors, stencil_mask, s, value, depth, stencil);
     if (e && !c->error && poulsback_context_capacity(e) && !poulsback_context_reclaim(c)) {
         e = clear_operation(c, whole, buffers, colors, stencil_mask, s, value, depth, stencil);
         poulsback_ws_render_retried(c->render); /* the retry's BO waits end with it */
     }
+    c->swap_depth.partial = partial;
     if (!e)
-        poulsback_context_swap_depth_cleared(c, full, buffers, stencil_mask);
+        poulsback_context_swap_depth_cleared(c, s, buffers, stencil_mask);
     if (c->wide.active)
         e = poulsback_context_wide_clear_commit(c, e);
     poulsback_context_outcome(c, e, POULSBACK_METRICS_CLEAR);

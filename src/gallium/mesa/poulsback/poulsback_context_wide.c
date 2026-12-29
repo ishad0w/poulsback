@@ -730,15 +730,11 @@ int poulsback_context_wide_clear(struct poulsback_context *c, unsigned buffers, 
     static const unsigned shifts[4] = {16, 8, 0, 24};
     struct poulsback_wide *w = &c->wide;
     const struct sgx535_rect all = {0, 0, (int32_t)w->view.width, (int32_t)w->view.height};
-    struct sgx535_rect r = all, out[4];
+    struct sgx535_rect r = poulsback_scissor_rect(s, w->view.width, w->view.height), out[4];
     /* A pending store goes first: refused, it refuses the clear before anything changes. */
     int e = poulsback_context_wide_store(c);
     if (e)
         return e;
-    if (s)
-        r = (struct sgx535_rect){
-            (int32_t)MIN2(s->minx, w->view.width), (int32_t)MIN2(s->miny, w->view.height),
-            (int32_t)MIN2(s->maxx, w->view.width), (int32_t)MIN2(s->maxy, w->view.height)};
     *empty = r.x1 <= r.x0 || r.y1 <= r.y0;
     if (*empty)
         return 0;

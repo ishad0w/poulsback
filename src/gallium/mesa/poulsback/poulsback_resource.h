@@ -7,6 +7,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include <errno.h>
+#include "sgx535_draw_mask.h"
 
 struct pipe_scissor_state;
 struct pipe_screen;
@@ -254,11 +255,12 @@ uint32_t *poulsback_resource_depth_writes(struct pipe_resource *);
 /* What frames did with a depth buffer, for the swaps that leave its store out
  * (poulsback_context_swap_depth.c). Contexts that share a drawable take turns, as GL asks. */
 struct poulsback_depth_history {
-    uint32_t frame;  /* the context's frame that CLEARED is of */
-    uint8_t cleared; /* planes (POULSBACK_ZS_VALID_*) that it cleared whole */
-    bool window;     /* a swap has shown the window it belongs to */
-    bool stencil;    /* its stencil was cleared, tested or written */
-    bool needed;     /* a frame, map or copy used what an earlier frame had left in it */
+    uint32_t frame; /* the context's frame that CLEARED is of */
+    /* one rectangle of depth and one of stencil that it cleared, every pixel of it */
+    struct sgx535_rect cleared[2];
+    bool window;  /* a swap has shown the window it belongs to */
+    bool stencil; /* its stencil was cleared, tested or written */
+    bool needed;  /* a frame, map or copy used what an earlier frame had left in it */
 };
 struct poulsback_depth_history *poulsback_resource_depth_history(struct pipe_resource *);
 /* The bounds of the damage region set on a window's back buffer (EGL_KHR_partial_update), from the

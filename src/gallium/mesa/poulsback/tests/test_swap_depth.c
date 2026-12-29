@@ -6,11 +6,10 @@
  * locked Mesa on the product's screen, over the capability table's kernel (test_captable_kernel.c),
  * which runs no job.
  *
- * A model stands in for the jobs. Each program here covers the window's left half, its right half
- * or both, so two depth and stencil values are the whole buffer. What it clears and draws is
- * replayed twice: with the loads and stores that the driver asked for in each job, into the depth
- * buffer's own memory, where GL's reads find it, and as GL defines it, on a buffer that keeps
- * everything. A job that loads nothing starts at the farthest depth and with stencil that nobody
+ * A model stands in for the jobs. Each program here covers whole cells of a grid of four by four, so
+ * 16 depth and stencil values are the whole buffer. What it clears and draws is replayed twice: with
+ * the loads and stores that the driver asked for in each job, into the depth buffer's own memory,
+ * where GL's reads find it, and as GL defines it, on a buffer that keeps everything. A job that loads nothing starts at the farthest depth and with stencil that nobody
  * knows (docs/hardware/3d.md). A frame is right when the same draws pass their tests in both and no
  * test that GL defines met unknown stencil, and a read when it returns GL's value. The clock is the
  * test's, too.
@@ -41,11 +40,12 @@
 static const char *title = "setup";
 #include "test_gl_context.h"
 
-enum { LEARN = 300, FAR = 0xffffff, LEFT = 1, BOTH = 3, NOBODY_KNOWS = 0x5a };
+enum { LEARN = 300, FAR = 0xffffff, NOBODY_KNOWS = 0x5a };
+/* cells, a bit each, by rows from the bottom left as GL counts; the masks here are rectangles */
+enum { GRID = 4, CELLS = GRID * GRID, LEFT = 0x3333, RIGHT = 0xcccc, BOTH = 0xffff };
 static const int64_t FRAME_NS = 16000000, PAUSE_NS = 250000000;
 
-/* one half's depth and stencil */
-struct half {
+struct cell {
     uint32_t depth;
     uint8_t stencil;
     bool unknown; /* the stencil: nothing wrote all of it */
@@ -54,7 +54,7 @@ struct window {
     struct pipe_frontend_drawable base;
     unsigned size, back;
     struct pipe_resource *colour[2], *depth; /* the other colour is the front */
-    struct half gl[2];                       /* what GL's buffer holds */
+    struct cell gl[CELLS];                   /* what GL's buffer holds */
     bool known; /* GL defines it: nothing does before its first whole write */
 };
 static struct window *drawn, *others;
@@ -62,10 +62,10 @@ static struct poulsback_context *context;
 static struct st_context *current;
 
 /* what the program did since the last job, noted ahead of the GL call: a draw to two buffers ends
- * jobs inside it */
+ * jobs inside it. The last UNDER_WAY steps are of a clear that does not belong to a job it ends. */
 struct step {
     enum { CLEAR_DEPTH, CLEAR_STENCIL, DRAW } kind;
-    unsigned halves;
+    unsigned cells;
     uint32_t depth;
     GLenum func; /* a draw's depth test, or 0 */
     bool write;  /* its depth write */
@@ -73,14 +73,14 @@ struct step {
     GLenum test, op; /* its stencil test and what a pass does, or 0 */
 };
 static struct step steps[64];
-static unsigned step_count;
+static unsigned step_count, under_way;
 static struct {
     unsigned jobs;
     bool loaded, left_out; /* the last job's */
     bool wrong;            /* a draw passed its tests where GL's would not, or the reverse */
     bool lost;             /* the swap to come may drop its frame */
 } frame;
-static struct half scratch[2]; /* the engine's, between the jobs of a split */
+static struct cell scratch[CELLS]; /* the engine's, between the jobs of a split */
 static bool split_open;
 static int64_t now = 1;
 
@@ -108,16 +108,16 @@ static bool passes(GLenum func, uint32_t value, uint32_t with)
         return true;
     }
 }
-/* STEPS on H; each draw's passes in PASSED, a bit per half, and its tests of unknown stencil in
+/* STEPS on H; each draw's passes in PASSED, a bit per cell, and its tests of unknown stencil in
  * UNKNOWN. */
-static void replay(struct half h[2], uint8_t passed[ARRAY_SIZE(steps)],
-                   uint8_t unknown[ARRAY_SIZE(steps)])
+static void replay(struct cell h[CELLS], uint16_t passed[ARRAY_SIZE(steps)],
+                   uint16_t unknown[ARRAY_SIZE(steps)])
 {
     for (unsigned i = 0; i < step_count; i++) {
         const struct step *s = &steps[i];
         passed[i] = unknown[i] = 0;
-        for (unsigned k = 0; k < 2; k++) {
-            if (!(s->halves & (1u << k)))
+        for (unsigned k = 0; k < CELLS; k++) {
+            if (!(s->cells & (1u << k)))
                 continue;
             if (s->kind == CLEAR_DEPTH) {
                 h[k].depth = s->depth;
@@ -127,10 +127,10 @@ static void replay(struct half h[2], uint8_t passed[ARRAY_SIZE(steps)],
                 continue;
             }
             if (s->kind == DRAW && s->test == GL_EQUAL && h[k].unknown)
-                unknown[i] |= 1u << k;
+                unknown[i] |= (uint16_t)(1u << k);
             if (s->kind == DRAW && passes(s->test, s->stencil, h[k].stencil) &&
                 passes(s->func, s->depth, h[k].depth)) {
-                passed[i] |= 1u << k;
+                passed[i] |= (uint16_t)(1u << k);
                 if (s->func && s->write)
                     h[k].depth = s->depth;
                 if (s->op == GL_REPLACE)
@@ -139,10 +139,11 @@ static void replay(struct half h[2], uint8_t passed[ARRAY_SIZE(steps)],
         }
     }
 }
-/* The window's words in memory: read or written. */
-static void memory(struct poulsback_ws_render *r, struct poulsback_ws_depth *depth, bool write,
-                   struct half h[2])
+/* The window's words in memory: read, or written where the job at PLACE renders. */
+static void memory(struct poulsback_ws_render *r, struct poulsback_ws_depth *depth,
+                   const struct poulsback_ws_target *place, struct cell h[CELLS])
 {
+    const bool write = place != NULL;
     const struct poulsback_ws_box all = {.width = drawn->size, .height = drawn->size};
     void *address;
     uint32_t stride;
@@ -153,11 +154,16 @@ static void memory(struct poulsback_ws_render *r, struct poulsback_ws_depth *dep
     for (unsigned y = 0; y < drawn->size; y++) {
         uint32_t *row = (uint32_t *)((uint8_t *)address + (size_t)y * stride);
         for (unsigned x = 0; x < drawn->size; x++) {
-            struct half *at = &h[x >= drawn->size / 2];
+            struct cell *at =
+                &h[(drawn->size - 1 - y) * GRID / drawn->size * GRID + x * GRID / drawn->size];
+            if (write && place->region_width &&
+                (x - place->region_x >= place->region_width ||
+                 y - place->region_y >= place->region_height))
+                continue;
             if (write)
                 row[x] = at->depth | (uint32_t)at->stencil << 24;
             else
-                *at = (struct half){row[x] & FAR, (uint8_t)(row[x] >> 24), false};
+                *at = (struct cell){row[x] & FAR, (uint8_t)(row[x] >> 24), false};
         }
     }
     CHECK(!poulsback_ws_depth_cpu_end(depth));
@@ -184,22 +190,25 @@ int __wrap_poulsback_ws_render_submit_engine(struct poulsback_ws_render *r,
 {
     const bool ours = drawn && depth && context && r == context->render &&
                       context->scene_depth_target == drawn->depth;
-    struct half tile[2] = {{FAR, NOBODY_KNOWS, true}, {FAR, NOBODY_KNOWS, true}};
+    struct cell tile[CELLS];
+    for (unsigned k = 0; k < CELLS; k++)
+        tile[k] = (struct cell){FAR, NOBODY_KNOWS, true};
     if (ours && split_open)
         memcpy(tile, scratch, sizeof(tile));
     else if (ours && !place->no_depth_load)
-        memory(r, depth, false, tile);
+        memory(r, depth, NULL, tile);
     const int e = __real_poulsback_ws_render_submit_engine(r, target, place, depth, split, fence,
                                                            id, publication, rejected);
     if (e)
         return e; /* the driver submits the job again, or drops it */
     if (!ours)
         return e;
-    uint8_t passed[ARRAY_SIZE(steps)], right[ARRAY_SIZE(steps)], met[ARRAY_SIZE(steps)],
+    uint16_t passed[ARRAY_SIZE(steps)], right[ARRAY_SIZE(steps)], met[ARRAY_SIZE(steps)],
         undefined[ARRAY_SIZE(steps)];
     if (!drawn->known)
         memcpy(drawn->gl, tile, sizeof(tile));
     drawn->known = true;
+    step_count -= under_way;
     replay(tile, passed, met);
     replay(drawn->gl, right, undefined);
     for (unsigned i = 0; i < step_count; i++)
@@ -210,9 +219,10 @@ int __wrap_poulsback_ws_render_submit_engine(struct poulsback_ws_render *r,
     if (split)
         memcpy(scratch, tile, sizeof(tile));
     else if (!place->no_depth_store && !place->zfree)
-        memory(r, depth, true, tile);
+        memory(r, depth, place, tile);
     split_open = split;
-    step_count = 0;
+    memmove(steps, &steps[step_count], under_way * sizeof(*steps));
+    step_count = under_way;
     return e;
 }
 
@@ -280,6 +290,24 @@ static void window_close(struct window *w)
     window_buffers_drop(w);
     free(w);
 }
+/* the corners of the next draw, in clip space */
+static float corner[4][2];
+/* the box of CELLS: its first column and row, and their numbers */
+struct box {
+    int x, y, width, height;
+};
+static struct box box_of(unsigned cells)
+{
+    struct box b = {GRID, GRID, 0, 0};
+    for (int k = 0; k < CELLS; k++)
+        if (cells & 1u << k)
+            b.x = MIN2(b.x, k % GRID), b.y = MIN2(b.y, k / GRID);
+    for (int k = 0; k < CELLS; k++)
+        if (cells & 1u << k)
+            b.width = MAX2(b.width, k % GRID + 1 - b.x),
+            b.height = MAX2(b.height, k / GRID + 1 - b.y);
+    return b;
+}
 /* ST becomes current with W to draw into and READ to read from. */
 static void make_current(struct st_context *st, struct window *w, struct window *read)
 {
@@ -288,11 +316,9 @@ static void make_current(struct st_context *st, struct window *w, struct window 
     current = st;
     context = (struct poulsback_context *)st->pipe;
     drawn = w;
-    static const float quad[8][2] = {{-1, -1}, {0, -1}, {0, 1}, {-1, 1},
-                                     {0, -1},  {1, -1}, {1, 1}, {0, 1}};
     GL(Viewport)(0, 0, (GLsizei)w->size, (GLsizei)w->size);
     GL(EnableClientState)(GL_VERTEX_ARRAY);
-    GL(VertexPointer)(2, GL_FLOAT, 0, quad);
+    GL(VertexPointer)(2, GL_FLOAT, 0, corner);
 }
 /* A swap: the depth's job stored nothing, or did; the frame was right. */
 static bool swap_as(unsigned flags)
@@ -305,6 +331,7 @@ static bool swap_as(unsigned flags)
         step_count = 0;
     frame.lost = false;
     CHECK(!step_count && !context->error && GL(GetError)() == GL_NO_ERROR);
+    CHECK(!context->swap_depth.partial); /* the next frame's plain draws do nothing for it */
     drawn->back ^= 1u;
     p_atomic_inc(&drawn->base.stamp);
     st_context_invalidate_state(current, ST_INVALIDATE_FB_STATE);
@@ -326,50 +353,89 @@ static uint32_t word(double depth)
 {
     return (uint32_t)lrint(depth * FAR);
 }
-static struct step *step(unsigned kind, unsigned halves)
+static struct step *step(unsigned kind, unsigned cells)
 {
     CHECK(step_count < ARRAY_SIZE(steps));
-    steps[step_count] = (struct step){.kind = kind, .halves = halves};
+    steps[step_count] = (struct step){.kind = kind, .cells = cells};
     return &steps[step_count++];
 }
-static void scissor(unsigned halves)
+static void scissor(unsigned cells)
 {
-    if (halves == BOTH) {
+    const struct box b = box_of(cells);
+    const int side = (int)drawn->size / GRID;
+    if (cells == BOTH) {
         GL(Disable)(GL_SCISSOR_TEST);
         return;
     }
     GL(Enable)(GL_SCISSOR_TEST);
-    GL(Scissor)(halves == LEFT ? 0 : (GLint)drawn->size / 2, 0, (GLsizei)drawn->size / 2,
-                (GLsizei)drawn->size);
+    GL(Scissor)(b.x * side, b.y * side, b.width * side, b.height * side);
 }
-/* glClear of BUFFERS in HALVES, stencil through MASK. */
-static void clear(GLbitfield buffers, unsigned halves, double depth, uint8_t stencil, uint8_t mask)
+static void viewport(unsigned cells)
 {
+    const struct box b = box_of(cells);
+    const int side = (int)drawn->size / GRID;
+    GL(Viewport)(b.x * side, b.y * side, b.width * side, b.height * side);
+}
+/* glClear of BUFFERS in CELLS, stencil through MASK. */
+static void clear(GLbitfield buffers, unsigned cells, double depth, uint8_t stencil, uint8_t mask)
+{
+    /* one of everything drops what the open job has drawn, so nobody sees whether that was right */
+    if (cells == BOTH && mask == 0xff &&
+        buffers == (GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT))
+        step_count = 0;
+    const unsigned before = step_count;
+    GLint target;
     if (buffers & GL_DEPTH_BUFFER_BIT)
-        step(CLEAR_DEPTH, halves)->depth = word(depth);
+        step(CLEAR_DEPTH, cells)->depth = word(depth);
     if (buffers & GL_STENCIL_BUFFER_BIT) {
-        struct step *s = step(CLEAR_STENCIL, halves);
+        struct step *s = step(CLEAR_STENCIL, cells);
         s->stencil = stencil, s->mask = mask;
     }
-    scissor(halves);
+    scissor(cells);
     GL(ClearDepth)(depth);
     GL(ClearStencil)(stencil);
     GL(StencilMask)(mask);
+    GL(GetIntegerv)(GL_DRAW_BUFFER, &target);
+    under_way = target == GL_FRONT_AND_BACK ? 0 : step_count - before;
     GL(Clear)(buffers);
+    under_way = 0;
     GL(StencilMask)(0xff);
     scissor(BOTH);
 }
-static void quad(unsigned halves)
+/* What keeps a draw inside its cells: its corners alone, which the driver does not know, a scissor
+ * or the viewport round it, or the viewport of its left half, past which wide points reach. */
+enum limit { CORNERS, SCISSOR, VIEWPORT, POINTS };
+static enum limit limit;
+static void quad(unsigned cells)
 {
-    if (halves & 1)
+    const struct box b = limit == CORNERS ? box_of(cells) : (struct box){0, 0, GRID, GRID};
+    for (int k = 0; k < 4; k++) {
+        const bool right = k == 1 || k == 2, top = k >= 2;
+        corner[k][0] = (float)(b.x + right * b.width) * 2.0f / GRID - 1.0f;
+        corner[k][1] = (float)(b.y + top * b.height) * 2.0f / GRID - 1.0f;
+    }
+    if (limit == POINTS) { /* one in the middle of two by two cells, on its viewport's right edge */
+        const int side = (int)drawn->size / GRID;
+        const struct box at = box_of(cells);
+        CHECK(at.width == 2 && at.height == 2);
+        corner[0][0] = 1, corner[0][1] = 0;
+        GL(Viewport)(at.x * side, at.y * side, side, 2 * side);
+        GL(PointSize)((float)(2 * side));
+        GL(DrawArrays)(GL_POINTS, 0, 1);
+    } else {
+        if (limit == SCISSOR)
+            scissor(cells);
+        if (limit == VIEWPORT)
+            viewport(cells);
         GL(DrawArrays)(GL_TRIANGLE_FAN, 0, 4);
-    if (halves & 2)
-        GL(DrawArrays)(GL_TRIANGLE_FAN, 4, 4);
+    }
+    scissor(BOTH);
+    viewport(BOTH);
 }
-/* Draws HALVES at DEPTH with the depth test FUNC (0: none). */
-static void draw(unsigned halves, double depth, GLenum func, bool write)
+/* Draws CELLS at DEPTH with the depth test FUNC (0: none). */
+static void draw(unsigned cells, double depth, GLenum func, bool write)
 {
-    struct step *s = step(DRAW, halves);
+    struct step *s = step(DRAW, cells);
     s->depth = word(depth), s->func = func, s->write = write;
     if (func) {
         GL(Enable)(GL_DEPTH_TEST);
@@ -377,39 +443,43 @@ static void draw(unsigned halves, double depth, GLenum func, bool write)
     }
     GL(DepthMask)(write);
     GL(DepthRange)(depth, depth);
-    quad(halves);
+    quad(cells);
     GL(DepthMask)(GL_TRUE);
     GL(Disable)(GL_DEPTH_TEST);
 }
-/* Draws HALVES where the stencil is STENCIL (TEST GL_EQUAL), or writes it there (OP GL_REPLACE). */
-static void draw_stencil(unsigned halves, uint8_t stencil, GLenum test, GLenum op)
+/* Draws CELLS where the stencil is STENCIL (TEST GL_EQUAL), or writes it there (OP GL_REPLACE). */
+static void draw_stencil(unsigned cells, uint8_t stencil, GLenum test, GLenum op)
 {
-    struct step *s = step(DRAW, halves);
+    struct step *s = step(DRAW, cells);
     s->stencil = stencil, s->test = test, s->op = op;
     GL(Enable)(GL_STENCIL_TEST);
     GL(StencilFunc)(test, stencil, 0xff);
     GL(StencilOp)(GL_KEEP, GL_KEEP, op);
-    quad(halves);
+    quad(cells);
     GL(Disable)(GL_STENCIL_TEST);
 }
-/* What glReadPixels returns of a half's depth; *RIGHT: it is GL's. */
-static uint32_t read_depth(unsigned half, bool *is_right)
+/* What glReadPixels returns of a cell's depth; *RIGHT: it is GL's. */
+static uint32_t read_depth(unsigned cell, bool *is_right)
 {
     GLfloat value;
     const struct window *w = others ? others : drawn;
-    GL(ReadPixels)((GLint)(half * w->size / 2 + 3), 5, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &value);
+    GL(ReadPixels)((GLint)(cell % GRID * w->size / GRID + 3),
+                   (GLint)(cell / GRID * w->size / GRID + 5), 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT,
+                   &value);
     CHECK(GL(GetError)() == GL_NO_ERROR);
     const uint32_t got = word((double)value);
     /* Z16 keeps 16 bits of it */
-    *is_right = labs((long)got - (long)w->gl[half].depth) <= 0x100;
+    *is_right = labs((long)got - (long)w->gl[cell].depth) <= 0x100;
     return got;
 }
 static bool reads_right(void)
 {
-    bool left, other;
-    read_depth(0, &left);
-    read_depth(1, &other);
-    return left && other;
+    bool all = true, is_right;
+    for (unsigned k = 0; k < CELLS; k++) {
+        read_depth(k, &is_right);
+        all &= is_right;
+    }
+    return all;
 }
 /* A game's frame: a clear of depth (and BUFFERS), a world with a hidden part, and what lies on top
  * without a depth test. */
@@ -585,8 +655,8 @@ static void read_after_swap(void)
     CHECK(reads_right());
     never_again();
 }
-/* (c) Clears that leave something: a half, a masked stencil, a masked depth; and a use before the
- * clear. */
+/* (c) Clears that leave something which the frame uses: a half, a masked stencil, a masked depth; and
+ * a use before the clear. */
 static void partial(void)
 {
     for (unsigned i = 0; i < LEARN + 100; i++) {
@@ -597,14 +667,395 @@ static void partial(void)
     }
     never_again();
 }
-static void partial_as_doom(void)
+static void partial_by_corners(void)
 {
-    /* everything that uses depth stays inside the cleared half, which the driver does not know */
+    /* everything that uses depth stays inside the cleared half, by its corners alone */
     for (unsigned i = 0; i < LEARN + 100; i++) {
         clear(GL_DEPTH_BUFFER_BIT, LEFT, 1, 0, 0xff);
         draw(LEFT, 0.5, GL_LESS, true);
         CHECK(!swap() && right());
     }
+}
+/* Clears of a rectangle, and draws that a scissor, a viewport or both keep inside it, while a status
+ * bar under the whole viewport uses no depth: as clean as frames that clear everything. */
+static void by_region(void)
+{
+    for (unsigned way = 0; way < 4; way++) {
+        for (unsigned i = 1; i <= LEARN + 20; i++) {
+            const unsigned view = way & 1 ? 0x7770 : LEFT;
+            clear(GL_DEPTH_BUFFER_BIT | GL_COLOR_BUFFER_BIT | (way & 2 ? GL_STENCIL_BUFFER_BIT : 0),
+                  view, 1, 0, 0xff);
+            limit = way & 1 ? VIEWPORT : SCISSOR;
+            draw(view, 0.5, GL_LESS, true);
+            draw(view & 0x0ff0, 0.25, GL_LESS, true);
+            draw(view, 0.375, GL_LESS, true);
+            if (way & 2)
+                draw_stencil(view, 0, GL_EQUAL, GL_KEEP);
+            limit = CORNERS;
+            draw(BOTH, 0, 0, false);
+            CHECK(swap() == (i >= LEARN) && right());
+            CHECK(frame.jobs == 1 && (i <= LEARN || !frame.loaded));
+        }
+        /* a menu's pause between the ways */
+        now += PAUSE_NS;
+    }
+}
+/* One frame of a program that clears VIEW and draws CELLS inside LIMIT. */
+static void region_frame(unsigned view, enum limit by, unsigned cells)
+{
+    clear(GL_DEPTH_BUFFER_BIT, view, 1, 0, 0xff);
+    limit = by;
+    draw(cells, 0.5, GL_LESS, true);
+    limit = CORNERS;
+}
+static void region_never(unsigned view, enum limit by, unsigned cells)
+{
+    for (unsigned i = 0; i < LEARN + 20; i++) {
+        region_frame(view, by, cells);
+        CHECK(!swap() && right());
+    }
+    never_again();
+}
+static void region_across(void)
+{
+    region_never(LEFT, SCISSOR, 0x7777);
+}
+static void region_outside(void)
+{
+    region_never(LEFT, VIEWPORT, 0x8888);
+}
+/* The scissor of the clear is gone when the draw comes. */
+static void region_scissor_ends(void)
+{
+    region_never(0x0ff0, CORNERS, 0x0ff0);
+}
+/* A wide point whose centre lies on the edge of the cleared viewport reaches past it. */
+static void region_points_past(void)
+{
+    for (unsigned i = 0; i < LEARN + 20; i++) {
+        clear(GL_DEPTH_BUFFER_BIT, LEFT, 1, 0, 0xff);
+        limit = POINTS;
+        draw(0x0660, 0.5, GL_LESS, true);
+        limit = CORNERS;
+        CHECK(!swap() && right());
+    }
+    never_again();
+}
+static void region_points_inside(void)
+{
+    for (unsigned i = 1; i <= LEARN + 2; i++) {
+        clear(GL_DEPTH_BUFFER_BIT, 0x7777, 1, 0, 0xff);
+        limit = POINTS;
+        draw(0x0033, 0.5, GL_LESS, true);
+        limit = CORNERS;
+        CHECK(swap() == (i >= LEARN) && right());
+    }
+}
+/* Two clears: one inside the other, one beside the other, and all of it at last. */
+static void regions_joined(void)
+{
+    static const unsigned pairs[][2] = {
+        {0x7777, 0x0330}, {0x0330, 0x7777}, {LEFT, RIGHT}, {0xff00, 0x00ff}, {0x0fff, 0xff00}};
+    for (unsigned k = 0; k < ARRAY_SIZE(pairs); k++) {
+        const unsigned both = pairs[k][0] | pairs[k][1];
+        for (unsigned i = 1; i <= LEARN + 2; i++) {
+            clear(GL_DEPTH_BUFFER_BIT, pairs[k][0], 1, 0, 0xff);
+            region_frame(pairs[k][1], SCISSOR, both);
+            CHECK(swap() == (i >= LEARN) && right());
+        }
+        now += PAUSE_NS;
+    }
+}
+/* Panes that touch at a corner, and a test in a third: a box round both would hide it. */
+static void region_panes(void)
+{
+    for (unsigned i = 0; i < LEARN + 20; i++) {
+        clear(GL_DEPTH_BUFFER_BIT, 0x0033, 1, 0, 0xff);
+        clear(GL_DEPTH_BUFFER_BIT, 0xcc00, 1, 0, 0xff);
+        limit = SCISSOR;
+        draw(0x0033, 0.5, GL_LESS, true);
+        draw(0x00cc, 0.75 - i / 1024.0, GL_LESS, true); /* nearer in each frame */
+        limit = CORNERS;
+        CHECK(!swap() && right());
+    }
+    never_again();
+}
+/* Stencil has a rectangle of its own. */
+static void region_stencil(void)
+{
+    for (unsigned i = 1; i <= LEARN + 2; i++) {
+        clear(GL_DEPTH_BUFFER_BIT, BOTH, 1, 0, 0xff);
+        clear(GL_STENCIL_BUFFER_BIT, LEFT, 1, 3, 0xff);
+        limit = SCISSOR;
+        draw_stencil(LEFT, 3, GL_EQUAL, GL_REPLACE);
+        draw(BOTH, 0.5, GL_LESS, true);
+        limit = CORNERS;
+        CHECK(swap() == (i >= LEARN) && right());
+    }
+    /* a mask outside of it, drawn once and tested in every frame */
+    for (unsigned i = 0; i < LEARN + 20; i++) {
+        clear(GL_DEPTH_BUFFER_BIT, BOTH, 1, 0, 0xff);
+        clear(GL_STENCIL_BUFFER_BIT, LEFT, 1, 3, 0xff);
+        if (!i)
+            draw_stencil(RIGHT, 9, GL_ALWAYS, GL_REPLACE);
+        draw_stencil(BOTH, 9, GL_EQUAL, GL_KEEP);
+        CHECK(!swap() && right());
+    }
+    never_again();
+}
+/* A framebuffer object with a depth buffer of its own, cleared whole in the middle of the frame. */
+static void region_other_target(void)
+{
+    GLuint texture, depth, framebuffer;
+    GL(GenTextures)(1, &texture);
+    GL(BindTexture)(GL_TEXTURE_2D, texture);
+    GL(TexImage2D)(GL_TEXTURE_2D, 0, GL_RGBA8, 32, 32, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    GL(BindTexture)(GL_TEXTURE_2D, 0);
+    GL(GenRenderbuffers)(1, &depth);
+    GL(BindRenderbuffer)(GL_RENDERBUFFER, depth);
+    GL(RenderbufferStorage)(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, 32, 32);
+    GL(GenFramebuffers)(1, &framebuffer);
+    GL(BindFramebuffer)(GL_FRAMEBUFFER, framebuffer);
+    GL(FramebufferTexture2D)(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+    GL(FramebufferRenderbuffer)(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth);
+    CHECK(GL(CheckFramebufferStatus)(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    GL(BindFramebuffer)(GL_FRAMEBUFFER, 0);
+    for (unsigned i = 1; i <= LEARN + 2; i++) {
+        region_frame(LEFT, SCISSOR, LEFT);
+        GL(BindFramebuffer)(GL_FRAMEBUFFER, framebuffer);
+        GL(Clear)(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        quad(BOTH);
+        GL(BindFramebuffer)(GL_FRAMEBUFFER, 0);
+        limit = SCISSOR;
+        draw(LEFT, 0.25, GL_LESS, true);
+        limit = CORNERS;
+        CHECK(swap() == (i >= LEARN) && right());
+    }
+    GL(DeleteFramebuffers)(1, &framebuffer);
+    GL(DeleteRenderbuffers)(1, &depth);
+    GL(DeleteTextures)(1, &texture);
+}
+/* A stencil clear through a mask keeps the other bits: a use. Mesa draws a quad for it, so the
+ * driver's own is called here. */
+static void region_masked_stencil(void)
+{
+    const struct pipe_scissor_state left = {.maxx = 16, .maxy = 32};
+    for (unsigned i = 0; i < LEARN + 20; i++) {
+        clear(GL_DEPTH_BUFFER_BIT, LEFT, 1, 0, 0xff);
+        struct step *s = step(CLEAR_STENCIL, LEFT);
+        s->stencil = (uint8_t)i, s->mask = 0x0f;
+        context->base.clear(&context->base, PIPE_CLEAR_STENCIL, 0, s->mask, &left, NULL, 1,
+                            s->stencil);
+        CHECK(!swap() && poulsback_resource_depth_history(mine->depth)->needed);
+    }
+    never_again();
+}
+/* A use of the whole window, without a clear, before a draw that reaches nothing: its scissor is
+ * empty, or lies beside its viewport. */
+static void region_nothing_after_use(void)
+{
+    for (unsigned i = 0; i < LEARN + 20; i++) {
+        draw(BOTH, 0.75 - i / 1024.0, GL_LESS, true); /* nearer in each frame */
+        step(DRAW, 0);
+        if (i & 1) {
+            GL(Enable)(GL_SCISSOR_TEST);
+            GL(Scissor)(8, 8, 0, 0);
+        } else {
+            viewport(LEFT);
+            scissor(0x8888);
+        }
+        GL(DrawArrays)(GL_TRIANGLE_FAN, 0, 4);
+        scissor(BOTH);
+        viewport(BOTH);
+        CHECK(!swap() && right());
+        CHECK(poulsback_resource_depth_history(mine->depth)->needed);
+    }
+    never_again();
+}
+/* Learnt by a rectangle, then a frame whose draw goes past it: nothing is loaded, it finds the
+ * farthest depth there, and that ends it. */
+static void region_habit_broken(void)
+{
+    region_frame(BOTH, SCISSOR, BOTH);
+    CHECK(!swap());
+    for (unsigned i = 2; i <= LEARN + 5; i++) {
+        region_frame(LEFT, SCISSOR, LEFT);
+        CHECK(swap() == (i >= LEARN) && right());
+    }
+    region_frame(LEFT, SCISSOR, BOTH);
+    CHECK(!swap() && !frame.loaded && !right());
+    never_again();
+}
+/* Learnt, then a pause, a frame without depth and a test without a clear, twice over: the first
+ * time may be wrong, the second is right. */
+static void paused_then_uncleared(void)
+{
+    learn(0);
+    for (unsigned i = 0; i < 2; i++) {
+        now += 10 * PAUSE_NS;
+        draw(BOTH, 0, 0, false);
+        CHECK(!swap());
+        draw(BOTH, 0.4375, GL_LESS, true);
+        CHECK(!swap() && right() == (i == 1));
+        clean_frame(0);
+        CHECK(!swap() && right());
+    }
+    never_again();
+}
+
+/* Random frames against the rule itself, written once more on pixels: what each draw may reach has
+ * to lie in the one rectangle that the frame has cleared before. Each frame begins as if learnt, so
+ * a clean one leaves the store out whatever the one before it did, and has to be right. */
+struct plane {
+    uint32_t row[32];
+};
+static uint32_t span(int x0, int x1)
+{
+    return x1 <= x0 ? 0 : (uint32_t)((UINT64_C(1) << x1) - (UINT64_C(1) << x0));
+}
+static struct plane pixels(int x0, int y0, int x1, int y1)
+{
+    struct plane p = {0};
+    for (int y = MAX2(y0, 0); y < MIN2(y1, 32); y++)
+        p.row[y] = span(MAX2(x0, 0), MIN2(x1, 32));
+    return p;
+}
+static bool all_of(const struct plane *in, const struct plane *out)
+{
+    for (unsigned y = 0; y < 32; y++)
+        if (in->row[y] & ~out->row[y])
+            return false;
+    return true;
+}
+static bool rectangle(const struct plane *p)
+{
+    uint32_t row = 0;
+    unsigned changes = 0;
+    for (unsigned y = 0; y < 32; y++) {
+        changes += p->row[y] != (y ? p->row[y - 1] : 0);
+        if (p->row[y] && row && p->row[y] != row)
+            return false;
+        row |= p->row[y];
+    }
+    const uint32_t low = row & -row;
+    return row && !(row & (row + low)) && changes <= 2;
+}
+static void join(struct plane *to, const struct plane *with)
+{
+    struct plane both;
+    for (unsigned y = 0; y < 32; y++)
+        both.row[y] = to->row[y] | with->row[y];
+    if (rectangle(&both))
+        *to = both;
+}
+static uint32_t dice(uint32_t n)
+{
+    static uint64_t state = 88172645463325252u;
+    state ^= state << 13, state ^= state >> 7, state ^= state << 17;
+    return (uint32_t)(state >> 20) % n;
+}
+static unsigned any_box(void)
+{
+    const unsigned x = dice(GRID), y = dice(GRID), w = 1 + dice(GRID - x), h = 1 + dice(GRID - y);
+    unsigned cells = 0;
+    for (unsigned k = 0; k < CELLS; k++)
+        if (k % GRID - x < w && k / GRID - y < h)
+            cells |= 1u << k;
+    return dice(4) ? cells : BOTH;
+}
+static struct plane pixels_of(unsigned cells)
+{
+    const struct box b = box_of(cells);
+    return pixels(8 * b.x, 8 * b.y, 8 * (b.x + b.width), 8 * (b.y + b.height));
+}
+static void random_frames(void)
+{
+    unsigned left_out = 0, clean = 0, ended = 0;
+    struct poulsback_swap_depth *s = &context->swap_depth;
+    learn(GL_STENCIL_BUFFER_BIT);
+    for (unsigned i = 0; i < 40000; i++) {
+        struct poulsback_depth_history *history = poulsback_resource_depth_history(mine->depth);
+        struct plane cleared[2] = {0};
+        bool needed = false, part = false; /* PART: the open job used depth or stencil */
+        char program[512] = "";            /* told when the frame fails */
+        const unsigned view = any_box();
+        s->keep = history->needed = false;
+        s->depth_frames = s->stencil_frames = LEARN;
+        s->drawable = poulsback_resource_serial(mine->depth), s->last = now;
+        for (unsigned n = 1 + dice(7); n; n--) {
+            /* mostly the frame's own view, as a game has one */
+            unsigned cells = dice(3) ? view : any_box();
+            struct plane cover = pixels_of(cells);
+            const unsigned what = dice(10);
+            const size_t told = strlen(program);
+            if (what < 4) {
+                const GLbitfield buffers = what < 2    ? GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT
+                                           : what == 2 ? GL_DEPTH_BUFFER_BIT
+                                                       : GL_STENCIL_BUFFER_BIT;
+                const uint8_t mask = dice(8) ? 0xff : 0x0f;
+                const struct plane every = pixels_of(BOTH);
+                part = true;
+                snprintf(program + told, sizeof(program) - told, " clear %x in %04x mask %02x;",
+                         buffers, cells, mask);
+                clear(buffers | (dice(2) ? GL_COLOR_BUFFER_BIT : 0), cells, 1, (uint8_t)dice(3),
+                      mask);
+                /* Mesa draws a quad for stencil through a mask, and clears depth with it; what
+                 * keeps it inside its cells are its corners */
+                if ((buffers & GL_STENCIL_BUFFER_BIT) && mask != 0xff) {
+                    needed |= !all_of(&every, &cleared[0]) || !all_of(&every, &cleared[1]);
+                    continue;
+                }
+                if (buffers & GL_DEPTH_BUFFER_BIT)
+                    join(&cleared[0], &cover);
+                if (buffers & GL_STENCIL_BUFFER_BIT)
+                    join(&cleared[1], &cover);
+                continue;
+            }
+            if (what == 4) {
+                snprintf(program + told, sizeof(program) - told, " flush;");
+                GL(Flush)();
+                part = false;
+                continue;
+            }
+            part |= what != 6;
+            limit = dice(8) ? SCISSOR + dice(2) : CORNERS;
+            if (limit == CORNERS)
+                cover = pixels_of(BOTH);
+            if (!dice(6)) {
+                const int x = (int)dice(3), y = (int)dice(3);
+                limit = POINTS;
+                cells = 0x33u << x << GRID * y;
+                /* its viewport, wider by half its size and one pixel, cut to the window */
+                cover = pixels(8 * x - 9, 8 * y - 9, 8 * x + 8 + 9, 8 * y + 16 + 9);
+            }
+            snprintf(program + told, sizeof(program) - told, " %s in %04x by %d;",
+                     what == 5   ? "stencil"
+                     : what == 6 ? "colour"
+                                 : "depth",
+                     cells, (int)limit);
+            if (what == 5) {
+                draw_stencil(cells, (uint8_t)dice(3), dice(2) ? GL_EQUAL : GL_ALWAYS,
+                             dice(2) ? GL_REPLACE : GL_KEEP);
+                needed |= !all_of(&cover, &cleared[0]) || !all_of(&cover, &cleared[1]);
+            } else if (what == 6) {
+                draw(cells, 0, 0, false);
+            } else {
+                draw(cells, dice(16) / 16.0, dice(3) ? GL_LESS : GL_GREATER, dice(3));
+                needed |= !all_of(&cover, &cleared[0]);
+            }
+            limit = CORNERS;
+        }
+        const bool out = swap(), fine = right();
+        const bool may = !needed && part && rectangle(&cleared[0]) && rectangle(&cleared[1]);
+        if (history->needed != needed || s->keep != needed || out != may || !(needed || fine)) {
+            fprintf(stderr, "frame %u:%s needs old depth: %d, by the rule %d; left out: %d, %d\n",
+                    i, program, history->needed, needed, out, may);
+            CHECK(!"a random frame follows the rule and is right");
+        }
+        clean += !needed, left_out += out, ended += needed && !fine;
+    }
+    /* every kind of frame came up often */
+    CHECK(left_out > 2000 && clean > left_out && ended > 2000);
 }
 static void masked_stencil(void)
 {
@@ -796,7 +1247,7 @@ static void reads_without_a_redraw(void)
         CHECK(swap() == (i >= LEARN));
     }
     const uint32_t stored = word((LEARN - 1) / 1024.0);
-    for (unsigned i = 0; i < 2; i++)
+    for (unsigned i = 0; i < CELLS; i++)
         CHECK(labs((long)read_depth(i, &is_right) - (long)stored) <= 0x100 && !is_right);
     clean_frame(0);
     CHECK(!swap() && reads_right() && reads_right() && right());
@@ -1192,7 +1643,22 @@ int main(void)
     RUN(screen, Z24_UNORM_S8_UINT, z_trick);
     RUN(screen, Z24_UNORM_S8_UINT, read_after_swap);
     RUN(screen, Z24_UNORM_S8_UINT, partial);
-    RUN(screen, Z24_UNORM_S8_UINT, partial_as_doom);
+    RUN(screen, Z24_UNORM_S8_UINT, partial_by_corners);
+    RUN(screen, Z24_UNORM_S8_UINT, by_region);
+    RUN(screen, Z24_UNORM_S8_UINT, region_across);
+    RUN(screen, Z24_UNORM_S8_UINT, region_outside);
+    RUN(screen, Z24_UNORM_S8_UINT, region_scissor_ends);
+    RUN(screen, Z24_UNORM_S8_UINT, region_points_past);
+    RUN(screen, Z24_UNORM_S8_UINT, region_points_inside);
+    RUN(screen, Z24_UNORM_S8_UINT, regions_joined);
+    RUN(screen, Z24_UNORM_S8_UINT, region_panes);
+    RUN(screen, Z24_UNORM_S8_UINT, region_stencil);
+    RUN(screen, Z24_UNORM_S8_UINT, region_masked_stencil);
+    RUN(screen, Z24_UNORM_S8_UINT, region_nothing_after_use);
+    RUN(screen, Z24_UNORM_S8_UINT, region_other_target);
+    RUN(screen, Z24_UNORM_S8_UINT, region_habit_broken);
+    RUN(screen, Z24_UNORM_S8_UINT, paused_then_uncleared);
+    RUN(screen, Z24_UNORM_S8_UINT, random_frames);
     RUN(screen, Z24_UNORM_S8_UINT, masked_stencil);
     RUN(screen, Z24_UNORM_S8_UINT, masked_depth);
     RUN(screen, Z24_UNORM_S8_UINT, use_before_clear);

@@ -27,47 +27,98 @@ void poulsback_context_keep_swapped_depth(struct pipe_context *p)
 {
     ((struct poulsback_context *)p)->swap_depth.keep = true;
 }
-static uint8_t cleared(const struct poulsback_context *c,
-                       const struct poulsback_depth_history *history)
+enum { DEPTH_PLANE, STENCIL_PLANE };
+static bool empty(const struct sgx535_rect *r)
 {
-    return history->frame == c->swap_depth.frame ? history->cleared : 0u;
+    return r->x1 <= r->x0 || r->y1 <= r->y0;
 }
-/* Before a clear and at a part's end: a use of a plane that this frame has not cleared needs what
- * an earlier frame left in it. A part tells depth from stencil only by the stencil tests, so a
- * stencil test or clear ahead of the depth clear counts as a use of depth, too. */
+/* What this frame has cleared: of depth, and of stencil. */
+static struct sgx535_rect *cleared(const struct poulsback_context *c,
+                                   struct poulsback_depth_history *history)
+{
+    if (history->frame != c->swap_depth.frame) {
+        memset(history->cleared, 0, sizeof(history->cleared));
+        history->frame = c->swap_depth.frame;
+    }
+    return history->cleared;
+}
+/* A use of PLANE in R needs what an earlier frame left there, unless this one has cleared all of
+ * R. */
+static void use(const struct poulsback_context *c, struct poulsback_depth_history *history,
+                unsigned plane, const struct sgx535_rect *r)
+{
+    if (empty(r))
+        return;
+    history->stencil |= plane == STENCIL_PLANE;
+    history->needed |= !poulsback_rect_holds(&cleared(c, history)[plane], r);
+}
+/* One rectangle is known: R joins it where both together are one, too. Of two apart from each other
+ * the first stays, since a box round both would hold pixels that nobody cleared. */
+static void add(struct sgx535_rect *to, const struct sgx535_rect *r)
+{
+    const bool column = r->x0 == to->x0 && r->x1 == to->x1 && r->y0 <= to->y1 && r->y1 >= to->y0;
+    const bool row = r->y0 == to->y0 && r->y1 == to->y1 && r->x0 <= to->x1 && r->x1 >= to->x0;
+    if (empty(to) || poulsback_rect_holds(r, to))
+        *to = *r;
+    else if (column)
+        to->y0 = MIN2(to->y0, r->y0), to->y1 = MAX2(to->y1, r->y1);
+    else if (row)
+        to->x0 = MIN2(to->x0, r->x0), to->x1 = MAX2(to->x1, r->x1);
+}
+/* Settles the uses since the last call: before a clear, at a part's end and, once a clear left a
+ * plane PARTIAL, before the objects that change the draw mask. The mask cuts every draw, so it
+ * holds what they reached. The writer's record does not tell depth from stencil: a stencil test
+ * counts as a use of depth, too. */
 void poulsback_context_swap_depth_used(struct poulsback_context *c)
 {
-    struct poulsback_frame_use use;
     if (!c->frame || !c->scene_depth_target)
         return;
-    poulsback_ws_render_frame_use(c->render, &use);
     struct poulsback_depth_history *history =
         poulsback_resource_depth_history(c->scene_depth_target);
-    const bool stencil = c->swap_depth.stencil_used;
+    const struct sgx535_rect all = poulsback_scissor_rect(NULL, c->fb.width, c->fb.height);
+    if (poulsback_ws_render_zs_taken(c->render))
+        use(c, history, DEPTH_PLANE, c->swap_depth.partial && c->mask_cut ? &c->mask : &all);
+    if (c->swap_depth.stencil_used)
+        use(c, history, STENCIL_PLANE, &all);
     c->swap_depth.stencil_used = false;
-    const uint8_t used =
-        (use.zs ? POULSBACK_ZS_VALID_DEPTH : 0u) | (stencil ? POULSBACK_ZS_VALID_STENCIL : 0u);
-    history->stencil |= stencil;
-    history->needed |= (used & ~cleared(c, history)) != 0;
 }
-/* After a clear. FULL: it covers the drawable; else it is a use of depth (the part's own record says
- * so) and of stencil. */
-void poulsback_context_swap_depth_cleared(struct poulsback_context *c, bool full, unsigned buffers,
+/* A draw that tests or writes stencil in a frame that left a plane PARTIAL. */
+void poulsback_context_swap_depth_stencil(struct poulsback_context *c)
+{
+    struct sgx535_rect r;
+    poulsback_context_draw_mask(c, &r);
+    if (c->scene_depth_target)
+        use(c, poulsback_resource_depth_history(c->scene_depth_target), STENCIL_PLANE, &r);
+}
+/* After a clear of BUFFERS inside S (NULL: everywhere). One of stencil through a mask is a use,
+ * since it keeps the other bits. */
+void poulsback_context_swap_depth_cleared(struct poulsback_context *c,
+                                          const struct pipe_scissor_state *s, unsigned buffers,
                                           uint8_t stencil_mask)
 {
-    const bool stencil = (buffers & PIPE_CLEAR_STENCIL) && poulsback_context_stencil_target(c);
-    const uint8_t planes =
-        (full && (buffers & PIPE_CLEAR_DEPTH) ? POULSBACK_ZS_VALID_DEPTH : 0u) |
-        (full && stencil && stencil_mask == 0xff ? POULSBACK_ZS_VALID_STENCIL : 0u);
-    if (stencil && !(planes & POULSBACK_ZS_VALID_STENCIL))
-        c->swap_depth.stencil_used = true;
-    if (!c->scene_depth_target || !planes)
+    const struct sgx535_rect all = poulsback_scissor_rect(NULL, c->fb.width, c->fb.height),
+                             r = poulsback_scissor_rect(s, c->fb.width, c->fb.height);
+    if (!c->scene_depth_target || poulsback_surface_mixed(&c->fb))
+        return;
+    /* the clear's own use of depth or stencil */
+    (void)poulsback_ws_render_zs_taken(c->render);
+    if (!(buffers & PIPE_CLEAR_DEPTHSTENCIL) || empty(&r))
         return;
     struct poulsback_depth_history *history =
         poulsback_resource_depth_history(c->scene_depth_target);
-    history->cleared = cleared(c, history) | planes;
-    history->frame = c->swap_depth.frame;
-    history->stencil |= (planes & POULSBACK_ZS_VALID_STENCIL) != 0;
+    struct sgx535_rect *planes = cleared(c, history);
+    if (buffers & PIPE_CLEAR_DEPTH)
+        add(&planes[DEPTH_PLANE], &r);
+    if ((buffers & PIPE_CLEAR_STENCIL) && poulsback_context_stencil_target(c)) {
+        history->stencil = true;
+        if (stencil_mask == 0xff)
+            add(&planes[STENCIL_PLANE], &r);
+        else
+            use(c, history, STENCIL_PLANE, &r);
+    }
+    for (unsigned plane = DEPTH_PLANE; plane <= STENCIL_PLANE; plane++)
+        c->swap_depth.partial |=
+            !empty(&planes[plane]) && !poulsback_rect_holds(&planes[plane], &all);
 }
 /* A map or blit of R, from or into it: a use of old depth when a swap has shown R's window. It
  * may have written stencil. */
@@ -89,7 +140,7 @@ bool poulsback_context_swap_depth_unneeded(struct poulsback_context *c, bool win
         s->drawable = 0;
         return false;
     }
-    const struct poulsback_depth_history *history =
+    struct poulsback_depth_history *history =
         poulsback_resource_depth_history(c->scene_depth_target);
     const uint64_t drawable = poulsback_resource_serial(c->scene_depth_target);
     const int64_t now = os_time_get_nano();
@@ -99,13 +150,13 @@ bool poulsback_context_swap_depth_unneeded(struct poulsback_context *c, bool win
         s->depth_frames = s->stencil_frames = 0;
     s->drawable = drawable;
     s->last = now;
-    const uint8_t planes = cleared(c, history);
+    const struct sgx535_rect *planes = cleared(c, history);
     /* a frame without depth neither counts nor ends the count, and stores what it has */
-    if (!(planes & POULSBACK_ZS_VALID_DEPTH))
+    if (empty(&planes[DEPTH_PLANE]))
         return false;
     s->depth_frames = MIN2(s->depth_frames + 1u, SWAP_DEPTH_FRAMES);
     s->stencil_frames =
-        planes & POULSBACK_ZS_VALID_STENCIL ? MIN2(s->stencil_frames + 1u, SWAP_DEPTH_FRAMES) : 0u;
+        empty(&planes[STENCIL_PLANE]) ? 0u : MIN2(s->stencil_frames + 1u, SWAP_DEPTH_FRAMES);
     /* one word holds both planes: stencil that was ever written has to be learnt as well */
     return s->depth_frames == SWAP_DEPTH_FRAMES &&
            (!history->stencil || s->stencil_frames == SWAP_DEPTH_FRAMES);
@@ -121,5 +172,5 @@ void poulsback_context_swap_depth_next(struct poulsback_context *c, struct pipe_
         c->swap_depth.keep |= history->needed;
     }
     c->swap_depth.frame = next_frame();
-    c->swap_depth.covers = false;
+    c->swap_depth.covers = c->swap_depth.partial = false;
 }

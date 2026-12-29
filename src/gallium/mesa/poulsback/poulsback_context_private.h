@@ -55,6 +55,19 @@ static inline bool poulsback_edge_flags_apply(enum mesa_prim mode)
 #include <string.h>
 
 #define PB_VERTEX_BUFFERS SGX535_VERTEX_INPUTS
+static inline bool poulsback_rect_holds(const struct sgx535_rect *out, const struct sgx535_rect *in)
+{
+    return in->x0 >= out->x0 && in->y0 >= out->y0 && in->x1 <= out->x1 && in->y1 <= out->y1;
+}
+/* The pixels of a target that S holds, NULL: all. */
+static inline struct sgx535_rect poulsback_scissor_rect(const struct pipe_scissor_state *s,
+                                                        uint32_t width, uint32_t height)
+{
+    if (!s)
+        return (struct sgx535_rect){0, 0, (int32_t)width, (int32_t)height};
+    return (struct sgx535_rect){(int32_t)MIN2(s->minx, width), (int32_t)MIN2(s->miny, height),
+                                (int32_t)MIN2(s->maxx, width), (int32_t)MIN2(s->maxy, height)};
+}
 /* Texts by their hash, each named once; full, it takes and names no more. */
 struct poulsback_reasons {
     uint32_t hash[16];
@@ -984,7 +997,9 @@ struct poulsback_context {
     /* The window depth that GLX swaps need not store (poulsback_context_swap_depth.c). */
     struct poulsback_swap_depth {
         uint32_t frame;    /* the frame's number among those of all contexts */
-        bool stencil_used; /* the open part tested, wrote or partly cleared stencil */
+        bool stencil_used; /* the open part tested or wrote stencil */
+        bool partial;      /* the frame cleared a rectangle of a plane: it counts where a draw may
+                            * use them, by the draw mask */
         bool covers;       /* the swap in progress shows a window over the whole screen */
         bool keep;         /* every swap stores: the driconf option, or old depth was needed once */
         uint16_t depth_frames, stencil_frames; /* swaps in a row whose frame cleared the plane */
@@ -1371,7 +1386,9 @@ void poulsback_context_frame_closed(struct poulsback_context *c);
 void poulsback_context_swapped(struct poulsback_context *c);
 void poulsback_context_swap_depth_init(struct poulsback_context *c);
 void poulsback_context_swap_depth_used(struct poulsback_context *c);
-void poulsback_context_swap_depth_cleared(struct poulsback_context *c, bool full, unsigned buffers,
+void poulsback_context_swap_depth_stencil(struct poulsback_context *c);
+void poulsback_context_swap_depth_cleared(struct poulsback_context *c,
+                                          const struct pipe_scissor_state *s, unsigned buffers,
                                           uint8_t stencil_mask);
 void poulsback_context_swap_depth_accessed(struct poulsback_context *c, struct pipe_resource *r);
 bool poulsback_context_swap_depth_unneeded(struct poulsback_context *c, bool window);

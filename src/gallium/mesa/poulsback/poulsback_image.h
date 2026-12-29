@@ -255,6 +255,9 @@ int poulsback_ws_render_idle(struct poulsback_ws_render *);
 void poulsback_ws_render_frame_start(struct poulsback_ws_render *);
 void poulsback_ws_render_clear(struct poulsback_ws_render *, bool zs);
 void poulsback_ws_render_frame_use(struct poulsback_ws_render *, struct poulsback_frame_use *);
+/* Whether the frame used depth or stencil since the last call or its start; _frame_use goes on
+ * counting those uses. */
+bool poulsback_ws_render_zs_taken(struct poulsback_ws_render *);
 /* Until _retried, the frame's BO allocations may wait in the kernel
  * (poulsback_engine_wait_next). */
 void poulsback_ws_render_retry(struct poulsback_ws_render *);

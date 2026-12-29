@@ -1566,6 +1566,17 @@ void poulsback_ws_render_frame_use(struct poulsback_ws_render *r, struct poulsba
     *out = r && r->engine
                ? *poulsback_engine_frame_use(r->engine)
                : (struct poulsback_frame_use){.whole = true, .zs = true, .zs_written = true};
+    out->zs |= out->zs_before;
+}
+bool poulsback_ws_render_zs_taken(struct poulsback_ws_render *r)
+{
+    if (!r || !r->engine)
+        return true;
+    struct poulsback_frame_use *use = poulsback_engine_frame_use(r->engine);
+    const bool zs = use->zs;
+    use->zs_before |= zs;
+    use->zs = false;
+    return zs;
 }
 void poulsback_ws_render_utility(struct poulsback_ws_render *r, bool utility)
 {

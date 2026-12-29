@@ -328,10 +328,11 @@ The numbers do not count as OpenGL has them:
 ## Depth after a whole-screen swap
 
 OpenGL on X11 (GLX) keeps a window's depth and stencil from one frame to the next. While a window
-covers the whole screen, this driver stops writing them to memory once the program has cleared the
-whole depth buffer first in 300 frames in a row, as many games do; that saves memory bandwidth. If
-the program then uses the depth of an earlier frame after all, **depth can be wrong until the
-program's next full redraw**:
+covers the whole screen, this driver stops writing them to memory once the program has needed
+nothing of an earlier frame's depth in 300 frames in a row: each cleared, the whole window or a
+rectangle of it, what it then used, as many games do. That saves memory bandwidth. If the program
+then uses the depth of an earlier frame after all, also outside that rectangle, **depth can be wrong
+until the program's next full redraw**:
 
 - a frame that tests against old depth without a clear finds the farthest depth or an older frame's;
 - a test against old stencil finds an undefined value until the program writes stencil again;
