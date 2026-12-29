@@ -140,10 +140,12 @@ static void volume_slices(void)
                                    .last_level = 1};
     struct pipe_resource depth = {.target = PIPE_TEXTURE_2D, .width0 = 175, .height0 = 163};
     static struct poulsback_context c;
-    /* B8G8R8X8 slices take the same BGRA8 staging route; 16-bit and 1-byte formats
-     * have none */
+    /* B8G8R8X8 slices take the same BGRA8 staging route, and so do the sRGB twins; 16-bit and
+     * 1-byte formats have none */
     CHECK(poulsback_surface_slice_format(PIPE_FORMAT_B8G8R8A8_UNORM) &&
           poulsback_surface_slice_format(PIPE_FORMAT_B8G8R8X8_UNORM) &&
+          poulsback_surface_slice_format(PIPE_FORMAT_B8G8R8A8_SRGB) &&
+          poulsback_surface_slice_format(PIPE_FORMAT_B8G8R8X8_SRGB) &&
           !poulsback_surface_slice_format(PIPE_FORMAT_B5G6R5_UNORM) &&
           !poulsback_surface_slice_format(PIPE_FORMAT_A8_UNORM) &&
           !poulsback_surface_slice_format(PIPE_FORMAT_R8G8B8A8_UNORM));

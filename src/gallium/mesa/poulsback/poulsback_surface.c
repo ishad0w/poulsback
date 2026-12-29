@@ -30,9 +30,11 @@ bool poulsback_surface_format(const struct pipe_surface *s)
 }
 
 /* The slice is drawn in a B8G8R8A8 staging image, which is copied into the volume's 4-byte texels
- * (poulsback_context_slice.c). No read returns the fourth byte of B8G8R8X8. */
+ * (poulsback_context_slice.c). An sRGB volume has the same ones, which its sampler decodes. No read
+ * returns the fourth byte of B8G8R8X8. */
 bool poulsback_surface_slice_format(unsigned format)
 {
+    format = util_format_linear(format);
     return format == PIPE_FORMAT_B8G8R8A8_UNORM || format == PIPE_FORMAT_B8G8R8X8_UNORM;
 }
 

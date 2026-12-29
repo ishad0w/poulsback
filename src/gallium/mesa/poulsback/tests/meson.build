@@ -672,6 +672,16 @@ if with_tests
     c_args : [poulsback_selfcheck],
   )
   test('poulsback-buffer-writes', poulsback_buffer_writes_test, suite : 'poulsback')
+  # Framebuffers of textures of each kind, through a GL context on the published screen.
+  poulsback_framebuffer_formats_test = executable(
+    'poulsback-framebuffer-formats', ['test_framebuffer_formats.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    link_args : ['-Wl,--wrap=poulsback_metrics_skipped,--wrap=poulsback_context_slice_texture'],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-framebuffer-formats', poulsback_framebuffer_formats_test, suite : 'poulsback')
 
   # Mesa's GALLIUM_HUD on the published screen (patches/hud-no-uniforms.patch).
   poulsback_hud_test = executable(

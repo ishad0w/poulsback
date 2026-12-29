@@ -181,8 +181,7 @@ int poulsback_context_slice_prepare(struct poulsback_context *c)
     if (!r || r->target != PIPE_TEXTURE_3D)
         return 0;
     const struct pipe_surface *surface = &c->fb.cbufs[0];
-    if (!poulsback_surface_slice_format(r->format) || surface->format != r->format ||
-        surface->first_layer != surface->last_layer || poulsback_resource_texture(r, &layout) ||
+    if (surface->first_layer != surface->last_layer || poulsback_resource_texture(r, &layout) ||
         surface->level >= layout.levels ||
         surface->first_layer >= u_minify(r->depth0, surface->level))
         return -EOPNOTSUPP;

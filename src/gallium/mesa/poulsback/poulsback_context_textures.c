@@ -1694,7 +1694,7 @@ static int place_of(const struct poulsback_context *c, const struct pipe_framebu
     if (s->texture && s->texture->target == PIPE_TEXTURE_3D) {
         /* the slice's staging image, of the framebuffer's size */
         const struct pipe_resource *r = s->texture;
-        if (!poulsback_surface_slice_format(r->format) || s->format != r->format ||
+        if (!poulsback_surface_slice_format(r->format) || !poulsback_surface_format(s) ||
             s->level > r->last_level || s->first_layer != s->last_layer ||
             s->first_layer >= u_minify(r->depth0, s->level) ||
             (!mixed && (fb->width != u_minify(r->width0, s->level) ||

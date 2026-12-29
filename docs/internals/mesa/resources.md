@@ -683,10 +683,12 @@ range across levels are refused.
 
 BGRA8 and BGRX8 volume slices render through an ordinary padded 2D staging image. A BGRX8 volume's
 fourth byte is copied as the staging image wrote it; no read returns it (its alpha reads one), and
-the destination alpha of a draw into the slice blends as one (the surface's format).
+the destination alpha of a draw into the slice blends as one (the surface's format). sRGB volumes have
+the same texels, which only their sampler decodes, and st attaches a slice as the UNORM twin.
 
 The 16-bit forms and A8, which a 2D framebuffer renders, have no 3D claim: st stores their volumes
-as BGRA8 or BGRX8, so a slice of any volume that makes a complete framebuffer renders.
+as BGRA8 or BGRX8, so a slice of any volume that makes a complete framebuffer renders
+(fixture `poulsback-framebuffer-formats`).
 
 The formats st still keeps on a volume (L8, LA8, I8, float) have no slice target and make no
 complete framebuffer (st's check asks a 2D render target of their format).
@@ -1201,7 +1203,7 @@ Every colour form the binder takes pairs with every depth attachment:
 
 | Colour forms | Depth forms |
 | --- | --- |
-| stride images: 2D, rectangle, 1D; laid-out 2D and 1D levels and cube faces; BGRA8 volume slices | Z16, Z24X8 and Z24S8: 2D, rectangle, 1D |
+| stride images: 2D, rectangle, 1D; laid-out 2D and 1D levels and cube faces; slices of BGRA8 and BGRX8 volumes, sRGB ones too | Z16, Z24X8 and Z24S8: 2D, rectangle, 1D |
 
 A volume slice renders into its staging image of the framebuffer's size, whose
 resolve writes that area of the slice alone and keeps the rest. The common clip
