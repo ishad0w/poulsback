@@ -32,3 +32,4 @@ lit-zero-power.patch
 es-half-float-vertex.patch
 late-cached-program.patch
 whole-screen-swap.patch
+display-list-pool.patch

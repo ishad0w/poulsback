@@ -4980,7 +4980,7 @@
  	{ }
  };
  MODULE_DEVICE_TABLE(pci, pciidlist);
-@@ -92,38 +130,20 @@
+@@ -92,38 +130,21 @@
   * Standard IOCTLs.
   */
  static const struct drm_ioctl_desc psb_ioctls[] = {
@@ -4996,6 +4996,7 @@
 +	DRM_IOCTL_DEF_DRV(PB_VIDEO_SUBMIT, poulsback_video_submit_ioctl, DRM_RENDER_ALLOW),
 +	DRM_IOCTL_DEF_DRV(PB_BO_DISPLAY_WAIT, poulsback_bo_display_wait_ioctl, DRM_RENDER_ALLOW),
 +	DRM_IOCTL_DEF_DRV(PB_BO_CODE_WRITE, poulsback_bo_code_write_ioctl, DRM_RENDER_ALLOW),
++	DRM_IOCTL_DEF_DRV(PB_BO_BUDGET, poulsback_bo_budget_ioctl, DRM_RENDER_ALLOW),
  };
  
 -/**
@@ -5031,7 +5032,7 @@
  static int psb_do_init(struct drm_device *dev)
  {
  	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
-@@ -144,63 +164,134 @@
+@@ -144,63 +165,134 @@
  	    (stolen_gtt << PAGE_SHIFT) * 1024;
  
  	spin_lock_init(&dev_priv->irqmask_lock);
@@ -5204,7 +5205,7 @@
  	if (dev_priv->vdc_reg) {
  		iounmap(dev_priv->vdc_reg);
  		dev_priv->vdc_reg = NULL;
-@@ -209,10 +300,6 @@
+@@ -209,10 +301,6 @@
  		iounmap(dev_priv->sgx_reg);
  		dev_priv->sgx_reg = NULL;
  	}
@@ -5215,7 +5216,7 @@
  	pci_dev_put(dev_priv->aux_pdev);
  	pci_dev_put(dev_priv->lpc_pdev);
  
-@@ -220,6 +307,7 @@
+@@ -220,6 +308,7 @@
  	psb_intel_destroy_bios(dev);
  
  	gma_power_uninit(dev);
@@ -5223,7 +5224,7 @@
  }
  
  static void psb_device_release(void *data)
-@@ -229,6 +317,19 @@
+@@ -229,6 +318,19 @@
  	psb_driver_unload(dev);
  }
  
@@ -5243,7 +5244,7 @@
  static int psb_driver_load(struct drm_device *dev, unsigned long flags)
  {
  	struct pci_dev *pdev = to_pci_dev(dev->dev);
-@@ -238,20 +339,18 @@
+@@ -238,20 +340,18 @@
  	struct drm_connector_list_iter conn_iter;
  	struct drm_connector *connector;
  	struct gma_encoder *gma_encoder;
@@ -5265,7 +5266,7 @@
  
  	dev_priv->vdc_reg =
  	    ioremap(resource_start + PSB_VDC_OFFSET, PSB_VDC_SIZE);
-@@ -269,6 +368,16 @@
+@@ -269,6 +369,16 @@
  		dev_priv->aux_pdev =
  			pci_get_domain_bus_and_slot(domain, 0,
  						    PCI_DEVFN(3, 0));
@@ -5282,7 +5283,7 @@
  
  		if (dev_priv->aux_pdev) {
  			resource_start = pci_resource_start(dev_priv->aux_pdev,
-@@ -316,6 +425,7 @@
+@@ -316,6 +426,7 @@
  	ret = dev_priv->ops->chip_setup(dev);
  	if (ret)
  		goto out_err;
@@ -5290,7 +5291,7 @@
  
  	/* Init OSPM support */
  	gma_power_init(dev);
-@@ -331,35 +441,47 @@
+@@ -331,35 +442,47 @@
  	ret = psb_gtt_init(dev);
  	if (ret)
  		goto out_err;
@@ -5354,7 +5355,7 @@
  
  	acpi_video_register();
  
-@@ -382,11 +504,30 @@
+@@ -382,11 +505,30 @@
  	PSB_WVDC32(0xFFFFFFFF, PSB_INT_MASK_R);
  	spin_unlock_irqrestore(&dev_priv->irqmask_lock, irqflags);
  
@@ -5387,7 +5388,7 @@
  	drm_kms_helper_poll_init(dev);
  
  	/* Only add backlight support if we have LVDS or MIPI output */
-@@ -394,69 +535,53 @@
+@@ -394,69 +536,53 @@
  	drm_for_each_connector_iter(connector, &conn_iter) {
  		gma_encoder = gma_attached_encoder(connector);
  
@@ -5482,7 +5483,7 @@
  	ret = pcim_enable_device(pdev);
  	if (ret)
  		return ret;
-@@ -473,22 +598,90 @@
+@@ -473,22 +599,90 @@
  		return ret;
  
  	ret = drm_dev_register(dev, ent->driver_data);
@@ -5577,7 +5578,7 @@
  
  static const struct file_operations psb_gem_fops = {
  	.owner = THIS_MODULE,
-@@ -502,13 +695,46 @@
+@@ -502,13 +696,46 @@
  	.fop_flags = FOP_UNSIGNED_OFFSET,
  };
  
@@ -5626,7 +5627,7 @@
  	.ioctls = psb_ioctls,
  	.fops = &psb_gem_fops,
  	.name = DRIVER_NAME,
-@@ -523,20 +749,49 @@
+@@ -523,20 +750,49 @@
  	.id_table = pciidlist,
  	.probe = psb_pci_probe,
  	.remove = psb_pci_remove,

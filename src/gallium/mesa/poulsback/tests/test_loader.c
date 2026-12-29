@@ -5,6 +5,7 @@
 /* The release build sets NDEBUG (b_ndebug=true); this test checks with assert() and keeps it. */
 #undef NDEBUG
 #include "poulsback_public.h"
+#include "poulsback_bo_uapi.h"
 #include "poulsback_context.h"
 #include "poulsback_resource.h"
 #include "poulsback_texture.h"
@@ -196,6 +197,26 @@ int poulsback_ws_render_local(struct poulsback_ws_render *render, enum poulsback
     (void)render, (void)stage, (void)stride, (void)bytes, (void)address;
     assert(!"loader construction must not take a scratch area");
     return -ENODEV;
+}
+
+/* The kernel's answer to the one request a new screen makes: its limit and the room, or a refusal by
+ * a kernel without the query. */
+static uint64_t budget_bytes, budget_free_bytes;
+static unsigned budget_queries;
+int drmIoctl(int fd, unsigned long request, void *arg)
+{
+    struct poulsback_bo_budget *budget = arg;
+    assert(fd == 7 && request == DRM_IOCTL_PB_BO_BUDGET && budget->abi == POULSBACK_BO_ABI);
+    assert(!budget->ordinary_bytes && !budget->ordinary_free_bytes && !budget->reserved[0] &&
+           !budget->reserved[1] && !budget->reserved[2]);
+    budget_queries++;
+    if (!budget_bytes) {
+        errno = EINVAL;
+        return -1;
+    }
+    budget->ordinary_bytes = budget_bytes;
+    budget->ordinary_free_bytes = budget_free_bytes;
+    return 0;
 }
 
 drmVersionPtr drmGetVersion(int fd)
@@ -567,11 +588,11 @@ int main(void)
            screen->caps.user_vertex_buffers && screen->context_create != poulsback_context_create);
     assert(screen->shader_caps[MESA_SHADER_FRAGMENT].max_const_buffer0_size == 16384u &&
            screen->get_screen_fd(screen) == 7 && screen->is_format_supported);
-    /* The device's PCI ids, an integrated UMA GPU, and no memory size (the kernel
-     * has no GTT query). Both screens created so far freed the device they read. */
+    /* The device's PCI ids and an integrated UMA GPU. Both screens created so far freed the device
+     * they read. */
     assert(screen->caps.vendor_id == 0x8086 && screen->caps.device_id == 0x8108 &&
            screen->caps.uma && screen->caps.device_type == PIPE_DEVICE_TYPE_INTEGRATED_GPU &&
-           !screen->caps.video_memory && device_frees == 2);
+           device_frees == 2);
     /* The context serves GL_POLYGON_STIPPLE itself (st/mesa adds no stipple variant), and
      * st/mesa does not throttle texture uploads with flushes of its own. */
     assert(screen->caps.polygon_stipple && !screen->caps.max_texture_upload_memory_budget);
@@ -1032,5 +1053,39 @@ int main(void)
     }
     device_fixture.bustype = DRM_BUS_PCI;
     device_error = 0;
+    /* The memory size is the kernel's limit in whole MiB, and the memory query answers the limit and
+     * the room of that moment in KiB. A kernel without the query leaves the size unknown, 0, and the
+     * query out, and nothing is printed. */
+    static const struct {
+        uint64_t bytes;
+        unsigned mib;
+    } limits[] = {{0, 0}, {288u << 20, 288}, {(133u << 20) - 4096u, 132}, {4096, 0}};
+    for (unsigned k = 0; k < ARRAY_SIZE(limits); k++) {
+        FILE *file = tmpfile();
+        fflush(stderr);
+        const int saved = dup(STDERR_FILENO);
+        assert(file && saved >= 0 && dup2(fileno(file), STDERR_FILENO) >= 0);
+        budget_bytes = limits[k].bytes;
+        budget_queries = 0;
+        screen = poulsback_drm_screen_create(7, NULL);
+        fflush(stderr);
+        dup2(saved, STDERR_FILENO);
+        close(saved);
+        assert(screen && budget_queries == 1 && screen->caps.video_memory == limits[k].mib &&
+               !lseek(fileno(file), 0, SEEK_END));
+        fclose(file);
+        assert(screen->caps.query_memory_info == !!limits[k].bytes &&
+               !screen->query_memory_info == !limits[k].bytes);
+        for (budget_free_bytes = limits[k].bytes; budget_free_bytes; budget_free_bytes /= 3) {
+            const struct pipe_memory_info want = {
+                .total_device_memory = (unsigned)(limits[k].bytes / 1024),
+                .avail_device_memory = (unsigned)(budget_free_bytes / 1024)};
+            struct pipe_memory_info info;
+            memset(&info, 0xff, sizeof(info));
+            screen->query_memory_info(screen, &info);
+            assert(!memcmp(&info, &want, sizeof(info)));
+        }
+        screen->destroy(screen);
+    }
     return 0;
 }

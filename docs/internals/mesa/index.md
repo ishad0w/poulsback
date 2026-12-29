@@ -472,6 +472,8 @@ Some names stay visible regardless:
 - GL_ARB_shader_texture_lod is visible on the host fixtures that draw its functions (class
   `host-tested`). Of its 44 piglit tests 17 pass on GMA 500; the others, with the reason for each
   where it is known, are under `known_failures` in the file below.
+- GL_NVX_gpu_memory_info and GL_ATI_meminfo follow the kernel's answer (class `memory-size`,
+  [video memory](#video-memory)).
 - GL_EXT_EGL_image_storage (with GL_EXT_EGL_image_storage_compression, which shares its enable) is
   visible as the immutable form of the GL_OES_EGL_image import. For `GL_TEXTURE_2D`,
   `glEGLImageTargetTexStorageEXT` and `glEGLImageTargetTexture2DOES` make the same state-tracker
@@ -551,6 +553,30 @@ through `robust_buffer_access_behavior`.
 
 The kernel retains every resource the GPU could still reach after an unknown outcome. The DDX can
 keep an unaccelerated desktop after device loss under its documented limits.
+
+### Video memory
+
+The screen asks the kernel for its limit of ordinary buffers and the room left in it
+([`BO_BUDGET`](../kernel/memory.md#backing-budget)). The limit is 288 MiB on a machine with 1 GiB of
+RAM. All clients share it, so it is what one program can have while no other needs memory.
+
+- `GLX_RENDERER_VIDEO_MEMORY_MESA` of GLX_MESA_query_renderer, `glxinfo -B`'s "Video memory", is the
+  limit in whole MiB. On a kernel without the query it is 0, unknown.
+- GL_NVX_gpu_memory_info and GL_ATI_meminfo answer in KiB: the limit as the dedicated and the total
+  memory, and what is free of it at the time of the question. There is no other kind of memory, and
+  nothing is evicted: those figures are 0. On a kernel without the query both names are absent.
+
+The free figure is that of the kernel's account. Memory that the process itself
+[keeps for its next buffers](resources.md#buffer-storage) counts as used there, so a program can have somewhat more
+than it reads.
+
+Wine takes the memory of its Direct3D adapter from these answers: from GLX_MESA_query_renderer, or
+from GL_NVX_gpu_memory_info where it draws through EGL, which has no such query. Without an answer
+Wine uses the size in its own table of cards, and a program that needs more than that refuses to
+start.
+
+Nothing else in Mesa follows the size. Upstream sizes the pool of display-list buffers by it, and
+[a patch](../../development/building.md#mesa) keeps that pool as it is.
 
 ### GLX
 

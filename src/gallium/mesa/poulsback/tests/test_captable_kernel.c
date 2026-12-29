@@ -433,6 +433,14 @@ static int kernel(int fd, unsigned long request, void *arg)
     }
     case DRM_IOCTL_PB_DISPLAY_INFO:
         return 0; /* no CRTC lit: a render node's answer */
+    case DRM_IOCTL_PB_BO_BUDGET: {
+        struct poulsback_bo_budget *a = arg;
+        /* the table's budget, else that of a machine with 1 GiB of RAM */
+        a->ordinary_bytes = budget ? budget : 288u << 20;
+        a->ordinary_free_bytes =
+            a->ordinary_bytes > bytes_held ? a->ordinary_bytes - bytes_held : 0;
+        return 0;
+    }
     case DRM_IOCTL_GET_CAP:
         ((struct drm_get_cap *)arg)->value = 64;
         return 0;

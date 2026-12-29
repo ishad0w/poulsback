@@ -661,6 +661,18 @@ if with_tests
   )
   test('poulsback-bitmaps', poulsback_bitmaps_test, suite : 'poulsback')
 
+  # What writes into buffers that queued frames read cost, through a GL context on the published
+  # screen (patches/display-list-pool.patch).
+  poulsback_buffer_writes_test = executable(
+    'poulsback-buffer-writes', ['test_buffer_writes.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    link_args : ['-Wl,--wrap=poulsback_slab_rename'],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-buffer-writes', poulsback_buffer_writes_test, suite : 'poulsback')
+
   # Mesa's GALLIUM_HUD on the published screen (patches/hud-no-uniforms.patch).
   poulsback_hud_test = executable(
     'poulsback-hud', ['test_hud.c', 'test_captable_kernel.c'],

@@ -15,7 +15,8 @@
  * A compatibility context of the locked Mesa over the capability table's kernel
  * (test_captable_kernel.c) lists the names of gl-extensions.json, no more and no
  * fewer: all of them without an override, all but the class hidden under ours. Its GL_VENDOR is
- * the driver's name, not the one Mesa gives where a driver names none.
+ * the driver's name, not the one Mesa gives where a driver names none. Both names for the memory
+ * read the kernel's limit and what is free of it now, which a new texture lowers.
  *
  * A process under each file name of ioquake3's client gets no GL_ARB_texture_float, one under
  * another name does, and a user's .drirc brings the name back. Each is this program again under
@@ -26,11 +27,7 @@
 #include "poulsback_extensions.h"
 #include "poulsback_public.h"
 #include "pipe/p_screen.h"
-#include "frontend/api.h"
-#include "glapi/glapi/glapi.h"
-#include "state_tracker/st_context.h"
 #include "util/driconf.h"
-#include "util/glheader.h"
 #include "util/xmlconfig.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -53,6 +50,7 @@ static unsigned checks;
         }                                                                                          \
         checks++;                                                                                  \
     } while (0)
+#include "test_gl_context.h"
 
 /* float_textures()'s exit codes; a failed CHECK exits with 1 */
 enum { NO_FLOAT_TEXTURES = 10, FLOAT_TEXTURES };
@@ -172,6 +170,39 @@ static bool listed(const char *file, char *override, const char *skip)
     exit(!same);
 }
 
+/* GL_NVX_gpu_memory_info and GL_ATI_meminfo, in KiB, before and after a texture of 4 MiB. */
+static void memory(void)
+{
+    static const GLenum pools[] = {GL_VBO_FREE_MEMORY_ATI, GL_TEXTURE_FREE_MEMORY_ATI,
+                                   GL_RENDERBUFFER_FREE_MEMORY_ATI};
+    const GLint limit = 288 * 1024;
+    struct pipe_frontend_screen frontend = {
+        .screen = poulsback_drm_screen_create(captable_device(), NULL)};
+    CHECK(frontend.screen);
+    struct st_context *st = gl_context_current(&frontend, API_OPENGL_COMPAT, NULL);
+    GLint before = 0;
+    for (unsigned textures = 0; textures < 2; textures++) {
+        const GLint room = limit - (GLint)(captable_bytes() / 1024);
+        GLint dedicated, total, now, evictions, evicted, pool[4];
+        GL(GetIntegerv)(GL_GPU_MEMORY_INFO_DEDICATED_VIDMEM_NVX, &dedicated);
+        GL(GetIntegerv)(GL_GPU_MEMORY_INFO_TOTAL_AVAILABLE_MEMORY_NVX, &total);
+        GL(GetIntegerv)(GL_GPU_MEMORY_INFO_CURRENT_AVAILABLE_VIDMEM_NVX, &now);
+        GL(GetIntegerv)(GL_GPU_MEMORY_INFO_EVICTION_COUNT_NVX, &evictions);
+        GL(GetIntegerv)(GL_GPU_MEMORY_INFO_EVICTED_MEMORY_NVX, &evicted);
+        CHECK(dedicated == limit && total == limit && now == room && !evictions && !evicted);
+        for (unsigned i = 0; i < ARRAY_SIZE(pools); i++) {
+            GL(GetIntegerv)(pools[i], pool);
+            CHECK(pool[0] == room && pool[1] == room && !pool[2] && !pool[3]);
+        }
+        CHECK(!textures || room <= before - 4096);
+        before = room;
+        gl_target(1024);
+    }
+    CHECK(GL(GetError)() == GL_NO_ERROR);
+    st_destroy_context(st);
+    frontend.screen->destroy(frontend.screen);
+}
+
 /* What run() starts: whether this process, under its name, is offered float textures. */
 static int float_textures(void)
 {
@@ -279,6 +310,7 @@ int main(int argc, char **argv)
     driDestroyOptionCache(&cache);
 
     driDestroyOptionInfo(&info);
+    memory();
     programs();
     printf("PASS: poulsback extension overrides (%u checks)\n", checks);
     return 0;

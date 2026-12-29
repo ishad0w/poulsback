@@ -1388,6 +1388,7 @@ the pinned Mesa contains that commit.
 | `es-half-float-vertex.patch` | `GL_OES_vertex_half_float` can be hidden without `GL_ARB_half_float_vertex` | no |
 | `late-cached-program.patch` | a program from the on-disk cache or a program binary that contexts share is compiled for the GPU at its first draw instead of at its link | no |
 | `whole-screen-swap.patch` | tells the driver at a GLX swap that the window covers the whole screen | not-needed |
+| `display-list-pool.patch` | keeps one shared buffer of display lists for new lists, whatever memory size the driver reports | not-needed |
 
 The libglvnd build configures `poulsback` as the vendor and the sole Gallium driver. Alpine instead
 builds the system Mesa layout with the Poulsback driver and softpipe.
@@ -1650,6 +1651,14 @@ asks for both, once whenever flips begin. The events of a copied frame, of a mov
 end it. EGL's swap goes another way and never has the flag. What the driver does with it:
 [GLX swaps over the whole screen](../internals/mesa/frames.md#glx-swaps-over-the-whole-screen).
 Fixture `poulsback-swap-mark`.
+
+`display-list-pool.patch` (`src/mesa/vbo/vbo_save.c`). Mesa packs small display lists into buffers of
+1 MiB and keeps some of these for new lists, one for each 10 MiB of video memory that the driver
+reports: 28 here. The space of a deleted list is then used again soon, while queued frames still
+read the buffer, and each such write copies the rest of its 1 MiB. With one buffer kept, new lists
+go mostly into space that was never used. In the fixture `poulsback-buffer-writes`, 100 lists of
+which four are recorded again in each frame, 0.05 MiB are copied a frame, and 2.2 MiB with 28 buffers
+kept. The price can be memory, since a buffer stays until its last list is gone.
 
 GBM is limited by the system libgbm. When `poulsback_gbm.so` declines a device (no GPU screen, or
 `GBM_ALWAYS_SOFTWARE`) it prints one line

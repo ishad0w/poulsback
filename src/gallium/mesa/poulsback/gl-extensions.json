@@ -9,7 +9,8 @@
   "mesa-always-on": "Mesa enables it for every driver; visible without evidence, since the driver does not patch Mesa to hide such a name",
   "hidden": "no passing evidence; hidden",
   "robust-context": "enabled by the robust buffer access cap that EGL robust contexts need; visible on the driver's source proof of its bounds",
-  "egl-image": "the immutable (TexStorage) form of the OES_EGL_image import through the same state-tracker call; visible on the source proof and the host import fixture"
+  "egl-image": "the immutable (TexStorage) form of the OES_EGL_image import through the same state-tracker call; visible on the source proof and the host import fixture",
+  "memory-size": "enabled by the memory query, which the screen has where the kernel answers BO_BUDGET; visible on the host fixture that reads every figure through GL"
  },
  "extensions": {
   "AMD_shader_trinary_minmax": "mesa-always-on",
@@ -87,6 +88,7 @@
   "ATI_blend_equation_separate": "alias",
   "ATI_draw_buffers": "mesa-always-on",
   "ATI_fragment_shader": "hidden",
+  "ATI_meminfo": "memory-size",
   "ATI_separate_stencil": "alias",
   "ATI_texture_compression_3dc": "hidden",
   "ATI_texture_env_combine3": "hidden",
@@ -154,6 +156,7 @@
   "KHR_robustness": "robust-context",
   "MESA_pack_invert": "hidden",
   "MESA_window_pos": "hidden",
+  "NVX_gpu_memory_info": "memory-size",
   "NV_ES1_1_compatibility": "mesa-always-on",
   "NV_blend_square": "reference",
   "NV_copy_image": "hidden",

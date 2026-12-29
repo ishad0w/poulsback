@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "poulsback_public.h"
+#include "poulsback_bo_uapi.h"
 #include "poulsback_context.h"
 #include "poulsback_extensions.h"
 #include "poulsback_metrics.h"
@@ -188,6 +189,25 @@ static drmDevicePtr pci_device(int fd)
     }
     return device;
 }
+/* The kernel's limit for ordinary buffers and what is free of it now
+ * (docs/internals/kernel/memory.md#backing-budget); false on a kernel without the query. */
+static bool memory_budget(struct pipe_screen *screen, struct poulsback_bo_budget *budget)
+{
+    *budget = (struct poulsback_bo_budget){.abi = POULSBACK_BO_ABI};
+    return !drmIoctl(screen_fd(screen), DRM_IOCTL_PB_BO_BUDGET, budget);
+}
+/* GL_NVX_gpu_memory_info and GL_ATI_meminfo, in KiB. There is one kind of memory and no eviction.
+ * Memory that this process keeps for its next buffers counts as used, as in the kernel's account,
+ * so a program can have somewhat more than the free figure says. */
+static void query_memory_info(struct pipe_screen *screen, struct pipe_memory_info *info)
+{
+    struct poulsback_bo_budget budget;
+    *info = (struct pipe_memory_info){0};
+    if (!memory_budget(screen, &budget))
+        return;
+    info->total_device_memory = (unsigned)(budget.ordinary_bytes >> 10);
+    info->avail_device_memory = (unsigned)(budget.ordinary_free_bytes >> 10);
+}
 /* Shader and uniform limits: docs/internals/compiler/index.md. */
 static void init_caps(struct pipe_screen *screen)
 {
@@ -196,15 +216,21 @@ static void init_caps(struct pipe_screen *screen)
         (struct pipe_shader_caps *)&screen->shader_caps[MESA_SHADER_FRAGMENT];
     struct pipe_shader_caps *vs =
         (struct pipe_shader_caps *)&screen->shader_caps[MESA_SHADER_VERTEX];
+    struct poulsback_bo_budget budget;
     drmDevicePtr pci;
     u_init_pipe_screen_caps(screen, 1);
-    /* An fd that names no PCI device keeps Mesa's 0xffffffff, unknown. The memory size stays 0,
-     * unknown: the kernel ABI has no query for the GTT. */
+    /* An fd that names no PCI device keeps Mesa's 0xffffffff, unknown. */
     pci = pci_device(screen_fd(screen));
     if (pci) {
         c->vendor_id = pci->deviceinfo.pci->vendor_id;
         c->device_id = pci->deviceinfo.pci->device_id;
         drmFreeDevice(&pci);
+    }
+    /* without the kernel's answer the size stays 0, unknown, and the two GL extensions off */
+    if (memory_budget(screen, &budget)) {
+        c->video_memory = (unsigned)(budget.ordinary_bytes >> 20);
+        c->query_memory_info = true;
+        screen->query_memory_info = query_memory_info;
     }
     c->uma = true;
     c->device_type = PIPE_DEVICE_TYPE_INTEGRATED_GPU;
