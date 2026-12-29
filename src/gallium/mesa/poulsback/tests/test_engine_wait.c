@@ -1419,6 +1419,57 @@ static void test_utility_ring(void)
     poulsback_frame_writer_destroy(bare.writer);
 }
 
+static void test_stream_size(void)
+{
+    const uint32_t step = POULSBACK_FRAME_STREAM_STEP;
+    struct poulsback_engine e;
+    ring_engine(&e);
+    struct poulsback_frame_bo *bo = &e.slots[0].bo[VERTICES];
+    CHECK(bo->size == STREAM_MIN && stream_size(0) == STREAM_MIN &&
+          stream_size(step) == STREAM_MIN && stream_size(step + 1) == 3u * step &&
+          stream_size(2u * step) == 3u * step &&
+          stream_size(POULSBACK_FRAME_VERTEX_BYTES) == POULSBACK_FRAME_VERTEX_BYTES);
+    stream_used(&e, 4u * step + 1u);
+    CHECK(e.stream_target == 6u * step);
+    stream_used(&e, 2u * step);
+    for (unsigned i = 1; i < STREAM_QUIET - 1u; i++)
+        stream_used(&e, 64);
+    CHECK(e.stream_target == 6u * step);
+    stream_used(&e, 64);
+    CHECK(e.stream_target == 3u * step);
+
+    /* A speculative resize under pressure keeps the previous allocation. */
+    unsigned creates = bo_creates;
+    uint32_t old = bo->handle;
+    create_errno = ENOSPC;
+    CHECK(!frame_open(&e, false) && bo_creates == creates + 1u && created_bytes == 3u * step &&
+          (created_flags & POULSBACK_BO_NO_WAIT) && bo->handle == old && bo->size == STREAM_MIN);
+    poulsback_frame_abort(e.writer);
+    CHECK(!frame_open(&e, false) && bo_creates == creates + 1u);
+    create_errno = 0;
+
+    /* An oversized first operation can still replace the empty stream. Another
+     * exhausted resource cannot grow it, nor may a live address move. */
+    struct poulsback_frame_space space = {.objects = 1,
+                                          .stream_bytes = STREAM_MIN + 1u,
+                                          .anonymous_bos = POULSBACK_SUBMIT_MAX_BOS + 1u};
+    uint32_t need;
+    CHECK(poulsback_frame_stream_miss(e.writer, &space, bo, &need) == POULSBACK_PREPARE_NO_FIT &&
+          !need && bo->handle == old);
+    space.anonymous_bos = 0;
+    CHECK(!poulsback_frame_room(e.writer, &space));
+    CHECK(!poulsback_frame_stream_miss(e.writer, &space, bo, &need) && need == space.stream_bytes &&
+          bo->handle != old && bo->size == 3u * step && poulsback_frame_room(e.writer, &space));
+    void *cpu;
+    uint64_t va;
+    uint32_t handle;
+    CHECK(!poulsback_frame_stream(e.writer, step, 16, &cpu, &va, &handle) && handle == bo->handle);
+    CHECK(poulsback_frame_stream_miss(e.writer, &space, bo, &need) == POULSBACK_PREPARE_NO_FIT &&
+          need == 3u * step + 1u && bo->handle == handle && cpu == bo->map);
+    poulsback_frame_abort(e.writer);
+    ring_engine_free(&e);
+}
+
 /* The frame ring grows only when a frame would wait (docs/internals/mesa/frames.md#engine-frames): an engine
  * of one frame slot keeps reusing it while its jobs end, and a frame that wraps onto a running job
  * asks for a new slot without the kernel's wait. The model refuses every BO: a capacity refusal
@@ -1731,6 +1782,7 @@ int main(void)
     test_utility_ring();
     test_utility_submits();
     test_copy_fills();
+    test_stream_size();
     test_frame_slots();
     test_split_chain();
     test_mask_scratch();

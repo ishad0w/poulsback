@@ -1438,7 +1438,7 @@ static void test_ordered_face_pairs(void)
         poulsback_vertex_indices_release(&p);
     }
     /* An aggregate edge list may exceed a frame although one pair fits. */
-    const unsigned count = 393219;
+    const unsigned count = 3u * (POULSBACK_FRAME_VERTEX_BYTES / 8u + 1u);
     uint16_t *large = malloc(count * sizeof(*large));
     CHECK(large);
     for (unsigned i = 0; i < count; ++i)
@@ -1449,6 +1449,10 @@ static void test_ordered_face_pairs(void)
                                         .index.user = large};
     const struct pipe_draw_start_count_bias draw = {.count = count};
     struct poulsback_index_plan p, slice;
+    const struct pipe_draw_start_count_bias fits = {.count = count - 3u};
+    CHECK(!poulsback_vertex_indices_prepare(&c, &info, &fits, &p));
+    CHECK(p.stream_bytes == POULSBACK_FRAME_VERTEX_BYTES);
+    poulsback_vertex_indices_release(&p);
     CHECK(poulsback_vertex_indices_prepare(&c, &info, &draw, &p) == -E2BIG);
     CHECK(!poulsback_vertex_indices_per_primitive(&p, &info));
     CHECK(p.count == count && p.limit == 3);

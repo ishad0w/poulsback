@@ -472,8 +472,16 @@ int poulsback_frame_prepare(struct poulsback_frame_writer *w, const struct pouls
     e = !fs->built ? state_build(w, fs, groups[0]) : 0;
     bool reset = false;
     for (uint32_t i = 0; !e && i < count; ++i) {
-        if (!groups[i]->t.built)
+        if (!groups[i]->t.built) {
+            /* A template may grow any of the arenas, even if a later build fails.
+             * End before touching one if this operation borrows a place. A quick
+             * reservation has no exact count until the plan runs here. */
+            if (quick && !POULSBACK_SELFCHECK && !poulsback_frame_space_plan(w, s, &planned))
+                return POULSBACK_PREPARE_NO_FIT;
+            if (planned.total_extra > POULSBACK_FRAME_EXTRA_BOS)
+                return POULSBACK_PREPARE_NO_FIT;
             e = template_build(w, fs, groups[i]);
+        }
         if (e == POULSBACK_PREPARE_NO_FIT && first && !reset) {
             reset = true;
             e = state_reset_templates(w, fs);
@@ -729,9 +737,11 @@ static bool chain_valid(const struct poulsback_frame_writer *w,
     for (uint32_t i = 0; i < w->extra_count; i++)
         if (w->extra[i] == c->scratch_handle)
             return false;
-    return !w->fs->no_depth && !depth->no_depth_store && (w->load || !c->load_scratch) &&
-           (!c->load_scratch || !depth->no_depth_load) && c->scratch_handle != depth->handle &&
-           c->scratch_handle != target->handle &&
+    /* The last job may discard the attachment. An intermediate job owes its successor
+     * the scratch, regardless of any eventual discard. */
+    return !w->fs->no_depth && (!depth->no_depth_store || !c->store_scratch) &&
+           (w->load || !c->load_scratch) && (!c->load_scratch || !depth->no_depth_load) &&
+           c->scratch_handle != depth->handle && c->scratch_handle != target->handle &&
            c->pitch >= (((depth->stride ? depth->stride / 4u : w->fs->width) + 31u) & ~31u) &&
            c->rows >= w->fs->height && c->scratch_size >= chain_bytes(c, c->stencil);
 }
@@ -1229,6 +1239,10 @@ static int region_frame(struct poulsback_frame_writer *w,
         *region_depth = *depth, *region_target = *target;
         return x0 || y0 ? 0 : -EINVAL;
     }
+    /* A different region state may already own more arena chunks than the window.
+     * Keep the whole frame when its BO list relies on the window's smaller set. */
+    if (w->extra_count > POULSBACK_FRAME_EXTRA_BOS)
+        return -EINVAL;
     /* The sampled object the job binds samples the window's texture, whose pitch comes from the
      * window's logical width (sgx535_background_stride_load_pitch): a region it would not sample at
      * the target's pitch ends whole, before anything changes. */
@@ -1276,6 +1290,8 @@ int poulsback_frame_end(struct poulsback_frame_writer *w,
     w->open = false;
     if (!w->fs || !w->draw_count)
         return POULSBACK_REFUSED(-EINVAL);
+    if (w->extra_count > frame_extra_limit(w))
+        return POULSBACK_REFUSED(-EPROTO);
     /* the unregioned frame's logical width, the sampled texture's */
     const uint32_t texture_width = w->fs->width;
     /* a region is asked only for a stride BGRA8 target, outside a depth chain */
@@ -1407,6 +1423,7 @@ int poulsback_frame_end(struct poulsback_frame_writer *w,
                         fs->width, fs->height, pbe[0], pbe[1], pbe[2], pbe[3], target->handle);
     memcpy(w->pds.map + event_at, event, sizeof(event));
     memcpy(w->pds.map + pbe_at, pbe, PBE_BYTES);
+    job->stream_bytes = w->vertex_bytes;
     job->width = fs->width;
     job->height = fs->height;
     job->bos[n++] = (struct poulsback_submit_bo){w->pds.handle, 0};

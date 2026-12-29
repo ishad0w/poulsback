@@ -487,7 +487,9 @@ The colour a split stores and loads again is exact. A depth or stencil
 attachment is exact only through the engine's scratch:
 
 - The split job stores the depth there as F32Z and the next job loads it back.
-- The chain's last job stores it to the attachment again.
+- The chain's last job stores it to the attachment again unless the
+  [whole-screen swap policy](../mesa/frames.md#programs-that-never-need-old-depth)
+  explicitly allows dropping it.
 - The attachment's own D24S8 store, by contrast, rounds it.
 
 So a frame with a depth buffer splits through the scratch when the engine makes

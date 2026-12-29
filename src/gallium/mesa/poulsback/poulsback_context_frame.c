@@ -580,8 +580,12 @@ static int flush(struct poulsback_context *c, bool split)
         const bool window = ephemeral_window_zs(c);
         poulsback_context_swap_depth_used(c);
         unneeded = c->swap_flush && !split && poulsback_context_swap_depth_unneeded(c, window);
-        zs_skip = (discard || unneeded) && !c->chain_depth && !place.zfree && window &&
-                  poulsback_ws_render_nostore_split(c->render);
+        /* A program that drops swapped depth can also finish a chain without copying
+         * the scratch back. A learned skip alone never discards a chain's last store. */
+        const bool drop_chain =
+            unneeded && c->swap_depth.drop && c->chain_depth == c->scene_depth_target;
+        zs_skip = !split && (c->chain_depth ? drop_chain : discard || unneeded) && !place.zfree &&
+                  window && poulsback_ws_render_nostore_split(c->render);
         place.no_depth_store = zs_skip;
     }
     if (!e)
@@ -632,7 +636,7 @@ static int flush(struct poulsback_context *c, bool split)
     /* Only publication NOT may discard what the frame holds. */
     if (e && publication == POULSBACK_PUBLICATION_NOT && (!slice_frame || given_up))
         frame_discard(c);
-    /* The chain's last part loaded the scratch and stored it into the attachment. */
+    /* The chain's last part loaded the scratch. A dropped store invalidates the planes below. */
     if (publication != POULSBACK_PUBLICATION_NOT && !split && c->chain_depth) {
         if (c->chain_depth == c->scene_depth_target)
             pipe_resource_reference(&c->chain_depth, NULL);
@@ -1010,6 +1014,10 @@ int poulsback_context_batch_continue(struct poulsback_context *c, unsigned attem
     const bool utility = poulsback_ws_render_utility_open(c->render);
     if (attempt || c->mipmap_pass || (!utility && !poulsback_ws_render_draws(c->render)))
         return -E2BIG;
+    /* As at the loop budget, keep depth exact across an internal job boundary.
+     * A later draw of the same geometry can test for equality. */
+    if (!utility && !c->wide.active && !c->banded && c->fb.zsbuf.texture && depth_split_ready(c))
+        return poulsback_context_split_frame(c);
     const int e = poulsback_context_flush_frame(c);
     if (!e && poulsback_ws_render_utility_open(c->render))
         frame_discard(c);

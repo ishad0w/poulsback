@@ -1479,7 +1479,8 @@ static void refused(void)
     never_again();
 }
 /* A frame in two jobs of a split, whose depth goes from one to the next in the engine's scratch:
- * the last one stores, also at a learnt swap. */
+ * the last one stores at a learnt swap. A program that drops from its first swap can
+ * leave that store out, but the next frame must not load the old attachment. */
 static void split(void)
 {
     learn(0);
@@ -1494,8 +1495,10 @@ static void split(void)
         CHECK(!poulsback_context_split_frame(context) && split_open);
         draw(BOTH, 0.4375, GL_LESS, true);
         draw(BOTH, 0.3125, GL_LESS, true);
-        CHECK(!swap() && !split_open && frame.jobs == 1 && right());
-        CHECK(poulsback_resource_zs_valid_mask(mine->depth) & POULSBACK_ZS_VALID_DEPTH);
+        const bool drop = first == 1;
+        CHECK(swap() == drop && !split_open && frame.jobs == 1 && right());
+        const unsigned valid = poulsback_resource_zs_valid_mask(mine->depth);
+        CHECK(drop ? !valid : (valid & POULSBACK_ZS_VALID_DEPTH));
         clean_frame(0);
         CHECK(swap() && right());
     }

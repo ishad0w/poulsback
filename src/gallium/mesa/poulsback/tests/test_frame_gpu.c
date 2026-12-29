@@ -2468,9 +2468,8 @@ static void room_boundaries(struct poulsback_frame_writer *w, const struct pouls
     }
     /* A merged run's list (gpu_draw, up to POULSBACK_FRAME_SEQUENCE indices) takes one entry of
      * the TA window, as a three-index draw does; its indices take the frame stream, which, not
-     * the window, ends a batch of such lists: seven lists of 65,535 16-bit indices (the stream
-     * charge gpu_operation plans: the bytes and three of alignment) fill the 1 MiB stream, then
-     * the plan refuses with the frame as it was. */
+     * the window, ends a batch of such lists. Each list takes 65,535 shorts plus its alignment.
+     * The planner reserves three alignment bytes, so the last list no longer fits. */
     begin_slot(w, pds, stream);
     struct poulsback_frame_gpu_draw merged = d;
     merged.count = POULSBACK_FRAME_SEQUENCE - 1u;
@@ -2486,7 +2485,8 @@ static void room_boundaries(struct poulsback_frame_writer *w, const struct pouls
         CHECK(!prepared_draw_gpu(w, &solid, &merged));
         ++n;
     }
-    CHECK(n == 7u && w->window_bytes == n * TA_GPU_ENTRY && poulsback_frame_draws(w) == n);
+    CHECK(n == POULSBACK_FRAME_VERTEX_BYTES / (2u * POULSBACK_FRAME_SEQUENCE) - 1u);
+    CHECK(w->window_bytes == n * TA_GPU_ENTRY && poulsback_frame_draws(w) == n);
     before = *w;
     CHECK(poulsback_frame_prepare(w, &lists, &merged_item, 1) == POULSBACK_PREPARE_NO_FIT);
     CHECK(!memcmp(w, &before, sizeof(before)));
@@ -4024,7 +4024,7 @@ int main(void)
     const struct poulsback_frame_bo_ops ops = {NULL, fake_alloc, fake_free, fake_idle};
     static struct poulsback_frame_job job;
     struct poulsback_frame_writer *w;
-    struct poulsback_frame_bo pds, stream, vbo, ibo, target, depth, many[POULSBACK_FRAME_EXTRA_BOS];
+    struct poulsback_frame_bo pds, stream, vbo, ibo, target, depth, many[FRAME_BO_POOL];
     poulsback_frame_shape smooth = shape(SGX535_VARYING_SMOOTH);
     poulsback_frame_shape flat = shape(SGX535_VARYING_FLAT_REPLICATED);
     poulsback_frame_shape solid = shape(SGX535_WINDOW_MESH_NO_INPUT);
@@ -4043,7 +4043,7 @@ int main(void)
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, 4096, &ibo));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, 256 * 256, &target));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_DEPTH, 64 * 64 * 4, &depth));
-    for (unsigned i = 0; i < POULSBACK_FRAME_EXTRA_BOS; i++)
+    for (unsigned i = 0; i < FRAME_BO_POOL; i++)
         CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, 4096, &many[i]));
     room_boundaries(w, &pds, &stream, &vbo, &ibo, &target, &depth);
     memcpy(ibo.map + 64, indices, sizeof(indices));
@@ -4101,12 +4101,28 @@ int main(void)
     CHECK(prepared_draw_gpu(w, &solid, &d) == -EINVAL);
     d.index_address -= 2;
     /* A BO list that would overflow: refused, the frame unchanged. */
-    for (unsigned i = 0; i < POULSBACK_FRAME_EXTRA_BOS; i++) {
+    const unsigned limit = frame_extra_limit(w);
+    CHECK(limit > POULSBACK_FRAME_EXTRA_BOS + 1u && limit <= FRAME_BO_POOL);
+    CHECK(limit + w->fs->arena[ARENA_PDS].count + w->fs->arena[ARENA_USE_VERTEX].count +
+              w->fs->arena[ARENA_USE_FRAGMENT].count ==
+          FRAME_BO_POOL);
+    for (unsigned i = 0; i < limit; i++) {
+        if (w->extra_count == POULSBACK_FRAME_EXTRA_BOS + 1u || w->extra_count == limit) {
+            /* A new template cannot grow an arena into a borrowed BO place, even
+             * when the draw's own buffers and programs are already present. */
+            poulsback_frame_shape other = solid;
+            const uint32_t colour_words[4] = {7, 3, 19, 37};
+            const uint32_t draws = w->draw_count, bos = w->extra_count;
+            other.scene.foreground.uniforms = colour_words;
+            CHECK(prepare_gpu(w, &other, &d) == POULSBACK_PREPARE_NO_FIT);
+            CHECK(w->draw_count == draws && w->extra_count == bos && frame_extra_limit(w) == limit);
+            CHECK(w->fs->last_group && !w->fs->last_group->t.built);
+        }
         /* prepared with a listed BO: the plan would refuse the new one before the draw does */
         CHECK(!prepare_gpu(w, &solid, &d));
         d.element[0].handle = many[i].handle;
         const int ret = poulsback_frame_draw_gpu(w, &solid, &d);
-        CHECK(i < POULSBACK_FRAME_EXTRA_BOS - 2u ? !ret : ret == -EOPNOTSUPP); /* vbo, ibo listed */
+        CHECK(i < limit - 2u ? !ret : ret == -EOPNOTSUPP); /* vbo, ibo listed */
         if (ret)
             break;
     }
@@ -4115,8 +4131,7 @@ int main(void)
         &(struct poulsback_frame_buffer){depth.handle, 0, depth.gpu_va, depth.size}, &job));
     CHECK(listed(&job, vbo.handle) && listed(&job, ibo.handle) && listed(&job, stream.handle) &&
           listed(&job, seq_handle) && job.bo_count <= POULSBACK_SUBMIT_MAX_BOS);
-    CHECK(listed(&job, many[POULSBACK_FRAME_EXTRA_BOS - 3u].handle) &&
-          !listed(&job, many[POULSBACK_FRAME_EXTRA_BOS - 2u].handle));
+    CHECK(listed(&job, many[limit - 3u].handle) && !listed(&job, many[limit - 2u].handle));
     /* The TA stream: header, draws 1 (GPU, 44 bytes), 2 (CPU, 28), 3, 4 (GPU). */
     memcpy(header_words, ta_stream(&job), sizeof(header_words));
     /* The stream's first INDEXLIST, the depth clear's (6 indices), sets IDXPRES3 and sends the
@@ -5021,7 +5036,7 @@ int main(void)
             d = plain, d.fragment = &sampled, sampled.texture_bo_count = 0;
             begin_slot(w, &pds, &stream);
             CHECK(!prepared_draw_gpu(w, &smooth, &d));
-            while (w->extra_count < POULSBACK_FRAME_EXTRA_BOS - left)
+            while (w->extra_count < frame_extra_limit(w) - left)
                 w->extra[w->extra_count] = 200000u + w->extra_count, w->extra_count++;
             d.element[0].handle = 300000u, d.element[1].handle = 300001u;
             d.index_handle = 300002u;
@@ -5080,6 +5095,7 @@ int main(void)
             {keep, 7, true, false, false, false},   {replace, 7, true, false, false, true},
             {NULL, 0, true, false, false, true},    {tested, 3, false, false, false, true},
             {tested, 3, true, true, false, true},   {written, 3, true, false, true, false},
+            {written, 3, true, true, true, false},
         };
         const unsigned count = sizeof(rows) / sizeof(rows[0]);
         uint32_t skipping[sizeof(rows) / sizeof(rows[0])];
