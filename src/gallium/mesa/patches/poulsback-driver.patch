@@ -1,4 +1,4 @@
-Description: Register the poulsback Gallium driver and its poulsback-selfcheck option in Mesa's build, pipe loader, DRI and DRIL targets.
+Description: Register the poulsback Gallium driver, its driconf options and its poulsback-selfcheck option in Mesa's build, pipe loader, DRI and DRIL targets.
 Forwarded: not-needed
 --- a/meson.build
 +++ b/meson.build
@@ -45,7 +45,7 @@ Forwarded: not-needed
  };
 --- a/src/gallium/auxiliary/target-helpers/drm_helper.h
 +++ b/src/gallium/auxiliary/target-helpers/drm_helper.h
-@@ -417,6 +417,19 @@
+@@ -417,6 +417,23 @@
  DRM_DRIVER_DESCRIPTOR_STUB(lima)
  #endif
  
@@ -57,7 +57,11 @@ Forwarded: not-needed
 +{
 +   return poulsback_drm_screen_create(fd, config);
 +}
-+DRM_DRIVER_DESCRIPTOR(poulsback, NULL, 0)
++
++const driOptionDescription poulsback_driconf[] = {
++      #include "poulsback/driinfo_poulsback.h"
++};
++DRM_DRIVER_DESCRIPTOR(poulsback, poulsback_driconf, ARRAY_SIZE(poulsback_driconf))
 +#else
 +DRM_DRIVER_DESCRIPTOR_STUB(poulsback)
 +#endif

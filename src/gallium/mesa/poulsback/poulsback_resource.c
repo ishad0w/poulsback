@@ -64,6 +64,7 @@ struct poulsback_resource {
      * unsynchronized writes are synchronized. */
     bool kept_busy;
     uint32_t depth_writes;
+    struct poulsback_depth_history depth_history;
     struct poulsback_index_range ranges[POULSBACK_INDEX_RANGES];
     unsigned range_next;
     bool destroy_pending;
@@ -157,6 +158,10 @@ uint64_t poulsback_resource_serial(const struct pipe_resource *r)
 uint32_t *poulsback_resource_depth_writes(struct pipe_resource *r)
 {
     return &((struct poulsback_resource *)r)->depth_writes;
+}
+struct poulsback_depth_history *poulsback_resource_depth_history(struct pipe_resource *r)
+{
+    return &((struct poulsback_resource *)r)->depth_history;
 }
 struct poulsback_transfer {
     struct pipe_transfer base;

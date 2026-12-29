@@ -118,6 +118,7 @@ int poulsback_context_ensure_frame(struct poulsback_context *c)
                     (poulsback_context_stencil_target(c) ? PIPE_CLEAR_STENCIL : 0u);
     c->frame_cleared = false;
     c->stencil_ready = c->mask_cut = c->job_mask_cut = false;
+    c->swap_depth.stencil_used = false;
     poulsback_ws_render_frame_start(c->render);
     pipe_resource_reference(&c->scene_target,
                             depth_only ? c->depth_only_sink : poulsback_context_slice_target(c));
@@ -396,15 +397,19 @@ static void clear(struct pipe_context *p, unsigned buffers, uint32_t colors, uin
         }
         s = &inner;
     }
-    const bool whole =
+    const bool full =
         !poulsback_surface_mixed(&c->fb) &&
-        (!s || (!s->minx && !s->miny && s->maxx == c->fb.width && s->maxy == c->fb.height)) &&
-        (!(buffers & PIPE_CLEAR_COLOR0) || ((colors & PIPE_MASK_RGBA) == PIPE_MASK_RGBA && value));
+        (!s || (!s->minx && !s->miny && s->maxx == c->fb.width && s->maxy == c->fb.height));
+    const bool whole = full && (!(buffers & PIPE_CLEAR_COLOR0) ||
+                                ((colors & PIPE_MASK_RGBA) == PIPE_MASK_RGBA && value));
+    poulsback_context_swap_depth_used(c);
     int e = clear_operation(c, whole, buffers, colors, stencil_mask, s, value, depth, stencil);
     if (e && !c->error && poulsback_context_capacity(e) && !poulsback_context_reclaim(c)) {
         e = clear_operation(c, whole, buffers, colors, stencil_mask, s, value, depth, stencil);
         poulsback_ws_render_retried(c->render); /* the retry's BO waits end with it */
     }
+    if (!e)
+        poulsback_context_swap_depth_cleared(c, full, buffers, stencil_mask);
     if (c->wide.active)
         e = poulsback_context_wide_clear_commit(c, e);
     poulsback_context_outcome(c, e, POULSBACK_METRICS_CLEAR);
@@ -498,7 +503,7 @@ static int flush(struct poulsback_context *c, bool split)
     bool rejected = false; /* SUBMIT's own answer */
     bool mapped = false;   /* the acquire found a CPU transfer of the target open */
     bool ended = false;    /* the frame reached its submit */
-    bool zs_skip = false;
+    bool zs_skip = false, unneeded = false;
     int e;
     if (!c->frame) {
         if (c->depth_mip.resolving)
@@ -567,7 +572,10 @@ static int flush(struct poulsback_context *c, bool split)
         frame_region(c, &use, &place);
         /* At a swap that discards the planes the job stores no depth or stencil, on a kernel that
          * splits such a job (docs/internals/mesa/frames.md#discarded-window-depth). */
-        zs_skip = discard && !c->chain_depth && !place.zfree && ephemeral_window_zs(c) &&
+        const bool window = ephemeral_window_zs(c);
+        poulsback_context_swap_depth_used(c);
+        unneeded = c->swap_flush && !split && poulsback_context_swap_depth_unneeded(c, window);
+        zs_skip = (discard || unneeded) && !c->chain_depth && !place.zfree && window &&
                   poulsback_ws_render_nostore_split(c->render);
         place.no_depth_store = zs_skip;
     }
@@ -693,6 +701,9 @@ static int flush(struct poulsback_context *c, bool split)
         }
         return refuse(c, e);
     }
+    /* st invalidated the planes before a flush that DISCARD covers; here nobody has. */
+    if (zs_skip && unneeded)
+        poulsback_resource_zs_set_valid(c->scene_depth_target, false);
     /* The planes are valid after a job that wrote them. A part that used neither depth nor stencil
      * keeps the entry as it was, so an invalid one costs the next part no load. The chain's first
      * published part records the entry to return to if the chain is given up. */
@@ -740,6 +751,11 @@ static int flush(struct poulsback_context *c, bool split)
     c->t_draws = c->t_vertices = 0;
     poulsback_context_frame_closed(c);
     return 0;
+}
+/* After the flush of a swap. */
+void poulsback_context_swapped(struct poulsback_context *c)
+{
+    poulsback_context_swap_depth_next(c, window_colour(c) ? c->fb.zsbuf.texture : NULL);
 }
 int poulsback_context_flush_frame(struct poulsback_context *c)
 {

@@ -19,6 +19,7 @@
 #include "util/mesa-blake3.h"
 #include "util/os_misc.h"
 #include "util/u_screen.h"
+#include "util/xmlconfig.h"
 #include "util/format/u_format.h"
 #include "sgx535_fs.h"
 #include "sgx535_vertex.h"
@@ -46,6 +47,7 @@ struct poulsback_screen {
     struct poulsback_resource_domain *resources;
     struct disk_cache *programs;
     int fd;
+    bool keep_swapped_depth; /* the driconf option poulsback_keep_swapped_depth */
 };
 static const char *name(struct pipe_screen *s)
 {
@@ -373,6 +375,8 @@ static struct pipe_context *published_context_create(struct pipe_screen *base, v
                 "resource error %d)\n",
                 flags, -errno,
                 poulsback_resource_domain_error(((struct poulsback_screen *)base)->resources));
+    else if (((struct poulsback_screen *)base)->keep_swapped_depth)
+        poulsback_context_keep_swapped_depth(c);
     return c;
 }
 /* st calls these for GL_DRIVER_UUID_EXT, GL_DEVICE_UUID_EXT and GL_DEVICE_NODE_MASK_EXT without an
@@ -465,6 +469,13 @@ static struct pipe_screen *screen_create(int fd)
     return &s->base;
 }
 
+/* A switch of driinfo_poulsback.h in the cache that poulsback_extensions_configure filled. */
+static bool driver_option(const struct pipe_screen_config *config, const char *option)
+{
+    const struct driOptionCache *cache = config ? config->options : NULL;
+    return cache && cache->info && driCheckOption(cache, option, DRI_BOOL) &&
+           driQueryOptionb(cache, option);
+}
 struct pipe_screen *poulsback_drm_screen_create(int fd, const struct pipe_screen_config *config)
 {
     enum poulsback_drm_identity identity = poulsback_drm_identify(fd);
@@ -477,5 +488,9 @@ struct pipe_screen *poulsback_drm_screen_create(int fd, const struct pipe_screen
         fprintf(stderr, "poulsback: screen: extension override: out of memory\n");
         return NULL;
     }
-    return screen_create(fd);
+    struct pipe_screen *screen = screen_create(fd);
+    if (screen)
+        ((struct poulsback_screen *)screen)->keep_swapped_depth =
+            driver_option(config, "poulsback_keep_swapped_depth");
+    return screen;
 }

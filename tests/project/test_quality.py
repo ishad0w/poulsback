@@ -710,6 +710,16 @@ class TextGates(Tree):
         self.assertEqual(set(sources), {"kernel/orphan.c"})
         self.assertEqual(set(test_only), {"src/tested.c"})
 
+    def test_a_header_that_a_mesa_patch_includes_is_built(self):
+        self.write(
+            "src/gallium/mesa/patches/driver.patch",
+            '+      #include "poulsback/options.h"\n #include "poulsback/context.h"\n'
+            '-#include "poulsback/gone.h"\n+#include "loader/mesa.h"\n',
+        )
+        self.assertEqual(
+            QUALITY.included_by_mesa(self.root), ["src/gallium/mesa/poulsback/options.h"]
+        )
+
 
 class SizeLiterals(Tree):
     def setUp(self):

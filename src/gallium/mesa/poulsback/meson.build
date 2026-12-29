@@ -16,6 +16,7 @@ libpoulsback = static_library(
                'raster/poulsback_frame.c',
                'poulsback_context.c', 'poulsback_context_state.c',
                'poulsback_context_frame.c',
+               'poulsback_context_swap_depth.c',
                'poulsback_context_slice.c', 'poulsback_context_wide.c',
                'poulsback_nir.c',
                'poulsback_surface.c', 'poulsback_sampler.c',

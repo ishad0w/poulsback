@@ -259,6 +259,11 @@ void captable_refuse(uint64_t bytes, unsigned times)
 {
     refuse_bytes = bytes, refuse_times = times;
 }
+static unsigned refuse_jobs;
+void captable_refuse_jobs(unsigned times)
+{
+    refuse_jobs = times;
+}
 static int bo_create(struct poulsback_bo_create *bo)
 {
     if (refuse_times && bo->size >= refuse_bytes) {
@@ -353,6 +358,11 @@ static bool job_planes(const struct poulsback_submit *job)
 }
 static int submit(const struct poulsback_submit *job)
 {
+    if (refuse_jobs) {
+        refuse_jobs--;
+        errno = ENOMEM;
+        return -1;
+    }
     const struct poulsback_submit_bo *list = (const void *)(uintptr_t)job->bos;
     for (uint32_t i = 0; i < job->bo_count; i++)
         if (!list[i].handle || list[i].handle >= BOS || !bos[list[i].handle].live) {

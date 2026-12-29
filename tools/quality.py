@@ -837,6 +837,17 @@ def load_tool(root, name, directory="tools"):
 INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"([^"]+)"', re.M)
 
 
+def included_by_mesa(root):
+    """The driver's headers that its patches let Mesa's own files include."""
+    return [
+        f"{OVERLAY}/{name}"
+        for path in sorted((root / OVERLAY).parent.glob("patches/*.patch"))
+        for name in re.findall(
+            r'^\+[ \t]*#[ \t]*include[ \t]*"poulsback/([^"]+)"', path.read_text("utf-8"), re.M
+        )
+    ]
+
+
 class BuildLists:
     """What each builder names: module, Mesa archive, DDX (products); host suites and
     the overlay's Meson tests (tests). Includes are followed by name."""
@@ -898,7 +909,7 @@ class BuildLists:
         self.userspace = userspace
         self.product_seeds = {
             "module": module + patched,
-            "mesa": self.mesa,
+            "mesa": self.mesa + included_by_mesa(root),
             "ddx": self.ddx,
             "ddx-xlibre": self.ddx_xlibre,
             "va": self.va,

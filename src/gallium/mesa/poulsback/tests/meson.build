@@ -536,6 +536,30 @@ if with_tests
   )
   test('poulsback-front-and-back', poulsback_front_and_back_test, suite : 'poulsback')
 
+  # A GL context as above on a window: the depth that its swaps over the whole screen leave out.
+  poulsback_swap_depth_test = executable(
+    'poulsback-swap-depth', ['test_swap_depth.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    link_args : ['-Wl,--wrap=poulsback_metrics_skipped,--wrap=poulsback_ws_render_submit_engine,--wrap=os_time_get_nano'],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-swap-depth', poulsback_swap_depth_test, suite : 'poulsback')
+
+  # The mark of those swaps: Mesa's X11 loader, included, over a server in the fixture. What it does
+  # not call of the X libraries is dropped with the functions that do.
+  if with_platform_x11 and with_dri_platform == 'drm'
+    poulsback_swap_mark_test = executable(
+      'poulsback-swap-mark', 'test_swap_mark.c',
+      include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_loader],
+      dependencies : [dep_libdrm, dep_thread, idep_mesautil, dep_xcb.partial_dependency(compile_args : true, includes : true)],
+      link_args : ['-Wl,--gc-sections'],
+      c_args : ['-ffunction-sections', '-fdata-sections'],
+    )
+    test('poulsback-swap-mark', poulsback_swap_mark_test, suite : 'poulsback')
+  endif
+
   # The cull words of a draw whose faces go out as a pair, on the capability table's kernel.
   poulsback_face_pair_test = executable(
     'poulsback-face-pair', ['test_face_pair.c', 'test_captable_kernel.c'],

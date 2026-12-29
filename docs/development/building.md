@@ -1387,6 +1387,7 @@ the pinned Mesa contains that commit.
 | `lit-zero-power.patch` | LIT and the specular term of the fixed function's lighting give 1 for 0 to the power of 0 | not-needed |
 | `es-half-float-vertex.patch` | `GL_OES_vertex_half_float` can be hidden without `GL_ARB_half_float_vertex` | no |
 | `late-cached-program.patch` | a program from the on-disk cache or a program binary that contexts share is compiled for the GPU at its first draw instead of at its link | no |
+| `whole-screen-swap.patch` | tells the driver at a GLX swap that the window covers the whole screen | not-needed |
 
 The libglvnd build configures `poulsback` as the vendor and the sole Gallium driver. Alpine instead
 builds the system Mesa layout with the Poulsback driver and softpipe.
@@ -1639,6 +1640,16 @@ context that shares nothing, is compiled at its link, so that a game's first dra
 wait. The price: an application that draws in the context it links in, while another context shares
 its objects (to load textures, say), waits at the first draw with a cached program instead of at its
 link. Fixture `poulsback-disk-cache`.
+
+`whole-screen-swap.patch` (`loader_dri3_helper.c`, `dri_drawable.c`, `st_manager.c` and the flags in
+`mesa_interface.h`, `frontend/api.h` and `p_defines.h`). At a GLX swap the X11 loader adds a flag that
+reaches the driver as `PIPE_FLUSH_POULSBACK_WHOLE_SCREEN` when the window covers the whole screen, as
+far as the server has told: it flipped to the last frame it completed, and the window has the size
+and place of the root window. The X server flips to no other window, but Xwayland does, so the loader
+asks for both, once whenever flips begin. The events of a copied frame, of a move and of a new size
+end it. EGL's swap goes another way and never has the flag. What the driver does with it:
+[GLX swaps over the whole screen](../internals/mesa/frames.md#glx-swaps-over-the-whole-screen).
+Fixture `poulsback-swap-mark`.
 
 GBM is limited by the system libgbm. When `poulsback_gbm.so` declines a device (no GPU screen, or
 `GBM_ALWAYS_SOFTWARE`) it prints one line

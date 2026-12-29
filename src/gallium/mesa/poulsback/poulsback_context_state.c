@@ -1327,6 +1327,7 @@ static void *map_texture(struct pipe_context *p, struct pipe_resource *r, unsign
     }
     if (r && usage & PIPE_MAP_WRITE)
         p_atomic_inc(poulsback_resource_depth_writes(r));
+    poulsback_context_swap_depth_accessed(c, r);
     if (c->frame && r && !(usage & PIPE_MAP_READ) && !scene_writes(c, r) &&
         poulsback_context_samples(c, r))
         sampled_write(c, r, level, usage, box);
@@ -2312,6 +2313,10 @@ static void blit(struct pipe_context *p, const struct pipe_blit_info *info)
         poulsback_resource_shadow_disqualify(info->dst.resource);
     if (info && (!pending_used(c, info->src.resource) || !pending_used(c, info->dst.resource)))
         return;
+    if (info) {
+        poulsback_context_swap_depth_accessed(c, info->src.resource);
+        poulsback_context_swap_depth_accessed(c, info->dst.resource);
+    }
     e = poulsback_context_framebuffer_ready(c);
     if (e) {
         poulsback_context_outcome(c, e, POULSBACK_METRICS_BLIT);

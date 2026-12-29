@@ -218,9 +218,12 @@ int poulsback_context_objects_draw_prepare(struct poulsback_context *c, bool ste
         p->mask_cut = false, p->stencil_ready = true;
         p->stencil_dirty |= poulsback_surface_mixed(&c->fb) != POULSBACK_MIXED_NONE;
     }
-    int e = stencil && !p->stencil_ready ? object_plan_stencil(c, p) : 0;
-    if (e)
-        return e;
+    if (stencil) {
+        c->swap_depth.stencil_used = true;
+        const int e = p->stencil_ready ? 0 : object_plan_stencil(c, p);
+        if (e)
+            return e;
+    }
     const bool cut = draw_mask_cut(c, scissor, &to);
     POULSBACK_TRACE("mask: draw target %ux%u rect %d,%d,%d,%d scissor %u\n", c->fb.width,
                     c->fb.height, to.x0, to.y0, to.x1, to.y1, (unsigned)scissor);

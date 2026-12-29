@@ -4,8 +4,9 @@
 /* A GL context of the locked Mesa without a window, for the fixtures that drive the driver through
  * GL (test_bitmaps.c, test_disk_cache.c, test_draw_price.c, test_es2.c, test_flat_colours.c,
  * test_front_and_back.c, which adds a window, test_half_floats.c, test_line_stipple.c, test_lit.c,
- * test_program_reload.c, test_row_uploads.c, test_smooth_points.c, test_texture_uploads.c,
- * test_uniform_variants.c and test_viewport_range.c). The includer defines CHECK first. */
+ * test_program_reload.c, test_row_uploads.c, test_smooth_points.c, test_swap_depth.c, which adds
+ * windows, test_texture_uploads.c, test_uniform_variants.c and test_viewport_range.c). The includer
+ * defines CHECK first. */
 #ifndef POULSBACK_TEST_GL_CONTEXT_H
 #define POULSBACK_TEST_GL_CONTEXT_H
 #include "frontend/api.h"

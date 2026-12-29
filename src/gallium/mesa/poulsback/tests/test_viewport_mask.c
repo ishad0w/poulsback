@@ -171,6 +171,7 @@ int mask_ensure_frame(struct poulsback_context *);
 int mask_frame_start(struct poulsback_context *);
 int mask_flush_frame(struct poulsback_context *);
 int mask_split_frame(struct poulsback_context *);
+void mask_swapped(struct poulsback_context *);
 void mask_frame_init(struct poulsback_context *);
 bool mask_clear_defer(struct poulsback_context *, const struct pipe_framebuffer_state *);
 int mask_pending_bind(struct poulsback_context *, const struct pipe_framebuffer_state *);
@@ -212,6 +213,7 @@ int mask_operation_prepare_pair(struct poulsback_context *, const struct poulsba
 #define poulsback_context_frame_start mask_frame_start
 #define poulsback_context_flush_frame mask_flush_frame
 #define poulsback_context_split_frame mask_split_frame
+#define poulsback_context_swapped mask_swapped
 #define poulsback_context_frame_init mask_frame_init
 #define poulsback_context_clear_defer mask_clear_defer
 #define poulsback_context_pending_bind mask_pending_bind
@@ -244,6 +246,7 @@ int mask_operation_prepare_pair(struct poulsback_context *, const struct poulsba
 #undef poulsback_context_pending_replay
 #undef poulsback_context_pending_commit
 #undef poulsback_context_pending_release
+#undef poulsback_context_swapped
 #undef poulsback_context_split_frame
 #undef poulsback_context_flush_frame
 #undef poulsback_context_frame_start

@@ -981,6 +981,16 @@ struct poulsback_context {
      * ends that (docs/internals/mesa/frames.md#discarded-window-depth). */
     bool swap_flush, zs_discard;
     uint32_t zs_discard_draws;
+    /* The window depth that GLX swaps need not store (poulsback_context_swap_depth.c). */
+    struct poulsback_swap_depth {
+        uint32_t frame;    /* the frame's number among those of all contexts */
+        bool stencil_used; /* the open part tested, wrote or partly cleared stencil */
+        bool covers;       /* the swap in progress shows a window over the whole screen */
+        bool keep;         /* every swap stores: the driconf option, or old depth was needed once */
+        uint16_t depth_frames, stencil_frames; /* swaps in a row whose frame cleared the plane */
+        uint64_t drawable; /* the depth buffer that they are of (its serial), 0: none */
+        int64_t last;      /* the time of the last of them */
+    } swap_depth;
     /* The open split chain's attachment (referenced from its first published part to its last) and
      * that entry's valid mask before the chain. A chain that ends early only clears bits the mask
      * lacks, never sets one. */
@@ -1358,6 +1368,14 @@ void poulsback_context_query_destroy(struct poulsback_context *c);
 /* Whether the viewport reaches the framebuffer. */
 bool poulsback_context_viewport_reaches(const struct poulsback_context *c);
 void poulsback_context_frame_closed(struct poulsback_context *c);
+void poulsback_context_swapped(struct poulsback_context *c);
+void poulsback_context_swap_depth_init(struct poulsback_context *c);
+void poulsback_context_swap_depth_used(struct poulsback_context *c);
+void poulsback_context_swap_depth_cleared(struct poulsback_context *c, bool full, unsigned buffers,
+                                          uint8_t stencil_mask);
+void poulsback_context_swap_depth_accessed(struct poulsback_context *c, struct pipe_resource *r);
+bool poulsback_context_swap_depth_unneeded(struct poulsback_context *c, bool window);
+void poulsback_context_swap_depth_next(struct poulsback_context *c, struct pipe_resource *zs);
 /* The bounds of EGL's partial-update damage on the bound window back buffer (top-down, half-open);
  * false: none (docs/internals/mesa/frames.md#region-frames). */
 bool poulsback_context_damage(const struct poulsback_context *c, struct pipe_scissor_state *out);
