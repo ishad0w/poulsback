@@ -16,6 +16,7 @@ same model page. The one Tunnel Creek board that ran the driver has no page yet;
 | Dell Inspiron 1210 | Netbook | Dell Inspiron Mini 12 | Poulsbo | Atom Z520 | GMA 500 (`8086:8108`) | [ishad0w](https://github.com/ishad0w) | [Dell Inspiron 1210](netbooks/dell-inspiron-1210.md) |
 | Fujitsu STYLISTIC Q550/C | Tablet | Fujitsu STYLISTIC Q550 | Oak Trail | Atom Z670 | GMA 600 (`8086:4102`) | [ishad0w](https://github.com/ishad0w) | [Fujitsu STYLISTIC Q550](tablets/fujitsu-stylistic-q550.md) |
 | Fujitsu LOOX U/C50N | UMPC | Fujitsu LifeBook U2010, Fujitsu LifeBook U820 | Poulsbo | Atom Z550 | GMA 500 (`8086:8108`) | [ishad0w](https://github.com/ishad0w) | [Fujitsu LOOX U/C50N](umpc/fujitsu-loox-u-c50n.md) |
+| Sony VAIO P VGN-P698E | UMPC | Sony VAIO P (Gen 1) | Poulsbo | Atom Z530 | GMA 500 (`8086:8108`) | [lbotinelly](https://github.com/lbotinelly) | [Sony VAIO P (Gen 1)](umpc/sony-vaio-p-gen-1.md) |
 | Sony VAIO P VPCP115JC | UMPC | Sony VAIO P (Gen 2) | Poulsbo | Atom Z530 | GMA 500 (`8086:8108`) | [ishad0w](https://github.com/ishad0w) | [Sony VAIO P (Gen 2)](umpc/sony-vaio-p-gen-2.md) |
 | Sony VAIO P VPCP118KX | UMPC | Sony VAIO P (Gen 2) | Poulsbo | Atom Z550 | GMA 500 (`8086:8108`) | [DoubleDensity](https://github.com/DoubleDensity) | [Sony VAIO P (Gen 2)](umpc/sony-vaio-p-gen-2.md) |
 
@@ -23,7 +24,7 @@ same model page. The one Tunnel Creek board that ran the driver has no page yet;
 
 - **Slug format:** `<vendor>-<home-market-model>` in lowercase `kebab-case`, with a hyphenated
   generation suffix (`-gen-1`, `-gen-2`) when one chassis generation spans many SKUs. For example,
-  `sony-vaio-p-gen-1.md` is reserved for the `VGN-P` generation, while
+  [Sony VAIO P (Gen 1)](umpc/sony-vaio-p-gen-1.md) covers the `VGN-P` generation, while
   [Sony VAIO P (Gen 2)](umpc/sony-vaio-p-gen-2.md) covers `VPCP11x`.
 - **Directory:** pages are grouped by form factor: `netbooks/`, `tablets/` and `umpc/`. A new form
   factor gets its directory with its first device.

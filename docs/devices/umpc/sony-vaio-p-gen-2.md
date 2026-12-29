@@ -1,8 +1,8 @@
 # Sony VAIO P (Gen 2)
 
 The second-generation Sony VAIO P (`VPCP11x` series) is a fanless Poulsbo (Intel GMA 500)
-pocket laptop with a 1600×768 ultra-wide LVDS panel. First-generation `VGN-P` machines belong on a
-separate page (`sony-vaio-p-gen-1.md`).
+pocket laptop with a 1600×768 ultra-wide LVDS panel. For the `VGN-P` series, see
+[Sony VAIO P (Gen 1)](sony-vaio-p-gen-1.md).
 
 ## Identity
 

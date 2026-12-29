@@ -80,6 +80,7 @@ nav:
           - Fujitsu STYLISTIC Q550: devices/tablets/fujitsu-stylistic-q550.md
       - UMPC:
           - Fujitsu LOOX U/C50N: devices/umpc/fujitsu-loox-u-c50n.md
+          - Sony VAIO P (Gen 1): devices/umpc/sony-vaio-p-gen-1.md
           - Sony VAIO P (Gen 2): devices/umpc/sony-vaio-p-gen-2.md
   - Architecture:
       - Overview: architecture/index.md
