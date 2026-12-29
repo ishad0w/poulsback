@@ -483,7 +483,7 @@ struct poulsback_index_plan {
 /* The longest list that an open draw's run copies into the stream though the shared index sequence
  * would take it alone, and that a run of rows apart copies though the GPU would read it from that
  * sequence or its index buffer. A frame with runs holds POULSBACK_FRAME_WINDOW_DRAWS sub-draws: that
- * many such lists take about 1 MiB of the 2 MiB stream. */
+ * many such lists take about 1 MiB of the stream. */
 #define POULSBACK_OPEN_SEQUENCE 512u
 /* An open draw of user pointers holds at most this many rows (its indices are u16) and indices. A
  * call joins only when its copy is cheap: rows within 4 per index plus 32, and

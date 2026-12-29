@@ -1423,6 +1423,7 @@ int poulsback_frame_end(struct poulsback_frame_writer *w,
                         fs->width, fs->height, pbe[0], pbe[1], pbe[2], pbe[3], target->handle);
     memcpy(w->pds.map + event_at, event, sizeof(event));
     memcpy(w->pds.map + pbe_at, pbe, PBE_BYTES);
+    job->stream_bytes = w->vertex_bytes;
     job->width = fs->width;
     job->height = fs->height;
     job->bos[n++] = (struct poulsback_submit_bo){w->pds.handle, 0};

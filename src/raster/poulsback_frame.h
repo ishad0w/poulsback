@@ -36,7 +36,9 @@
  * converted indices, constant blocks). */
 #define POULSBACK_FRAME_PDS_BYTES 524288u
 #define POULSBACK_FRAME_GPU_PDS 65536u
-#define POULSBACK_FRAME_VERTEX_BYTES (2u << 20)
+/* Upper bound for a regular slot; its allocation may be smaller. */
+#define POULSBACK_FRAME_VERTEX_BYTES (4u << 20)
+#define POULSBACK_FRAME_STREAM_STEP (512u << 10)
 /* glDrawArrays' indices: 0, 1, ... in the writer's u16 sequence. */
 #define POULSBACK_FRAME_SEQUENCE 65536u
 
@@ -155,6 +157,7 @@ struct poulsback_frame_buffer {
 /* SUBMIT's variable part: the BO list and both register tables. */
 struct poulsback_frame_job {
     uint32_t width, height, bo_count, ta_count, raster_count;
+    uint32_t stream_bytes; /* bytes consumed by this job in the slot's vertex stream */
     /* SUBMIT's continuation: the background that loads the target in the
      * renders after a partial render; 0 when the frame cannot provide one. */
     uint32_t continuation;
@@ -270,6 +273,11 @@ bool poulsback_frame_room(const struct poulsback_frame_writer *,
 bool poulsback_frame_room_in(const struct poulsback_frame_writer *,
                              const struct poulsback_frame_space *, uint64_t pds_bytes,
                              uint64_t vertex_bytes);
+/* After NO_FIT in a regular slot, report the stream demand if it was the only limit.
+ * Only an empty stream with no prepared work may be replaced. Zero means retry preparation. */
+int poulsback_frame_stream_miss(struct poulsback_frame_writer *,
+                                const struct poulsback_frame_space *,
+                                struct poulsback_frame_bo *slot, uint32_t *need);
 struct poulsback_frame_gpu_element {
     uint32_t handle;  /* the BO holding the data */
     uint64_t address; /* vertex 0's first dword: vertex I's at + I × stride */

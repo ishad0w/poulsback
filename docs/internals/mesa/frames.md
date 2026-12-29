@@ -33,7 +33,7 @@ waits for its own passes' jobs.
 
 #### Frame slot growth
 
-The engine makes the first frame slot with the context. It makes another (2.52 MiB)
+The engine makes the first frame slot with the context. It makes another (initially 1.52 MiB)
 only when a frame wraps onto slot 0 while its job still runs, without the kernel's
 wait. A frame at another slot waits for that slot's job, and a made slot stays until the
 engine's end.
@@ -43,11 +43,33 @@ process grows at most 24 slots in all, so many contexts fit the BO budget. A cap
 refusal stops that engine's growth. At the cap or without room the frame waits for
 slot 0's job, as a smaller ring does (one log line a process).
 
+#### Vertex stream sizing
+
+Each regular slot starts with 1 MiB. The engine rounds a job's used bytes up to a
+multiple of 512 KiB and adds another 512 KiB, with a 1 MiB minimum and 4 MiB maximum.
+For example, 900 KiB asks for 1.5 MiB. The ring shares one target. It rises immediately
+and falls only after 120 consecutive smaller regular jobs, to the largest target among
+those jobs. Utility jobs neither change the target nor resize their slots.
+
+A slot takes the new size after its fence, before the writer opens. The engine tries
+the new BO before freeing the old one, without waiting for capacity. A capacity
+refusal keeps the old BO and defers speculative replacements for 120 regular jobs.
+Four regular slots can hold 16 MiB of streams per engine. A replacement can temporarily
+need up to another 4 MiB.
+
+On a capacity miss the writer checks whether a full-size stream alone would let the
+operation fit. If so, that demand also counts toward growth. Only an empty slot with
+no prepared work may replace its stream to fit the first operation and retry it
+immediately. This allocation is required and follows the usual capacity retry rules.
+Once an address can be in use the stream stays put and the usual split path applies.
+The engine never copies a partially built stream. The engine wait test covers the
+size thresholds, shrink delay, refusal and the lifetime of an issued address.
+
 #### Slot contents
 
 | Slot | Buffers |
 | --- | --- |
-| Frame slot | a PDS BO, a 2 MiB stream for vertices, client arrays, converted indices and constants, and private CODE/background-object owners |
+| Frame slot | a PDS BO, a 1–4 MiB stream for vertices, client arrays, converted indices and constants, and private CODE/background-object owners |
 | Utility slot | the same buffers, with 16 KiB of stream and 16 KiB of draw PDS after the TA window |
 
 #### Choosing a ring
@@ -219,7 +241,7 @@ BOs are asked for once more, with the wait (`poulsback_engine_create_reclaiming`
 context is not made (`EGL_BAD_ALLOC`), rather than skipping its draws later. The file's limit of 64
 contexts is no want of room and is not asked again.
 
-A slice whose copied rows no frame holds (its row span past the frame's 2 MiB of vertex bytes: a
+A slice whose copied rows no frame holds (its row span past the 4 MiB stream limit: a
 long loop's closing line, a fan's hub and far rim) first gathers its own rows instead. What has
 no room after that is skipped with the `no room after reclaim and split` line and counted in
 `skipped_draws`.
@@ -552,7 +574,7 @@ One hardware batch holds what its slot buffers take, with no draw count of its o
   with ISP words of its own) and a 64-byte vertex PDS program, in the 64 KiB TA window at the
   start of the 512 KiB PDS slot;
 - GPU draws' programs take the rest of the slot;
-- draws take bytes of the 2 MiB stream;
+- draws take bytes of the [current vertex stream](#vertex-stream-sizing);
 - a frame starts with 512 free program places;
 - 92 additional BO places are guaranteed. The template arenas and additional BOs
   share 107 places in the 128-entry submission list.

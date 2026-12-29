@@ -36,10 +36,12 @@ enum slot_buffer { PDS, VERTICES, LOAD_CODE, LOAD_OBJECT, CONT_CODE, CONT_OBJECT
 static const uint32_t slot_class[SLOT_BUFFERS] = {
     POULSBACK_BO_CLASS_PDS,       POULSBACK_BO_CLASS_GENERAL, POULSBACK_BO_CLASS_CODE,
     POULSBACK_BO_CLASS_PARAMETER, POULSBACK_BO_CLASS_CODE,    POULSBACK_BO_CLASS_PARAMETER};
+#define STREAM_MIN (2u * POULSBACK_FRAME_STREAM_STEP)
+#define STREAM_QUIET 120u
 static const uint64_t slot_bytes[2][SLOT_BUFFERS] = {
-    {POULSBACK_FRAME_PDS_BYTES, POULSBACK_FRAME_VERTEX_BYTES, 4096u, 4096u, 4096u, 4096u},
+    {POULSBACK_FRAME_PDS_BYTES, STREAM_MIN, 4096u, 4096u, 4096u, 4096u},
     {UTILITY_PDS_BYTES, UTILITY_VERTEX_BYTES, 4096u, 4096u, 4096u, 4096u}};
-/* The slots of all the process's engines beyond their first, 2.52 MiB each: the cap keeps many
+/* The slots of all the process's engines beyond their first, up to 4.52 MiB each: the cap keeps many
  * contexts within the kernel's BO budget. */
 #define GROWN_SLOTS_MAX 24u
 static unsigned grown_slots;
@@ -72,6 +74,9 @@ struct poulsback_engine {
     enum { RING_UNTRIED, RING_MADE, RING_REFUSED } ring;
     /* frame slots made, [0, frames), in job order from next; growth_off after a capacity refusal */
     unsigned frames;
+    /* A target shared by the regular ring. Zero starts at STREAM_MIN. */
+    uint32_t stream_target, stream_peak;
+    unsigned stream_quiet, stream_backoff;
     bool growth_off;
     /* the context's entity runs copies in order, so the last one's fence covers all */
     uint32_t copy_syncobj;
@@ -1067,6 +1072,52 @@ static int frame_slot_ready(struct poulsback_engine *e)
     return 0;
 }
 
+/* Round up and leave one step free. Grow on demand, shrink to the highest target
+ * of an entire quiet window, so alternating large and small jobs share the ring. */
+static uint32_t stream_size(uint32_t bytes)
+{
+    const uint32_t step = POULSBACK_FRAME_STREAM_STEP;
+    if (bytes <= step)
+        return STREAM_MIN;
+    if (bytes >= POULSBACK_FRAME_VERTEX_BYTES - step)
+        return POULSBACK_FRAME_VERTEX_BYTES;
+    return ((bytes + step - 1u) / step + 1u) * step;
+}
+static void stream_used(struct poulsback_engine *e, uint32_t bytes)
+{
+    const uint32_t size = stream_size(bytes);
+    if (e->stream_backoff)
+        e->stream_backoff--;
+    if (size >= e->stream_target) {
+        e->stream_target = size;
+        e->stream_peak = e->stream_quiet = 0;
+    } else {
+        if (size > e->stream_peak)
+            e->stream_peak = size;
+        if (++e->stream_quiet == STREAM_QUIET) {
+            e->stream_target = e->stream_peak;
+            e->stream_peak = e->stream_quiet = 0;
+        }
+    }
+}
+/* The old BO is idle and no address has been handed out. A speculative replacement never
+ * waits for capacity and must leave the old slot usable on a refusal. */
+static int stream_resize(struct poulsback_engine *e, struct poulsback_frame_bo *bo)
+{
+    if (!e->stream_target || bo->size == e->stream_target || e->stream_backoff)
+        return 0;
+    struct poulsback_frame_bo fresh;
+    int ret = bo_try(e, POULSBACK_BO_CLASS_GENERAL, e->stream_target, POULSBACK_BO_NO_WAIT, &fresh);
+    if (ret == -ENOMEM || ret == -ENOSPC) {
+        e->stream_backoff = STREAM_QUIET;
+        return 0;
+    }
+    if (ret)
+        return POULSBACK_REFUSED(ret);
+    bo_free(e->fd, bo);
+    *bo = fresh;
+    return 0;
+}
 /* Opens a frame in its ring's next slot, after that slot's last job. */
 static int frame_open(struct poulsback_engine *e, bool utility)
 {
@@ -1084,6 +1135,8 @@ static int frame_open(struct poulsback_engine *e, bool utility)
             return ret;
         witnesses_read(e, s);
         s->witness_refused = s->sunk = false;
+        if (!utility && (ret = stream_resize(e, &s->bo[VERTICES])))
+            return ret;
         e->open = at;
         poulsback_frame_begin(e->writer, &s->bo[PDS], &s->bo[VERTICES], &s->bo[LOAD_CODE],
                               &s->bo[LOAD_OBJECT]);
@@ -1280,7 +1333,20 @@ static int prepare_owned(struct poulsback_engine *e, const struct poulsback_fram
     ret = count ? scratch_depth(e, items[0].shape) : 0;
     if (!ret)
         ret = frame_open(e, utility);
-    return ret ? ret : poulsback_frame_prepare(e->writer, space, items, count);
+    if (ret)
+        return ret;
+    ret = poulsback_frame_prepare(e->writer, space, items, count);
+    if (ret == POULSBACK_PREPARE_NO_FIT && e->open < SLOTS) {
+        uint32_t need;
+        ret = poulsback_frame_stream_miss(e->writer, space, &e->slots[e->open].bo[VERTICES], &need);
+        if (need && stream_size(need) >= e->stream_target) {
+            e->stream_target = stream_size(need);
+            e->stream_peak = e->stream_quiet = 0;
+        }
+        if (!ret)
+            ret = poulsback_frame_prepare(e->writer, space, items, count);
+    }
+    return ret;
 }
 
 /* JOB is submitted as a copy, since submit adds BOs to it and a capacity refusal keeps it. */
@@ -1305,8 +1371,10 @@ static int submit_job(struct poulsback_engine *e, struct slot *s,
     }
     if (!ret && s >= &e->slots[SLOTS])
         e->utility_next = (e->utility_next + 1u) % UTILITY_SLOTS;
-    else if (!ret)
+    else if (!ret) {
+        stream_used(e, job->stream_bytes);
         e->next = (e->next + 1u) % e->frames;
+    }
     return ret;
 }
 bool poulsback_engine_resubmittable(const struct poulsback_engine *e)

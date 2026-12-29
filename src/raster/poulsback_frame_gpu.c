@@ -581,6 +581,29 @@ static bool space_plan(const struct poulsback_frame_writer *w,
     }
     return space_room(w, in, s, limit);
 }
+int poulsback_frame_stream_miss(struct poulsback_frame_writer *w,
+                                const struct poulsback_frame_space *in,
+                                struct poulsback_frame_bo *slot, uint32_t *need)
+{
+    struct poulsback_frame_plan plan;
+    *need = 0;
+    if (slot->size >= POULSBACK_FRAME_VERTEX_BYTES ||
+        !space_plan(w, in, &plan, frame_limits(w->pds.size, POULSBACK_FRAME_VERTEX_BYTES)) ||
+        w->vertex_bytes + plan.stream_bytes <= slot->size)
+        return POULSBACK_PREPARE_NO_FIT;
+    *need = w->vertex_bytes + plan.stream_bytes;
+    /* Once a draw has been prepared even an unwritten range can have a published address. */
+    if (w->prepared || w->draw_count || w->vertex_bytes)
+        return POULSBACK_PREPARE_NO_FIT;
+    struct poulsback_frame_bo fresh;
+    int ret = w->ops.alloc(w->ops.data, POULSBACK_BO_CLASS_GENERAL,
+                           align(*need, POULSBACK_FRAME_STREAM_STEP), &fresh);
+    if (ret)
+        return ret;
+    w->ops.free(w->ops.data, slot);
+    w->vertices = *slot = fresh;
+    return 0;
+}
 bool poulsback_frame_space_plan(const struct poulsback_frame_writer *w,
                                 const struct poulsback_frame_space *in,
                                 struct poulsback_frame_plan *s)
