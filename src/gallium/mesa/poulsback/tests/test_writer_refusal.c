@@ -1021,7 +1021,7 @@ static void stops(void)
 /* ---- more buffers than a frame lists ---- */
 static void full_list(void)
 {
-    enum { DRAWS = 2 * POULSBACK_FRAME_EXTRA_BOS + 8 };
+    enum { DRAWS = 2 * POULSBACK_SUBMIT_MAX_BOS + 8 };
     const struct scene s = scene(PIPE_FORMAT_B8G8R8A8_UNORM);
     clear(&s, NULL);
     for (unsigned i = 0; i < DRAWS; i++) {

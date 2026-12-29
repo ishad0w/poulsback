@@ -36,7 +36,7 @@
  * converted indices, constant blocks). */
 #define POULSBACK_FRAME_PDS_BYTES 524288u
 #define POULSBACK_FRAME_GPU_PDS 65536u
-#define POULSBACK_FRAME_VERTEX_BYTES (1u << 20)
+#define POULSBACK_FRAME_VERTEX_BYTES (2u << 20)
 /* glDrawArrays' indices: 0, 1, ... in the writer's u16 sequence. */
 #define POULSBACK_FRAME_SEQUENCE 65536u
 
@@ -223,7 +223,8 @@ int poulsback_frame_end(struct poulsback_frame_writer *,
                         const struct poulsback_frame_buffer *target,
                         const struct poulsback_frame_buffer *depth, struct poulsback_frame_job *);
 /* A GPU-shaded draw. Addresses lie in BOs the caller names: the writer lists
- * them in the frame's SUBMIT (at most POULSBACK_FRAME_EXTRA_BOS per frame: SUBMIT's places less
+ * them in the frame's SUBMIT (POULSBACK_FRAME_EXTRA_BOS always available, plus unused template
+ * arena places after the first draw when no template needs building: SUBMIT's places less
  * the frame's own, its continuation's two, the engine's query BO and its slot's witness BO). */
 #define POULSBACK_FRAME_GPU_ELEMENTS 8u
 #define POULSBACK_FRAME_VERTEX_TEXTURES 16u

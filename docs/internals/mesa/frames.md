@@ -33,7 +33,7 @@ waits for its own passes' jobs.
 
 #### Frame slot growth
 
-The engine makes the first frame slot with the context. It makes another (1.52 MiB)
+The engine makes the first frame slot with the context. It makes another (2.52 MiB)
 only when a frame wraps onto slot 0 while its job still runs, without the kernel's
 wait. A frame at another slot waits for that slot's job, and a made slot stays until the
 engine's end.
@@ -47,7 +47,7 @@ slot 0's job, as a smaller ring does (one log line a process).
 
 | Slot | Buffers |
 | --- | --- |
-| Frame slot | a PDS BO, a 1 MiB stream for vertices, client arrays, converted indices and constants, and private CODE/background-object owners |
+| Frame slot | a PDS BO, a 2 MiB stream for vertices, client arrays, converted indices and constants, and private CODE/background-object owners |
 | Utility slot | the same buffers, with 16 KiB of stream and 16 KiB of draw PDS after the TA window |
 
 #### Choosing a ring
@@ -151,6 +151,13 @@ submission error permits automatic replay.
 
 ### Capacity: reclaim and split
 
+When the next operation does not fit in a nonempty regular batch, the context
+tries one boundary before reclaim. A frame with depth uses the same
+[F32Z scratch](../compiler/index.md#splits-and-depth-precision) as a loop-budget
+split when available. A store to D24S8 here can make an identical second draw
+fail an equality test. Utility, wide and banded frames, and frames without
+usable scratch, keep the ordinary flush.
+
 Capacity is not a device error. `-ENOSPC`, `-ENOMEM`, `-E2BIG` and a preparation that
 does not fit, met before anything of the operation is appended, reclaim:
 
@@ -212,7 +219,7 @@ BOs are asked for once more, with the wait (`poulsback_engine_create_reclaiming`
 context is not made (`EGL_BAD_ALLOC`), rather than skipping its draws later. The file's limit of 64
 contexts is no want of room and is not asked again.
 
-A slice whose copied rows no frame holds (its row span past the frame's 1 MiB of vertex bytes: a
+A slice whose copied rows no frame holds (its row span past the frame's 2 MiB of vertex bytes: a
 long loop's closing line, a fan's hub and far rim) first gathers its own rows instead. What has
 no room after that is skipped with the `no room after reclaim and split` line and counted in
 `skipped_draws`.
@@ -453,8 +460,10 @@ Hypotheses, not measured on a device:
 
 Register setup:
 
-- The job's ISP_ZLSCTL always stores, and loads when the job loads the attachment or
-  the scratch.
+- ISP_ZLSCTL loads the attachment or scratch when the job needs it. Every
+  intermediate job stores the scratch. The final job stores the attachment
+  unless the [whole-screen swap policy](#programs-that-never-need-old-depth)
+  explicitly allows dropping it.
 - The side that is the scratch has ZLOADFORMAT or ZSTOREFORMAT F32Z, the other the
   attachment's format, and the extent is the attachment's row pitch.
 - The load and store bases (0x484 to 0x490) name the scratch on that side, the stencil
@@ -543,8 +552,15 @@ One hardware batch holds what its slot buffers take, with no draw count of its o
   with ISP words of its own) and a 64-byte vertex PDS program, in the 64 KiB TA window at the
   start of the 512 KiB PDS slot;
 - GPU draws' programs take the rest of the slot;
-- draws take bytes of the 1 MiB stream;
-- up to 92 additional BOs and program places (a frame starts with 512 free).
+- draws take bytes of the 2 MiB stream;
+- a frame starts with 512 free program places;
+- 92 additional BO places are guaranteed. The template arenas and additional BOs
+  share 107 places in the 128-entry submission list.
+  After a draw, an operation with all its templates built can also use the places
+  for template arena chunks the frame state has not allocated. A new template
+  ends the batch before it can take a borrowed place. A smaller region that
+  would switch frame states falls back to the full extent while borrowing.
+  The SUBMIT limit and the reserves for program chunks and other objects do not change.
 
 The plan ends the batch where the first of these runs out. The window alone takes
 1,086 to 1,480 GPU draws, and a caller that collects draws for one preparation (the
@@ -1179,8 +1195,11 @@ on GLX and EGL windows and FBOs alike.
 
 The record starts afresh with each frame part (a split's continuation is a frame of its
 own), so it covers that part's draws alone. Every part after a split loads the chain's
-scratch and so always stores; only a part that loaded the attachment itself may skip. A
-frame that writes either plane stores both because the attachment is packed D24S8.
+scratch, so it cannot skip a store on account of unchanged depth. Only the last part
+at a whole-screen swap for a program that drops swapped depth can leave the attachment
+invalid and skip its store. A learnt skip alone keeps the store. An intermediate part
+always stores the scratch for its successor. When a frame stores either plane to the
+attachment it stores both because the attachment is packed D24S8.
 
 A job without store bits still splits through the planes its store format holds
 ([split scenes](../kernel/execution.md)), its partial renders storing and reloading the

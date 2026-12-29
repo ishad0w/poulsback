@@ -11078,7 +11078,7 @@ static void depth_mip_pipeline(int fd, enum pipe_format format, bool lost, bool 
     CHECK(!c.error && c.frame && c.depth_mip.active);
     if (split) {
         /* the scratch for the attachment first, as a loop-budget split makes it
-         * (poulsback_context.c depth_split_ready) */
+         * (depth_split_ready) */
         struct poulsback_ws_depth *zs = NULL;
         struct poulsback_ws_target place;
         CHECK(!poulsback_resource_depth_acquire(c.scene_depth_target, c.render, &zs) && zs);
@@ -12630,7 +12630,9 @@ static void depth_entry_parts(int fd, enum pipe_format format)
         p->invalidate_resource(p, zs);
         p->clear(p, PIPE_CLEAR_COLOR0, 0xf, 0, &small, &grey, 1.0, 0);
         use_noted = 0, submit_zls = ~0u;
-        CHECK(!entry_split(c, zs, s8) && !c->error && frame_submits == ++jobs &&
+        /* A full batch has one retry. A refused second retry must not close the job. */
+        CHECK(poulsback_context_batch_continue(c, 1) == -E2BIG && frame_submits == jobs);
+        CHECK(!poulsback_context_batch_continue(c, 0) && !c->error && frame_submits == ++jobs &&
               !(submit_zls & LOAD) && submit_listed && use_job[0] == 256 && use_job[1] == 256 &&
               poulsback_resource_zs_valid_mask(zs) == valid);
         /* the split stores the planes its scratch has, as F32Z; the part after it loads them */

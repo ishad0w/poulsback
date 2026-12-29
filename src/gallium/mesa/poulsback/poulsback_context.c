@@ -1099,23 +1099,6 @@ static int vertex_forms(struct poulsback_context *c, uint32_t samplers,
     return e ? e : cleanup;
 }
 
-/* Whether a split keeps the frame's depth exact: the engine has the attachment's F32Z scratch.
- * False for a frame without a depth attachment, which needs none. */
-static bool depth_split_ready(struct poulsback_context *c)
-{
-    struct poulsback_ws_depth *depth = NULL;
-    struct poulsback_ws_target place;
-    bool ready = false;
-    if (c->scene_depth_target &&
-        !poulsback_resource_depth_acquire(c->scene_depth_target, c->render, &depth) && depth) {
-        ready = !poulsback_context_target_place(c, &place) &&
-                !poulsback_ws_render_split_ready(c->render, depth, &place,
-                                                 poulsback_context_stencil_target(c));
-        poulsback_ws_depth_unref(depth);
-    }
-    return ready;
-}
-
 /* A pair draws every triangle twice. */
 static uint64_t polygon_pair_vertices(enum mesa_prim mode, unsigned count)
 {

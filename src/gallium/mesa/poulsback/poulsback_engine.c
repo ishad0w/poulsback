@@ -39,7 +39,7 @@ static const uint32_t slot_class[SLOT_BUFFERS] = {
 static const uint64_t slot_bytes[2][SLOT_BUFFERS] = {
     {POULSBACK_FRAME_PDS_BYTES, POULSBACK_FRAME_VERTEX_BYTES, 4096u, 4096u, 4096u, 4096u},
     {UTILITY_PDS_BYTES, UTILITY_VERTEX_BYTES, 4096u, 4096u, 4096u, 4096u}};
-/* The slots of all the process's engines beyond their first, 1.52 MiB each: the cap keeps many
+/* The slots of all the process's engines beyond their first, 2.52 MiB each: the cap keeps many
  * contexts within the kernel's BO budget. */
 #define GROWN_SLOTS_MAX 24u
 static unsigned grown_slots;

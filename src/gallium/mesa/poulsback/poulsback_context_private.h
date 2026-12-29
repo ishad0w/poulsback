@@ -483,7 +483,7 @@ struct poulsback_index_plan {
 /* The longest list that an open draw's run copies into the stream though the shared index sequence
  * would take it alone, and that a run of rows apart copies though the GPU would read it from that
  * sequence or its index buffer. A frame with runs holds POULSBACK_FRAME_WINDOW_DRAWS sub-draws: that
- * many such lists are about the stream's 1 MiB. */
+ * many such lists take about 1 MiB of the 2 MiB stream. */
 #define POULSBACK_OPEN_SEQUENCE 512u
 /* An open draw of user pointers holds at most this many rows (its indices are u16) and indices. A
  * call joins only when its copy is cheap: rows within 4 per index plus 32, and
@@ -1439,4 +1439,21 @@ int poulsback_context_level_target(const struct poulsback_context *c, struct pip
                                    unsigned level, unsigned layer);
 bool poulsback_context_copied_target(const struct poulsback_context *c,
                                      const struct pipe_framebuffer_state *fb);
+
+/* Whether a split keeps the frame's depth exact: the engine has the attachment's F32Z scratch.
+ * False for a frame without a depth attachment, which needs none. */
+static inline bool depth_split_ready(struct poulsback_context *c)
+{
+    struct poulsback_ws_depth *depth = NULL;
+    struct poulsback_ws_target place;
+    bool ready = false;
+    if (c->scene_depth_target &&
+        !poulsback_resource_depth_acquire(c->scene_depth_target, c->render, &depth) && depth) {
+        ready = !poulsback_context_target_place(c, &place) &&
+                !poulsback_ws_render_split_ready(c->render, depth, &place,
+                                                 poulsback_context_stencil_target(c));
+        poulsback_ws_depth_unref(depth);
+    }
+    return ready;
+}
 #endif

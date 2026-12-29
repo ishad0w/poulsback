@@ -122,8 +122,10 @@ _Static_assert(PLACE_HASH >= 2u * PROGRAMS && !(PLACE_HASH & (PLACE_HASH - 1u)),
  * and object, the engine's query BO and its frame slot's witness BO, whose places every frame
  * keeps. */
 enum { JOB_SLOT_PDS, JOB_SLOT_VERTICES, JOB_FS, JOB_INDICES = JOB_FS + FS_BOS, JOB_ARENAS };
-_Static_assert(JOB_ARENAS + ARENAS * ARENA_CHUNKS + PROGRAM_CHUNKS + POULSBACK_FRAME_EXTRA_BOS +
-                       5u + 2u + 1u + 1u <=
+/* Only template arenas share places with extra BOs. Keep every program chunk, depth,
+ * continuation, query and witness place even if a frame has not used it yet. */
+#define FRAME_BO_POOL (POULSBACK_FRAME_EXTRA_BOS + ARENAS * ARENA_CHUNKS)
+_Static_assert(JOB_ARENAS + PROGRAM_CHUNKS + FRAME_BO_POOL + 5u + 2u + 1u + 1u <=
                    POULSBACK_SUBMIT_MAX_BOS,
                "BO list");
 
@@ -259,7 +261,7 @@ struct poulsback_frame_writer {
     struct {
         uint32_t draws, stream, pds, places;
     } plan;
-    uint32_t extra[POULSBACK_FRAME_EXTRA_BOS];
+    uint32_t extra[FRAME_BO_POOL];
     uint16_t extra_slot[16]; /* where a handle was in EXTRA, by its low bits: a hint */
     struct draw draws[POULSBACK_FRAME_MAX_DRAWS];
     struct pixel_memo memo[PIXEL_STATES];
@@ -294,6 +296,18 @@ struct poulsback_frame_writer {
         uint32_t serial, data_words;
     } secondary;
 };
+
+/* The first draw may still build templates. A following reservation beyond the
+ * guaranteed places may use only templates already built for this frame state. */
+static inline uint32_t frame_extra_limit(const struct poulsback_frame_writer *w)
+{
+    if (!w->fs || !w->draw_count)
+        return POULSBACK_FRAME_EXTRA_BOS;
+    uint32_t free = FRAME_BO_POOL;
+    for (unsigned i = 0; i < ARENAS; i++)
+        free -= w->fs->arena[i].count;
+    return free;
+}
 
 static inline uint32_t align(uint32_t n, uint32_t a)
 {
@@ -340,7 +354,7 @@ struct group *poulsback_frame_resolved(struct poulsback_frame_writer *w,
 #define FRAME_PLAN_PROGRAMS 8u
 struct poulsback_frame_plan {
     uint32_t stream_bytes, gpu_pds_bytes;
-    uint32_t bo_count, program_count;
+    uint32_t bo_count, program_count, total_extra;
     uint32_t bo[POULSBACK_FRAME_EXTRA_BOS];
     struct poulsback_frame_gpu_program program[FRAME_PLAN_PROGRAMS];
 };

@@ -39,7 +39,7 @@ static int frame_bo(struct poulsback_frame_writer *w, uint32_t handle)
             *slot = (uint16_t)i;
             return 0;
         }
-    if (w->extra_count == POULSBACK_FRAME_EXTRA_BOS)
+    if (w->extra_count >= POULSBACK_FRAME_EXTRA_BOS && w->extra_count >= frame_extra_limit(w))
         return -ENOSPC;
     *slot = (uint16_t)w->extra_count;
     w->extra[w->extra_count++] = handle;
@@ -106,7 +106,7 @@ static struct frame_limits open_limits(const struct poulsback_frame_writer *w)
                    : frame_limits(POULSBACK_FRAME_PDS_BYTES, POULSBACK_FRAME_VERTEX_BYTES);
 }
 static bool space_room(const struct poulsback_frame_writer *w,
-                       const struct poulsback_frame_space *s, const struct poulsback_frame_plan *p,
+                       const struct poulsback_frame_space *s, struct poulsback_frame_plan *p,
                        struct frame_limits limit)
 {
     uint32_t stream = w->open ? w->vertex_bytes : 0;
@@ -133,7 +133,9 @@ static bool space_room(const struct poulsback_frame_writer *w,
         unprepared && w->places &&
         (w->places > PROGRAMS - PROGRAM_RESERVE ||
          (w->program_current + 1u == PROGRAM_CHUNKS && w->program_used > PROGRAM_CHUNK / 2u));
-    return bos + s->anonymous_bos <= POULSBACK_FRAME_EXTRA_BOS &&
+    p->total_extra = bos + s->anonymous_bos;
+    return (p->total_extra <= POULSBACK_FRAME_EXTRA_BOS ||
+            (w->open && p->total_extra <= frame_extra_limit(w))) &&
            (code_room(w, p, recycle) || (unprepared && code_room(w, p, true)));
 }
 bool poulsback_frame_room(const struct poulsback_frame_writer *w,
@@ -622,8 +624,9 @@ bool poulsback_frame_space_quick(const struct poulsback_frame_writer *w,
     *stream_bytes = stream, *gpu_pds_bytes = pds;
     return w->window_bytes + WINDOW_GPU_DRAW <= TA_WINDOW &&
            w->vertex_bytes + stream <= limit.stream && w->gpu_pds_bytes + pds <= limit.pds &&
-           w->extra_count + bos <= POULSBACK_FRAME_EXTRA_BOS && place_find(w, NOP_END_ID) &&
-           place_find(w, d->program->id) &&
+           (w->extra_count + bos <= POULSBACK_FRAME_EXTRA_BOS ||
+            w->extra_count + bos <= frame_extra_limit(w)) &&
+           place_find(w, NOP_END_ID) && place_find(w, d->program->id) &&
            (!f ||
             (place_find(w, STATE_EMIT_ID) && (!f->instruction_count || place_find(w, f->id))));
 }
