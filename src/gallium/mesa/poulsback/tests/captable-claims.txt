@@ -89,7 +89,7 @@ ledger cap surface_no_compress false
 ledger cap surface_reinterpret_blocks false
 ledger cap compressed_surface_reinterpret_blocks_layered false
 ledger cap query_buffer_object false
-ledger cap query_memory_info false
+ledger cap query_memory_info true
 ledger cap framebuffer_no_attachment false
 ledger cap robust_buffer_access_behavior true
 ledger cap cull_distance false
@@ -239,7 +239,7 @@ ledger cap max_geometry_output_vertices 0
 ledger cap max_geometry_total_output_components 0
 ledger cap max_texture_gather_components 0
 ledger cap max_vertex_streams 0
-ledger cap video_memory 0
+ledger cap video_memory 288
 ledger cap max_vertex_attrib_stride 2048
 ledger cap max_shader_patch_varyings 0
 ledger cap shader_buffer_offset_alignment 0

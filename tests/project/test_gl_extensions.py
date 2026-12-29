@@ -74,6 +74,7 @@ class GlExtensions(unittest.TestCase):
                 "window-system": 1,
                 "robust-context": 3,
                 "egl-image": 2,
+                "memory-size": 2,
                 "hidden": 18,
             },
         )

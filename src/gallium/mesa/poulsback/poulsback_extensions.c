@@ -40,19 +40,17 @@ static const char poulsback_glx_extensions[] =
 /* ioquake3's OpenGL 2 renderer takes RGBA16F render targets wherever it sees this name. It does not
  * act on their framebuffers being unsupported here, and its world stays black. Without the name it
  * takes RGBA8 targets, which render. The name stays for every other program: float textures can be
- * read. These are the engine's file names, without what follows a dot (ioquake3.x86). */
+ * read. */
 static const char poulsback_float_texture_names[] = " -GL_ARB_texture_float";
 static const char *const poulsback_float_target_programs[] = {"ioquake3", "ioquake3_opengl2"};
 
-static bool poulsback_float_target_program(void)
+bool poulsback_program_among(const char *const *programs, unsigned count)
 {
     const char *name = util_get_process_name();
     const size_t length = name ? strcspn(name, ".") : 0;
-    for (unsigned i = 0; i < ARRAY_SIZE(poulsback_float_target_programs); i++) {
-        const char *program = poulsback_float_target_programs[i];
-        if (length == strlen(program) && !memcmp(name, program, length))
+    for (unsigned i = 0; i < count; i++)
+        if (length == strlen(programs[i]) && !memcmp(name, programs[i], length))
             return true;
-    }
     return false;
 }
 
@@ -86,7 +84,9 @@ int poulsback_extensions_configure(const struct pipe_screen_config *config)
         if (!ours)
             continue;
         const char *program =
-            ours == poulsback_hidden_gl_extensions && poulsback_float_target_program()
+            ours == poulsback_hidden_gl_extensions &&
+                    poulsback_program_among(poulsback_float_target_programs,
+                                            ARRAY_SIZE(poulsback_float_target_programs))
                 ? poulsback_float_texture_names
                 : "";
         const char *user = cache->values[i]._string ? cache->values[i]._string : "";

@@ -475,12 +475,20 @@ void poulsback_context_wide_states(struct poulsback_context *c)
     }
     bool inside = false; /* an edge of the viewport is */
     c->viewport_past = false;
+    int32_t edge[4];
     for (unsigned a = 0; a < 2u; a++) {
         const float t = c->viewport.translate[a], s = fabsf(c->viewport.scale[a]),
-                    band = POULSBACK_CLIP_BAND * s;
+                    band = POULSBACK_CLIP_BAND * s, reach = band + POULSBACK_SHAPE_REACH,
+                    size = (float)(a ? c->fb.height : c->fb.width);
+        edge[a] = (int32_t)CLAMP(t - reach, 0.0f, size);
+        edge[a + 2u] = (int32_t)ceilf(CLAMP(t + reach, 0.0f, size));
         c->viewport_past |= t - band < POULSBACK_VERTEX_LOW || t + band > POULSBACK_VERTEX_HIGH;
-        inside |= t - s > 0.0f || t + s < (float)(a ? c->fb.height : c->fb.width);
+        inside |= t - s > 0.0f || t + s < size;
     }
+    const int32_t width = (int32_t)c->fb.width, height = (int32_t)c->fb.height;
+    c->mask_reach = 2 * (edge[2] - edge[0]) * (edge[3] - edge[1]) <= width * height
+                        ? (struct sgx535_rect){edge[0], edge[1], edge[2], edge[3]}
+                        : (struct sgx535_rect){0, 0, width, height};
     c->viewport_apart = c->viewport_past || (inside && !w->active);
     c->state_serial++;
 }
@@ -722,15 +730,11 @@ int poulsback_context_wide_clear(struct poulsback_context *c, unsigned buffers, 
     static const unsigned shifts[4] = {16, 8, 0, 24};
     struct poulsback_wide *w = &c->wide;
     const struct sgx535_rect all = {0, 0, (int32_t)w->view.width, (int32_t)w->view.height};
-    struct sgx535_rect r = all, out[4];
+    struct sgx535_rect r = poulsback_scissor_rect(s, w->view.width, w->view.height), out[4];
     /* A pending store goes first: refused, it refuses the clear before anything changes. */
     int e = poulsback_context_wide_store(c);
     if (e)
         return e;
-    if (s)
-        r = (struct sgx535_rect){
-            (int32_t)MIN2(s->minx, w->view.width), (int32_t)MIN2(s->miny, w->view.height),
-            (int32_t)MIN2(s->maxx, w->view.width), (int32_t)MIN2(s->maxy, w->view.height)};
     *empty = r.x1 <= r.x0 || r.y1 <= r.y0;
     if (*empty)
         return 0;

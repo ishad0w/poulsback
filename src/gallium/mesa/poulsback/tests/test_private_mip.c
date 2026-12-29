@@ -12821,6 +12821,24 @@ static void window_zs_discard(int fd, bool nostore)
     }
     /* EGL's swap differs from GLX's in the store bits alone, and only with NOSTORE */
     CHECK(swap[0] == (nostore ? swap[1] & ~(uint32_t)STORE : swap[1]));
+    /* GLX's swap of a window over the whole screen, once 300 frames cleared both planes first: no
+     * store bit either (test_swap_depth.c has what teaches the context that). A stencil clear
+     * through a mask, which st draws itself, teaches nothing. */
+    for (unsigned masked = 2; masked--;) {
+        /* the frames before used stored depth, which ends it for this context and buffer */
+        c->swap_depth.keep = false;
+        *poulsback_resource_depth_history(zs) = (struct poulsback_depth_history){0};
+        for (unsigned n = 1; n <= 301; n++) {
+            const bool stores = n < 300 || masked || !nostore;
+            p->clear(p, all, 0xf, masked ? 0x0f : 0xff, NULL, &grey, 1.0, 0);
+            p->clear(p, PIPE_CLEAR_DEPTH, 0, 0, &small, &grey, 0.5, 0);
+            submit_zls = stores ? 0u : ~0u;
+            p->flush(p, NULL, PIPE_FLUSH_END_OF_FRAME | PIPE_FLUSH_POULSBACK_WHOLE_SCREEN);
+            CHECK(!c->error && submit_listed && (submit_zls & STORE) == (stores ? STORE : 0u) &&
+                  poulsback_resource_zs_valid_mask(zs) == (stores ? valid : 0u));
+        }
+        CHECK(c->swap_depth.keep == masked);
+    }
     /* A colour-only frame at EGL's swap, after a swap that left the planes invalid, is a Z-free
      * part; the context's first keeps its attachment (the engine has no scratch for it yet),
      * loads nothing and stores its cleared planes as before. */

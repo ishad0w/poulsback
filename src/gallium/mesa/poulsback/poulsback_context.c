@@ -3560,11 +3560,14 @@ static void flush(struct pipe_context *p, struct pipe_fence_handle **f, unsigned
     if (e && !poulsback_context_capacity(e) && e != -EOPNOTSUPP)
         fail(c, e);
     c->swap_flush = (flags & PIPE_FLUSH_END_OF_FRAME) != 0;
+    c->swap_depth.covers = (flags & PIPE_FLUSH_POULSBACK_WHOLE_SCREEN) != 0;
     e = poulsback_context_flush_frame(c);
     /* A fence covers a frame that a refusal kept open: it is submitted or dropped now. It can be
      * kept twice, before its SUBMIT and at it. */
     for (unsigned kept = 0; kept < 2 && f && c->frame && poulsback_context_capacity(e); kept++)
         e = poulsback_context_flush_frame(c);
+    if (c->swap_flush)
+        poulsback_context_swapped(c);
     c->swap_flush = false;
     poulsback_metrics_elapsed(POULSBACK_METRICS_NS_FRAME_WRITER, written);
     if (e && !poulsback_context_capacity(e))
@@ -3811,6 +3814,7 @@ struct pipe_context *poulsback_context_create(struct pipe_screen *s, void *priv,
     c->base.destroy = destroy;
     c->base.draw_vbo = draw;
     c->base.flush = flush;
+    poulsback_context_swap_depth_init(c);
     poulsback_context_frame_init(c);
     poulsback_context_state_init(c);
     return &c->base;

@@ -87,14 +87,15 @@ static int object_plan_rect(struct poulsback_context *c, struct poulsback_object
     memcpy(o->colour, colour ? colour : poulsback_template_uniforms, sizeof(o->colour));
     return poulsback_context_frame_shape(c, true, false, o->colour, 4, true, &o->shape);
 }
-static int object_plan_mask(struct poulsback_context *c, struct poulsback_object_plan *p,
-                            const struct sgx535_rect *to)
+/* A plan cuts the mask last, so one that is cut before it has the context's box. */
+static int object_plan_mask_change(struct poulsback_context *c, struct poulsback_object_plan *p,
+                                   const struct sgx535_rect *to)
 {
-    struct sgx535_mask_object o[2];
-    if (p->mask_cut ? to && !memcmp(&p->mask, to, sizeof(*to)) : !to)
-        return 0;
-    int n =
-        sgx535_draw_mask_objects(p->mask_cut ? &p->mask : NULL, to, c->fb.width, c->fb.height, o);
+    struct sgx535_mask_object o[SGX535_MASK_OBJECTS];
+    const struct sgx535_draw_mask from = {p->mask, c->mask_box};
+    struct sgx535_draw_mask next = {to ? *to : p->mask, c->mask_reach};
+    const int n = sgx535_draw_mask_objects(p->mask_cut ? &from : NULL, to ? &next : NULL,
+                                           c->fb.width, c->fb.height, o);
     if (n < 0)
         return -EOPNOTSUPP;
     for (int i = 0; i < n; ++i) {
@@ -105,10 +106,18 @@ static int object_plan_mask(struct poulsback_context *c, struct poulsback_object
         p->object[p->count - 1u].mask = true;
     }
     p->mask_cut = to != NULL;
-    if (to)
-        p->mask = *to;
+    p->mask = next.pass, p->mask_box = next.box;
     p->mask_changes++;
     return 0;
+}
+/* The draw mask becomes TO, NULL being the whole target: nothing for the draws after the first. */
+static int object_plan_mask(struct poulsback_context *c, struct poulsback_object_plan *p,
+                            const struct sgx535_rect *to)
+{
+    const bool same = p->mask_cut ? to && !memcmp(&p->mask, to, sizeof(*to)) &&
+                                        poulsback_rect_holds(&c->mask_box, &c->mask_reach)
+                                  : !to;
+    return same ? 0 : object_plan_mask_change(c, p, to);
 }
 static int object_plan_full(struct poulsback_context *c, struct poulsback_object_plan *p,
                             const struct sgx535_isp_state *state, uint32_t groups)
@@ -205,9 +214,15 @@ int poulsback_context_objects_draw_prepare(struct poulsback_context *c, bool ste
         p->mask_cut = false, p->stencil_ready = true;
         p->stencil_dirty |= poulsback_surface_mixed(&c->fb) != POULSBACK_MIXED_NONE;
     }
-    int e = stencil && !p->stencil_ready ? object_plan_stencil(c, p) : 0;
-    if (e)
-        return e;
+    if (stencil) {
+        if (c->swap_depth.partial)
+            poulsback_context_swap_depth_stencil(c);
+        else
+            c->swap_depth.stencil_used = true;
+        const int e = p->stencil_ready ? 0 : object_plan_stencil(c, p);
+        if (e)
+            return e;
+    }
     const bool cut = draw_mask_cut(c, scissor, &to);
     POULSBACK_TRACE("mask: draw target %ux%u rect %d,%d,%d,%d scissor %u\n", c->fb.width,
                     c->fb.height, to.x0, to.y0, to.x1, to.y1, (unsigned)scissor);
@@ -224,6 +239,9 @@ int poulsback_context_objects_emit(struct poulsback_context *c,
 {
     for (uint32_t i = 0; i < p->count; ++i) {
         const struct poulsback_rect_object *o = &p->object[i];
+        /* the draws before were cut by the context's mask, which these objects may change */
+        if (!i && c->swap_depth.partial)
+            poulsback_context_swap_depth_used(c);
         int e = rect_object(c, o);
         if (e) {
             /* After the first rectangle nothing can be drawn again. */
@@ -240,6 +258,7 @@ int poulsback_context_objects_emit(struct poulsback_context *c,
                 objects++, pixels += (uint64_t)(r->x1 - r->x0) * (uint64_t)(r->y1 - r->y0);
             }
         poulsback_metrics_mask(p->mask_changes, objects, pixels);
+        c->mask_box = p->mask_box;
     }
     c->mask_cut = p->mask_cut, c->mask = p->mask;
     c->job_mask_cut |= p->mask_cut;
@@ -276,7 +295,7 @@ static int object_plan_clear(struct poulsback_context *c, unsigned buffers, uint
                                            .front_ccw = 1,
                                            .colormask = colour ? 15 : 0,
                                            .no_color = !colour};
-    struct sgx535_rect r = {0, 0, (int32_t)c->fb.width, (int32_t)c->fb.height};
+    const struct sgx535_rect r = poulsback_scissor_rect(s, c->fb.width, c->fb.height);
     uint32_t words[4] = {0};
     struct sgx535_isp_words w;
     if (!c->frame || (!c->frame_cleared && !loaded) ||
@@ -291,10 +310,6 @@ static int object_plan_clear(struct poulsback_context *c, unsigned buffers, uint
     for (unsigned i = 0; colour && i < 4; i++) {
         float v = !(value->f[i] > 0.0f) ? 0.0f : value->f[i] > 1.0f ? 1.0f : value->f[i];
         memcpy(&words[swap && !(i & 1u) ? 2u - i : i], &v, 4);
-    }
-    if (s) {
-        r.x0 = (int32_t)MIN2(s->minx, c->fb.width), r.y0 = (int32_t)MIN2(s->miny, c->fb.height);
-        r.x1 = (int32_t)MIN2(s->maxx, c->fb.width), r.y1 = (int32_t)MIN2(s->maxy, c->fb.height);
     }
     if (r.x1 <= r.x0 || r.y1 <= r.y0 || (!colour && !d && !st))
         return 0;

@@ -796,8 +796,9 @@ Depth and stencil need no load in three cases:
 - **Ephemeral window depth.** The window's are ephemeral and hold nothing since the
   swap (no slice, fanout, depth mip, texture or depth-only target). There the
   attachment's depth and stencil outside the region are what an earlier job stored, not
-  the cleared 1.0 the whole part's TA depth clear would store, which GL leaves
-  undefined after a swap.
+  the cleared 1.0 the whole part's TA depth clear would store. EGL leaves both undefined
+  after a swap. GLX does not: after [a swap that left the store
+  out](#glx-swaps-over-the-whole-screen) a program that looks there finds an older frame's.
 
 The engine decides after its Z-free choice: a job that would load depth or stencil (a
 part that asked Z-free and kept its attachment, or one after a split) and a split
@@ -1046,7 +1047,7 @@ A split, a chain's part, a slice frame and a Z-free part do not take this skip.
 
 GLX keeps ancillary buffers across `glXSwapBuffers` (GLX 1.4 §3.3.10 makes only the
 back buffer undefined; §2.1 ties ancillary buffers to the drawable), and Mesa's GLX swap
-invalidates nothing, so GLX frames store. So do:
+invalidates nothing, so GLX frames store, but for those of the next section. These store, too:
 
 - FBOs;
 - flushes without `PIPE_FLUSH_END_OF_FRAME` (`glFlush`, `glFinish`, CPU access);
@@ -1054,6 +1055,101 @@ invalidates nothing, so GLX frames store. So do:
 
 An invalidate of any other resource only clears that resource's depth/stencil validity,
 which only a depth attachment uses.
+
+### GLX swaps over the whole screen
+
+A game clears depth at the start of each frame, so nobody reads what its swap stored. For a
+window that covers the whole screen the driver leaves that store out once it has seen the
+program clear first, frame after frame, and at once for a [program that is known never to need
+it](#programs-that-never-need-old-depth). That departs from GLX: a program that changes its
+habit then finds [depth that is wrong until its next full redraw](../../using/limits.md#depth-after-a-whole-screen-swap).
+[poulsback_context_swap_depth.c](../../../src/gallium/mesa/poulsback/poulsback_context_swap_depth.c)
+decides at clears, at the ends of a frame's parts, at maps and blits and at swaps. A draw does nothing
+for it unless it tests stencil, or the frame has cleared only a rectangle and the draw changes the
+draw mask.
+
+**The window.** Mesa's X11 loader says with the swap whether the window covers the whole screen
+(`PIPE_FLUSH_POULSBACK_WHOLE_SCREEN`, [whole-screen-swap.patch](../../development/building.md#mesa)):
+the X server has flipped to the last frame it completed, and the window has the root window's size
+and place. A new size or a move of the window itself ends that at once. The loader hears of nothing
+else: a window that something covers, whose parent moves or whose root window takes another size
+ends it with the first swap after the server has reported a copied frame, one to three frames later.
+A window over one of several monitors does not count.
+
+**What is learnt.** A frame is clean when it clears depth and each of its uses of depth or stencil
+lies inside what it has cleared before that use. The swap of the 300th clean frame in a row leaves
+the store out, and so does each after it. The count starts anew when the window does not cover the
+screen, after more than 250 ms between two swaps, and with another depth buffer: a new size or
+another drawable. A frame that touches neither plane, such as a menu's, counts neither way and
+leaves the stored depth as it was.
+
+**What is cleared.** One rectangle of depth and one of stencil is known for each frame. A clear
+under a scissor, as a game makes whose view leaves room for a status bar, adds its rectangle if the
+two together are one, or if it holds the known one. Otherwise the known one stays: a box round both
+would hold pixels that nobody cleared. A draw counts with the rectangle of its [draw
+mask](draw-state.md#the-box-of-a-draw-mask), scissor and viewport together, with how far wide points
+and lines reach past the viewport. Where its corners lie is not known: a draw under the whole
+viewport uses depth everywhere. What the swap leaves out includes the pixels outside the cleared
+rectangle, which an earlier frame may have written.
+
+**Stencil** shares a word with depth. If the window's stencil was ever cleared, tested or written,
+stencil has to be cleared in 300 frames in a row as well; if a frame leaves it alone, the swap
+stores.
+
+**The end of it.** A use of either plane that the frame has not cleared ends this for the context, for
+good, whether or not it had learnt: each later swap stores. Such uses are:
+
+- a depth or stencil test or write before the clear or past the cleared rectangle, and a stencil
+  clear through a mask, which Mesa draws as a quad under the whole viewport;
+- a map, copy or blit from or into the window's depth buffer after its first swap: `glReadPixels`,
+  `glCopyPixels`, `glBlitFramebuffer` and `glCopyTexImage2D` of depth or stencil, and `glDrawPixels`
+  of stencil (of depth alone it is a draw);
+- a draw to `GL_FRONT_AND_BACK` that writes depth: the second buffer's draw tests against a copy of the
+  window's depth;
+- a use by another context, which the depth buffer remembers: a clear counts for the context that
+  made it, and only until its next swap.
+
+A part of a frame records its use of depth and stencil together. So a stencil test counts as a use of
+depth, too; a clear counts for its own planes alone.
+
+A swap that leaves the store out takes the path of EGL's with its conditions, and marks the planes
+invalid. The next frame loads nothing; where it has not cleared, its depth tests see 1.0, and its
+stencil tests an undefined value, which the background [does not
+set](../../hardware/3d.md#pixel-pds-and-isp-words) and which that frame stores. A CPU read finds
+what the last stored frame left. A flush inside a frame stores as ever, so the parts of a frame that
+goes on after it are right, and a program that calls `glFlush` before each swap gains nothing.
+
+The driconf option `poulsback_keep_swapped_depth`
+([driinfo_poulsback.h](../../../src/gallium/mesa/poulsback/driinfo_poulsback.h)) turns it off.
+
+#### Programs that never need old depth
+
+Some programs are known whose tests come out the same whatever the frame before left, though their
+frames do not look clean. For them the swaps of a window over the whole screen need no clean frames
+first, and a test without a clear ends nothing. A map, copy or blit of the window's depth after a
+swap still ends it for good. As above, a frame that the program submits before its swap has stored
+its depth by then.
+
+The Quake III engine is one, with both of its renderers. Each of its 3D views, be it the world, a
+mirror or a head in the status bar, clears depth in its own rectangle first, and stencil if it uses
+that. So a frame can have several rectangles far apart, of which only one would be known. Its 2D
+pictures are drawn over that, or without any clear on a loading screen, at depth 0 and with
+`GL_LEQUAL`, which passes against every depth. A frame without a 3D view ends in `glFinish`, so its
+depth is stored all the same. What remains:
+
+- A picture whose material says `depthFunc equal` needs old depth, unless one of the same frame has
+  written depth under it. OpenArena's materials say that of walls and models only.
+- A picture whose material has `deformVertexes` leaves depth 0 and is tested against old depth.
+- `r_flares` and `r_measureOverdraw` read depth or stencil back within the frame, which ends it. The
+  first number of `r_measureOverdraw` can be wrong. `r_postprocess` of OpenArena's own build copies
+  depth in each frame, which ends it as well.
+
+The engine is known by its file name up to the first dot: `ioquake3`, which Debian's `openarena`
+starts too, `ioquake3_opengl2`, or `openarena`, OpenArena's own build. The names stand in
+[poulsback_screen.c](../../../src/gallium/mesa/poulsback/poulsback_screen.c), for the reason given
+for [names hidden from one program](index.md#names-hidden-from-one-program). The driconf option
+`poulsback_drop_swapped_depth` says the same of another program. `poulsback_keep_swapped_depth` goes
+ahead of both.
 
 ## Unchanged depth
 

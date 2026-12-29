@@ -36,6 +36,13 @@ _Static_assert(sizeof(struct poulsback_bo_code_write) == 48 &&
 _Static_assert(_IOC_NR(DRM_IOCTL_PB_BO_CODE_WRITE) == 0x79, "BO code write slot57");
 _Static_assert(_IOC_DIR(DRM_IOCTL_PB_BO_CODE_WRITE) == (_IOC_READ | _IOC_WRITE),
                "BO code write returns the refused instruction");
+_Static_assert(sizeof(struct poulsback_bo_budget) == 32 &&
+                   offsetof(struct poulsback_bo_budget, ordinary_bytes) == 16 &&
+                   offsetof(struct poulsback_bo_budget, ordinary_free_bytes) == 24,
+               "BO budget ABI1");
+_Static_assert(_IOC_NR(DRM_IOCTL_PB_BO_BUDGET) == 0x7a, "BO budget slot58");
+_Static_assert(_IOC_DIR(DRM_IOCTL_PB_BO_BUDGET) == (_IOC_READ | _IOC_WRITE),
+               "BO budget returns the limit and the room");
 _Static_assert(sizeof(struct poulsback_context_create) == 32, "context create ABI1");
 _Static_assert(sizeof(struct poulsback_context_destroy) == 16, "context destroy ABI1");
 _Static_assert(sizeof(struct poulsback_context_fence) == 32, "context fence ABI1");

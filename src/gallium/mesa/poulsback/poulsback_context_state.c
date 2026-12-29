@@ -1327,6 +1327,7 @@ static void *map_texture(struct pipe_context *p, struct pipe_resource *r, unsign
     }
     if (r && usage & PIPE_MAP_WRITE)
         p_atomic_inc(poulsback_resource_depth_writes(r));
+    poulsback_context_swap_depth_accessed(c, r);
     if (c->frame && r && !(usage & PIPE_MAP_READ) && !scene_writes(c, r) &&
         poulsback_context_samples(c, r))
         sampled_write(c, r, level, usage, box);
@@ -1362,14 +1363,26 @@ static bool copy_options(const struct pipe_blit_info *b)
     return b->src.box.width == b->dst.box.width && b->src.box.height == b->dst.box.height &&
            b->src.box.depth == b->dst.box.depth && unmodified(b);
 }
+/* Whether D takes S's texels as they are: both sides in the resource's own format or, into a volume,
+ * in its linear twin, as st copies sRGB texels. Only into a volume, where a draw rewrites the whole
+ * mip for each slice: one into a 2D texture is a job like any other, and the CPU waits for none. */
+static bool same_texels(const struct pipe_blit_info *b, const struct pipe_resource *d,
+                        const struct pipe_resource *s)
+{
+    if (b->dst.format != b->src.format)
+        return false;
+    return (b->dst.format == d->format && b->src.format == s->format) ||
+           (d->target == PIPE_TEXTURE_3D && b->dst.format == util_format_linear(d->format) &&
+            b->src.format == util_format_linear(s->format));
+}
 static bool plain_copy(const struct pipe_blit_info *b)
 {
     const struct pipe_resource *d = b->dst.resource, *s = b->src.resource;
     const struct util_format_description *f;
-    if (!d || !s || b->dst.format != d->format || b->src.format != s->format ||
-        d->format != s->format || d->nr_samples > 1 || s->nr_samples > 1 || !copy_options(b))
+    if (!d || !s || !same_texels(b, d, s) || d->nr_samples > 1 || s->nr_samples > 1 ||
+        !copy_options(b))
         return false;
-    f = util_format_description(d->format);
+    f = util_format_description(b->dst.format);
     return f && f->colorspace == UTIL_FORMAT_COLORSPACE_RGB &&
            !(b->mask & ~(0u | PIPE_MASK_RGBA)) && util_format_colormask_full(f, b->mask);
 }
@@ -2312,6 +2325,10 @@ static void blit(struct pipe_context *p, const struct pipe_blit_info *info)
         poulsback_resource_shadow_disqualify(info->dst.resource);
     if (info && (!pending_used(c, info->src.resource) || !pending_used(c, info->dst.resource)))
         return;
+    if (info) {
+        poulsback_context_swap_depth_accessed(c, info->src.resource);
+        poulsback_context_swap_depth_accessed(c, info->dst.resource);
+    }
     e = poulsback_context_framebuffer_ready(c);
     if (e) {
         poulsback_context_outcome(c, e, POULSBACK_METRICS_BLIT);

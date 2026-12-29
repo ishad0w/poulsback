@@ -416,6 +416,8 @@ struct poulsback_frame_use {
     /* the frame reads or writes depth or stencil: a draw's ISP words (sgx535_isp_uses_zs; the
      * group's count as used) or a clear of either */
     bool zs;
+    /* ZS was set when a caller asked for the uses until then (poulsback_ws_render_zs_taken) */
+    bool zs_before;
     /* the frame may write depth or stencil: a draw's ISP words (sgx535_isp_writes_zs; the
      * group's count as writing), a GPU draw without fragment words, or a clear of either
      * (docs/internals/mesa/frames.md#unchanged-depth) */

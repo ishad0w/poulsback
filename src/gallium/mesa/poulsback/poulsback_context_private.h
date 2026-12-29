@@ -55,6 +55,19 @@ static inline bool poulsback_edge_flags_apply(enum mesa_prim mode)
 #include <string.h>
 
 #define PB_VERTEX_BUFFERS SGX535_VERTEX_INPUTS
+static inline bool poulsback_rect_holds(const struct sgx535_rect *out, const struct sgx535_rect *in)
+{
+    return in->x0 >= out->x0 && in->y0 >= out->y0 && in->x1 <= out->x1 && in->y1 <= out->y1;
+}
+/* The pixels of a target that S holds, NULL: all. */
+static inline struct sgx535_rect poulsback_scissor_rect(const struct pipe_scissor_state *s,
+                                                        uint32_t width, uint32_t height)
+{
+    if (!s)
+        return (struct sgx535_rect){0, 0, (int32_t)width, (int32_t)height};
+    return (struct sgx535_rect){(int32_t)MIN2(s->minx, width), (int32_t)MIN2(s->miny, height),
+                                (int32_t)MIN2(s->maxx, width), (int32_t)MIN2(s->maxy, height)};
+}
 /* Texts by their hash, each named once; full, it takes and names no more. */
 struct poulsback_reasons {
     uint32_t hash[16];
@@ -251,12 +264,13 @@ struct poulsback_rect_object {
     bool mask;
 };
 struct poulsback_object_plan {
-    struct poulsback_rect_object object[4];
+    /* a mask change, or the four of a stencil set-up under a cut: the mask set, the stencil, a cut */
+    struct poulsback_rect_object object[SGX535_MASK_OBJECTS];
     uint32_t count;
     bool mask_cut, stencil_ready, stencil_dirty;
     uint8_t stencil_value;
-    uint8_t mask_changes; /* object_plan_mask's changes, counted when emitted */
-    struct sgx535_rect mask;
+    uint8_t mask_changes;              /* object_plan_mask's changes, counted when emitted */
+    struct sgx535_rect mask, mask_box; /* the box only with MASK_CHANGES */
     /* the draw's pixel mask, the whole target included: its cover in the frame's use
      * (poulsback_frame_gpu_draw) */
     struct sgx535_rect cover;
@@ -879,6 +893,9 @@ struct poulsback_context {
     bool viewport_past; /* its clip band leaves the vertex range (POULSBACK_VERTEX_LOW, _HIGH) */
     /* range_draw may have to send another: VIEWPORT_PAST, or it leaves a part of the target out */
     bool viewport_apart;
+    /* The pixels that a draw under it can touch without a draw mask, the whole target when they are
+     * more than half of it (docs/internals/mesa/draw-state.md#the-box-of-a-draw-mask). */
+    struct sgx535_rect mask_reach;
     const struct pipe_viewport_state *sent_viewport; /* range_draw's for the hardware, or NULL */
     struct pipe_scissor_state scissor;
     struct pipe_blend_color blend_color;
@@ -977,6 +994,19 @@ struct poulsback_context {
      * ends that (docs/internals/mesa/frames.md#discarded-window-depth). */
     bool swap_flush, zs_discard;
     uint32_t zs_discard_draws;
+    /* The window depth that GLX swaps need not store (poulsback_context_swap_depth.c). */
+    struct poulsback_swap_depth {
+        uint32_t frame;    /* the frame's number among those of all contexts */
+        bool stencil_used; /* the open part tested or wrote stencil */
+        bool partial;      /* the frame cleared a rectangle of a plane: it counts where a draw may
+                            * use them, by the draw mask */
+        bool covers;       /* the swap in progress shows a window over the whole screen */
+        bool keep;         /* every swap stores: the driconf option, or old depth was needed once */
+        bool drop;         /* no test of the program needs old depth: its name, or the option */
+        uint16_t depth_frames, stencil_frames; /* swaps in a row whose frame cleared the plane */
+        uint64_t drawable; /* the depth buffer that they are of (its serial), 0: none */
+        int64_t last;      /* the time of the last of them */
+    } swap_depth;
     /* The open split chain's attachment (referenced from its first published part to its last) and
      * that entry's valid mask before the chain. A chain that ends early only clears bits the mask
      * lacks, never sets one. */
@@ -1003,9 +1033,11 @@ struct poulsback_context {
      * frame has set it. */
     uint8_t stencil_value;
     bool stencil_dirty, stencil_ready;
-    /* The ISP's draw mask in the open render: the whole target, or (CUT) MASK alone. */
+    /* The ISP's draw mask in the open render: the whole target, or (CUT) MASK alone inside
+     * MASK_BOX, which holds all that a draw under a cut can reach (MASK_REACH), and every pixel
+     * outside it. */
     bool mask_cut;
-    struct sgx535_rect mask;
+    struct sgx535_rect mask, mask_box;
     /* The open frame's job cut the mask at some point: its partial renders keep it only through the
      * engine's mask scratch (docs/internals/mesa/frames.md#draw-mask-across-partial-renders). */
     bool job_mask_cut;
@@ -1126,7 +1158,8 @@ struct poulsback_context {
  * for any other framebuffer; negative without a stage or plane image. */
 int poulsback_context_wide_bind(struct poulsback_context *, const struct pipe_framebuffer_state *fb,
                                 struct pipe_framebuffer_state *staged);
-/* Sets the context's viewport and scissor from the caller's. */
+/* Sets the context's viewport and scissor from the caller's, and what the viewport and the target
+ * decide (VIEWPORT_PAST, VIEWPORT_APART, MASK_REACH). */
 void poulsback_context_wide_states(struct poulsback_context *);
 /* Sets S's gl_FragCoord offsets for the stage's origin. */
 void poulsback_context_wide_fragment(const struct poulsback_context *,
@@ -1344,9 +1377,23 @@ void poulsback_context_query_destroy(struct poulsback_context *c);
 /* The MTE cuts a primitive at this multiple of the viewport's half size from its centre, not at its
  * edge (docs/hardware/3d.md#geometry-and-raster-conventions). */
 #define POULSBACK_CLIP_BAND 1.5f
+/* No pixel of a point or line lies farther than this from its centre or centre line, which the band
+ * cuts: half of the largest size, that of a smooth point one pixel more, and the edge's rounding are
+ * within the whole size. */
+#define POULSBACK_SHAPE_REACH MAX2((float)POULSBACK_LINE_WIDTH_MAX, POULSBACK_POINT_SIZE_MAX)
 /* Whether the viewport reaches the framebuffer. */
 bool poulsback_context_viewport_reaches(const struct poulsback_context *c);
 void poulsback_context_frame_closed(struct poulsback_context *c);
+void poulsback_context_swapped(struct poulsback_context *c);
+void poulsback_context_swap_depth_init(struct poulsback_context *c);
+void poulsback_context_swap_depth_used(struct poulsback_context *c);
+void poulsback_context_swap_depth_stencil(struct poulsback_context *c);
+void poulsback_context_swap_depth_cleared(struct poulsback_context *c,
+                                          const struct pipe_scissor_state *s, unsigned buffers,
+                                          uint8_t stencil_mask);
+void poulsback_context_swap_depth_accessed(struct poulsback_context *c, struct pipe_resource *r);
+bool poulsback_context_swap_depth_unneeded(struct poulsback_context *c, bool window);
+void poulsback_context_swap_depth_next(struct poulsback_context *c, struct pipe_resource *zs);
 /* The bounds of EGL's partial-update damage on the bound window back buffer (top-down, half-open);
  * false: none (docs/internals/mesa/frames.md#region-frames). */
 bool poulsback_context_damage(const struct poulsback_context *c, struct pipe_scissor_state *out);

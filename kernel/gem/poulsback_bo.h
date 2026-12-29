@@ -21,6 +21,8 @@ int poulsback_bo_info_ioctl(struct drm_device *dev, void *data, struct drm_file 
  * then -ENOSPC. Uncharge once, after the unmap; a scene in HOLD keeps its charge. */
 int poulsback_bo_charge(u64 bytes);
 void poulsback_bo_uncharge(u64 bytes);
+/* The limit of ordinary charges and the room left in it. */
+int poulsback_bo_budget_ioctl(struct drm_device *dev, void *data, struct drm_file *file);
 /* Whether only jobs hold a scene of BYTES that a charge over the budget may wait for. True when its
  * context let it go; false at its release or when a recovery retains it. */
 void poulsback_bo_scene_jobs_only(u64 bytes, bool only);

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "poulsback_public.h"
+#include "poulsback_bo_uapi.h"
 #include "poulsback_context.h"
 #include "poulsback_extensions.h"
 #include "poulsback_metrics.h"
@@ -19,6 +20,7 @@
 #include "util/mesa-blake3.h"
 #include "util/os_misc.h"
 #include "util/u_screen.h"
+#include "util/xmlconfig.h"
 #include "util/format/u_format.h"
 #include "sgx535_fs.h"
 #include "sgx535_vertex.h"
@@ -46,6 +48,8 @@ struct poulsback_screen {
     struct poulsback_resource_domain *resources;
     struct disk_cache *programs;
     int fd;
+    /* the driconf options of these names; the second is also set for swapped_depth_droppers */
+    bool keep_swapped_depth, drop_swapped_depth;
 };
 static const char *name(struct pipe_screen *s)
 {
@@ -185,6 +189,25 @@ static drmDevicePtr pci_device(int fd)
     }
     return device;
 }
+/* The kernel's limit for ordinary buffers and what is free of it now
+ * (docs/internals/kernel/memory.md#backing-budget); false on a kernel without the query. */
+static bool memory_budget(struct pipe_screen *screen, struct poulsback_bo_budget *budget)
+{
+    *budget = (struct poulsback_bo_budget){.abi = POULSBACK_BO_ABI};
+    return !drmIoctl(screen_fd(screen), DRM_IOCTL_PB_BO_BUDGET, budget);
+}
+/* GL_NVX_gpu_memory_info and GL_ATI_meminfo, in KiB. There is one kind of memory and no eviction.
+ * Memory that this process keeps for its next buffers counts as used, as in the kernel's account,
+ * so a program can have somewhat more than the free figure says. */
+static void query_memory_info(struct pipe_screen *screen, struct pipe_memory_info *info)
+{
+    struct poulsback_bo_budget budget;
+    *info = (struct pipe_memory_info){0};
+    if (!memory_budget(screen, &budget))
+        return;
+    info->total_device_memory = (unsigned)(budget.ordinary_bytes >> 10);
+    info->avail_device_memory = (unsigned)(budget.ordinary_free_bytes >> 10);
+}
 /* Shader and uniform limits: docs/internals/compiler/index.md. */
 static void init_caps(struct pipe_screen *screen)
 {
@@ -193,15 +216,21 @@ static void init_caps(struct pipe_screen *screen)
         (struct pipe_shader_caps *)&screen->shader_caps[MESA_SHADER_FRAGMENT];
     struct pipe_shader_caps *vs =
         (struct pipe_shader_caps *)&screen->shader_caps[MESA_SHADER_VERTEX];
+    struct poulsback_bo_budget budget;
     drmDevicePtr pci;
     u_init_pipe_screen_caps(screen, 1);
-    /* An fd that names no PCI device keeps Mesa's 0xffffffff, unknown. The memory size stays 0,
-     * unknown: the kernel ABI has no query for the GTT. */
+    /* An fd that names no PCI device keeps Mesa's 0xffffffff, unknown. */
     pci = pci_device(screen_fd(screen));
     if (pci) {
         c->vendor_id = pci->deviceinfo.pci->vendor_id;
         c->device_id = pci->deviceinfo.pci->device_id;
         drmFreeDevice(&pci);
+    }
+    /* without the kernel's answer the size stays 0, unknown, and the two GL extensions off */
+    if (memory_budget(screen, &budget)) {
+        c->video_memory = (unsigned)(budget.ordinary_bytes >> 20);
+        c->query_memory_info = true;
+        screen->query_memory_info = query_memory_info;
     }
     c->uma = true;
     c->device_type = PIPE_DEVICE_TYPE_INTEGRATED_GPU;
@@ -373,6 +402,9 @@ static struct pipe_context *published_context_create(struct pipe_screen *base, v
                 "resource error %d)\n",
                 flags, -errno,
                 poulsback_resource_domain_error(((struct poulsback_screen *)base)->resources));
+    else
+        poulsback_context_swapped_depth(c, ((struct poulsback_screen *)base)->keep_swapped_depth,
+                                        ((struct poulsback_screen *)base)->drop_swapped_depth);
     return c;
 }
 /* st calls these for GL_DRIVER_UUID_EXT, GL_DEVICE_UUID_EXT and GL_DEVICE_NODE_MASK_EXT without an
@@ -465,6 +497,18 @@ static struct pipe_screen *screen_create(int fd)
     return &s->base;
 }
 
+/* A switch of driinfo_poulsback.h in the cache that poulsback_extensions_configure filled. */
+static bool driver_option(const struct pipe_screen_config *config, const char *option)
+{
+    const struct driOptionCache *cache = config ? config->options : NULL;
+    return cache && cache->info && driCheckOption(cache, option, DRI_BOOL) &&
+           driQueryOptionb(cache, option);
+}
+/* The clients of the Quake III engine. Each of their 3D views clears the depth and stencil that it
+ * uses, and their 2D pictures lie at depth 0 and draw where that is not farther than what is there,
+ * so these pass against anything (docs/internals/mesa/frames.md#programs-that-never-need-old-depth). */
+static const char *const swapped_depth_droppers[] = {"ioquake3", "ioquake3_opengl2", "openarena"};
+
 struct pipe_screen *poulsback_drm_screen_create(int fd, const struct pipe_screen_config *config)
 {
     enum poulsback_drm_identity identity = poulsback_drm_identify(fd);
@@ -477,5 +521,13 @@ struct pipe_screen *poulsback_drm_screen_create(int fd, const struct pipe_screen
         fprintf(stderr, "poulsback: screen: extension override: out of memory\n");
         return NULL;
     }
-    return screen_create(fd);
+    struct pipe_screen *screen = screen_create(fd);
+    if (screen) {
+        struct poulsback_screen *s = (struct poulsback_screen *)screen;
+        s->keep_swapped_depth = driver_option(config, "poulsback_keep_swapped_depth");
+        s->drop_swapped_depth =
+            driver_option(config, "poulsback_drop_swapped_depth") ||
+            poulsback_program_among(swapped_depth_droppers, ARRAY_SIZE(swapped_depth_droppers));
+    }
+    return screen;
 }

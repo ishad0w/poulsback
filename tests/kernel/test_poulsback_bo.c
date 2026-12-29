@@ -649,6 +649,69 @@ static void test_create_race(void)
     CHECK_CLEAN();
 }
 
+/* Whether BO_BUDGET answers LIMIT and ROOM. */
+static bool budget_is(u64 limit, u64 room)
+{
+    struct poulsback_bo_budget a = {.abi = POULSBACK_BO_ABI};
+    CHECK(poulsback_bo_budget_ioctl(&dev, &a, &files[0]) == 0 && a.abi == POULSBACK_BO_ABI);
+    for (u32 i = 0; i < ARRAY_SIZE(a.reserved); i++)
+        CHECK(!a.reserved[i]);
+    return a.ordinary_bytes == limit && a.ordinary_free_bytes == room;
+}
+
+/* DRM_IOCTL_PB_BO_BUDGET: the largest charge that an idle machine admits outside the display's
+ * reserve, the same whatever is in use, and the largest that is admitted now, whoever holds the
+ * rest. Fields that are not zero on input are refused and nothing is written. */
+static void test_budget_query(void)
+{
+    const u32 flags = POULSBACK_BO_SCANOUT | POULSBACK_BO_CPU_WC;
+    const unsigned long ram = mock_totalram;
+    const u64 limit = BO_TOTAL_BYTES - BO_DISPLAY_BYTES, held = 100ULL << 20;
+    struct poulsback_bo_budget a;
+    u32 h = 0, shown = 0;
+#define BUDGET_ROW(field, value)                                                                   \
+    do {                                                                                           \
+        a = (struct poulsback_bo_budget){.abi = POULSBACK_BO_ABI};                                 \
+        a.field = (value);                                                                         \
+        const struct poulsback_bo_budget in = a;                                                   \
+        CHECK(poulsback_bo_budget_ioctl(&dev, &a, &files[0]) == -EINVAL);                          \
+        CHECK(!memcmp(&a, &in, sizeof(a)));                                                        \
+    } while (0)
+    BUDGET_ROW(abi, 0);
+    BUDGET_ROW(abi, POULSBACK_BO_ABI + 1);
+    BUDGET_ROW(ordinary_bytes, 1);
+    BUDGET_ROW(ordinary_bytes, 1ULL << 32);
+    BUDGET_ROW(ordinary_free_bytes, 1);
+    BUDGET_ROW(ordinary_free_bytes, 1ULL << 32);
+    for (u32 i = 0; i < ARRAY_SIZE(a.reserved); i++)
+        BUDGET_ROW(reserved[i], 1);
+#undef BUDGET_ROW
+    CHECK(budget_is(limit, limit));
+    /* another file's buffer and a scene's charge; the display's reserve takes nothing from it */
+    CHECK(create(&dev, &files[1], 0, PAGE_SIZE, 0, &h) == 0);
+    CHECK(budget_is(limit, limit - PAGE_SIZE));
+    CHECK(poulsback_bo_charge(held) == 0 && budget_is(limit, limit - PAGE_SIZE - held));
+    set_master(&files[0]);
+    CHECK(create(&dev, &files[0], 0, 4 * PAGE_SIZE, flags, &shown) == 0);
+    CHECK(budget_is(limit, limit - PAGE_SIZE - held));
+    CHECK(drm_gem_handle_delete(&files[0], shown) == 0);
+    set_master(NULL);
+    /* the room is what the next charge finds, to the page */
+    CHECK(poulsback_bo_charge(limit - held) == -ENOSPC);
+    CHECK(poulsback_bo_charge(limit - PAGE_SIZE - held) == 0 && budget_is(limit, 0));
+    /* a third of 495 MiB, with more charged than that; a budget that the reserve takes whole */
+    mock_totalram = (495UL << 20) / PAGE_SIZE;
+    CHECK(budget_is((165ULL << 20) - BO_DISPLAY_BYTES, 0));
+    poulsback_bo_uncharge(limit - PAGE_SIZE - held);
+    CHECK(budget_is((165ULL << 20) - BO_DISPLAY_BYTES, (33ULL << 20) - PAGE_SIZE));
+    mock_totalram = (90UL << 20) / PAGE_SIZE;
+    poulsback_bo_uncharge(held);
+    CHECK(budget_is(0, 0));
+    mock_totalram = ram;
+    CHECK(drm_gem_handle_delete(&files[1], h) == 0);
+    CHECK_CLEAN();
+}
+
 /* Below 960 MiB of RAM the budget is a third of it (a 512 MiB unit's MemTotal of
  * about 495 MiB: 165 MiB), with the same refusals at its edge; a budget that
  * shrank below the charges (hot-remove) has no room and does not wrap. The
@@ -2035,6 +2098,7 @@ int main(void)
     test_budget_release_wakes();
     test_budget_release_race();
     test_create_race();
+    test_budget_query();
     test_budget_small_ram();
     test_display_budget();
     test_display_owner();

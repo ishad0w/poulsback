@@ -325,6 +325,46 @@ The numbers do not count as OpenGL has them:
 - A surface at depth 1 that an offset moves away is compared as lying past 1, where OpenGL cuts it to
   1: against a depth of 1, `GL_LEQUAL` and `GL_EQUAL` do not draw it, and `GL_GREATER` does.
 
+## Depth after a whole-screen swap
+
+OpenGL on X11 (GLX) keeps a window's depth and stencil from one frame to the next. While a window
+covers the whole screen, this driver stops writing them to memory once the program has needed
+nothing of an earlier frame's depth in 300 frames in a row: each cleared, the whole window or a
+rectangle of it, what it then used, as many games do. That saves memory bandwidth. If the program
+then uses the depth of an earlier frame after all, also outside that rectangle, **depth can be wrong
+until the program's next full redraw**:
+
+- a frame that tests against old depth without a clear finds the farthest depth or an older frame's;
+- a test against old stencil finds an undefined value until the program writes stencil again;
+- `glReadPixels`, `glCopyPixels` and `glCopyTexImage2D` of depth or stencil return what an older frame
+  left.
+
+From that moment on the program's context keeps both at every swap, so it happens at most once in each
+context. Windows that do not cover the whole screen, programs on EGL and framebuffer objects are not
+affected.
+
+For games on the Quake III engine (`ioquake3` and `openarena`) the driver does not wait for clean
+frames, because the engine's tests come out the same whatever an earlier frame left. There only a
+read or copy of depth or stencil ends it, so a game whose 2D pictures use a material with
+`depthFunc equal`, which OpenArena's do not, or with `deformVertexes` can be wrong in every frame.
+
+The driconf option `poulsback_keep_swapped_depth` turns this off, for one run as an environment
+variable (`poulsback_keep_swapped_depth=true program`) or for good in `~/.drirc`:
+
+```xml
+<driconf>
+  <device driver="poulsback">
+    <application name="Program" executable="program">
+      <option name="poulsback_keep_swapped_depth" value="true"/>
+    </application>
+  </device>
+</driconf>
+```
+
+It goes ahead of `poulsback_drop_swapped_depth`, which has the driver treat another program as it
+does the Quake III engine. The conditions are in
+[Frames](../internals/mesa/frames.md#glx-swaps-over-the-whole-screen).
+
 ## Isolation between clients
 
 Any program that can open the render node (`/dev/dri/renderD*`) can submit GPU work, and the

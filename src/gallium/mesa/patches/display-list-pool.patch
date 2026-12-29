@@ -1,0 +1,24 @@
+Description: Keep one shared buffer of display lists for new lists, whatever memory size the driver reports.
+Forwarded: not-needed
+--- a/src/mesa/vbo/vbo_save.c
++++ b/src/mesa/vbo/vbo_save.c
+@@ -42,7 +42,6 @@
+ {
+    struct vbo_context *vbo = vbo_context(ctx);
+    struct vbo_save_context *save = &vbo->save;
+-   struct pipe_screen *screen = ctx->screen;
+ 
+    vbo_save_api_init( save );
+ 
+@@ -50,7 +49,10 @@
+ 
+    ctx->Driver.CurrentSavePrimitive = PRIM_OUTSIDE_BEGIN_END;
+ 
+-   save->free_bo_pool_n_entries = CLAMP((screen->caps.video_memory * 1024 * 1024lu * 0.1) / VBO_SAVE_BUFFER_SIZE, 1, 128);
++   /* poulsback: the space of a deleted list is mostly still read by a queued
++    * frame, and a write there copies the rest of its 1 MiB buffer.
++    */
++   save->free_bo_pool_n_entries = 1;
+ }
+ 
+ 

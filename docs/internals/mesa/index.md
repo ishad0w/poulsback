@@ -111,12 +111,15 @@ What a program found there skips and what it does not:
 | Work | Cached |
 | --- | --- |
 | GLSL parsing, compiling and linking, and the NIR passes st/mesa runs at link | yes |
-| `create_vs_state` and `create_fs_state`, at link for the program's first variant | no |
+| `create_vs_state` and `create_fs_state`, for the program's first variant | no |
 | st/mesa's further variants for a state (user clip planes, two-sided colour), made at a draw | no |
 | Fixed-function and ARB assembly programs, and the shaders Mesa builds for its own blits | no |
 | Fragment bodies, epilogues and vertex links, made at a draw | no |
 
-A hit moves no work from the link to a draw: st/mesa still makes the first variant at link.
+In a context that shares its objects with no other, a hit moves no work from the link to a draw:
+st/mesa still makes the first variant at link. In a share group the first draw in each context makes
+it, for a program from the cache as for one from a program binary
+([`late-cached-program.patch`](../../development/building.md#mesa)).
 
 The key of every entry holds:
 
@@ -469,6 +472,8 @@ Some names stay visible regardless:
 - GL_ARB_shader_texture_lod is visible on the host fixtures that draw its functions (class
   `host-tested`). Of its 44 piglit tests 17 pass on GMA 500; the others, with the reason for each
   where it is known, are under `known_failures` in the file below.
+- GL_NVX_gpu_memory_info and GL_ATI_meminfo follow the kernel's answer (class `memory-size`,
+  [video memory](#video-memory)).
 - GL_EXT_EGL_image_storage (with GL_EXT_EGL_image_storage_compression, which shares its enable) is
   visible as the immutable form of the GL_OES_EGL_image import. For `GL_TEXTURE_2D`,
   `glEGLImageTargetTexStorageEXT` and `glEGLImageTargetTexture2DOES` make the same state-tracker
@@ -548,6 +553,30 @@ through `robust_buffer_access_behavior`.
 
 The kernel retains every resource the GPU could still reach after an unknown outcome. The DDX can
 keep an unaccelerated desktop after device loss under its documented limits.
+
+### Video memory
+
+The screen asks the kernel for its limit of ordinary buffers and the room left in it
+([`BO_BUDGET`](../kernel/memory.md#backing-budget)). The limit is 288 MiB on a machine with 1 GiB of
+RAM. All clients share it, so it is what one program can have while no other needs memory.
+
+- `GLX_RENDERER_VIDEO_MEMORY_MESA` of GLX_MESA_query_renderer, `glxinfo -B`'s "Video memory", is the
+  limit in whole MiB. On a kernel without the query it is 0, unknown.
+- GL_NVX_gpu_memory_info and GL_ATI_meminfo answer in KiB: the limit as the dedicated and the total
+  memory, and what is free of it at the time of the question. There is no other kind of memory, and
+  nothing is evicted: those figures are 0. On a kernel without the query both names are absent.
+
+The free figure is that of the kernel's account. Memory that the process itself
+[keeps for its next buffers](resources.md#buffer-storage) counts as used there, so a program can have somewhat more
+than it reads.
+
+Wine takes the memory of its Direct3D adapter from these answers: from GLX_MESA_query_renderer, or
+from GL_NVX_gpu_memory_info where it draws through EGL, which has no such query. Without an answer
+Wine uses the size in its own table of cards, and a program that needs more than that refuses to
+start.
+
+Nothing else in Mesa follows the size. Upstream sizes the pool of display-list buffers by it, and
+[a patch](../../development/building.md#mesa) keeps that pool as it is.
 
 ### GLX
 
@@ -686,7 +715,7 @@ describes the route table that applies them.
 
 | Operation | Predicate | Reason | Counted |
 | --- | --- | --- | --- |
-| GL texture copy (`cpu_copy`) | Same format, unscaled: through `pipe->blit` with a texture in EMGD's layouts on either side; through `resource_copy_region` (`copy_region`) between any two textures | H for the 2D core with EMGD's layouts: no copy into them; O for `resource_copy_region` between two one-level BGRA8 or BGRX8 images, which the 2D core could copy; against util_blitter's 3D draw O (measurement) | O |
+| GL texture copy (`cpu_copy`) | Same format, unscaled: through `pipe->blit` with a texture in EMGD's layouts on either side (into a volume also between sRGB and linear storage where the blit reads and writes both as linear, which keeps the texels: `same_texels`); through `resource_copy_region` (`copy_region`) between any two textures | H for the 2D core with EMGD's layouts: no copy into them; O for `resource_copy_region` between two one-level BGRA8 or BGRX8 images, which the 2D core could copy; against util_blitter's 3D draw O (measurement) | O |
 | GL buffer copy and clear (`resource_copy_region`, `clear_buffer`) | Every one ([buffer callbacks](resources.md#buffer-callbacks)) | O: neither a 2D-core route nor a measurement | O |
 | GL depth mip attachment transfer | Equal-format whole-level import and resolve between a packed Z16/Z24X8/Z24S8 mip and its private native depth attachment | H for the 2D core: no copy into EMGD's layouts; exact native-depth-to-packed-level GPU resolve O | O |
 | GL flipped or converting blit (`cpu_copy`) | Unscaled, unclipped and unblended, into a destination util_blitter's draw cannot reach (`blitter_reaches`): a colour level or slice with no PBE target words (below), a texture with no render-target bind, an import up to 2048 a side with wider rows than its width needs, a surface without a render form (`poulsback_surface_form`: a laid-out rectangle, a view in a format other than the resource's or its linear twin), a stencil in the mask; or from a source its draw cannot sample: a side over 2048 (a wide window copied into a texture). The frame's size limit is not repeated there: it is the texture limit (2048), so no level is larger than a frame. The box may run the other way up (a negative height or width). The destination is read as the resource's own format or the one st reads it as (its linear form, L8 and I8 as R8, L8A8 as R8A8); any other format of its size is refused. Colour formats of single pixels are converted by `util_format_translate` (not between sRGB and linear, nor integer and normalized; every channel of the destination in the mask); equal formats copy their words (the Z24S8 planes, both in the mask). `resource_copy_region` is a raw copy and takes equal formats only. A blit util_blitter itself refuses (`util_blitter_is_blit_supported`, no blitter) goes to the CPU too. A pair it does not do, a destination box its level lacks or a map that fails, is skipped, named | H: the PBE targets of the next row and no shader stencil export; the rows are the same oracle as util_blitter's draw | `skipped_blits` for the skip; the copies O |
@@ -695,7 +724,7 @@ describes the route table that applies them.
 | GL NPOT DXT texture | A DXT texture with a side not a power of two | H: no witnessed stored form; EMGD twiddles blocks on power-of-two sides | O |
 | GL sampling of linear RGB imports with a foreign pitch (`poulsback_resource_copy_acquire`) | A sampled one-level BGRA8/BGRX8 2D import (not a video plane), up to 2048 per side, whose stride differs from the width rounded to 32 texels. At the first sampling draw of each frame, wait for the jobs on the import's BO (any process's) and copy its rows on the CPU into a naturally pitched image | O: the only words that take another pitch, explicit-pitch mode, admit clamp-to-edge alone and are programmed only for video planes and imported 16-bit RGB images ([texture memory](../../hardware/3d.md#texture-memory)); a GPU route (those words for clamped reads, a 2D-core copy otherwise) is owed. The sampler uses the copy. Export and CPU mapping keep the original image and pitch; as a direct render target the import [is refused](resources.md#plain-2d-images). Imported video planes have their own sampling route | O (no dedicated count) |
 | GL texture upload and read (`texture_transfer_modes = 0`) | `glTexImage`, `glTexSubImage`, `glGetTexImage` and `glReadPixels`, with the program's memory or a pixel buffer: Mesa copies or converts the texels in a map of the texture (`texture_map`). Only a compressed texture is read by a blit. A large read of a write-combined image is [staged](#staged-reads-of-write-combined-images) | M, for an upload that converts: eight `GL_BGRA` pieces of 128 x 16 written into a 1024 x 1024 `GL_RGB8` texture and one draw take 9 to 11 ms in a map and 70 to 108 ms by blits (GMA 500 and GMA 600). By blits each upload that converts is a staging texture and a draw that first loads the target. M for a volume: the slice route rewrites the whole physical mip per layer (a 64-layer upload into a 128^3 volume is 64 staging, 1,024 raw and 64 GXcopy jobs). S: the conversion is Mesa's own. O: a read in a map is not measured against a blit. A blit into a texture also rules out its POT shadow or apron copy (below), which the CPU makes from the texels; an upload in a map keeps it | `cpu_ns_upload`, `cpu_calls_upload` (POULSBACK_METRICS) |
-| GL blit into a texture level | The flipped or converting row above, into a level with no source-backed PBE target form: non-square, A8, R8 or R8G8 twiddled, a format the PBE does not pack (L8, LA8, DXT), a volume format other than BGRA8 (`poulsback_context_level_target`, the rules of `poulsback_context_target_place`) | H: PBE targets are witnessed only for square twiddled levels from 16, BGRA8/BGRX8 up to 8 and one-row BGRA8; BGRA8 volume slices use the GPU staging/scratch/copy path (an upload is the CPU's, row above), square levels from 16 and cube faces stay on util_blitter, non-square from 16 needs a prediction for its GPU route | O |
+| GL blit into a texture level | The flipped or converting row above, into a level with no source-backed PBE target form: non-square, A8, R8 or R8G8 twiddled, a format the PBE does not pack (L8, LA8, DXT), a volume in another format than BGRA8, BGRX8 and their sRGB twins (`poulsback_context_level_target`, the rules of `poulsback_context_target_place`) | H: PBE targets are witnessed only for square twiddled levels from 16, BGRA8/BGRX8 up to 8 and one-row BGRA8; slices of those volumes use the GPU staging/scratch/copy path (an upload is the CPU's, row above), square levels from 16 and cube faces stay on util_blitter, non-square from 16 needs a prediction for its GPU route | O |
 | GL draw into a texture level without target words (`poulsback_context_copied_target`) | A level or face of a 2D or cube texture in EMGD's twiddled layouts, in a format the PBE packs (BGRA8, BGRX8, RGB565, RGB5A1, RGBA4, A8, R8, R8G8), that `poulsback_context_target_place` refuses (non-square, A8, R8 or R8G8, small): its frames draw into a one-level stride image of its format and the level's size (a mixed framebuffer's into the top-left part of it); the level is copied into it (`poulsback_resource_stage_copy`) before the first frame after a bind or a CPU access, and back after the frames that drew there, at the next flush, CPU access to the texture, framebuffer change or context end. Formats the PBE does not pack keep the "colour surface" refusal | H: the blit row above (no witnessed PBE target for these levels; no 2D-core copy into EMGD's layouts); the equal-format copy is exact. A GPU route for non-square levels from 16 needs a prediction | `target_copies`, `target_copy_bytes` (POULSBACK_METRICS); one "drawn through a stride copy" line per context |
 | GL mipmap generation | Shapes and formats outside the [GPU route](resources.md#gpu-mipmap-generation) | O: GPU route per format owed | O |
 | GL mipmap generation after a refused level | A level of the GPU route queues nothing (its draw refused; its job refused before `SUBMIT` queued it): the whole range, from the base, after the submitted levels' jobs | K: known refusal before submission, the same box filter as the row above | `skipped_draws` for a draw, `frames dropped` (capacity line) for a job |

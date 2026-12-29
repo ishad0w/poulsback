@@ -1008,6 +1008,23 @@ static u64 bo_admission_room(u64 budget, u64 used, u64 display_used, bool displa
 	return room > reserved ? room - reserved : 0;
 }
 
+int poulsback_bo_budget_ioctl(struct drm_device *dev, void *data, struct drm_file *file)
+{
+	struct poulsback_bo_budget *args = data;
+	u64 budget;
+
+	if (args->abi != POULSBACK_BO_ABI || args->ordinary_bytes || args->ordinary_free_bytes ||
+	    !poulsback_reserved_clear(args->reserved, ARRAY_SIZE(args->reserved)))
+		return POULSBACK_REFUSE(-EINVAL);
+	mutex_lock(&bo_account_lock);
+	budget = bo_budget();
+	args->ordinary_bytes = bo_admission_room(budget, 0, 0, false);
+	args->ordinary_free_bytes =
+		bo_admission_room(budget, bo_total_bytes, bo_display_bytes, false);
+	mutex_unlock(&bo_account_lock);
+	return 0;
+}
+
 /* *SEEN is the uncharge count the answer is for, so that a later release wakes the wait. */
 static bool bo_try_charge(u64 bytes, u32 account, bool display, u32 *seen)
 {

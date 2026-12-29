@@ -1,0 +1,154 @@
+Description: Tell the driver at a GLX swap that the window covers the whole screen: the X server flips to its frames, and it has the root window's place and size.
+Forwarded: not-needed
+--- a/src/gallium/frontends/dri/dri_drawable.c
++++ b/src/gallium/frontends/dri/dri_drawable.c
+@@ -679,6 +679,9 @@
+    if (reason == __DRI2_THROTTLE_SWAPBUFFER ||
+        reason == __DRI2_NOTHROTTLE_SWAPBUFFER)
+       flush_flags |= ST_FLUSH_END_OF_FRAME;
++   /* poulsback: the swap may name another drawable than the one the open frame draws into */
++   if ((flags & __DRI2_FLUSH_POULSBACK_WHOLE_SCREEN) && drawable == ctx->draw)
++      flush_flags |= ST_FLUSH_POULSBACK_WHOLE_SCREEN;
+ 
+    /* Flush the context and throttle if needed. */
+    if (ctx->screen->throttle &&
+--- a/src/gallium/frontends/dri/loader_dri3_helper.c
++++ b/src/gallium/frontends/dri/loader_dri3_helper.c
+@@ -502,6 +502,7 @@
+ 
+       draw->width = ce->width;
+       draw->height = ce->height;
++      draw->poulsback_flips = draw->poulsback_asked = false;
+       draw->vtable->set_drawable_size(draw, draw->width, draw->height);
+       dri_invalidate_drawable(draw->dri_drawable);
+       break;
+@@ -551,6 +552,11 @@
+             }
+          }
+          draw->last_present_mode = ce->mode;
++         /* poulsback: a skipped frame was not shown and tells nothing */
++         if (ce->mode == XCB_PRESENT_COMPLETE_MODE_FLIP)
++            draw->poulsback_flips = true;
++         else if (ce->mode != XCB_PRESENT_COMPLETE_MODE_SKIP)
++            draw->poulsback_flips = draw->poulsback_asked = false;
+ 
+          draw->ust = ce->ust;
+          draw->msc = ce->msc;
+@@ -823,6 +829,42 @@
+ }
+ 
+ /**
++ * poulsback: Whether the window covers the whole screen, as far as the server has told. It has when
++ * the server flips to its frames and it has the root window's place and size. The X server flips to
++ * no other window, but Xwayland does; so the server is asked, once whenever flips begin. The answer
++ * ends with the event of a frame that is copied, of a move or of a new size.
++ */
++static bool
++poulsback_covers_screen(struct loader_dri3_drawable *draw)
++{
++   bool covers;
++
++   if (draw->type != LOADER_DRI3_DRAWABLE_WINDOW)
++      return false;
++
++   mtx_lock(&draw->mtx);
++   if (draw->poulsback_flips && !draw->poulsback_asked) {
++      const xcb_window_t root = draw->screen->root;
++      xcb_get_geometry_cookie_t size_cookie = xcb_get_geometry(draw->conn, root);
++      xcb_translate_coordinates_cookie_t place_cookie =
++         xcb_translate_coordinates(draw->conn, draw->drawable, root, 0, 0);
++      xcb_get_geometry_reply_t *size =
++         xcb_get_geometry_reply(draw->conn, size_cookie, NULL);
++      xcb_translate_coordinates_reply_t *place =
++         xcb_translate_coordinates_reply(draw->conn, place_cookie, NULL);
++
++      draw->poulsback_covers = size && place && !place->dst_x && !place->dst_y &&
++                               size->width == draw->width && size->height == draw->height;
++      draw->poulsback_asked = true;
++      free(size);
++      free(place);
++   }
++   covers = draw->poulsback_flips && draw->poulsback_covers;
++   mtx_unlock(&draw->mtx);
++   return covers;
++}
++
++/**
+  * Asks the driver to flush any queued work necessary for serializing with the
+  * X command stream, and optionally the slightly more strict requirement of
+  * glFlush() equivalence (which would require flushing even if nothing had
+@@ -837,6 +879,9 @@
+    struct dri_context *dri_context = draw->vtable->get_dri_context(draw);
+ 
+    if (dri_context) {
++      /* poulsback: GLX's swap alone comes here with this reason, EGL's has its own flush */
++      if (throttle_reason == __DRI2_THROTTLE_SWAPBUFFER && poulsback_covers_screen(draw))
++         flags |= __DRI2_FLUSH_POULSBACK_WHOLE_SCREEN;
+       dri_flush(dri_context, draw->dri_drawable, flags, throttle_reason);
+    }
+ }
+--- a/src/gallium/frontends/dri/loader_dri3_helper.h
++++ b/src/gallium/frontends/dri/loader_dri3_helper.h
+@@ -176,12 +176,18 @@
+ 
+    unsigned int back_format;
+    xcb_present_complete_mode_t last_present_mode;
++   /* poulsback: the server flipped to the window's last completed frame, and it has not moved the
++    * window or changed its size since. While that lasts: whether the server was asked where the
++    * window lies, and whether it covers the whole screen.
++    */
++   bool poulsback_flips, poulsback_asked, poulsback_covers;
+ 
+    bool is_protected_content;
+ 
+    /* Currently protects the following fields:
+     * event_cnd, has_event_waiter,
+     * recv_sbc, ust, msc, recv_msc_serial,
++    * poulsback_flips, poulsback_asked, poulsback_covers,
+     * notify_ust, notify_msc
+     */
+    mtx_t mtx;
+--- a/src/gallium/include/frontend/api.h
++++ b/src/gallium/include/frontend/api.h
+@@ -89,6 +89,8 @@
+ #define ST_FLUSH_END_OF_FRAME             (1 << 1)
+ #define ST_FLUSH_WAIT                     (1 << 2)
+ #define ST_FLUSH_FENCE_FD                 (1 << 3)
++/* poulsback: as PIPE_FLUSH_POULSBACK_WHOLE_SCREEN */
++#define ST_FLUSH_POULSBACK_WHOLE_SCREEN   (1 << 4)
+ 
+ /**
+  * State invalidation flags to notify st_context that states have been changed
+--- a/src/gallium/include/mesa_interface.h
++++ b/src/gallium/include/mesa_interface.h
+@@ -81,6 +81,8 @@
+ #define __DRI2_FLUSH_DRAWABLE (1 << 0) /* the drawable should be flushed. */
+ #define __DRI2_FLUSH_CONTEXT  (1 << 1) /* glFlush should be called */
+ #define __DRI2_FLUSH_INVALIDATE_ANCILLARY (1 << 2)
++/* poulsback: GLX swaps a window that covers the whole screen */
++#define __DRI2_FLUSH_POULSBACK_WHOLE_SCREEN (1 << 3)
+ 
+ enum __DRI2throttleReason {
+    __DRI2_THROTTLE_SWAPBUFFER,
+--- a/src/gallium/include/pipe/p_defines.h
++++ b/src/gallium/include/pipe/p_defines.h
+@@ -361,6 +361,8 @@
+    PIPE_FLUSH_BOTTOM_OF_PIPE = (1 << 6),
+    /* this is triggered internally and does not signal the end of commands */
+    PIPE_FLUSH_INTERMEDIATE = (1 << 7),
++   /* poulsback: with PIPE_FLUSH_END_OF_FRAME, GLX swaps a window that covers the whole screen */
++   PIPE_FLUSH_POULSBACK_WHOLE_SCREEN = (1 << 8),
+ };
+ 
+ /**
+--- a/src/mesa/state_tracker/st_manager.c
++++ b/src/mesa/state_tracker/st_manager.c
+@@ -801,6 +801,8 @@
+ 
+    if (flags & ST_FLUSH_END_OF_FRAME)
+       pipe_flags |= PIPE_FLUSH_END_OF_FRAME;
++   if (flags & ST_FLUSH_POULSBACK_WHOLE_SCREEN)
++      pipe_flags |= PIPE_FLUSH_POULSBACK_WHOLE_SCREEN;
+    if (flags & ST_FLUSH_FENCE_FD)
+       pipe_flags |= PIPE_FLUSH_FENCE_FD;
+ 

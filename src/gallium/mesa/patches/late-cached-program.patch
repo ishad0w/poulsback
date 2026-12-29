@@ -1,0 +1,20 @@
+Description: a GLSL program from the on-disk cache or from a program binary that is linked while its context shares objects with another gets its first variant at the first draw with it, when a driver's shaders belong to one context. Its link has nothing left to report, and the context that links it may never draw it.
+Forwarded: no
+--- a/src/mesa/state_tracker/st_program.c
++++ b/src/mesa/state_tracker/st_program.c
+@@ -1635,6 +1635,15 @@
+       st_serialize_nir(prog);
+    }
+ 
++   /* A program from the on-disk cache or from a program binary has linked
++    * before, so its compile has nothing to report. Its variants belong to one
++    * context. While others share its objects, one of them may be the one that
++    * draws with the program: the first draw creates them.
++    */
++   if (!report_compile_error && prog->shader_program &&
++       !st->screen->caps.shareable_shaders && st->ctx->Shared->RefCount > 1)
++      return NULL;
++
+    /* Always create the default variant of the program. */
+    return st_precompile_shader_variant(st, prog, report_compile_error);
+ }

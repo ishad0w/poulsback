@@ -259,6 +259,11 @@ void captable_refuse(uint64_t bytes, unsigned times)
 {
     refuse_bytes = bytes, refuse_times = times;
 }
+static unsigned refuse_jobs;
+void captable_refuse_jobs(unsigned times)
+{
+    refuse_jobs = times;
+}
 static int bo_create(struct poulsback_bo_create *bo)
 {
     if (refuse_times && bo->size >= refuse_bytes) {
@@ -353,6 +358,11 @@ static bool job_planes(const struct poulsback_submit *job)
 }
 static int submit(const struct poulsback_submit *job)
 {
+    if (refuse_jobs) {
+        refuse_jobs--;
+        errno = ENOMEM;
+        return -1;
+    }
     const struct poulsback_submit_bo *list = (const void *)(uintptr_t)job->bos;
     for (uint32_t i = 0; i < job->bo_count; i++)
         if (!list[i].handle || list[i].handle >= BOS || !bos[list[i].handle].live) {
@@ -423,6 +433,14 @@ static int kernel(int fd, unsigned long request, void *arg)
     }
     case DRM_IOCTL_PB_DISPLAY_INFO:
         return 0; /* no CRTC lit: a render node's answer */
+    case DRM_IOCTL_PB_BO_BUDGET: {
+        struct poulsback_bo_budget *a = arg;
+        /* the table's budget, else that of a machine with 1 GiB of RAM */
+        a->ordinary_bytes = budget ? budget : 288u << 20;
+        a->ordinary_free_bytes =
+            a->ordinary_bytes > bytes_held ? a->ordinary_bytes - bytes_held : 0;
+        return 0;
+    }
     case DRM_IOCTL_GET_CAP:
         ((struct drm_get_cap *)arg)->value = 64;
         return 0;

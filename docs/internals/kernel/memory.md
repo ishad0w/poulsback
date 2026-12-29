@@ -215,6 +215,17 @@ fail. There are no per-client quotas, and a display master that retains buffers 
 exhaust the budget. The [run metrics](diagnostics.md#run-metrics) distinguish total free
 capacity from the capacity available to ordinary allocations.
 
+**What a client is told.** `BO_BUDGET` (`poulsback_bo_budget_ioctl`) answers two sums, both read under the
+account lock at once. The limit is the budget less the display reserve, what ordinary charges can
+come to together on an idle machine: 288 MiB from 960 MiB of RAM up. The room is what is left of it at
+that moment, whoever holds the rest. One buffer cannot have it all: each is bound by its address
+class's limit, too. Mesa reports the two as the
+[size of the video memory and the free part of it](../mesa/index.md#video-memory).
+
+Neither is a figure of a single client, but the room is the sum of all of them, exact to the page. So
+any client that may open the render node can ask again and again, and see when the others allocate and
+free GPU memory, and how much. That is accepted: it names no client and shows no content.
+
 ### Buffer objects
 
 **Buffer objects (`kernel/gem/poulsback_bo.c`).** A private GEM BO owns its pinned page

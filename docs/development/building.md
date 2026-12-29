@@ -1386,6 +1386,9 @@ the pinned Mesa contains that commit.
 | `integer-precision.patch` | reports the range of integers that a driver computes in floats | no |
 | `lit-zero-power.patch` | LIT and the specular term of the fixed function's lighting give 1 for 0 to the power of 0 | not-needed |
 | `es-half-float-vertex.patch` | `GL_OES_vertex_half_float` can be hidden without `GL_ARB_half_float_vertex` | no |
+| `late-cached-program.patch` | a program from the on-disk cache or a program binary that contexts share is compiled for the GPU at its first draw instead of at its link | no |
+| `whole-screen-swap.patch` | tells the driver at a GLX swap that the window covers the whole screen | not-needed |
+| `display-list-pool.patch` | keeps one shared buffer of display lists for new lists, whatever memory size the driver reports | not-needed |
 
 The libglvnd build configures `poulsback` as the vendor and the sole Gallium driver. Alpine instead
 builds the system Mesa layout with the Poulsback driver and softpipe.
@@ -1627,6 +1630,35 @@ The patch gives the ES name its own, on for every driver as before, and an ES 2 
 type by it. The versions of OpenGL and OpenGL ES still follow the shared one. Why this driver hides
 the name: [GL extension policy](../internals/mesa/index.md#gl-extension-policy). Fixture
 `poulsback-half-floats`.
+
+`late-cached-program.patch` (`src/mesa/state_tracker/st_program.c`). st/mesa compiles a program for
+the GPU at its link, in the context that links it. This driver's shaders belong to one context, so a
+toolkit that links in one context of a share group and draws in another had each program it draws
+compiled twice, and each other one once for nothing. A program from the on-disk cache or from a
+program binary has linked before, so its link has nothing to report: while the context shares its
+objects, the first draw compiles it. A program that the cache does not hold, and every program of a
+context that shares nothing, is compiled at its link, so that a game's first draw with it does not
+wait. The price: an application that draws in the context it links in, while another context shares
+its objects (to load textures, say), waits at the first draw with a cached program instead of at its
+link. Fixture `poulsback-disk-cache`.
+
+`whole-screen-swap.patch` (`loader_dri3_helper.c`, `dri_drawable.c`, `st_manager.c` and the flags in
+`mesa_interface.h`, `frontend/api.h` and `p_defines.h`). At a GLX swap the X11 loader adds a flag that
+reaches the driver as `PIPE_FLUSH_POULSBACK_WHOLE_SCREEN` when the window covers the whole screen, as
+far as the server has told: it flipped to the last frame it completed, and the window has the size
+and place of the root window. The X server flips to no other window, but Xwayland does, so the loader
+asks for both, once whenever flips begin. The events of a copied frame, of a move and of a new size
+end it. EGL's swap goes another way and never has the flag. What the driver does with it:
+[GLX swaps over the whole screen](../internals/mesa/frames.md#glx-swaps-over-the-whole-screen).
+Fixture `poulsback-swap-mark`.
+
+`display-list-pool.patch` (`src/mesa/vbo/vbo_save.c`). Mesa packs small display lists into buffers of
+1 MiB and keeps some of these for new lists, one for each 10 MiB of video memory that the driver
+reports: 28 here. The space of a deleted list is then used again soon, while queued frames still
+read the buffer, and each such write copies the rest of its 1 MiB. With one buffer kept, new lists
+go mostly into space that was never used. In the fixture `poulsback-buffer-writes`, 100 lists of
+which four are recorded again in each frame, 0.05 MiB are copied a frame, and 2.2 MiB with 28 buffers
+kept. The price can be memory, since a buffer stays until its last list is gone.
 
 GBM is limited by the system libgbm. When `poulsback_gbm.so` declines a device (no GPU screen, or
 `GBM_ALWAYS_SOFTWARE`) it prints one line

@@ -171,6 +171,7 @@ int mask_ensure_frame(struct poulsback_context *);
 int mask_frame_start(struct poulsback_context *);
 int mask_flush_frame(struct poulsback_context *);
 int mask_split_frame(struct poulsback_context *);
+void mask_swapped(struct poulsback_context *);
 void mask_frame_init(struct poulsback_context *);
 bool mask_clear_defer(struct poulsback_context *, const struct pipe_framebuffer_state *);
 int mask_pending_bind(struct poulsback_context *, const struct pipe_framebuffer_state *);
@@ -212,6 +213,7 @@ int mask_operation_prepare_pair(struct poulsback_context *, const struct poulsba
 #define poulsback_context_frame_start mask_frame_start
 #define poulsback_context_flush_frame mask_flush_frame
 #define poulsback_context_split_frame mask_split_frame
+#define poulsback_context_swapped mask_swapped
 #define poulsback_context_frame_init mask_frame_init
 #define poulsback_context_clear_defer mask_clear_defer
 #define poulsback_context_pending_bind mask_pending_bind
@@ -244,6 +246,7 @@ int mask_operation_prepare_pair(struct poulsback_context *, const struct poulsba
 #undef poulsback_context_pending_replay
 #undef poulsback_context_pending_commit
 #undef poulsback_context_pending_release
+#undef poulsback_context_swapped
 #undef poulsback_context_split_frame
 #undef poulsback_context_flush_frame
 #undef poulsback_context_frame_start
@@ -314,12 +317,22 @@ static int clear_object(struct poulsback_context *c, unsigned buffers, uint32_t 
     return e ? e : emit_objects(c, &p, NULL);
 }
 
-static void pixels(const struct poulsback_context *c, const bool image[512][512], unsigned x0,
-                   unsigned y0, unsigned x1, unsigned y1)
+static bool in_rect(const int r[4], int x, int y)
 {
-    for (unsigned y = 0; y < c->fb.height; y++)
-        for (unsigned x = 0; x < c->fb.width; x++)
-            CHECK(image[y][x] == (x >= x0 && x < x1 && y >= y0 && y < y1));
+    return x >= r[0] && x < r[2] && y >= r[1] && y < r[3];
+}
+/* IMAGE is set in PASS and outside BOX, and nowhere else. */
+static void boxed(const struct poulsback_context *c, const bool image[512][512], const int pass[4],
+                  const int box[4])
+{
+    for (int y = 0; y < (int)c->fb.height; y++)
+        for (int x = 0; x < (int)c->fb.width; x++)
+            CHECK(image[y][x] == (in_rect(pass, x, y) || !in_rect(box, x, y)));
+}
+static void pixels(const struct poulsback_context *c, const bool image[512][512], int x0, int y0,
+                   int x1, int y1)
+{
+    boxed(c, image, (const int[4]){x0, y0, x1, y1}, (const int[4]){0, 0, 512, 512});
 }
 static void viewport(struct poulsback_context *c, unsigned x, unsigned y, unsigned width,
                      unsigned height, bool bottom_up)
@@ -330,6 +343,7 @@ static void viewport(struct poulsback_context *c, unsigned x, unsigned y, unsign
     c->viewport.translate[1] = bottom_up ? (float)y + (float)height / 2
                                          : (float)c->fb.height - ((float)y + (float)height / 2);
     c->viewport.scale[2] = c->viewport.translate[2] = .5f;
+    poulsback_context_wide_states(c);
 }
 static void scene(struct poulsback_context *c, unsigned width, unsigned height)
 {
@@ -2047,8 +2061,167 @@ static void stale_plans(void)
     CHECK(!capture.count);
 }
 
+/* The pixels of the mask objects, how many they are, and the draw's mask after them: PASS alone in
+ * BOX. */
+static void change(struct poulsback_context *c, bool scissor, unsigned objects, uint64_t covered,
+                   const int pass[4], const int box[4])
+{
+    const unsigned before = calls;
+    const uint64_t old = mask_pixels;
+    CHECK(!draw_mask(c, scissor) && c->mask_cut);
+    CHECK(calls == before + objects && mask_pixels == old + covered);
+    boxed(c, mask, pass, box);
+}
+/* Under a small viewport only the box that its draws can reach is cut: the viewport, a quarter of
+ * its size and 16 pixels on every side. */
+static void mask_boxes(void)
+{
+    struct poulsback_context c;
+    for (unsigned way = 0; way < 2; ++way) {
+        /* one with odd sides, from either end of the target */
+        scene(&c, 512, 384);
+        viewport(&c, 71, 45, 79, 73, way);
+        const int y = way ? 45 : 266;
+        const int odd[4] = {71, y, 150, y + 73}, reach[4] = {35, y - 35, 186, y + 108};
+        change(&c, false, 2, 151u * 143u + 79u * 73u, odd, reach);
+        change(&c, false, 0, 0, odd, reach);
+        /* the same cut under the whole viewport: the rest of the target is cut and the old cut
+         * stays; nothing changes for want of room */
+        viewport(&c, 0, 0, 512, 384, way);
+        c.scissor = (struct pipe_scissor_state){71, (unsigned)y, 150, (unsigned)y + 73};
+        prepare_no_fit = true;
+        CHECK(draw_mask(&c, true) == POULSBACK_PREPARE_NO_FIT && calls == 2);
+        boxed(&c, mask, odd, reach);
+        prepare_no_fit = false;
+        change(&c, true, 4, 512u * 384u - 151u * 143u, odd, (const int[4]){0, 0, 512, 384});
+        const uint64_t old = mask_pixels;
+        CHECK(!full_mask(&c) && mask_pixels == old + 512u * 384u);
+        pixels(&c, mask, 0, 0, 512, 384);
+    }
+    /* From one small viewport to another beside it, the box takes in what lies between them. */
+    scene(&c, 512, 384);
+    viewport(&c, 40, 300, 64, 64, true);
+    const int one[4] = {40, 300, 104, 364}, first[4] = {8, 268, 136, 384};
+    change(&c, false, 2, 128u * 116u + 64u * 64u, one, first);
+    viewport(&c, 240, 300, 64, 64, true);
+    const int two[4] = {240, 300, 304, 364}, both[4] = {8, 268, 336, 384};
+    prepare_no_fit = true;
+    CHECK(draw_mask(&c, false) == POULSBACK_PREPARE_NO_FIT);
+    prepare_no_fit = false;
+    boxed(&c, mask, one, first);
+    change(&c, false, 3, 200u * 116u + 2u * 64u * 64u, two, both);
+    /* back into it: the two cuts alone */
+    viewport(&c, 40, 300, 64, 64, true);
+    change(&c, false, 2, 2u * 64u * 64u, one, both);
+    /* bands of it and a scissor in it, too */
+    c.banded = true;
+    c.band = (struct sgx535_rect){40, 300, 104, 320};
+    change(&c, false, 2, 64u * 64u + 64u * 20u, (const int[4]){40, 300, 104, 320}, both);
+    c.band = (struct sgx535_rect){40, 320, 104, 364};
+    change(&c, false, 2, 64u * 20u + 64u * 44u, (const int[4]){40, 320, 104, 364}, both);
+    c.banded = false;
+    c.scissor = (struct pipe_scissor_state){50, 0, 60, 384};
+    change(&c, true, 2, 64u * 44u + 10u * 64u, (const int[4]){50, 300, 60, 364}, both);
+    c.scissor = (struct pipe_scissor_state){0, 0, 8, 384};
+    change(&c, true, 1, 10u * 64u, (const int[4]){0, 0, 0, 0}, both);
+    /* a stencil set-up under it sets the box, not the target, and the draw's own cut follows: the
+     * most a draw's plan holds but for a box that grows on every side */
+    {
+        struct poulsback_object_plan p = stale_plan();
+        const unsigned before = calls;
+        const uint64_t old = mask_pixels;
+        CHECK(!poulsback_context_objects_draw_prepare(&c, true, false, false, &p));
+        CHECK(!emit_objects(&c, &p, NULL) && calls == before + 4 && c.stencil_ready);
+        CHECK(mask_pixels == old + 328u * 116u + 128u * 116u + 64u * 64u);
+        pixels(&c, regular, 0, 0, 512, 384);
+        boxed(&c, mask, one, first);
+    }
+    /* A scissor under the whole viewport from a cut in the middle: every side, the old cut and the
+     * new one. */
+    scene(&c, 512, 384);
+    viewport(&c, 200, 200, 64, 64, true);
+    change(&c, false, 2, 128u * 128u + 64u * 64u, (const int[4]){200, 200, 264, 264},
+           (const int[4]){168, 168, 296, 296});
+    viewport(&c, 0, 0, 512, 384, true);
+    c.scissor = (struct pipe_scissor_state){300, 10, 310, 30};
+    change(&c, true, 6, 512u * 384u - 128u * 128u + 64u * 64u + 10u * 20u,
+           (const int[4]){300, 10, 310, 30}, (const int[4]){0, 0, 512, 384});
+    /* Fractional edges, and a viewport that begins outside the target: the band's part in it. */
+    scene(&c, 512, 384);
+    c.viewport.scale[0] = 20.25f, c.viewport.translate[0] = 100.5f;
+    c.viewport.scale[1] = -10.5f, c.viewport.translate[1] = 50.25f;
+    poulsback_context_wide_states(&c);
+    change(&c, false, 2, 93u * 64u + 41u * 21u, (const int[4]){80, 40, 121, 61},
+           (const int[4]){54, 18, 147, 82});
+    scene(&c, 512, 384);
+    c.viewport.scale[0] = 32, c.viewport.translate[0] = -20;
+    c.viewport.scale[1] = 32, c.viewport.translate[1] = 380;
+    poulsback_context_wide_states(&c);
+    change(&c, false, 2, 44u * 68u + 12u * 36u, (const int[4]){0, 348, 12, 384},
+           (const int[4]){0, 316, 44, 384});
+    /* A box of half the target is one, a larger one is the target. */
+    scene(&c, 256, 256);
+    viewport(&c, 0, 0, 64, 192, true);
+    CHECK(!draw_mask(&c, false));
+    boxed(&c, mask, (const int[4]){0, 0, 64, 192}, (const int[4]){0, 0, 96, 256});
+    CHECK(!full_mask(&c));
+    viewport(&c, 0, 0, 90, 192, true);
+    CHECK(!draw_mask(&c, false));
+    pixels(&c, mask, 0, 0, 90, 192);
+}
+/* Whatever viewports and scissors follow each other, a mask over the whole target never covers fewer
+ * pixels than the boxes, at no point of the frame, and all that a draw can reach is cut. */
+static void mask_box_costs(void)
+{
+    enum { W = 160, H = 128 };
+    static const int whole[4] = {0, 0, W, H};
+    uint32_t seed = 1;
+#define PICK(n) (int)((seed = seed * 1664525u + 1013904223u) >> 16) % (n)
+    uint64_t saved = 0;
+    for (unsigned frame = 0; frame < 40; frame++) {
+        struct poulsback_context c;
+        uint64_t target = 0;
+        int old[4] = {0, 0, W, H};
+        scene(&c, W, H);
+        const uint64_t before = mask_pixels;
+        for (unsigned draw = 0; draw < 12; draw++) {
+            const int w = 1 + PICK(48), h = 1 + PICK(48), x = PICK(W), y = PICK(H);
+            const bool all = !PICK(4), scissor = !PICK(3);
+            viewport(&c, all ? 0 : (unsigned)x, all ? 0 : (unsigned)y, all ? W : (unsigned)w,
+                     all ? H : (unsigned)h, true);
+            c.scissor = (struct pipe_scissor_state){(unsigned)PICK(80), (unsigned)PICK(64), 90, 70};
+            int to[4] = {all ? 0 : x, all ? 0 : y, all ? W : MIN2(x + w, W),
+                         all ? H : MIN2(y + h, H)};
+            if (scissor) {
+                to[0] = MAX2(to[0], (int)c.scissor.minx), to[1] = MAX2(to[1], (int)c.scissor.miny);
+                to[2] = MIN2(to[2], 90), to[3] = MIN2(to[3], 70);
+                if (to[0] >= to[2] || to[1] >= to[3])
+                    memset(to, 0, sizeof(to));
+            }
+            const uint64_t area = (uint64_t)((to[2] - to[0]) * (to[3] - to[1])),
+                           left = (uint64_t)((old[2] - old[0]) * (old[3] - old[1]));
+            if (memcmp(old, to, sizeof(to)))
+                target += !memcmp(to, whole, sizeof(to)) ? W * H : left + area;
+            memcpy(old, to, sizeof(to));
+            CHECK(!draw_mask(&c, scissor));
+            CHECK(mask_pixels - before <= target);
+            const int far[4] = {all ? 0 : x - w / 4 - 8, all ? 0 : y - h / 4 - 8,
+                                all ? W : x + w + w / 4 + 8, all ? H : y + h + h / 4 + 8};
+            for (int row = 0; row < H; row++)
+                for (int column = 0; column < W; column++)
+                    CHECK(!in_rect(far, column, row) ||
+                          mask[row][column] == in_rect(to, column, row));
+        }
+        saved += target - (mask_pixels - before);
+    }
+#undef PICK
+    CHECK(saved);
+}
+
 int main(void)
 {
+    /* 120x80 at 10,20 of 256x256, and what its draws can reach */
+    static const int corner[4] = {10, 156, 130, 236}, corner_box[4] = {0, 120, 176, 256};
     struct poulsback_context c;
     stale_plans();
     frame_extent();
@@ -2140,21 +2313,21 @@ int main(void)
     scene(&c, 256, 256); /* a new context, never recovery/replay of the failed one */
     viewport(&c, 10, 20, 120, 80, false);
     CHECK(!draw_mask(&c, false));
-    pixels(&c, mask, 10, 156, 130, 236);
+    boxed(&c, mask, corner, corner_box);
 
     /* Meta/reset objects ignore the viewport; the next draw restores it. */
     {
-        /* the stencil's reset: one mask object over the whole target, its clear no mask object */
+        /* the stencil's reset: one mask object over the cut's box, its clear no mask object */
         const unsigned changes = mask_changes, objects = mask_objects;
         const uint64_t covered = mask_pixels;
         CHECK(!stencil_object(&c) && !c.mask_cut);
         CHECK(mask_changes == changes + 1 && mask_objects == objects + 1 &&
-              mask_pixels == covered + 256u * 256u);
+              mask_pixels == covered + 176u * 136u);
     }
     pixels(&c, mask, 0, 0, 256, 256);
     pixels(&c, regular, 0, 0, 256, 256);
     CHECK(!draw_mask(&c, false));
-    pixels(&c, mask, 10, 156, 130, 236);
+    boxed(&c, mask, corner, corner_box);
     const struct pipe_scissor_state clear_rect = {160, 10, 220, 40};
     const union pipe_color_union colour = {.f = {.25f, .5f, .75f, 1}};
     CHECK(!clear_object(&c, PIPE_CLEAR_COLOR0, PIPE_MASK_RGBA, 0, &clear_rect, &colour, 1, 0));
@@ -2162,14 +2335,14 @@ int main(void)
     pixels(&c, mask, 0, 0, 256, 256);
     pixels(&c, regular, 160, 10, 220, 40);
     CHECK(!draw_mask(&c, false));
-    pixels(&c, mask, 10, 156, 130, 236);
+    boxed(&c, mask, corner, corner_box);
     {
-        /* leaving a cut sets the whole target again: one object over every pixel */
+        /* leaving a cut sets its box again */
         const unsigned changes = mask_changes, objects = mask_objects;
         const uint64_t covered = mask_pixels;
         CHECK(!full_mask(&c) && !c.mask_cut);
         CHECK(mask_changes == changes + 1 && mask_objects == objects + 1 &&
-              mask_pixels == covered + (uint64_t)c.fb.width * c.fb.height);
+              mask_pixels == covered + 176u * 136u);
     }
 
     /* An explicit clear fully covered by the effective mask can keep it,
@@ -2212,7 +2385,7 @@ int main(void)
     scene(&c, 256, 256);
     viewport(&c, 11, 17, 101, 101, true);
     CHECK(!draw_mask(&c, false));
-    pixels(&c, mask, 11, 17, 112, 118);
+    boxed(&c, mask, (const int[4]){11, 17, 112, 118}, (const int[4]){0, 0, 154, 160});
     /* The mask calculator clips finite partial/outside bounds. Draw
      * admission remains the caller's existing policy, not a new restriction. */
     scene(&c, 256, 256);
@@ -2220,8 +2393,9 @@ int main(void)
     c.viewport.translate[0] = 25;
     c.viewport.scale[1] = -50;
     c.viewport.translate[1] = 240;
+    poulsback_context_wide_states(&c);
     CHECK(!draw_mask(&c, false));
-    pixels(&c, mask, 0, 190, 75, 256);
+    boxed(&c, mask, (const int[4]){0, 190, 75, 256}, (const int[4]){0, 149, 116, 256});
     scene(&c, 8, 8);
     viewport(&c, 0, 0, 3, 5, true);
     CHECK(!draw_mask(&c, false));
@@ -2268,6 +2442,8 @@ int main(void)
     use_writer(false);
     mask_none();
     whole_clear_no_room();
+    mask_boxes();
+    mask_box_costs();
     puts(
         "PASS viewport/scissor coverage, atomic preflight, fatal commit failures, clear/stencil resets and orientation");
     printf("poulsback-viewport-mask: %u checks\n", checks);

@@ -646,7 +646,7 @@ Public headers are in `include/uapi/poulsback`; the driver's ioctl table
   ([versions](../../reference/uapi.md#versions-and-feature-bits)).
 - Layouts, reserved fields and ioctl numbers are versioned, and a change does not reinterpret an
   old wire format.
-- All twelve ioctls are allowed on the render node; the driver slots not listed are unassigned.
+- All thirteen ioctls are allowed on the render node; the driver slots not listed are unassigned.
 - The client is Mesa's winsys ([engine frames](../mesa/frames.md#engine-frames)).
 
 | Driver slot | Interface |
@@ -660,6 +660,7 @@ Public headers are in `include/uapi/poulsback`; the driver's ioctl table
 | 54–55 | [Video](../video/va-driver.md#hardware-decode-path): `VIDEO_INFO` (MSVDX availability, hardware revision, the booted firmware's codecs, stride buckets and telemetry counters) and `VIDEO_SUBMIT` (one picture: its render messages in a command BO, the BO list, an 8-bit codec context, in/out syncobjs); `poulsback_video_uapi.h` ABI 2 |
 | 56 | `BO_DISPLAY_WAIT`: wait, with a relative limit, until no display plane reads a BO (its display pin, a typed primary's image until it retires, an overlay image until the load that replaced it is done); no modeset lock ([display](overlay.md#overlay-plane)); `poulsback_bo_uapi.h` ABI 1 |
 | 57 | `BO_CODE_WRITE`: copy shader code into a CODE BO after [checking it](memory.md#checked-code) (handle, offset, size, user pointer → the refused instruction's offset and high word); `poulsback_bo_uapi.h` ABI 1 |
+| 58 | `BO_BUDGET`: the limit of ordinary buffers and scenes and the room left in it, in bytes ([backing budget](memory.md#backing-budget)); `poulsback_bo_uapi.h` ABI 1 |
 
 ### Context fences
 

@@ -107,8 +107,8 @@ struct seen {
     GLint compiled[2], linked, uniforms, matrix, tint, table, position, extra;
     GLfloat tint_value[4], table_value;
     char log[256];
-    uint8_t handed[BLAKE3_KEY_LEN]; /* of every shader handed over, from the link to the draw */
-    unsigned shaders, skips;
+    uint8_t handed[BLAKE3_KEY_LEN];   /* of every shader handed over, from the link to the draw */
+    unsigned at_link, shaders, skips; /* AT_LINK of the SHADERS were handed over by the link */
     char skip[96];
     bool cached; /* taken from the cache: never part of the comparison */
 };
@@ -239,6 +239,7 @@ static void see(const struct program *p, struct seen *s)
     current = s;
     _mesa_blake3_init(&handed);
     const GLuint program = link_pair(p->vertex, p->fragment, s->compiled, &s->linked, &s->cached);
+    s->at_link = s->shaders;
     GL(GetProgramInfoLog)(program, sizeof(s->log), NULL, s->log);
     if (s->linked) {
         GL(GetProgramiv)(program, GL_ACTIVE_UNIFORMS, &s->uniforms);
@@ -257,12 +258,35 @@ static void see(const struct program *p, struct seen *s)
     current = NULL;
 }
 
+/* Links the first program in ST and draws with it in another context of ST's share group. S has
+ * what the link handed over, and of the rest what the draws did. */
+static void see_shared(struct st_context *st, struct seen *s)
+{
+    struct st_context *other = context_shared(API_OPENGL_COMPAT, st);
+    CHECK(st_api_make_current(st, NULL, NULL));
+    current = s;
+    _mesa_blake3_init(&handed);
+    const GLuint program =
+        link_pair(programs[0].vertex, programs[0].fragment, s->compiled, &s->linked, &s->cached);
+    CHECK(s->linked);
+    s->at_link = s->shaders, s->shaders = 0;
+    CHECK(st_api_make_current(other, NULL, NULL));
+    target();
+    _mesa_blake3_init(&handed);
+    draw(program);
+    _mesa_blake3_final(&handed, s->handed);
+    current = NULL;
+    context_end(other);
+    CHECK(st_api_make_current(st, NULL, NULL));
+}
+
 /* ---- the runs ---- */
 static char directory[] = "/tmp/poulsback-disk-cache-XXXXXX";
 static struct run *shared; /* the results a forked run leaves */
 enum what {
     KEY,
     PROGRAM_SET,
+    SHARE_GROUP,
     BINARY_SAVE,
     BINARY_LOAD,
     REFUSED_ELSEWHERE,
@@ -373,6 +397,8 @@ static void child(enum what what, struct run *r)
             target();
             see(&programs[i], &r->program[i]);
         }
+    } else if (what == SHARE_GROUP) {
+        see_shared(st, &r->program[0]);
     } else if (what == BINARY_SAVE) {
         const GLuint p = link_pair(programs[0].vertex, programs[0].fragment, compiled,
                                    &r->binary_linked, &cached);
@@ -584,6 +610,18 @@ int main(void)
         same_programs(&fresh, &after);
         same_programs(&fresh, &next);
     }
+
+    /* a context alone makes a cached program's shaders at the link, as a fresh one's (same()); in a
+     * share group the contexts that draw with it do, and make the same
+     * (patches/late-cached-program.patch) */
+    CHECK(fresh.program[0].at_link == 2);
+    walk(REMOVE);
+    const struct run linked = run(SHARE_GROUP), taken = run(SHARE_GROUP);
+    CHECK(!linked.program[0].cached && linked.program[0].at_link == 2);
+    CHECK(taken.program[0].cached && !taken.program[0].at_link);
+    CHECK(linked.program[0].shaders == 3 && taken.program[0].shaders == 3 &&
+          !linked.program[0].skips && !taken.program[0].skips &&
+          !memcmp(linked.program[0].handed, taken.program[0].handed, BLAKE3_KEY_LEN));
 
     /* an application's own cache takes the place of the files, also where they are turned off */
     walk(REMOVE);
