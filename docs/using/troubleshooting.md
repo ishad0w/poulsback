@@ -193,6 +193,12 @@ Under X11, where most programs use GLX, name the system Mesa as well:
 GDK_GL= __GLX_VENDOR_LIBRARY_NAME=mesa LIBGL_ALWAYS_SOFTWARE=1 program
 ```
 
+Firefox draws pages on the GPU only with OpenGL 3.0 or newer. This GPU has 2.1, so Firefox draws
+them on the CPU, under X11 too. Epiphany can use the GPU: open `webkit://gpu` in it and look whether
+the renderer names Poulsback. On a
+[Sony VAIO P (Gen 1)](../devices/umpc/sony-vaio-p-gen-1.md#browser-scrolling) under X11 it scrolled a
+test page about four times as fast as Firefox.
+
 ## Won't suspend
 
 The driver names the reason in the kernel log:
