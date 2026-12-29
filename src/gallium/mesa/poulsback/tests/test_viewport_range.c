@@ -415,6 +415,14 @@ static void shapes(int width, int height, bool flip)
     shape(GL_POINTS);
     masked(91, y - 9, 173, y + 89);
     clipped(low, side, flip);
+    title = "smooth points, squares one pixel larger";
+    GL(PointSize)(15);
+    GL(Enable)(GL_POINT_SMOOTH);
+    shape(GL_POINTS);
+    GL(Disable)(GL_POINT_SMOOTH);
+    GL(PointSize)(16);
+    masked(91, y - 9, 173, y + 89);
+    clipped(low, side, flip);
     title = "wide lines";
     GL(LineWidth)(6);
     shape(GL_LINE_STRIP);

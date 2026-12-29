@@ -15,6 +15,7 @@
  *   job); once the job has ended, a reclaim frees them.
  * - A destroyed engine leaves the registry: a later reclaim does not reach it.
  * - A utility slot's truncation witnesses are reported before a reclaim frees the ring.
+ * - A new engine without room for its BOs also has its caller reclaim, once.
  * drmIoctl is wrapped: BO_CREATE places a CODE BO in a model of the range (4 KiB pages, aligned to
  * its power-of-two size, as the kernel's drm_mm with the class's alignment), refuses it for room
  * with ENOSPC, and maps every BO from one memfd; ioctl answers a sync-file's status. No DRM node or
@@ -54,6 +55,7 @@ static uint32_t next_handle = 1;
 static int job_status = 1; /* a sync-file's status: 0 running, 1 signalled */
 static uint64_t next_offset;
 static unsigned code_refused, contexts;
+static int context_errno; /* CONTEXT_CREATE's refusal */
 
 static uint32_t code_pages_used(void)
 {
@@ -131,6 +133,10 @@ int __wrap_drmIoctl(int fd, unsigned long request, void *arg)
     }
     if (request == DRM_IOCTL_SYNCOBJ_DESTROY || request == DRM_IOCTL_PB_CONTEXT_DESTROY)
         return 0;
+    if (request == DRM_IOCTL_PB_CONTEXT_CREATE && context_errno) {
+        errno = context_errno;
+        return -1;
+    }
     if (request == DRM_IOCTL_PB_CONTEXT_CREATE) {
         ((struct poulsback_context_create *)arg)->handle = ++contexts;
         return 0;
@@ -411,6 +417,49 @@ static void test_kernels(int fd, bool writes)
     features = POULSBACK_BO_FEATURE_CODE_WRITE;
 }
 
+/* An engine whose BOs find no room calls its caller's reclaim once and asks once more, and has the
+ * other engines' caches freed. Only that second request may wait in the kernel, none after it. The
+ * file's limit of contexts, the same errno, is no want of room: no reclaim, no second attempt. */
+static unsigned reclaims_asked;
+static void reclaim_code(void *room)
+{
+    reclaims_asked++;
+    if (room)
+        memset(page_owner, 0, sizeof(page_owner));
+}
+static void test_reclaiming(int fd)
+{
+    struct poulsback_engine *e = NULL, *other;
+    int status;
+    for (unsigned room = 0; room < 2; room++) {
+        for (uint32_t p = 0; p < RANGE_PAGES; p++)
+            page_owner[p] = UINT32_MAX;
+        const unsigned refused = code_refused;
+        reclaims_asked = 0;
+        const int ret =
+            poulsback_engine_create_reclaiming(fd, reclaim_code, room ? &room : NULL, &e);
+        CHECK(ret == (room ? 0 : -ENOSPC) && reclaims_asked == 1 &&
+              code_refused == refused + 2u - room);
+    }
+    CHECK(retried_flags(e) == POULSBACK_BO_NO_WAIT);
+    CHECK(!poulsback_engine_destroy(e, &status) && status == 1);
+    CHECK(registered() == 0 && code_pages_used() == 0);
+    CHECK(!poulsback_engine_create(fd, &other) && !heavy_frame(other, 95000u));
+    for (uint32_t p = 0; p < RANGE_PAGES; p++)
+        page_owner[p] = page_owner[p] ? page_owner[p] : UINT32_MAX;
+    const unsigned reclaims = code_reclaims;
+    CHECK(!poulsback_engine_create(fd, &e) && code_reclaims == reclaims + 1u);
+    CHECK(!poulsback_engine_destroy(e, &status) && status == 1);
+    CHECK(!poulsback_engine_destroy(other, &status) && status == 1);
+    memset(page_owner, 0, sizeof(page_owner));
+    const unsigned asked = infos;
+    context_errno = ENOSPC;
+    CHECK(poulsback_engine_create_reclaiming(fd, reclaim_code, NULL, &e) == -ENOSPC &&
+          reclaims_asked == 1 && infos == asked + 1u);
+    context_errno = 0;
+    CHECK(registered() == 0 && code_pages_used() == 0);
+}
+
 int main(void)
 {
     int fd = memfd_create("poulsback-code-ledger", MFD_CLOEXEC);
@@ -421,6 +470,7 @@ int main(void)
     test_witness_trim(fd);
     test_kernels(fd, true);
     test_kernels(fd, false);
+    test_reclaiming(fd);
     printf("poulsback-code-ledger: %u checks, %u reclaims, %u CODE refusals\n", checks,
            code_reclaims, code_refused);
     return 0;

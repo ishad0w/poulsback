@@ -77,20 +77,28 @@ struct reduction {
      * (sgx535_fs_alpha_one) */
     bool alpha_one;
     struct sgx535_fs_alpha_one alpha;
+    int32_t color_uniform;  /* the uniform colour's first dword (sgx535_fs_color_uniform), or -1 */
+    uint8_t color_channels; /* the channels COLOR0 may read */
+    bool color_bytes;       /* bytes may take the whole colour, not only a part of it */
 };
 struct poulsback_fragment {
     struct sgx535_fs_nir ir;
     char name[64];
-    int color;              /* the TC slot the colour iterates in, or -1 */
-    int32_t color_uniform;  /* the uniform colour's first dword (sgx535_fs_color_uniform), or -1 */
-    uint8_t color_channels; /* the channels COLOR0 may read */
+    int color; /* the TC slot the colour iterates in, or -1 */
     /* 1 + the fog colour's first dword, 0: no fog */
     uint16_t fog_uniform;
     struct sgx535_fs_products products;
     struct reduction reduction[REDUCTIONS];
     uint8_t reductions; /* those in use: the first ones the draws asked for */
-    uint32_t colors;    /* the TC slots of the secondary and back colours */
-    uint32_t tcs;       /* the TC slots in use */
+    /* The products of the whole program's uniform colour, and of the one it has once its added
+     * uniforms are 0 and those of joint_rest folded (JOINT, as color_uniform and color_channels).
+     * While the colour is there and in range, a 1.0 in color_ones needs no fold and those of
+     * joint_ones fold together only, where none of joint_zero is 0. */
+    uint32_t color_ones, joint_ones, joint_zero, joint_rest;
+    int32_t joint_uniform;
+    uint8_t joint_channels;
+    uint32_t colors; /* the TC slots of the secondary and back colours */
+    uint32_t tcs;    /* the TC slots in use */
     /* a twin variant's TC slots that copy another slot's output, and those the vertex program
      * scales */
     uint32_t twins, scaled;
@@ -131,6 +139,7 @@ struct poulsback_fragment {
     struct poulsback_frame_fragment frame;
     bool chained;
     bool fogged;
+    bool level_in_flow; /* poulsback_fragment_level_in_flow */
     bool last_valid;
     uint8_t last_alpha_test, last_blend; /* the last draw's key by tested_state() */
     const struct sgx535_fs_variant *last_variant;
@@ -169,6 +178,61 @@ static void reduction_facts(const struct sgx535_fs_instruction *ir, uint32_t cou
 {
     r->has_color_matrix = sgx535_fs_color_matrix(ir, count, &r->color_matrix);
     r->alpha_one = sgx535_fs_alpha_one(ir, count, &r->alpha);
+    r->color_uniform = sgx535_fs_color_uniform(ir, count, &r->color_channels, &r->color_bytes);
+}
+
+/* the colour uniform is uploaded as four dwords, or one */
+static uint32_t color_dwords(uint8_t channels)
+{
+    return channels & SGX535_FS_UNIFORM_SCALAR ? 1u : 4u;
+}
+
+/* The products of P that a uniform colour at dword FIRST (-1: none) with these CHANNELS reads. */
+static uint32_t color_products(const struct sgx535_fs_products *p, int32_t first, uint8_t channels)
+{
+    uint32_t mask = 0;
+    for (unsigned k = 0; first >= 0 && k < p->count; k++) {
+        const uint32_t at = p->dword[k] - (uint32_t)first; /* below FIRST: past every channel */
+        mask |= (uint32_t)(at < color_dwords(channels) &&
+                           (color_dwords(channels) == 1u || channels >> at & 1u))
+                << k;
+    }
+    return mask;
+}
+
+/* F's products whose 1.0 counts for less (docs/internals/compiler/fragment.md#reductions). */
+static void color_ones(struct poulsback_fragment *f)
+{
+    const struct reduction *whole = &f->reduction[0];
+    const uint32_t own = color_products(&f->products, whole->color_uniform, whole->color_channels);
+    f->color_ones = own;
+    if (!whole->color_bytes)
+        f->color_ones = f->products.idle_ones &
+                        color_products(&f->products, whole->color_uniform,
+                                       whole->color_channels | (f->products.lit ? 0u : 15u));
+    const uint32_t terms = f->products.terms;
+    if (!terms && (whole->color_bytes || whole->color_uniform < 0))
+        return;
+    struct sgx535_fs_instruction *ir = malloc(f->ir.count * sizeof(*ir));
+    if (!ir) /* without the memory each 1.0 counts by itself */
+        return;
+    /* the added uniforms at 0, then every product but the colour's folded too */
+    uint32_t rest = 0;
+    for (unsigned round = 0; round < 2 && !f->joint_ones; round++) {
+        bool bytes;
+        sgx535_fs_fold_products(f->ir.ir, f->ir.count, terms, rest, ir);
+        f->joint_uniform = sgx535_fs_color_uniform(ir, f->ir.count, &f->joint_channels, &bytes);
+        const uint32_t ones =
+            color_products(&f->products, f->joint_uniform, f->joint_channels) & ~f->color_ones;
+        if (bytes) {
+            const uint32_t rgb =
+                color_products(&f->products, f->joint_uniform, f->joint_channels & (uint8_t)~8u);
+            f->joint_ones = ones, f->joint_rest = rest;
+            f->joint_zero = ones & (rgb | ~own);
+        }
+        rest = (uint32_t)((UINT64_C(1) << f->products.count) - 1u) & ~(terms | (ones ? ones : own));
+    }
+    free(ir);
 }
 
 static uint16_t level0_units(const struct sgx535_fs_instruction *ir, uint32_t count)
@@ -201,11 +265,11 @@ static const char *slots(struct poulsback_fragment *f)
     f->color = -1;
     f->colors = 0;
     f->routable = 0;
-    f->color_uniform = sgx535_fs_color_uniform(f->ir.ir, f->ir.count, &f->color_channels);
     f->fog_uniform = (uint16_t)(sgx535_fs_fog_uniform(f->ir.ir, f->ir.count) + 1);
     sgx535_fs_products(f->ir.ir, f->ir.count, &f->products);
     reduction_facts(f->ir.ir, f->ir.count, &f->reduction[0]);
     f->reductions = 1;
+    color_ones(f);
     f->level0_units = level0_units(f->ir.ir, f->ir.count);
     for (uint32_t i = 0; i < f->ir.count; i++)
         f->guarded |= f->ir.ir[i].op == SGX535_FS_IF && f->ir.ir[i].imm;
@@ -564,6 +628,11 @@ uint32_t poulsback_fragment_loop_instructions(const struct poulsback_fragment *f
 const struct sgx535_loop_draw *poulsback_fragment_loops(const struct poulsback_fragment *f)
 {
     return f->loop ? &f->loops : NULL;
+}
+
+bool poulsback_fragment_level_in_flow(const struct poulsback_fragment *f)
+{
+    return f->level_in_flow;
 }
 
 bool poulsback_fragment_loops_at_all(const struct poulsback_fragment *f)
@@ -968,7 +1037,7 @@ static void body_build(struct poulsback_fragment *f, struct body *b)
         if (b->routed >> v & 1u)
             key.varying[v].interp = SGX535_FS_FLAT;
     key.unorm_uniform = b->unorm_uniform;
-    key.unorm_channels = b->unorm_uniform ? f->color_channels : 0u;
+    key.unorm_channels = b->unorm_uniform ? r->color_channels : 0u;
     key.unorm_fog = b->unorm_fog;
     key.zero_uniforms = r->zero, key.one_uniforms = r->one;
     key.color_matrix_f16 = b->color_matrix_f16;
@@ -1126,6 +1195,13 @@ static bool explicit_word0(const struct sgx535_fs_constant *k)
             k->kind == SGX535_FS_CONSTANT_TEXTURE_DECODE) &&
            (k->value & SGX535_FS_TEXTURE_EXPLICIT) && !(k->value & 3u);
 }
+/* T's *WORD0 for a read at a LOD of its own, which no gradient on a copy's texels or on a texture in
+ * rows made larger and no MIN_LOD's level smaller. False: the field has no such bias. */
+static bool own_lod_word0(uint32_t *word0, const struct poulsback_fragment_texture *t)
+{
+    return sgx535_texture_word0_explicit(word0, t->lod_rebase,
+                                         (uint32_t)t->lod_copy + t->rows_bias);
+}
 
 /* constant() for every kind but a uniform's own word. */
 static bool other_constant(const struct sgx535_fs_constant *k,
@@ -1227,8 +1303,7 @@ static bool other_constant(const struct sgx535_fs_constant *k,
             if (t->form.decode != SGX535_FS_DECODE_DEPENDENT || t->form.decode_linear)
                 *word &= ~(UINT32_C(0xf) << 10);
         }
-        return !explicit_word0(k) ||
-               sgx535_texture_word0_explicit(word, t->lod_rebase, t->rows_bias);
+        return !explicit_word0(k) || own_lod_word0(word, t);
     case SGX535_FS_CONSTANT_TEXTURE_LEVEL0:
         t = s->texture[k->value >> 4 & 15u];
         if (!t || (k->value & 3u) > 2u)
@@ -1281,8 +1356,7 @@ static bool other_constant(const struct sgx535_fs_constant *k,
         /* a plane's words: the first's, its address PLANE steps on */
         *word = t->words[k->value & 3u] +
                 ((k->value & 3u) == 2u ? (k->value >> 2 & 3u) * t->plane_bytes : 0u);
-        return !explicit_word0(k) ||
-               sgx535_texture_word0_explicit(word, t->lod_rebase, t->rows_bias);
+        return !explicit_word0(k) || own_lod_word0(word, t);
     case SGX535_FS_CONSTANT_VOLUME_SCALE: {
         t = s->texture[k->value >> 4 & 15u];
         const unsigned axis = k->value >> 2 & 3u, part = k->value & 3u;
@@ -1321,8 +1395,12 @@ static bool other_constant(const struct sgx535_fs_constant *k,
         t = s->texture[k->value >> 2 & 15u];
         if (!t)
             return false;
-        *word = bits((k->value & 3u) == 0   ? (float)t->width
-                     : (k->value & 3u) == 1 ? (float)t->height
+        /* A LOD made of the program's own gradients counts from the view's first level, also where
+         * the words name the chain from level 0; cube_lambda() has that one's size (3). */
+        const unsigned from =
+            t->form.padded_cube == SGX535_FS_PADDED_POT_BASE ? t->form.padded_first : 0u;
+        *word = bits((k->value & 3u) == 0   ? (float)(t->width >> from)
+                     : (k->value & 3u) == 1 ? (float)(t->height >> from)
                      : (k->value & 3u) == 2 ? (float)MAX2(t->depth, 1u)
                                             : log2f((float)t->width) - 1.0f);
         return true;
@@ -1397,6 +1475,31 @@ static uint8_t blend_factor(unsigned f)
     return base < 9u ? (f & PIPE_BLENDFACTOR_INVERT_BIT ? inverted : plain)[base] : 0;
 }
 
+static void stencil_feedback(struct poulsback_fragment_state *s)
+{
+    struct sgx535_fs_feedback *k = &s->feedback;
+    const struct sgx535_isp_stencil *main_face = sgx535_isp_main_face(&s->isp),
+                                    *other =
+                                        main_face == &s->isp.back ? &s->isp.front : &s->isp.back;
+    k->stencil_func = main_face->func, k->stencil_ref = main_face->ref;
+    k->stencil_mask = main_face->value_mask, k->stencil_writemask = main_face->write_mask;
+    k->stencil_fail = main_face->fail, k->stencil_zfail = main_face->zfail;
+    k->stencil_zpass = main_face->zpass;
+    k->back_func = other->func, k->back_fail = other->fail;
+    k->back_zfail = other->zfail, k->back_zpass = other->zpass;
+    k->back_ref = other->ref;
+    k->back_mask = other->value_mask;
+    k->back_writemask = other->write_mask;
+}
+void poulsback_fragment_one_face(struct poulsback_fragment_state *s, bool back)
+{
+    if (back)
+        s->isp.front = s->isp.back;
+    else
+        s->isp.back = s->isp.front;
+    stencil_feedback(s);
+}
+
 bool poulsback_fragment_multisample(const struct pipe_rasterizer_state *rs,
                                     const struct pipe_framebuffer_state *fb)
 {
@@ -1418,7 +1521,6 @@ bool poulsback_fragment_state(const struct pipe_rasterizer_state *rs,
     const uint8_t f[4] = {blend_factor(rt->rgb_src_factor), blend_factor(rt->rgb_dst_factor),
                           blend_factor(rt->alpha_src_factor), blend_factor(rt->alpha_dst_factor)};
     struct sgx535_fs_feedback *k = &s->feedback;
-    const struct sgx535_isp_stencil *main_face, *other;
     const bool swap = poulsback_scene_color_swap_rb(fb->cbufs[0].format);
     *s = (struct poulsback_fragment_state){
         .flat = flat,
@@ -1459,23 +1561,12 @@ bool poulsback_fragment_state(const struct pipe_rasterizer_state *rs,
                      (uint32_t)float_to_ubyte(color->color[1]) << 8 |
                      (uint32_t)float_to_ubyte(color->color[swap ? 2 : 0]) << 16 |
                      (uint32_t)float_to_ubyte(color->color[3]) << 24;
-    main_face = sgx535_isp_main_face(&s->isp);
-    other = main_face == &s->isp.back ? &s->isp.front : &s->isp.back;
     k->depth_func = z->depth_enabled ? (uint8_t)z->depth_func : PIPE_FUNC_ALWAYS;
     k->depth_write = z->depth_enabled && z->depth_writemask;
     k->stencil_func = k->back_func = k->alpha_func = PIPE_FUNC_ALWAYS;
     k->stencil_mask = k->stencil_writemask = 0xff;
-    if (s->isp.stencil_test) {
-        k->stencil_func = main_face->func, k->stencil_ref = main_face->ref;
-        k->stencil_mask = main_face->value_mask, k->stencil_writemask = main_face->write_mask;
-        k->stencil_fail = main_face->fail, k->stencil_zfail = main_face->zfail;
-        k->stencil_zpass = main_face->zpass;
-        k->back_func = other->func, k->back_fail = other->fail;
-        k->back_zfail = other->zfail, k->back_zpass = other->zpass;
-        k->back_ref = other->ref;
-        k->back_mask = other->value_mask;
-        k->back_writemask = other->write_mask;
-    }
+    if (s->isp.stencil_test)
+        stencil_feedback(s);
     if (z->alpha_enabled) {
         s->key.alpha_test = 1;
         k->alpha_func = (uint8_t)z->alpha_func;
@@ -1509,6 +1600,7 @@ bool poulsback_fragment_alpha_translucent(const struct poulsback_fragment_state 
            !s->feedback.depth_write;
 }
 
+const char poulsback_two_references[] = "a visibility test with two stencil references or masks";
 bool poulsback_fragment_one_reference(const struct sgx535_isp_state *s)
 {
     return s->front.ref == s->back.ref && s->front.value_mask == s->back.value_mask &&
@@ -1588,15 +1680,9 @@ static uint16_t unorm_range(int32_t first, uint8_t channels, uint32_t dwords,
     }
     return (uint16_t)(first + 1);
 }
-/* the colour uniform is uploaded as four dwords, or one */
-static uint32_t color_dwords(const struct poulsback_fragment *f)
+static uint16_t color_range(const struct reduction *r, const struct poulsback_fragment_state *s)
 {
-    return f->color_channels & SGX535_FS_UNIFORM_SCALAR ? 1u : 4u;
-}
-static uint16_t color_range(const struct poulsback_fragment *f,
-                            const struct poulsback_fragment_state *s)
-{
-    return unorm_range(f->color_uniform, f->color_channels, color_dwords(f), s);
+    return unorm_range(r->color_uniform, r->color_channels, color_dwords(r->color_channels), s);
 }
 /* the fog colour's three; the alpha is never the fog's */
 static uint16_t fog_range(const struct poulsback_fragment *f,
@@ -1626,10 +1712,14 @@ static uint8_t reduction(struct poulsback_fragment *f, const struct poulsback_fr
     if (one && color_matrix_f16(&f->reduction[0], s))
         one = 0;
     /* a uniform colour that may enter in bytes costs nothing at 1.0, which fades pass */
-    const uint32_t colour = one ? color_range(f, s) : 0;
-    for (uint32_t m = colour ? one : 0; m; m &= m - 1u)
-        if (f->products.dword[__builtin_ctz(m)] + 1u - colour < color_dwords(f))
-            one &= ~(m & -m);
+    if (one & f->color_ones && color_range(&f->reduction[0], s))
+        one &= ~f->color_ones;
+    /* A channel of 0 is folded, which leaves F32, where each 1.0 saves its product. The whole
+     * program's colour keeps its bytes in the others where that is the alpha. */
+    if (one & f->joint_ones && ~one & f->joint_ones && !(zero & f->joint_zero) &&
+        !(~zero & f->products.terms) && !(~(zero | one) & f->joint_rest) &&
+        unorm_range(f->joint_uniform, f->joint_channels, color_dwords(f->joint_channels), s))
+        one &= ~f->joint_ones;
     for (uint32_t m = f->products.units; zero | one && m; m &= m - 1u) {
         const struct poulsback_fragment_texture *t = s->texture[__builtin_ctz(m)];
         if (!t || !sgx535_fs_sampler_finite(&t->form))
@@ -1655,6 +1745,18 @@ static uint8_t reduction(struct poulsback_fragment *f, const struct poulsback_fr
     sgx535_fs_fold_products(f->ir.ir, f->ir.count, zero, one, ir);
     reduction_facts(ir, f->ir.count, &f->reduction[best]);
     free(ir);
+    /* The compile may keep the whole program, whose colour reads the folded channels too. Another
+     * uniform is the form's colour only where bytes take all of it: behind a folded channel of a
+     * fog the search finds the fog's. */
+    struct reduction *r = &f->reduction[best];
+    const struct reduction *whole = &f->reduction[0];
+    if (whole->color_uniform >= 0 &&
+        (r->color_uniform < 0 || r->color_uniform == whole->color_uniform || !r->color_bytes)) {
+        r->color_uniform = whole->color_uniform;
+        r->color_channels = color_dwords(r->color_channels) == color_dwords(whole->color_channels)
+                                ? r->color_channels | whole->color_channels
+                                : whole->color_channels;
+    }
     return best;
 }
 
@@ -1818,7 +1920,7 @@ static bool fragment_last_matches(struct poulsback_fragment *f,
         memcmp(&s->isp, &l->isp, sizeof(s->isp)) || memcmp(&s->key, &l->key, sizeof(s->key)) ||
         memcmp(&s->feedback, &l->feedback, sizeof(s->feedback)))
         return false;
-    if (reduced != f->last_reduction || color_range(f, s) != f->last_unorm_uniform ||
+    if (reduced != f->last_reduction || color_range(r, s) != f->last_unorm_uniform ||
         fog_range(f, s) != f->last_unorm_fog ||
         color_matrix_f16(r, s) != f->last_color_matrix_f16 ||
         (f->work && f->frame.constant_count && !work_done(f, drawn)) ||
@@ -1903,7 +2005,7 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
             *refusal = "a sampler unit without a texture";
             return NULL;
         }
-    const uint16_t unorm_uniform = color_range(f, s), unorm_fog = fog_range(f, s);
+    const uint16_t unorm_uniform = color_range(r, s), unorm_fog = fog_range(f, s);
     const bool f16 = color_matrix_f16(r, s);
     /* Filled triangles only: a line's last vertex is 1 and a sprite has one. Not measured: vertex 2
      * of those. A derivative program reuses only smooth varyings' PAs. */
@@ -1981,7 +2083,7 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
      * that tests the face */
     if (v->phase2 && s->isp.stencil_test && !v->two_face &&
         !poulsback_fragment_one_reference(&s->isp)) {
-        *refusal = "a visibility test with two stencil references or masks";
+        *refusal = poulsback_two_references;
         return NULL;
     }
     /* Only a variant with no colour or visibility effect omits its pixel task. */
@@ -2058,6 +2160,7 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
     }
     f->chained = b->packed && b->program.color_form == SGX535_FS_COLOR_CHAINED_WORD;
     f->fogged = b->program.fog;
+    f->level_in_flow = b->program.level_in_flow;
     f->last_state = *in;
     f->last_alpha_test = s->key.alpha_test, f->last_blend = s->key.blend;
     if (s->viewport)

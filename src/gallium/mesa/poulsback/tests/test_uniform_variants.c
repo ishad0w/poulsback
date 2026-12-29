@@ -10,11 +10,12 @@
  * the choice of the variant comes before that. So each case draws as the first draw of its frame,
  * right after a clear, and after another program's draw, and all must end alike. The programs: a
  * loop whose bound is the uniform, which the loop budget would cut in the program's own draw; a
- * read that the backend takes only without the condition around it; a select. A program's first
- * value has its variant at first sight. A later one has it then for the first two programs, which
- * need it, and in its second frame for the select. Then what the budget allows over many frames,
- * programs that are refused at their creation and draw by variants alone, what counts as one frame,
- * and programs that leave a draw's textures or its epilogue too few constant words.
+ * read that the backend takes only without the per-pixel loop beside it; a read in a condition; a
+ * select. A program's first value has its variant at first sight. A later one has it then for all
+ * but the select, whose later values have theirs in their second frame. Then what the budget
+ * allows over many frames, programs that are refused at their creation and draw by variants alone,
+ * what counts as one frame, and programs that leave a draw's textures or its epilogue too few
+ * constant words.
  *
  * usage: poulsback-uniform-variants */
 #include "test_captable.h"
@@ -162,6 +163,7 @@ bool __wrap_poulsback_fragment_guarded(const struct poulsback_fragment *f)
 }
 /* the programs that draws asked, and the draws that write stencil so without the workaround */
 static unsigned asked, plain_stencil;
+static const char *refused_alpha; /* why a draw under an alpha test is refused, or NULL */
 const struct poulsback_frame_fragment *
 __real_poulsback_fragment_draw(struct poulsback_fragment *, const struct poulsback_fragment_state *,
                                const char **);
@@ -181,6 +183,8 @@ __wrap_poulsback_fragment_draw(struct poulsback_fragment *f,
                                                         : roomy_refusal;
     if (unprojected_guarded && unprojected(f) && (s->key.alpha_test || s->key.stencil_pt))
         *why = "a guard round the loops";
+    if (refused_alpha && s->key.alpha_test)
+        *why = refused_alpha;
     const struct poulsback_frame_fragment *drawn =
         *why ? NULL : __real_poulsback_fragment_draw(f, s, why);
     plain_stencil += drawn && s->key.stencil_pt && !drawn->phase2;
@@ -226,17 +230,7 @@ static const char read_if[] = "#version 120\n"
                               "    }\n"
                               "    gl_FragColor = c;\n"
                               "}\n";
-/* its bound comes from a texture's texel: the driver cannot tell whether the budget cuts it */
-static const char unknown[] =
-    "#version 120\n"
-    "uniform int value; uniform sampler2D image; varying vec4 at;\n"
-    "void main() {\n"
-    "    vec4 c = at;\n"
-    "    float end = texture2D(image, vec2(0.5)).x * 8.0;\n"
-    "    for (float i = 0.0; i < end; i += 1.0) c = fract(c.wxyz * at + vec4(0.3));\n"
-    "    gl_FragColor = value == 3 ? c : c.wzyx * 0.5;\n"
-    "}\n";
-/* as read_if, with a new variant for each value */
+/* the same with a new variant for each value */
 static const char read_unless[] = "#version 120\n"
                                   "uniform int value; uniform sampler2D image; varying vec4 at;\n"
                                   "void main() {\n"
@@ -247,6 +241,28 @@ static const char read_unless[] = "#version 120\n"
                                   "    }\n"
                                   "    gl_FragColor = c;\n"
                                   "}\n";
+/* its bound comes from a texture's texel: the driver cannot tell whether the budget cuts it */
+static const char unknown[] =
+    "#version 120\n"
+    "uniform int value; uniform sampler2D image; varying vec4 at;\n"
+    "void main() {\n"
+    "    vec4 c = at;\n"
+    "    float end = texture2D(image, vec2(0.5)).x * 8.0;\n"
+    "    for (float i = 0.0; i < end; i += 1.0) c = fract(c.wxyz * at + vec4(0.3));\n"
+    "    gl_FragColor = value == 3 ? c : c.wzyx * 0.5;\n"
+    "}\n";
+/* A read beside a loop that pixels leave by themselves, which only a variant knows the rounds of. */
+#define BESIDE                                                                                     \
+    "    for (int i = 0; i < (value == 3 ? 2 : 4); i++) {\n"                                       \
+    "        if (c.x < 0.3) break;\n"                                                              \
+    "        c = c * at + vec4(0.2);\n"                                                            \
+    "    }\n"
+static const char read_beside[] =
+    "#version 120\n"
+    "uniform int value; uniform sampler2D image; varying vec4 at;\n"
+    "void main() {\n"
+    "    vec4 c = at;\n" BESIDE "    gl_FragColor = c + texture2D(image, at.xy);\n"
+    "}\n";
 static const char chosen[] = "#version 120\n"
                              "uniform int value; varying vec4 at;\n"
                              "void main() { gl_FragColor = value == 3 ? at : at.wzyx * 0.5; }\n";
@@ -286,18 +302,14 @@ static const char reads[] =
     "void main() {\n"
     "    gl_FragColor = texture2D(one, at.xy) + texture2D(two, at.xy) * texture2D(three, at.xy);\n"
     "}\n";
-/* as read_unless, and two reads of other images at a scaled coordinate */
-static const char reads_unless[] =
+/* as read_beside, and two reads of other images at a scaled coordinate */
+static const char reads_beside[] =
     "#version 120\n"
     "uniform int value; uniform sampler2D image, two, three; uniform vec2 scale;\n"
     "varying vec4 at;\n"
     "void main() {\n"
-    "    vec4 c = texture2D(two, at.xy * scale) + texture2D(three, at.xy * scale);\n"
-    "    if (value != 3) {\n"
-    "        c += texture2D(image, at.xy);\n"
-    "        for (int i = 0; i < 2; i++) c = c * at + vec4(0.2);\n"
-    "    }\n"
-    "    gl_FragColor = c;\n"
+    "    vec4 c = texture2D(two, at.xy * scale) + texture2D(three, at.xy * scale);\n" BESIDE
+    "    gl_FragColor = c + texture2D(image, at.xy);\n"
     "}\n";
 
 /* Refused as they are created, as their values are not known then: a derivative in a loop that each
@@ -576,6 +588,24 @@ static void over_frames(const char *what, const char *text, unsigned programs, u
     expect(what, all, 0, generic, skipped);
     end(st);
 }
+/* A new value has its variant at once where the program's read makes its level in USE inside the if,
+ * and in its second frame with another texture, whose level the unit takes. */
+static void level_then_none(void)
+{
+    struct st_context *st = begin(NULL);
+    const GLuint name = program(read_unless);
+    image(GL_TEXTURE0, 100, 60, true);
+    GL(Finish)();
+    count_reset();
+    for (GLint frame = 0; frame < 3; frame++) {
+        if (frame == 2)
+            image(GL_TEXTURE0, 64, 64, false);
+        draw_value(name, 10 + frame);
+        GL(Flush)();
+    }
+    expect("then another texture", 2, 0, 1, 0);
+    end(st);
+}
 /* New programs in one frame, each with its first value: every one has its variant in that frame,
  * and the program itself draws nothing. */
 static void first_values(void)
@@ -817,7 +847,7 @@ static void twins(void)
 static void value_before_twin(void)
 {
     struct st_context *st = begin(NULL);
-    const GLuint name = program(reads_unless);
+    const GLuint name = program(reads_beside);
     GL(UseProgram)(name);
     GL(Uniform1i)(GL(GetUniformLocation)(name, "two"), 1);
     GL(Uniform1i)(GL(GetUniformLocation)(name, "three"), 2);
@@ -1056,22 +1086,13 @@ static void refusal_named(void)
     }
     end(st);
 }
-/* An alpha test over two faces with stencil references of their own, which no program's visibility
- * test takes: on, with a stencil buffer beside the target, or off. */
-static void faces_refused(bool on)
+/* An alpha test, which the backend is made to refuse: on or off. */
+static const char refused_test[] = "the alpha test";
+static void test_refused(bool on)
 {
-    GLuint stencil;
-    GL(GenRenderbuffers)(1, &stencil);
-    GL(BindRenderbuffer)(GL_RENDERBUFFER, stencil);
-    GL(RenderbufferStorage)(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, 1024, 1024);
-    GL(FramebufferRenderbuffer)(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER,
-                                on ? stencil : 0);
-    CHECK(GL(CheckFramebufferStatus)(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    refused_alpha = on ? refused_test : NULL;
     (on ? GL(Enable) : GL(Disable))(GL_ALPHA_TEST);
-    (on ? GL(Enable) : GL(Disable))(GL_STENCIL_TEST);
     GL(AlphaFunc)(GL_GREATER, 0.5f);
-    GL(StencilFuncSeparate)(GL_FRONT, GL_ALWAYS, 1, 0xff);
-    GL(StencilFuncSeparate)(GL_BACK, GL_ALWAYS, 2, 0xff);
 }
 /* A state that the variant's own program refuses names that reason, not the one of the program's
  * creation. The variant stays, and draws again without the state. */
@@ -1082,18 +1103,17 @@ static void refused_by_state(void)
     GL(Finish)();
     count_reset();
     draw_value(name, 4);
-    faces_refused(true);
+    test_refused(true);
     for (unsigned k = 0; k < 3; k++)
         draw_value(name, 4);
-    if (!count.skip ||
-        strcmp(count.skip, "a visibility test with two stencil references or masks")) {
+    if (!count.skip || strcmp(count.skip, refused_test)) {
         printf("FAILED: %s: skipped for \"%s\"\n", title, count.skip ? count.skip : "nothing");
         failed++;
     }
-    faces_refused(false);
+    test_refused(false);
     draw_value(name, 4);
     GL(Flush)();
-    expect("two faces", 1, 0, 0, 3);
+    expect("an alpha test refused", 1, 0, 0, 3);
     end(st);
 }
 /* Two reasons in turn, the program's own for a value that nothing draws and a variant's by
@@ -1105,7 +1125,7 @@ static void reasons_in_turn(void)
     struct st_context *st = begin(NULL);
     const GLuint name[PROGRAMS] = {program(slopes), program(slopes)};
     GL(Finish)();
-    faces_refused(true);
+    test_refused(true);
     count_reset();
     log_begin();
     for (unsigned frame = 0; frame < ROUNDS; frame++) {
@@ -1123,6 +1143,7 @@ static void reasons_in_turn(void)
         printf("FAILED: %s: %u lines for %u reasons\n", title, lines, 2u * PROGRAMS);
         failed++;
     }
+    test_refused(false);
     expect("50 frames", 2u * PROGRAMS, 0, ROUNDS * PROGRAMS, 2u * ROUNDS * PROGRAMS);
     end(st);
 }
@@ -1267,7 +1288,7 @@ static void stipple_beside_textures(void)
 static void counted(void)
 {
     struct st_context *st = begin(NULL);
-    const GLuint name = program(chosen), guarded = program(read_if);
+    const GLuint name = program(chosen), guarded = program(read_beside);
     image(GL_TEXTURE0, 100, 60, true);
     GL(Finish)();
     uint64_t frames = context->frames;
@@ -1286,10 +1307,10 @@ static void counted(void)
     FRAME(draw_value(name, 1), GL(Clear)(GL_COLOR_BUFFER_BIT), draw_value(name, 2));
     /* a skipped draw beside another one, then alone after a clear */
     count_reset();
-    FRAME(draw_value(guarded, 0), draw_value(guarded, 1));
+    FRAME(draw_value(guarded, 2), draw_value(guarded, 3));
     CHECK(count.skipped == 1);
-    const GLuint again = program(read_if);
-    FRAME(draw_value(again, 0), GL(Clear)(GL_COLOR_BUFFER_BIT), draw_value(again, 1));
+    const GLuint again = program(read_beside);
+    FRAME(draw_value(again, 2), GL(Clear)(GL_COLOR_BUFFER_BIT), draw_value(again, 3));
     CHECK(count.skipped == 2);
     GL(Flush)(); /* nothing to end */
     CHECK(context->frames == frames);
@@ -1772,7 +1793,8 @@ static void room_without_memory(void)
 
 int main(void)
 {
-    static const GLint bounds[4] = {20, 25, 20, 26}, switches[4] = {0, 1, 0, 1};
+    static const GLint bounds[4] = {20, 25, 20, 26}, switches[4] = {0, 1, 0, 1},
+                       values[4] = {2, 3, 2, 4};
     setvbuf(stdout, NULL, _IOLBF, 0);
     setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
     struct pipe_screen *screen = poulsback_drm_screen_create(captable_device(), NULL);
@@ -1780,12 +1802,19 @@ int main(void)
     frontend.screen = screen;
     title = "a loop's bound, a frame each";
     between_frames(loop, bounds, 3);
+    title = "a read beside a per-pixel loop, a frame each";
+    between_frames(read_beside, values, 3);
     title = "a condition around a read, a frame each";
     between_frames(read_if, switches, 2);
     title = "a loop's bound, two in a frame";
     between_draws(loop, 20, 25, 0);
+    title = "a read beside a per-pixel loop, two in a frame";
+    between_draws(read_beside, 2, 3, 1);
+    /* its level is USE's, in the condition too: without a compile left the program draws */
     title = "a condition around a read, two in a frame";
-    between_draws(read_if, 0, 1, 1);
+    between_draws(read_if, 0, 1, 0);
+    title = "a level made in USE in a condition";
+    level_then_none();
     title = "three reads at one coordinate, a frame each";
     twins();
     title = "a new value and a new grouping in one draw";
@@ -1814,7 +1843,7 @@ int main(void)
     over_frames("six values in turn", chosen, 1, 6, 1, false, 10, 31, 327, 0);
     over_frames("a value for three frames", chosen, 1, 0, 3, false, 5, 31, 942, 0);
     /* at first sight, within the budget */
-    over_frames("a new value each, the program refused", read_unless, 1, 0, 1, false, 16, 31, 969,
+    over_frames("a new value each, the program refused", read_beside, 1, 0, 1, false, 16, 31, 969,
                 969);
     /* each draw of the program is one job, so the budget refills no sooner */
     over_frames("a new value each, a loop that may be cut", unknown, 1, 0, 1, false, 16, 31, 969,

@@ -709,13 +709,23 @@ static uint32_t max_lod_level(float max_lod, uint8_t mip_filter)
     return (uint32_t)floorf(max_lod);
 }
 
-/* SAMPLER's MIN_LOD for the words of VIEW, which hold whole levels only. Under NEAREST_MIPMAP_* GL
- * reads one level at MIN_LOD, the nearest, a half rounded down: the words name that. Not where the
- * step up would leave an explicit-LOD read without words (sgx535_texture_word0_explicit), nor on a
- * cube, whose words stay at level 0: USE has its fraction (padded_min). Under a LINEAR mip filter,
- * where GL blends two levels, the whole part stays. */
+/* Whether words with a LOD bias of BIAS levels hold a bias for a read at a LOD of its own from the
+ * level before REBASE, but not from REBASE (sgx535_texture_word0_explicit). */
+static bool room_ends(float bias, float rebase)
+{
+    const float room = 31.0f + roundf(MIN2(bias * 8.0f, 32.0f));
+    return room < 8.0f * rebase && room >= 8.0f * (rebase - 1.0f);
+}
+
+/* SAMPLER's MIN_LOD for the words of VIEW, which hold whole levels only; OWN_BIAS is its LOD bias
+ * without a resampled copy's part (lod_copy). Under NEAREST_MIPMAP_* GL reads one level at MIN_LOD,
+ * the nearest, a half rounded down: the words name that. Not where the step up takes the room for a
+ * read at a LOD of its own (room_ends) with either bias; with one alone the copy's reads by
+ * gradients do not pay for such a read, which has the full view's words if it must. Nor on a cube,
+ * whose words stay at level 0: USE has its fraction (padded_min). Under a LINEAR mip filter, where
+ * GL blends two levels, the whole part stays. */
 static float words_min_lod(const struct sgx535_texture_layout *layout,
-                           const struct sgx535_texture_sampler *sampler,
+                           const struct sgx535_texture_sampler *sampler, float own_bias,
                            const struct sgx535_texture_view *view)
 {
     struct sgx535_texture_sampler up = *sampler;
@@ -723,11 +733,18 @@ static float words_min_lod(const struct sgx535_texture_layout *layout,
         !(sampler->min_lod > 0.0f) || !isfinite(sampler->min_lod))
         return sampler->min_lod;
     up.min_lod = ceilf(sampler->min_lod - 0.5f);
-    const float room = 31.0f + roundf(MIN2(sampler->lod_bias * 8.0f, 32.0f)),
-                rebase = (float)sgx535_texture_rebase(layout, &up, view);
-    if (up.min_lod > sampler->min_lod && room < 8.0f * rebase && room >= 8.0f * (rebase - 1.0f))
+    const float rebase = (float)sgx535_texture_rebase(layout, &up, view);
+    if (up.min_lod > sampler->min_lod && room_ends(own_bias, rebase) &&
+        room_ends(sampler->lod_bias, rebase))
         return floorf(sampler->min_lod);
     return up.min_lod;
+}
+
+/* LOD, a clamp that USE applies before the unit takes the nearest level: a half, which GL rounds
+ * down (ceil(LOD + 1/2) - 1), kept a hair below it. */
+static float below_half(float lod)
+{
+    return lod - floorf(lod) == 0.5f ? lod - 1.0f / 64.0f : lod;
 }
 
 /* B's texture in EMGD's layouts (LAYOUT) under SAMPLER into T: its view's levels, mipmapped as the
@@ -888,6 +905,7 @@ static int laid_out_texture(struct poulsback_texture_capture *cap, mesa_shader_s
     struct poulsback_ws_image *pot_image = NULL;
     uint64_t pot_gen = 0;
     bool container = false;
+    const float own_bias = sampler->lod_bias; /* without the resampled copy's part */
     if (stage == MESA_SHADER_FRAGMENT && stride && layout->target == SGX535_TEXTURE_2D &&
         ((layout->levels > 1u &&
           (sampler->mip_filter == SGX535_MIP_LINEAR ||
@@ -896,7 +914,8 @@ static int laid_out_texture(struct poulsback_texture_capture *cap, mesa_shader_s
           /* The clamps leave one level, whose own rows an sRGB read takes as they are, or a whole
            * one and a part of the next, where a filtered read clamped to the edges takes it. */
           !(sampler->srgb && sampler->mip_filter == SGX535_MIP_NEAREST &&
-            words_min_lod(layout, sampler, &view) >= (float)(view.last_level - b->first_level)) &&
+            words_min_lod(layout, sampler, own_bias, &view) >=
+                (float)(view.last_level - b->first_level)) &&
           !(sampler->srgb && s->min_lod == (float)(view.last_level - b->first_level) &&
             (!nearest || mixed_filters) && wraps[0] == PIPE_TEX_WRAP_CLAMP_TO_EDGE &&
             wraps[1] == PIPE_TEX_WRAP_CLAMP_TO_EDGE)) ||
@@ -1070,7 +1089,7 @@ static int laid_out_texture(struct poulsback_texture_capture *cap, mesa_shader_s
         return -EOPNOTSUPP;
     }
     if (stage == MESA_SHADER_FRAGMENT)
-        sampler->min_lod = words_min_lod(layout, sampler, &view);
+        sampler->min_lod = words_min_lod(layout, sampler, own_bias, &view);
     const float last = (float)(b->last_level - b->first_level);
     const bool min_fractional =
         s->min_lod > 0.0f && s->min_lod < last && floorf(s->min_lod) != s->min_lod;
@@ -1101,16 +1120,24 @@ static int laid_out_texture(struct poulsback_texture_capture *cap, mesa_shader_s
                                 pot_image != NULL, pot_gen, t, refusal);
     if (!e && t->form.stride_mip_linear)
         t->form.linear = 1;
+    if (!e && sampler->lod_bias < own_bias && !container)
+        t->lod_copy = (uint8_t)(31 + (int)roundf(CLAMP(own_bias * 8.0f, -31.0f, 32.0f)) -
+                                (int)(t->words[0] >> 21 & 63u));
     if (!e && container)
         t->form.apron = SGX535_FS_APRON_CONTAINER;
     /* The full view's second words, for a read of a one-plane format whose clamps USE applies: a
      * fraction of one under a LINEAR mip filter, or a MIN_LOD that the words start below. The
-     * sampler's bias is USE's then, too. Other reads keep the ordinary words. */
+     * sampler's bias is USE's then, too. Where the ordinary words only lack the bias of a read at a
+     * LOD of its own, such reads alone take these. */
+    uint32_t own_word = t->words[0];
+    const bool clamped = early || (sampler->mip_filter == SGX535_MIP_LINEAR &&
+                                   (min_fractional || max_fractional)),
+               roomless = !e && stage == MESA_SHADER_FRAGMENT &&
+                          !sgx535_texture_word0_explicit(&own_word, t->lod_rebase, t->lod_copy);
     /* (a container's own lambda applies fractional clamps already) */
     if (!e && !container && layout->target == SGX535_TEXTURE_2D && !stride && layout->planes == 1 &&
-        (early ||
-         (sampler->mip_filter == SGX535_MIP_LINEAR && (min_fractional || max_fractional))) &&
-        isfinite(s->min_lod) && isfinite(s->max_lod) && isfinite(s->lod_bias) && !t->form.decode &&
+        (clamped || roomless) && isfinite(s->min_lod) && isfinite(s->max_lod) &&
+        isfinite(s->lod_bias) && !t->form.decode &&
         !(sampler->min_filter == SGX535_FILTER_NEAREST &&
           sampler->mag_filter == SGX535_FILTER_LINEAR) &&
         !t->form.linear && !t->form.wrap[0] && !t->form.wrap[1]) {
@@ -1122,9 +1149,12 @@ static int laid_out_texture(struct poulsback_texture_capture *cap, mesa_shader_s
             texture_words_image(cap, b->resource, 0, layout, &unclamped, &full_view, pot_image,
                                 pot_image != NULL, pot_gen, &full, refusal);
         if (!other) {
+            struct pipe_sampler_state clamps = *s;
+            if (sampler->mip_filter == SGX535_MIP_NEAREST)
+                clamps.min_lod = below_half(s->min_lod), clamps.max_lod = below_half(s->max_lod);
             memcpy(t->lod_words, full.words, sizeof(t->lod_words));
-            lod_state(t, s, b->resource->screen);
-            t->form.fractional_lod_clamp = s->lod_bias != 0.0f ? 2 : 1;
+            lod_state(t, &clamps, b->resource->screen);
+            t->form.fractional_lod_clamp = (clamped ? 1 : 3) + (s->lod_bias != 0.0f);
         } else if (other != -EOPNOTSUPP) {
             e = other;
         }

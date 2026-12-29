@@ -13,16 +13,24 @@
  * refused mipmap pass the CPU makes the levels, and a target drawn through a copy keeps its bytes.
  * More buffers than a frame lists end the frame, and every draw is made. A program whose new uniform
  * value waits is refused to its variant, which draws the call.
+ * The kernel's refusal for want of memory, while the screen keeps empty slabs: one reclaim gives
+ * them back, and what was refused is asked for once more: a resource, a context, a busy buffer's
+ * new storage, a frame's planes and draw-mask scratch, a volume slice's raw job. A flush first
+ * waits for the context's jobs, whose slabs then go back too; after a failed job, or a wait that
+ * did not end, nothing is given back or asked again. With no room anywhere the frame is dropped,
+ * and the first one after room is back is drawn.
  *
  * usage: poulsback-writer-refusal */
 #include "poulsback_context_private.h"
 #include "poulsback_public.h"
+#include "poulsback_slab.h"
 #include "sgx535_zls.h"
 #include "test_captable.h"
 #include "compiler/glsl_types.h"
 #include "tgsi/tgsi_text.h"
 #include "util/u_inlines.h"
 #include "util/u_sampler.h"
+#include <sys/wait.h>
 #include <unistd.h>
 
 static unsigned checks;
@@ -36,8 +44,8 @@ static unsigned checks;
     } while (0)
 
 #define SIDE 64u
-/* past a slab's chunk (POULSBACK_SLAB_BYTES): a buffer has a BO of its own */
-#define OWN_BO ((1u << 20) + 4096u)
+/* past a slab's chunk: a buffer has a BO of its own */
+#define OWN_BO (POULSBACK_SLAB_BYTES + 4096u)
 
 /* ---- the writer's calls ---- */
 struct group;
@@ -309,12 +317,12 @@ static const float (*vertices(float h))[6]
     }
     return (const float (*)[6])v;
 }
-static struct pipe_resource *buffer(const struct scene *s, float h)
+static struct pipe_resource *buffer_of(const struct scene *s, float h, uint32_t bytes)
 {
     struct pipe_resource *b = s->screen->resource_create(
         s->screen, &(struct pipe_resource){.target = PIPE_BUFFER,
                                            .format = PIPE_FORMAT_R8_UNORM,
-                                           .width0 = OWN_BO,
+                                           .width0 = bytes,
                                            .height0 = 1,
                                            .depth0 = 1,
                                            .array_size = 1,
@@ -322,6 +330,10 @@ static struct pipe_resource *buffer(const struct scene *s, float h)
     CHECK(b);
     s->p->buffer_subdata(s->p, b, PIPE_MAP_WRITE, 0, 4u * 24u, vertices(h));
     return b;
+}
+static struct pipe_resource *buffer(const struct scene *s, float h)
+{
+    return buffer_of(s, h, OWN_BO);
 }
 static void draw_from(const struct scene *s, struct pipe_resource *b, unsigned count)
 {
@@ -1024,6 +1036,434 @@ static void full_list(void)
     CHECK(s.c->t_draws == 0);
 }
 
+/* ---- no room in the kernel ---- */
+
+/* A frame with depth: a draw from B over the whole target, then one in a scissor (CUT), which cuts
+ * the draw mask. */
+static void frame_from(const struct scene *s, struct pipe_resource *b, bool cut)
+{
+    s->p->clear(s->p, PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTHSTENCIL, PIPE_MASK_RGBA, 0xff, NULL,
+                &(union pipe_color_union){.f = {0}}, 1.0, 0);
+    draw_from(s, b, 3);
+    draw_now(s);
+    if (cut) {
+        rasterizer_with(s->p, false, true);
+        draw_from(s, b, 3);
+        draw_now(s);
+        rasterizer(s->p, false);
+    }
+}
+/* A scene of SIDE pixels whose context has every BO that a frame without a cut needs, and *B to
+ * draw from. */
+static struct scene warm_scene(unsigned side, struct pipe_resource **b)
+{
+    const struct scene s = scene_of(PIPE_FORMAT_B8G8R8A8_UNORM, true, side);
+    s.p->set_scissor_states(
+        s.p, 0, 1, &(struct pipe_scissor_state){.minx = 8, .miny = 8, .maxx = 40, .maxy = 40});
+    *b = buffer(&s, 0.5f);
+    for (unsigned i = 0; i < 6; i++) {
+        frame_from(&s, *b, false);
+        flush(&s);
+    }
+    CHECK(!s.c->error && !s.c->skipped && captable_kernel.submits == 6);
+    return s;
+}
+/* The kernel has room for what is held now and no more. */
+static void no_room(void)
+{
+    captable_budget(captable_bytes());
+    captable_kernel = (struct captable_kernel){0};
+}
+/* Buffers that fill COUNT slabs. */
+static void slabs_filled(const struct scene *s, struct pipe_resource **b, unsigned count)
+{
+    const uint64_t before = captable_bytes();
+    for (unsigned i = 0; i < count; i++)
+        b[i] = buffer_of(s, 0.5f, POULSBACK_SLAB_BYTES);
+    CHECK(captable_bytes() == before + (uint64_t)count * POULSBACK_SLAB_BYTES);
+}
+static void slabs_emptied(struct pipe_resource **b, unsigned count)
+{
+    const uint64_t before = captable_bytes();
+    for (unsigned i = 0; i < count; i++)
+        pipe_resource_reference(&b[i], NULL);
+    CHECK(captable_bytes() == before); /* the screen keeps them */
+}
+/* A frame that reads the COUNT buffers, whose job runs on. */
+static void slabs_read(const struct scene *s, struct pipe_resource **b, unsigned count)
+{
+    frame_from(s, b[0], false);
+    for (unsigned i = 1; i < count; i++) {
+        draw_from(s, b[i], 3);
+        draw_now(s);
+    }
+    flush(s);
+}
+static void room_closed(struct scene *s, struct pipe_resource *b)
+{
+    captable_budget(0);
+    pipe_resource_reference(&b, NULL);
+    closed(s);
+}
+/* A cut frame whose mask scratch finds room only in the empty slabs. RUNNING: they were read by the
+ * job before, which the engine itself waits for before it asks for a scratch, so the refusal comes
+ * after its end. The frame is drawn, and the next one has its scratch. */
+static void scratch_from_slabs(bool running)
+{
+    enum { SLABS = 2 };
+    struct pipe_resource *b, *full[SLABS];
+    captable_jobs_run(running);
+    struct scene s = warm_scene(256, &b);
+    slabs_filled(&s, full, SLABS);
+    if (running)
+        slabs_read(&s, full, SLABS);
+    slabs_emptied(full, SLABS);
+    no_room();
+    ended.draws = 0;
+    frame_from(&s, b, true);
+    flush(&s);
+    CHECK(!s.c->error && !s.c->skipped && !s.c->capacity[CAPACITY_DROP]);
+    CHECK(captable_kernel.refused_bos && captable_kernel.refused_submits == 1);
+    CHECK(s.c->capacity[CAPACITY_RECLAIM] == 1 && ended.draws >= 2);
+    no_room();
+    frame_from(&s, b, true);
+    flush(&s);
+    CHECK(!s.c->error && !s.c->skipped && captable_kernel.submits == 1 &&
+          !captable_kernel.refused_submits && s.c->capacity[CAPACITY_RECLAIM] == 1);
+    captable_jobs_run(false);
+    room_closed(&s, b);
+}
+/* No room and nothing to give back: a frame whose new attachment has no planes is dropped after two
+ * refusals, and so is a cut frame, while its draws before the cut are not. A texture deleted by the
+ * program then makes the room, and nothing is refused any more. */
+static void room_later(void)
+{
+    enum { SIDES = 256 };
+    struct pipe_resource *b;
+    struct scene s = warm_scene(SIDES, &b);
+    struct pipe_resource *texture = image_of(s.screen, PIPE_FORMAT_B8G8R8A8_UNORM, 512);
+    struct pipe_framebuffer_state fb = {.width = SIDES, .height = SIDES, .nr_cbufs = 1};
+    fb.cbufs[0].texture = s.color;
+    fb.cbufs[0].format = PIPE_FORMAT_B8G8R8A8_UNORM;
+    fb.zsbuf.texture = image_of(s.screen, PIPE_FORMAT_Z24_UNORM_S8_UINT, SIDES);
+    fb.zsbuf.format = PIPE_FORMAT_Z24_UNORM_S8_UINT;
+    s.p->set_framebuffer_state(s.p, &fb);
+    frame_from(&s, b, false);
+    no_room();
+    flush(&s);
+    CHECK(!s.c->error && s.c->capacity[CAPACITY_DROP] == 1 && !captable_kernel.submits &&
+          captable_kernel.refused_bos == 2);
+    pipe_resource_reference(&fb.zsbuf.texture, NULL);
+    fb.zsbuf.texture = s.zs;
+    s.p->set_framebuffer_state(s.p, &fb);
+    no_room();
+    for (unsigned frame = 1; frame <= 2; frame++) {
+        frame_from(&s, b, true);
+        flush(&s);
+        CHECK(!s.c->error && s.c->capacity[CAPACITY_DROP] == 1u + frame &&
+              captable_kernel.submits == frame);
+    }
+    pipe_resource_reference(&texture, NULL);
+    captable_kernel = (struct captable_kernel){0};
+    frame_from(&s, b, true);
+    flush(&s);
+    CHECK(!s.c->error && s.c->capacity[CAPACITY_DROP] == 3 && captable_kernel.submits == 1 &&
+          !captable_kernel.refused_bos && !captable_kernel.refused_submits);
+    room_closed(&s, b);
+}
+/* What takes the room that the empty slabs had: a texture, a buffer with a BO of its own, and in
+ * larger frames of a clear alone the depth scratch of one without depth and the planes of an
+ * attachment, which the frame's end makes. */
+static void storage_from_slabs(void)
+{
+    enum { SLABS = POULSBACK_SLAB_KEEP, SIDES = 1024 };
+    struct pipe_resource *b, *full[SLABS], *made;
+    struct scene s = warm_scene(256, &b);
+    struct pipe_framebuffer_state fb = {.width = SIDES, .height = SIDES, .nr_cbufs = 1};
+    fb.cbufs[0].texture = image_of(s.screen, PIPE_FORMAT_B8G8R8A8_UNORM, SIDES);
+    fb.cbufs[0].format = PIPE_FORMAT_B8G8R8A8_UNORM;
+    for (unsigned k = 0; k < 4; k++) {
+        captable_budget(0);
+        slabs_filled(&s, full, SLABS);
+        slabs_emptied(full, SLABS);
+        no_room();
+        if (k < 2) {
+            made = k ? buffer_of(&s, 0.5f, 5u * POULSBACK_SLAB_BYTES)
+                     : image_of(s.screen, PIPE_FORMAT_B8G8R8A8_UNORM, SIDES);
+            CHECK(captable_kernel.refused_bos == 1);
+            pipe_resource_reference(&made, NULL);
+            continue;
+        }
+        if (k == 3) {
+            fb.zsbuf.texture = image_of(s.screen, PIPE_FORMAT_Z24_UNORM_S8_UINT, SIDES);
+            fb.zsbuf.format = PIPE_FORMAT_Z24_UNORM_S8_UINT;
+        }
+        s.p->set_framebuffer_state(s.p, &fb);
+        clear(&s, NULL);
+        flush(&s);
+        CHECK(!s.c->error && captable_kernel.submits == 1 && captable_kernel.refused_bos == 1 &&
+              s.c->capacity[CAPACITY_RECLAIM] == k - 1u && !s.c->capacity[CAPACITY_DROP]);
+    }
+    pipe_resource_reference(&fb.cbufs[0].texture, NULL);
+    pipe_resource_reference(&fb.zsbuf.texture, NULL);
+    room_closed(&s, b);
+}
+/* The slabs' last job has ended, which nothing has asked for yet: a texture finds their room. */
+static void texture_from_ended_job(void)
+{
+    enum { SLABS = POULSBACK_SLAB_KEEP };
+    struct pipe_resource *b, *full[SLABS], *made;
+    captable_jobs_run(true);
+    struct scene s = warm_scene(256, &b);
+    slabs_filled(&s, full, SLABS);
+    slabs_read(&s, full, SLABS);
+    slabs_emptied(full, SLABS);
+    captable_jobs_run(false);
+    no_room();
+    made = image_of(s.screen, PIPE_FORMAT_B8G8R8A8_UNORM, 1024);
+    CHECK(captable_kernel.refused_bos == 1 && !captable_kernel.refused_waits);
+    pipe_resource_reference(&made, NULL);
+    room_closed(&s, b);
+}
+/* A second context: made from the empty slabs' room after one refusal. Without room anywhere it is
+ * refused, asked twice, the second time with the kernel's wait, and leaves nothing behind. */
+static void context_from_slabs(void)
+{
+    enum { SLABS = POULSBACK_SLAB_KEEP };
+    struct pipe_resource *b, *full[SLABS];
+    struct scene s = warm_scene(256, &b);
+    slabs_filled(&s, full, SLABS);
+    slabs_emptied(full, SLABS);
+    no_room();
+    struct pipe_context *p = s.screen->context_create(s.screen, NULL, 0);
+    CHECK(p && captable_kernel.refused_bos == 1 && !captable_kernel.refused_waits);
+    p->destroy(p);
+    captable_budget(0);
+    captable_refuse(1, 1); /* short of memory, not over the budget */
+    p = s.screen->context_create(s.screen, NULL, 0);
+    CHECK(p);
+    p->destroy(p);
+    poulsback_resource_reclaim(s.screen);
+    no_room();
+    const uint64_t before = captable_bytes();
+    CHECK(!s.screen->context_create(s.screen, NULL, 0) && captable_bytes() == before);
+    CHECK(captable_kernel.refused_bos == 2 && captable_kernel.refused_waits == 1);
+    room_closed(&s, b);
+}
+/* Where the CPU writes B's bytes. */
+static const void *storage_of(const struct scene *s, struct pipe_resource *b)
+{
+    struct pipe_transfer *t = NULL;
+    const void *at_cpu =
+        s->p->buffer_map(s->p, b, 0, PIPE_MAP_READ | PIPE_MAP_UNSYNCHRONIZED,
+                         &(struct pipe_box){.width = 96, .height = 1, .depth = 1}, &t);
+    CHECK(at_cpu);
+    s->p->buffer_unmap(s->p, t);
+    return at_cpu;
+}
+/* A buffer that a running job reads, past a slab: a map that discards it or a range of it, and its
+ * invalidation, give it new storage in the empty slabs' room after one refusal. Without room
+ * anywhere the kernel is asked twice and the buffer keeps its bytes. */
+static void rename_from_slabs(void)
+{
+    enum { SLABS = 2 };
+    static const unsigned usage[3] = {PIPE_MAP_WRITE | PIPE_MAP_DISCARD_WHOLE_RESOURCE,
+                                      PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE};
+    const struct pipe_box box = {.width = 96, .height = 1, .depth = 1};
+    for (unsigned k = 0; k < 3; k++)
+        for (unsigned room = 0; room < 2; room++) {
+            struct pipe_resource *b, *full[SLABS];
+            struct pipe_transfer *t = NULL;
+            captable_jobs_run(true);
+            struct scene s = warm_scene(256, &b);
+            slabs_filled(&s, full, SLABS);
+            slabs_emptied(full, SLABS);
+            if (!room)
+                poulsback_resource_reclaim(s.screen);
+            const void *before = storage_of(&s, b);
+            no_room();
+            if (usage[k]) {
+                void *map = s.p->buffer_map(s.p, b, 0, usage[k], &box, &t);
+                CHECK(!map == !room);
+                if (map)
+                    s.p->buffer_unmap(s.p, t);
+            } else {
+                s.p->invalidate_resource(s.p, b);
+            }
+            CHECK(captable_kernel.refused_bos == 2u - room &&
+                  captable_kernel.refused_waits == 1u - room);
+            CHECK((storage_of(&s, b) == before) == !room && !s.c->error);
+            CHECK(room || !memcmp(before, vertices(0.5f), 96));
+            captable_jobs_run(false);
+            room_closed(&s, b);
+        }
+}
+
+/* ---- a refusal while the context's last job runs ---- */
+enum wait_end { ENDS, FAILS, UNFINISHED, WAIT_ENDS };
+static bool unfinished(struct pipe_screen *screen, struct pipe_context *p,
+                       struct pipe_fence_handle *fence, uint64_t timeout)
+{
+    (void)screen, (void)p, (void)fence, (void)timeout;
+    return false;
+}
+/* How the wait for the jobs that run now will end. */
+static void jobs_end(const struct scene *s, enum wait_end end)
+{
+    if (end == FAILS)
+        captable_jobs_lost();
+    if (end == UNFINISHED)
+        s->screen->fence_finish = unfinished;
+}
+/* An attachment's planes, which the frame's end makes, asked for while the job before still runs.
+ * ENDS: it read the slabs, which are empty only after it, so the frame is drawn only if the context
+ * waits first and reclaims then. Otherwise the slabs are empty all the time, and yet they stay and
+ * the planes are not asked for again. */
+static void planes_from_slabs(enum wait_end end)
+{
+    enum { SLABS = POULSBACK_SLAB_KEEP, SIDES = 1024 };
+    struct pipe_resource *b, *full[SLABS];
+    captable_jobs_run(true);
+    struct scene s = warm_scene(SIDES, &b);
+    struct pipe_framebuffer_state fb = {.width = SIDES, .height = SIDES, .nr_cbufs = 1};
+    fb.cbufs[0].texture = s.color;
+    fb.cbufs[0].format = PIPE_FORMAT_B8G8R8A8_UNORM;
+    fb.zsbuf.texture = image_of(s.screen, PIPE_FORMAT_Z24_UNORM_S8_UINT, SIDES);
+    fb.zsbuf.format = PIPE_FORMAT_Z24_UNORM_S8_UINT;
+    slabs_filled(&s, full, SLABS);
+    if (end == ENDS)
+        slabs_read(&s, full, SLABS);
+    slabs_emptied(full, SLABS);
+    s.p->set_framebuffer_state(s.p, &fb);
+    frame_from(&s, b, false);
+    no_room();
+    const uint64_t before = captable_bytes();
+    jobs_end(&s, end);
+    flush(&s);
+    CHECK(captable_kernel.refused_bos == 1 && captable_kernel.refused_bytes >= 4u * SIDES * SIDES);
+    CHECK(captable_kernel.submits == (end == ENDS) &&
+          s.c->capacity[CAPACITY_DROP] == (end != ENDS));
+    CHECK(end == ENDS ? !s.c->error : captable_bytes() == before);
+    if (end != ENDS)
+        return; /* the child exits with the failed job's storage held */
+    captable_jobs_run(false);
+    pipe_resource_reference(&fb.zsbuf.texture, NULL);
+    room_closed(&s, b);
+}
+/* Binds a slice of a new volume, and has the context make what frames into it need. */
+static struct pipe_resource *slice_bound(const struct scene *s, struct pipe_resource *b)
+{
+    enum { SIDES = 64 };
+    struct pipe_resource *volume = s->screen->resource_create(
+        s->screen,
+        &(struct pipe_resource){.target = PIPE_TEXTURE_3D,
+                                .format = PIPE_FORMAT_B8G8R8A8_UNORM,
+                                .width0 = SIDES,
+                                .height0 = SIDES,
+                                .depth0 = 4,
+                                .array_size = 1,
+                                .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW});
+    CHECK(volume);
+    struct pipe_framebuffer_state fb = {.width = SIDES, .height = SIDES, .nr_cbufs = 1};
+    fb.cbufs[0].texture = volume;
+    fb.cbufs[0].format = volume->format;
+    fb.cbufs[0].first_layer = fb.cbufs[0].last_layer = 1;
+    s->p->set_framebuffer_state(s->p, &fb);
+    s->p->set_viewport_states(
+        s->p, 0, 1,
+        &(struct pipe_viewport_state){.scale = {SIDES / 2, -(float)(SIDES / 2), 0.5f},
+                                      .translate = {SIDES / 2, SIDES / 2, 0.5f},
+                                      .swizzle_y = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Y,
+                                      .swizzle_z = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Z,
+                                      .swizzle_w = PIPE_VIEWPORT_SWIZZLE_POSITIVE_W});
+    for (unsigned i = 0; i < 6; i++) {
+        clear(s, NULL);
+        draw_from(s, b, 3);
+        flush(s);
+    }
+    CHECK(!s->c->error && !s->c->slice);
+    return volume;
+}
+/* A slice's cut frame without room for its mask scratch, whose job is kept after its one retry. The
+ * buffers freed since leave empty slabs: the next flush gives them back before the job goes again,
+ * with its scratch. Without ROOM they stay in use, and the job, which had its retry, is dropped, but
+ * the kernel may wait for the room first. */
+static void slice_kept_job(bool room)
+{
+    enum { SLABS = 2 };
+    struct pipe_resource *b, *full[SLABS];
+    struct scene s = warm_scene(256, &b);
+    struct pipe_resource *volume = slice_bound(&s, b);
+    slabs_filled(&s, full, SLABS);
+    clear(&s, NULL);
+    no_room();
+    rasterizer_with(s.p, false, true);
+    draw_from(&s, b, 3);
+    flush(&s);
+    CHECK(!s.c->error && s.c->slice && !s.c->capacity[CAPACITY_DROP] &&
+          captable_kernel.refused_submits == 2);
+    if (room)
+        slabs_emptied(full, SLABS);
+    captable_kernel = (struct captable_kernel){0};
+    flush(&s);
+    CHECK(!s.c->error && (s.c->slice == NULL) == room && s.c->capacity[CAPACITY_DROP] == !room);
+    if (room) {
+        CHECK(!captable_kernel.refused_submits && !captable_kernel.refused_bos);
+        CHECK(captable_kernel.submits == 2 && captable_kernel.submits_2d == 1);
+    } else {
+        CHECK(captable_kernel.refused_submits == 1 && captable_kernel.refused_bos == 1 &&
+              captable_kernel.refused_waits == 1);
+        slabs_emptied(full, SLABS);
+        flush(&s); /* the slice goes on without the job */
+        CHECK(!s.c->error && !s.c->slice && s.c->capacity[CAPACITY_DROP] == 1);
+    }
+    pipe_resource_reference(&volume, NULL);
+    room_closed(&s, b);
+}
+/* A frame into a slice of a volume, whose raw job is the first of a context of its own: the kernel
+ * has no room for that context's scene but in the empty slabs. ENDS: one reclaim, and the slice is
+ * written back. Otherwise the slice is held, the slabs stay and the raw job does not go again. */
+static void slice_from_slabs(enum wait_end end)
+{
+    enum { SLABS = 2 };
+    struct pipe_resource *b, *full[SLABS];
+    captable_jobs_run(true);
+    struct scene s = warm_scene(256, &b);
+    struct pipe_resource *volume = slice_bound(&s, b);
+    clear(&s, NULL);
+    CHECK(s.c->slice && !s.c->error);
+    slabs_filled(&s, full, SLABS);
+    slabs_emptied(full, SLABS);
+    captable_scene(POULSBACK_SLAB_BYTES);
+    no_room();
+    const uint64_t before = captable_bytes();
+    jobs_end(&s, end);
+    flush(&s);
+    CHECK(captable_kernel.refused_submits == 1 && !captable_kernel.refused_bos &&
+          captable_kernel.submits == (end == ENDS ? 2u : 1u) &&
+          captable_kernel.submits_2d == (end == ENDS));
+    CHECK(end == ENDS ? !s.c->error && !s.c->slice : s.c->slice && captable_bytes() == before);
+    if (end != ENDS)
+        return;
+    captable_scene(0);
+    captable_jobs_run(false);
+    pipe_resource_reference(&volume, NULL);
+    room_closed(&s, b);
+}
+/* A lost job is the process's, so each such case has one of its own. */
+static void in_child(void (*test)(enum wait_end), enum wait_end end)
+{
+    int status;
+    fflush(NULL);
+    const pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        test(end);
+        _exit(0);
+    }
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+}
+
 int main(void)
 {
     setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
@@ -1053,6 +1493,19 @@ int main(void)
     one_line();
     stops();
     full_list();
+    storage_from_slabs();
+    scratch_from_slabs(false);
+    scratch_from_slabs(true);
+    room_later();
+    texture_from_ended_job();
+    context_from_slabs();
+    rename_from_slabs();
+    slice_kept_job(true);
+    slice_kept_job(false);
+    for (enum wait_end end = ENDS; end < WAIT_ENDS; end++) {
+        in_child(planes_from_slabs, end);
+        in_child(slice_from_slabs, end);
+    }
     printf("poulsback-writer-refusal: %u checks\n", checks);
     return 0;
 }

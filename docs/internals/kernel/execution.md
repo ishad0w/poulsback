@@ -712,8 +712,8 @@ Capacity has one waiting layer and one retrying layer:
   before it refuses ([memory](memory.md#memory-locking-and-lifetime)), except for a `BO_CREATE`
   with `POULSBACK_BO_NO_WAIT`, whose caller waits for its own work first. It never retries a
   request.
-- **The client retries.** It flushes or splits what it holds, then submits again, and passes the
-  refusal on when that frees nothing.
+- **The client retries.** It flushes or splits what it holds, gives back the storage it keeps idle,
+  then submits again, once, and passes the refusal on when that frees nothing.
 
 `CONTEXT_CREATE` returns `ENOSPC` at 64 contexts in a file, creating nothing. This is a refused
 request (counted; a dmesg line only with the submit debug category, 0x08), since a client may ask

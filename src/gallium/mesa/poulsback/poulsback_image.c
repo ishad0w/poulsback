@@ -989,7 +989,8 @@ static struct render_job *job_allocate(struct poulsback_ws_render *r)
     return job;
 }
 
-int poulsback_ws_render_create(struct poulsback_ws *ws, struct poulsback_ws_render **out)
+int poulsback_ws_render_create(struct poulsback_ws *ws, void (*reclaim)(void *data), void *data,
+                               struct poulsback_ws_render **out)
 {
     struct poulsback_ws_render *r;
     int ret;
@@ -998,19 +999,19 @@ int poulsback_ws_render_create(struct poulsback_ws *ws, struct poulsback_ws_rend
     r = calloc(1, sizeof(*r));
     if (!r)
         return -ENOMEM;
-    pthread_mutex_lock(&ws->lock);
-    ret = poulsback_engine_create(ws->fd, &r->engine);
+    ret = poulsback_engine_create_reclaiming(ws->fd, reclaim, data, &r->engine);
     if (ret) {
         free(r);
-    } else {
-        poulsback_engine_witness_report(r->engine, poulsback_metrics_loop_truncated);
-        r->ws = ws;
-        r->next = ws->renders;
-        ws->renders = r;
-        *out = r;
+        return ret;
     }
+    poulsback_engine_witness_report(r->engine, poulsback_metrics_loop_truncated);
+    r->ws = ws;
+    pthread_mutex_lock(&ws->lock);
+    r->next = ws->renders;
+    ws->renders = r;
     pthread_mutex_unlock(&ws->lock);
-    return ret;
+    *out = r;
+    return 0;
 }
 static bool canonical_depth(struct poulsback_ws *ws, struct poulsback_ws_depth *depth)
 {

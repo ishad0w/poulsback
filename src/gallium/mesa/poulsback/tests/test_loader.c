@@ -905,10 +905,10 @@ int main(void)
            !screen->is_format_supported(screen, PIPE_FORMAT_R32G32B32A32_FLOAT, PIPE_TEXTURE_2D, 0,
                                         0, PIPE_BIND_RENDER_TARGET));
     /* Points: aliased sizes 1 to 16 as EMGD advertises (create_vs clamps every gl_PointSize to
-     * them, test_blitter_fs.c), smooth points drawn aliased (1 to 1); st lowers glPointSize into a
+     * them, test_blitter_fs.c), smooth ones too; st lowers glPointSize into a
      * user program (point_size_fixed). */
     assert(screen->caps.min_point_size == 1.0f && screen->caps.max_point_size == 16.0f &&
-           screen->caps.min_point_size_aa == 1.0f && screen->caps.max_point_size_aa == 1.0f &&
+           screen->caps.min_point_size_aa == 1.0f && screen->caps.max_point_size_aa == 16.0f &&
            screen->caps.point_size_fixed == PIPE_POINT_SIZE_LOWER_USER_ONLY);
     /* The LOD bias is what the texture word carries: DOUTT0's six-bit field holds
      * 31 + the bias in eighths, -3.875 (field 0) to +4 (63). The cap is the

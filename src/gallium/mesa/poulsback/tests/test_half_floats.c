@@ -4,7 +4,8 @@
 /* Vertex arrays of GL_HALF_FLOAT through GL contexts of the locked Mesa on the product's screen,
  * over the capability table's kernel (test_captable_kernel.c), under the driver's own extension
  * override. An OpenGL ES 2 context does not list GL_OES_vertex_half_float and refuses its type;
- * with the user's own "+" for the name it lists and takes it. An OpenGL context lists its names,
+ * with the user's own "+" for the name, or with no override at all, as under a driver that hides
+ * nothing (es-half-float-vertex.patch), it lists and takes it. An OpenGL context lists its names,
  * and there the driver takes every draw with the layout that unpacks halves
  * (tests/unit/test_sgx535_vertex.c runs its words), and what its elements name for each corner has
  * the value of the application's half floats. That is every one of the 65536 (a NaN stays one),
@@ -247,12 +248,14 @@ int main(void)
 {
     static const driOptionDescription descriptions[] = {
         DRI_CONF_SECTION_MISCELLANEOUS DRI_CONF_MESA_EXTENSION_OVERRIDE() DRI_CONF_SECTION_END};
-    static const char *const asked[] = {"+GL_OES_vertex_half_float",
+    /* NULL: no override, the driver's neither, so Mesa's own default */
+    static const char *const asked[] = {NULL, "+GL_OES_vertex_half_float",
                                         "+GL_OES_vertex_half_float -GL_ARB_half_float_vertex"};
     driOptionCache info, cache;
     driParseOptionInfo(&info, descriptions, ARRAY_SIZE(descriptions));
     setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
-    /* Mesa takes the override once a process: each of the user's in a child */
+    unsetenv("MESA_EXTENSION_OVERRIDE");
+    /* Mesa takes the override once a process: each of these in a child */
     for (unsigned k = 0; k < ARRAY_SIZE(asked); k++) {
         fflush(NULL);
         const pid_t child = fork();
@@ -261,9 +264,11 @@ int main(void)
             struct pipe_frontend_screen frontend = {
                 .screen = poulsback_drm_screen_create(captable_device(), NULL)};
             CHECK(frontend.screen);
-            es2(&frontend, configured(&info, &cache, asked[k]), true);
+            es2(&frontend, asked[k] ? configured(&info, &cache, asked[k]) : NULL, true);
             struct st_context *st = context(&frontend, API_OPENGL_COMPAT, NULL);
-            CHECK(lists("GL_ARB_half_float_vertex ") == !k && lists("GL_NV_half_float ") == !k);
+            const bool desktop = k < 2;
+            CHECK(lists("GL_ARB_half_float_vertex ") == desktop &&
+                  lists("GL_NV_half_float ") == desktop);
             st_destroy_context(st);
             _exit(0);
         }

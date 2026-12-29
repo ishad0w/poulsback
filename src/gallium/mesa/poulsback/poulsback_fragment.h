@@ -53,6 +53,10 @@ bool poulsback_fragment_reads_point_coord(const struct poulsback_fragment *f);
 uint32_t poulsback_fragment_loop_instructions(const struct poulsback_fragment *f);
 /* Of the last poulsback_fragment_draw; NULL without a loop. */
 const struct sgx535_loop_draw *poulsback_fragment_loops(const struct poulsback_fragment *f);
+/* Whether the last poulsback_fragment_draw's program takes a read's gradients inside an if or a
+ * loop, for a level or a filter that USE makes. sgx535_fs_program.level_in_flow names the reads that
+ * this leaves out. */
+bool poulsback_fragment_level_in_flow(const struct poulsback_fragment *f);
 /* Whether the program has a loop, whatever variant draws it. */
 bool poulsback_fragment_loops_at_all(const struct poulsback_fragment *f);
 const char *poulsback_fragment_name(const struct poulsback_fragment *f);
@@ -120,6 +124,9 @@ struct poulsback_fragment_texture {
     uint32_t lod_words[3];
     /* the whole levels by which MIN_LOD moved the words (sgx535_texture_rebase) */
     uint8_t lod_rebase;
+    /* the eighths by which the words' bias is less than the sampler's, as a resampled copy's levels
+     * are larger than the texture's: right for gradients, not for a read at a LOD */
+    uint8_t lod_copy;
     uint8_t rows_bias;    /* the eighths that sgx535_texture_rows_bias took off their LOD bias */
     uint32_t plane_bytes; /* a float texture's step from plane to plane, else 0 */
     uint32_t border[4];   /* the border colour per GL component, F32 */
@@ -209,6 +216,11 @@ bool poulsback_fragment_writes_stencil(const struct sgx535_isp_state *s);
 /* Whether both faces take one stencil reference, value mask and write mask: the single set
  * a visibility test feeds back. */
 bool poulsback_fragment_one_reference(const struct sgx535_isp_state *s);
+/* The refusal of a draw that needs two such sets and has a program that decides on its pixel. */
+extern const char poulsback_two_references[];
+/* Gives both faces the stencil state of one: the draw then is that of a state without two-sided
+ * stencil. For a draw that has this face alone. */
+void poulsback_fragment_one_face(struct poulsback_fragment_state *s, bool back);
 /* Whether S's alpha test changes colour only: no depth or stencil test, no depth write, no
  * occlusion query. Not measured: points, lines and polygon-mode objects, whose draws keep the
  * visibility feedback. */

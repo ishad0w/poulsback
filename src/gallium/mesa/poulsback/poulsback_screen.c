@@ -215,6 +215,7 @@ static void init_caps(struct pipe_screen *screen)
     c->packed_uniforms = true;
     /* ES2 gets them as OES_standard_derivatives (docs/internals/compiler/fragment.md) */
     c->fragment_shader_derivatives = true;
+    c->fragment_shader_texture_lod = true; /* GL_ARB_shader_texture_lod, desktop GL only */
     /* Read-only arrays stay in the shader: the fragment backend reads them from memory, not from
      * the bounded uniform space (docs/internals/compiler/index.md). */
     c->prefer_imm_arrays_as_constbuf = false;
@@ -291,14 +292,13 @@ static void init_caps(struct pipe_screen *screen)
     c->max_texture_lod_bias = 31.0f / 8.0f;
     c->rasterizer_subpixel_bits = 4;
     /* Aliased lines from 1 to 16 pixels as EMGD advertises (ISPA 31:28 holds the width - 1); smooth
-     * lines are drawn aliased, so their range stays one pixel. */
-    c->min_line_width = c->min_line_width_aa = c->max_line_width_aa = 1.0f;
-    c->max_line_width = (float)POULSBACK_LINE_WIDTH_MAX;
+     * lines are drawn as these. */
+    c->min_line_width = c->min_line_width_aa = 1.0f;
+    c->max_line_width = c->max_line_width_aa = (float)POULSBACK_LINE_WIDTH_MAX;
     /* Aliased points from 1 to 16 as EMGD advertises; the hardware draws any size, so create_vs
-     * clamps every gl_PointSize to the range. Smooth points are drawn aliased, one pixel. */
+     * clamps every gl_PointSize to the range. A smooth point's square is one pixel larger. */
     c->min_point_size = c->min_point_size_aa = POULSBACK_POINT_SIZE_MIN;
-    c->max_point_size = POULSBACK_POINT_SIZE_MAX;
-    c->max_point_size_aa = 1.0f;
+    c->max_point_size = c->max_point_size_aa = POULSBACK_POINT_SIZE_MAX;
     /* st lowers glPointSize into a clamped uniform store in a user program */
     c->point_size_fixed = PIPE_POINT_SIZE_LOWER_USER_ONLY;
     c->point_size_granularity = c->line_width_granularity = 0.1f;

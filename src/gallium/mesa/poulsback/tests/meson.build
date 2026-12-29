@@ -512,6 +512,19 @@ if with_tests
   )
   test('poulsback-line-stipple', poulsback_line_stipple_test, suite : 'poulsback')
 
+  # A GL context as above: smooth points and lines.
+  poulsback_smooth_points_test = executable(
+    'poulsback-smooth-points', ['test_smooth_points.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    link_args : ['-Wl,--wrap=poulsback_metrics_skipped,--wrap=poulsback_ws_render_draw_gpu',
+                 '-Wl,--wrap=nir_shader_clone,--wrap=sgx535_fs_from_nir_reserved',
+                 '-Wl,--wrap=poulsback_vertex_shader_program_biased'],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-smooth-points', poulsback_smooth_points_test, suite : 'poulsback')
+
   # A GL context as above on a window: its draws into the front and the back buffer.
   poulsback_front_and_back_test = executable(
     'poulsback-front-and-back', ['test_front_and_back.c', 'test_captable_kernel.c'],

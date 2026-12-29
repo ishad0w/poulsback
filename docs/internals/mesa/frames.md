@@ -155,16 +155,31 @@ Capacity is not a device error. `-ENOSPC`, `-ENOMEM`, `-E2BIG` and a preparation
 does not fit, met before anything of the operation is appended, reclaim:
 
 1. The open frame is submitted.
-2. The [storage kept for texture renames](resources.md#cpu-maps-of-textures-in-the-open-frame) is
-   given back, and the context waits (no client deadline) for its last job, whose completion
-   retires every earlier job's kept storage.
+2. The context waits (no client deadline) for its last job, whose completion retires every earlier
+   job's kept storage. Then the screen gives back [the storage it keeps
+   idle](resources.md#buffer-allocation-and-out-of-memory), empty slabs included.
 3. The operation runs again.
 
 The frame BOs and the scratch depth of that operation first ask the kernel for no
 wait (`POULSBACK_BO_NO_WAIT`), so a refusal reaches the context at once. The retry
 after the reclaim waits in the kernel, for the storage other files' jobs still hold,
-which only the kernel sees. (The first frame slot, made with the engine, and the
-utility ring's slots keep the kernel's wait.)
+which only the kernel sees. (An attachment's planes and the utility ring's slots ask with
+the kernel's wait at once.)
+
+After a failed job, or a wait that did not see the last job end, nothing is given back and
+the operation does not run again.
+
+The refusal of what the driver can do without starts no such reclaim:
+
+| Refused | Instead |
+| --- | --- |
+| [another frame slot](#frame-slot-growth) | the frame waits for a slot the engine has, which makes no more |
+| the utility ring | its frames take frame slots |
+| a larger scratch depth for a [Z-free](#z-free-frames) end | the frame keeps its attachment |
+| a [region frame](#region-frames)'s own state | the part is rendered at its whole extent |
+| a truncation witness's BO | the draw stores to a sink that nothing reads |
+| a texture's new storage for a write in the open frame | the frame is submitted first |
+| a copy of a shadow whose parts changed | the shadow is built anew, with the retry |
 
 A GPU draw that still has no room is split: its primitives become one canonical index list taking
 half as many per slice, down to one primitive.
@@ -190,9 +205,12 @@ back their caches (`code_reclaim` in
 - An owner claims its engine for each call that reaches its writer or slots, and keeps the claim
   while a frame is open. A reclaim takes only an unclaimed engine and never waits for one.
 
-The first frame slot is made with the engine through the same reclaim. When the open frames of
-the other contexts leave no room for it, the context is not made (`EGL_BAD_ALLOC`), rather than
-skipping its draws later.
+A new engine's BOs (its first frame slot, its query counters and its writer's indices) are first
+asked for without the kernel's wait. After a refusal the other engines give back their caches and
+the screen [the storage it keeps idle](resources.md#buffer-allocation-and-out-of-memory), and the
+BOs are asked for once more, with the wait (`poulsback_engine_create_reclaiming`). Refused then, the
+context is not made (`EGL_BAD_ALLOC`), rather than skipping its draws later. The file's limit of 64
+contexts is no want of room and is not asked again.
 
 A slice whose copied rows no frame holds (its row span past the frame's 1 MiB of vertex bytes: a
 long loop's closing line, a fan's hub and far rim) first gathers its own rows instead. What has
@@ -223,16 +241,18 @@ contexts on several threads share it.
 ### Frames refused at submission
 
 A frame refused for capacity by `SUBMIT` (nothing queued, after the kernel's own
-reclaim wait) is submitted once more after the context retires its earlier jobs (Mesa
-is the only retrying layer). When that frees nothing it is dropped, named once and
-counted.
+reclaim wait) is submitted once more after step 2 of
+[the reclaim](#capacity-reclaim-and-split) (Mesa is the only retrying layer), with a
+[mask scratch](#without-the-scratch) if it lacked one. A frame whose flush finds no storage
+before `SUBMIT` asks for it once more in the same way. Refused again, the frame is dropped,
+named once and counted.
 
 #### Volume slice frames
 
 A volume slice's frame refused that way is kept instead, with its query units and
 texture holds. The next flush, or the next operation before it appends anything,
-submits the same job again, once; a flush that hands out a fence does so itself, so that the fence
-covers the frame. Refused again, it is dropped like any other frame
+submits the same job again, once, after step 2 of the reclaim; a flush that hands out a fence does
+so itself, so that the fence covers the frame. Refused again, it is dropped like any other frame
 and the operation goes on; a context destroyed with it gives it up, named and counted
 with the dropped frames.
 
@@ -248,15 +268,14 @@ These are dropped like any other frame; the slice goes on without them:
 - a split's part refused at its `SUBMIT`;
 - a frame its render could not end;
 - a frame of clears alone refused before it reached its `SUBMIT` (an allocation of the
-  flush).
+  flush), after the one reclaim.
 
 A frame with draws refused before its `SUBMIT` stays open with them once, and the next flush ends
 it.
 
-If it is refused before its `SUBMIT` again after a job of the context, that flush waits for its
-earlier jobs, whose storage the kernel's wait does not free, and when that wait did not fail
-acquires the storage once more. Refused then too, or with no earlier job, or after a failed wait,
-it is dropped the same way.
+If it is refused before its `SUBMIT` again, that flush reclaims and, when the wait for the
+context's jobs did not fail, acquires the storage once more. Refused then too, or after a failed
+wait, it is dropped the same way.
 
 So a wait for its queries and a framebuffer change that waits for it end while the refusal lasts.
 
@@ -623,8 +642,8 @@ one window job that starts cleared, not a clear-only job and a reload of the win
 - **Drop.** A held clear whose target only the context still references is dropped, because
   nothing can read it again (a resize or a deleted buffer).
 - **Refusals.** A commit is a frame of its own, with the flush's rules for a capacity refusal: its
-  job is submitted once more after the context's earlier jobs retire and, if refused again, dropped
-  and counted; the use goes on.
+  job is submitted once more after a reclaim and, if refused again, dropped and counted; the use
+  goes on.
 
     Only a stopped context ends the use; the held clears it can no longer render are counted
     as dropped frames.
@@ -979,9 +998,17 @@ A cut job that can split (depth planes and a continuation) needs the scratch. Th
 kernel refuses its SUBMIT with `ENOSPC` before publication, and its frame is dropped,
 in two cases:
 
-- after a refused allocation (asked again once a frame; the smaller scratch it would
-  have replaced stays and still serves the frames it holds);
-- while a kept job waits for its resubmission.
+- the allocation is refused, at the first cut and after the reclaim that follows the refused SUBMIT
+  (a later frame asks again; the smaller scratch it would have replaced stays and still serves the
+  frames it holds);
+- the scratch cannot serve the job: it lies outside the depth's ZLS window, or the job's
+  list has no place for it.
+
+The resubmission of a refused job, at once or by the flush after for a
+[volume slice's](#volume-slice-frames), follows a reclaim. It asks for the scratch with the kernel's
+wait and names it, unless the job names one already (`mask_pending` in
+[poulsback_engine.c](../../../src/gallium/mesa/poulsback/poulsback_engine.c)). After a failed job it
+returns that job's error instead.
 
 The first refused allocation is logged, once a process. A job holding draws ends before that first
 cut, once, as a batch that does not fit, so those draws still render.

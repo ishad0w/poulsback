@@ -443,6 +443,26 @@ static bool exact_difference(const nir_alu_instr *x)
     }
     return false;
 }
+/* Marks a compare of a value with itself, before each operand loads a register of its own. The mark
+ * is no_signed_wrap, which means nothing on a compare. */
+static bool mark_own_compare(nir_builder *b, nir_alu_instr *x, void *data)
+{
+    (void)b, (void)data;
+    if (x->op != nir_op_feq && x->op != nir_op_fneu && x->op != nir_op_seq && x->op != nir_op_sne)
+        return false;
+    x->no_signed_wrap = nir_alu_srcs_equal(x, x, 0, 1);
+    return x->no_signed_wrap;
+}
+/* X compared with itself: no but for a NaN, which MIN and MAX leave out: max(min(-|x|, 1), 0) is
+ * 1 for it and 0 for every number and infinity. */
+static bool own_nan(struct work *w, struct sgx535_vertex_source x, bool equal,
+                    struct sgx535_vertex_source *out)
+{
+    x.absolute = x.negate = 1;
+    return binary(w, SGX535_VERTEX_MIN, x, sa(w->p->one), out) &&
+           binary(w, SGX535_VERTEX_MAX, *out, sa(w->p->zero), out) &&
+           (!equal || emit(w, SGX535_VERTEX_MAD, *out, negated(sa(w->p->one)), sa(w->p->one), out));
+}
 /* Of two 32-bit operands (integers are floats by now) or, for ine, ixor and ieq, two 1-bit
  * Booleans. */
 static bool compare(struct work *w, const nir_alu_instr *x, const struct sgx535_vertex_source *s,
@@ -454,6 +474,8 @@ static bool compare(struct work *w, const nir_alu_instr *x, const struct sgx535_
         op == nir_op_flt || op == nir_op_slt || op == nir_op_fge || op == nir_op_sge;
     const bool complement = op == nir_op_fge || op == nir_op_sge || op == nir_op_feq ||
                             op == nir_op_seq || op == nir_op_ieq;
+    if (!bools && !ordering && x->no_signed_wrap)
+        return own_nan(w, s[0], complement, out);
     return nir_src_bit_size(x->src[0].src) == (bools ? 1u : 32u) &&
            step(w, s[0], s[1], !ordering, complement, bools || exact_difference(x), out);
 }
@@ -1410,7 +1432,8 @@ static bool texture_words(struct work *w, uint32_t sampler, uint32_t *out)
     return true;
 }
 
-/* The size of level 0, which only the lowering of a rectangle read asks for: words of the draw. */
+/* The size of level 0, which the lowering of a rectangle read or of gradients asks for: words of the
+ * draw. */
 static bool texture_size(struct work *w, const nir_tex_instr *t)
 {
     const int lod = nir_tex_instr_src_index(t, nir_tex_src_lod);
@@ -1443,8 +1466,6 @@ static bool texture(struct work *w, const nir_tex_instr *t)
     switch (t->op) {
     case nir_texop_txl:
         break;
-    case nir_texop_txd:
-        return refuse(w, "vertex texture gradients");
     case nir_texop_txf:
         return refuse(w, "vertex texture fetch");
     case nir_texop_txs:
@@ -2197,9 +2218,15 @@ static enum sgx535_vertex_status vertex_ir(const struct nir_shader *source,
              (nir_lower_io_options)0);
     NIR_PASS(_, s, nir_shader_alu_pass, sgx535_nir_lower_sincos, nir_metadata_control_flow, NULL);
     /* The vertex stage has no derivatives: a read without a LOD is LOD 0. A projective, 1D or
-     * rectangle read becomes a 2D one. */
-    const nir_lower_tex_options tex = {
-        .lower_txp = ~0u, .lower_rect = true, .lower_1d = true, .lower_invalid_implicit_lod = true};
+     * rectangle read becomes a 2D one, and one with gradients a read at their LOD. */
+    const nir_lower_tex_options tex = {.lower_txp = ~0u,
+                                       .lower_rect = true,
+                                       .lower_1d = true,
+                                       .lower_txd = true,
+                                       .lower_invalid_implicit_lod = true};
+    uint32_t rectangles = sgx535_nir_rectangles(s);
+    NIR_PASS(_, s, nir_shader_tex_pass, sgx535_nir_gradient_level, nir_metadata_control_flow,
+             &rectangles);
     NIR_PASS(_, s, nir_lower_tex, &tex);
     NIR_PASS(_, s, nir_lower_flrp, 32, false);
     NIR_PASS(_, s, nir_lower_alu_to_scalar, NULL, NULL);
@@ -2255,6 +2282,7 @@ static enum sgx535_vertex_status vertex_ir(const struct nir_shader *source,
     w.divergent_loop = divergent_loop(impl);
     if (condition)
         each_instance(&w, impl);
+    NIR_PASS(_, s, nir_shader_alu_pass, mark_own_compare, nir_metadata_all, NULL);
     if (w.branching)
         NIR_PASS(_, s, nir_convert_from_ssa, true, true);
     ok = read_vertex(&w, impl);

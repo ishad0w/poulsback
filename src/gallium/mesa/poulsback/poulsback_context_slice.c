@@ -269,7 +269,6 @@ static int slice_hold(struct poulsback_context *c, int error)
 
 static int slice_reclaim(struct poulsback_context *c, struct poulsback_slice *s)
 {
-    poulsback_resource_spares_drop(c->base.screen);
     if (c->last_fence) {
         bool done =
             c->base.screen->fence_finish(c->base.screen, NULL, c->last_fence, OS_TIMEOUT_INFINITE);
@@ -280,6 +279,7 @@ static int slice_reclaim(struct poulsback_context *c, struct poulsback_slice *s)
     int e = poulsback_ws_render_reap(c->render);
     if (!e)
         e = poulsback_ws_render_reap(s->render);
+    poulsback_resource_reclaim(c->base.screen);
     return e == -EBUSY ? 0 : e;
 }
 

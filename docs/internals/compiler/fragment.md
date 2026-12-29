@@ -92,6 +92,28 @@ A change of the sampler that changes this gives another body. A draw with any ot
 refused as "varying loop effect or flow". The adapter knows no sampler, so it unrolls a bounded loop
 with an implicit read as before.
 
+#### Levels and filters made in USE
+
+Where USE picks the level or the filter of a read (a chain in rows, two filters on one level, a
+padded volume or cube, a cube from a level above its first), it takes the coordinate's gradients.
+Uniform flow admits these reads in an if and in a loop. Every pixel of the quad runs the same way
+there, the invalid ones too: a program with such a read has no `.skipinv`, so its counters and
+conditions hold in them, a discarded pixel runs to the end, and the loop cap counts the rounds of
+the whole quad alike.
+
+Such a read leaves nothing behind for another arm or round. It makes its state words in temporaries
+of its own right before it, a branch waits for the samples in flight, and p0 ends at a branch. How
+to check: `level_reads_in_uniform_flow` in `test_sgx535_fs.c`.
+
+In a program with per-pixel flow the pixels of a quad may be in different places, also in an if on a
+uniform inside a per-pixel loop. Its reads stay as named above.
+
+Two reads keep the unit's own level in uniform flow: a power-of-two cube's from level 0, whose level
+in USE costs 39 instructions more, and one under a
+[fraction of a LOD clamp](#lod-and-level-selection). The BGRA8 chain that the clamps hold at one
+level keeps its shorter form
+([stride chains](../mesa/resources.md#bgra8-stride-mip-chains-with-a-linear-mip-filter)).
+
 #### Branch padding and comparisons
 
 The backend pads branches that would share one instruction pair (hypothesis: such
@@ -132,6 +154,8 @@ How the byte-colour searches read an FMAD:
   the source.
 - The uniform colour's search (`sgx535_fs_color_uniform`) reads its
   factors and source as a sum's.
+- An FMAD with a factor of 1.0, as a [folded uniform](#products-with-uniforms-of-0-and-1)
+  leaves it, is to both the sum of its other factor and the source.
 - A source modifier on the FMAD keeps the F32 body.
 
 #### Texture reads in flight
@@ -322,9 +346,36 @@ pass: such an array keeps its trees. A loop whose exit reads such an array
 counts as per-pixel here. A copy of the program that is optimized, its loop
 nests unrolled whole, tells which arrays keep such an index
 (`move_arrays`). Every element read at an index that folds is a literal, also
-of an array in constant memory; a nest over a large table (25 floats) may
-stay a loop and keep the trees. Other indexed
-temporaries become if-else trees of direct accesses, which the screen's
+of an array in constant memory.
+
+An array that a loop's counter indexes goes to memory as well where the loop still
+stands at that point, as the outer loops of a nest do: only the innermost ones have
+unrolled. So does one read behind the loops at an index that they computed. A read of memory is one
+instruction for the unroller, a tree as many as the array has elements. So a nest over a table of 25
+vec4 unrolls and has the instructions of the sum written out by hand, and one that is too long to
+unroll fetches in each round.
+
+Only for a program with an array that moves for this reason alone, in the first form tried or in the
+one that `best_form` ends with, is the form with that array a variable made as well
+(`COUNTED_TREES`). `from_nir` takes that second form where it compiles, unless the one with the array
+in memory compiles too and has the lower [price](#unrolling-a-per-pixel-loop), or at the same price
+the shorter IR. Prices compare the forms only where every pixel runs the rounds they count. So the
+variable stays where a loop without a static bound is left in either form, or per-pixel flow is: how
+early pixels leave is not known, and a loop of trees that most leave at once runs less than all its
+rounds unrolled.
+
+How to check:
+
+- only the array in memory compiles: [fs-array-const-nest.frag](../../../tests/compiler/fs-array-const-nest.frag),
+  [fs-array-const-nest-long.frag](../../../tests/compiler/fs-array-const-nest-long.frag);
+- both do, and memory is taken: [fs-array-const-nest-memory.frag](../../../tests/compiler/fs-array-const-nest-memory.frag);
+- both do, and the variable is taken: [fs-array-const-nest-skip.frag](../../../tests/compiler/fs-array-const-nest-skip.frag) by its price,
+  [fs-array-const-nest-early.frag](../../../tests/compiler/fs-array-const-nest-early.frag) and
+  [fs-array-const-nest-leave.frag](../../../tests/compiler/fs-array-const-nest-leave.frag) for their per-pixel exits,
+  [fs-array-const-nest-selects.frag](../../../tests/compiler/fs-array-const-nest-selects.frag) and
+  [fs-array-const-nest-fetch.frag](../../../tests/compiler/fs-array-const-nest-fetch.frag) beside an indexed uniform.
+
+Other indexed temporaries become if-else trees of direct accesses, which the screen's
 `indirect_temp_addr` leaves to this front end.
 
 A program those trees exhaust (phis, instructions, or temporaries with its own key,
@@ -544,9 +595,15 @@ predicate for a branch, a sole discard or [predicated moves](#conditions). inf -
 tests unequal. So `==` and `!=` of two float operands that are not finite constants test max(|d|, 0)
 instead (MAX returns the non-NaN operand):
 
-- inf equals inf, and a NaN operand compares equal as in the vertex
-  stage.
+- inf equals inf, and a NaN operand compares equal to any other value, as in the
+  vertex stage.
 - The compare costs one more instruction, the MAX, and by TEST two, the difference and the MAX.
+
+A value compared with itself is a program's own test for a NaN, and answers as IEEE 754 says in both
+stages: `x != x` holds for a NaN alone. The adapter makes `|x| >= 0` of `x == x`, false for a NaN
+alone, and `max(|x|, -1) < 0` of `x != x`: MAX gives -1 for a NaN and a number not below 0 for all
+else, an infinity too. Neither costs more than the difference and the MAX. How to check:
+`check_own_nan` in `test_fs_nir.cpp`, both stages.
 
 TEST takes any two operands. A difference made for `movc` or MAX costs a copy of the first one where
 neither is a temporary or PA (two uniforms).
@@ -748,9 +805,17 @@ lane (`outside_uniform`). GLSL leaves the value undefined, but the program is
 legal where no pixel uses it: in the last round of a loop over all of `s` that
 reads `s[i + 1]` behind an exit every pixel takes before. Such a dword is no
 constant of the draw, so the buffer need not hold it, and the uniform that lies
-there is not read.
+there is not read. The read keeps the lanes inside alone: before the first uniform there
+is no dword at all
+([fs-uniform-struct-below.frag](../../../tests/compiler/fs-uniform-struct-below.frag)).
 
 This is told by the variable's size, before the offset joins its first dword.
+A large nest of loops can fold an offset only after integers have become floats, as each
+optimization run ends after 64 rounds. So both steps run once before that change and once after the
+last constant folding, where the offset is read as a float
+([fs-uniform-array-late-offset.frag](../../../tests/compiler/fs-uniform-array-late-offset.frag),
+[fs-uniform-array-late-below.frag](../../../tests/compiler/fs-uniform-array-late-below.frag)).
+
 Any other uniform dword that a draw's buffer does not hold, of an array too,
 skips the draw (`a constant a draw cannot supply`), as does one of a read whose
 variable has no known size.
@@ -822,13 +887,14 @@ body with too many uniforms is counted as above, with the literals that remain i
 
 A program keeps `.skipinv` on its words unless it needs the quad's invalid
 pixels: then no word carries it (derivatives, an implicit-LOD or biased read
-that is not direct, any read of a chain whose level is chosen in USE, per-pixel flow).
+that is not direct, any read that chooses its texture words in USE, per-pixel flow).
 
 The texture unit reads in the invalid pixels as well: an SMP never carries `.skipinv`. Its
 coordinates and LOD may be stale there, since nothing takes the result. Its three state words may
-not, because they hold the texture's address. In SA they are the same for every pixel. A chain's
-read (`chain_levels`) copies the chosen level's words to temporaries, so at an explicit LOD
-too the program computes them in every pixel. How to check: `sample_state_valid` in
+not, because they hold the texture's address. In SA they are the same for every pixel. The
+read of a chain in rows, a depth chain or a padded volume's chain (`words_in_temporaries`) copies
+the chosen level's words to temporaries, so at an explicit LOD too the program computes them in
+every pixel. How to check: `sample_state_valid` in
 `test_sgx535_fs.c`, which every program of that test passes through.
 
 In a program without control flow, the words after the last derivative or such read feed
@@ -1582,9 +1648,9 @@ from constants, ints and bools alone, and
 - the fetch is from a constant table and the program had a loop when the table moved to memory, also
   if the loop unrolled after that (the adapter marks these fetches). No table's index counts so
   where one of the tables is also read at the counters of loops that unroll, and at no other index
-  that uniforms alone do not give: with the uniform index folded that table would stay a variable,
-  which those loops read in trees, many times the instructions of the fetches. (An index more than
-  eight operations from its uniforms is taken for one they do not give.)
+  that uniforms alone do not give: each value's variant would save little more than that fetch, for
+  a compile. (An index more than eight operations from its uniforms is taken for one they do not
+  give.)
 
 Most of these reads would be selects if they were not fetched, and a select's index is a candidate
 as well. The index of an array too large for selects is a candidate too, beside a derivative.
@@ -1751,19 +1817,19 @@ Under the keys `sgx535_fs_fold_products`, once and on the program as written (on
 product with 0, a factor of 1 in a product alone and a term of 0. A finite value times +0.0 is a
 zero, so the folded values differ at most in a zero's sign or a NaN's payload, which those uses pass
 on as such and COLOR0's byte pack removes (+-0.0 and every NaN pack to 0). A 1.0 before a sum stays
-in its MAD, which costs what the ADD would.
+in its MAD, which costs what the ADD would; the byte forms of a colour read it as the ADD.
 
 `sgx535_fs_compile` keeps the folded program only when it links no longer and no wider than the
 unfolded one for a plain colour write.
 
 #### Reductions
 
-Two of the draw's checks look at the program's shape: the [F16x2 matrix](#f16x2-colour-matrix) and an
-alpha that is 1.0, which needs no blend. Behind a matrix that a fold removes they find more, so
-`poulsback_fragment.c` keeps them for each form of the program (`struct reduction`): the whole one,
-and one for each pair of keys a draw asked for. A texel through an identity and an opacity is one
-instruction then, and two planes of video through their own matrix and an identity take the F16x2
-form.
+Three of the draw's checks look at the program's shape: the [F16x2 matrix](#f16x2-colour-matrix), an
+alpha that is 1.0, which needs no blend, and the uniform colour. Behind a matrix that a fold removes
+they find more, so `poulsback_fragment.c` keeps them for each form of the program
+(`struct reduction`): the whole one, and one for each pair of keys a draw asked for. A texel through
+an identity and an opacity is one instruction then, and two planes of video through their own matrix
+and an identity take the F16x2 form.
 
 A program has at most three such pairs in its life, the first three its draws ask for, and the whole
 program as the fourth form (`REDUCTIONS`), as many as it keeps bodies. A draw with another pair
@@ -1774,15 +1840,40 @@ of its work](#work-on-uniforms). Each pair needs a body for every other part of 
 changes, as a texture's form: where more than four bodies take turns, they replace each other and
 compile again.
 
-1.0 counts for less in two places, which saves a pair:
+1.0 counts for less in four places, which saves a pair:
 
 - a uniform colour in [0, 1] that may enter in bytes takes one instruction whatever it holds, and
-  fades pass 1.0;
+  fades pass 1.0. Only the channels that the colour reads are meant: a light colour whose fourth
+  dword is another uniform, the alpha, is no part of it. The driver must see that bytes can take
+  the whole colour: each channel is sums and products of that uniform, texels and varyings alone, or
+  a constant as the alpha of an opaque colour (`bytes` of `sgx535_fs_color_uniform`), which a target
+  without alpha does not read. Bytes take more than that, as (1.0 - texel) x colour, whose 1.0s are
+  folded all the same, at the price of their pairs. Video's fill colour behind its matrix is none,
+  so its 1.0 is folded. A fade there asks for one pair more where all channels leave 1.0 together,
+  else for one for each mix of 1.0 and less, up to the three;
+- the same where the program has such a colour only once the uniforms that it adds are 0, as a
+  wall's texel x (ambient + light map x diffuse). While they are 0 and the colour lies in [0, 1],
+  its 1.0s count together or not at all, so a light that fades channel by channel asks for one pair
+  more and not for each mix. The same holds for a colour that bytes can take only beside other
+  products that are folded, as in texel x tint + glow x its colour while that one is 1.0 or 0: a
+  tint of (1, 1, 0.75) stays whole there. Else, and where a channel of the colour is 0 and folded,
+  the program computes in F32, where each 1.0 alone saves its product;
+- a uniform colour in [0, 1] whose 1.0 leaves every instruction, though bytes cannot take it: it is
+  only added, or the factor of a product that is one FMAD with its sum (`idle_ones` of
+  `sgx535_fs_products`). A column of video's matrix that leaves 1.0 then compiles nothing. The
+  uniforms beside it in its four dwords count too, but not where a sum of products is a factor
+  itself (`lit`): bytes may take that sum once each 1.0 is folded;
 - a matrix that the whole program computes in F16x2 needs its coefficients of 1.0.
 
-How to check: `zero_uniform_products`, `random_products`, `colour_matrix_of_0_and_1` and
-`kernel_taps_of_0` in `test_sgx535_fs.c`, `colour_matrix_turns` and `uniform_colour_turns` in
-`test_blitter_fs.c`.
+Each form looks for its uniform colour itself, as the fold of a light colour leaves the alpha as the
+only one. It takes another uniform than the whole program's only where bytes can take the form's
+whole colour. The fold of a channel can hide the shape of a fog, and the search then finds the fog's
+own colour, with which neither the form nor the whole program has bytes. The draw checks the
+channels that the whole program reads too, since the compile may keep that one.
+
+How to check: `zero_uniform_products`, `wall_of_ones`, `random_products`, `colour_matrix_of_0_and_1`
+and `kernel_taps_of_0` in `test_sgx535_fs.c`, `colour_matrix_turns`, `uniform_colour_turns`,
+`wall_colours`, `lit_ones`, `wall_folds`, `filled_matrix` and `summed_ones` in `test_blitter_fs.c`.
 
 ### F16x2 colour matrix
 
@@ -1852,15 +1943,25 @@ a fraction in USE (`fractional_lod_clamp`) where it matters:
 
 The chain then has second words, of the whole view, without a bias. A read outside control flow
 computes lambda from the texture's own size, adds the shader's bias and the sampler's within the
-limit of their sum, clamps, and samples at that explicit LOD. That is 18 instructions more than the
-unit's own implicit read of a coordinate made in USE and 20 more than one of an iterated coordinate,
-5 more with a sampler bias or one of the read. A read at an explicit LOD takes 3 more, 8 with a
-sampler bias, and 2 more again where its coordinate is made in USE.
+limit of their sum, clamps, and samples at that explicit LOD. One at a LOD of its own does so from
+that LOD, inside uniform control flow too. That is 18 instructions more than the unit's own implicit
+read of a coordinate made in USE and 20 more than one of an iterated coordinate, 5 more with a
+sampler bias or one of the read. A read at an explicit LOD takes 3 more, 8 with a sampler bias, and
+2 more again where its coordinate is made in USE.
+
+Where the first words only lack the bias that a read at a LOD of its own needs (a MIN_LOD that starts
+them at level 4 or above without a sampler bias, at a lower one with a negative one, with more than
+one level left), the second words serve such reads alone, inside uniform control flow too. Every
+other read of the sampler stays the unit's, with the words, the level and the length that it has in
+a program without them (`fractional_lod_clamp` 3, and 4 with a sampler bias). Under
+`NEAREST_MIPMAP_*` a clamp at a half (3.5) is given to USE 1/64 lower: the unit
+[rounds a half up](../../hardware/shaders.md#a-lod-of-a-half), where GL takes the lower level.
 
 The first words stay for the reads that have no such form:
 
-- all of a sampler that the program also reads inside control flow, the reads outside it too, since
-  a gradient made there does not serve the clamp;
+- all of a sampler that the program also reads inside control flow without a LOD of the read's own,
+  the reads outside it too, since a gradient made there does not serve the clamp;
+- in a program with per-pixel flow all of a sampler that it reads inside control flow at any LOD;
 - all of a program that has no registers or constants left for it;
 - a NEAREST minification with a LINEAR magnification filter;
 - a wrap, a filter or a decode that USE makes;
@@ -1875,7 +1976,10 @@ They start at a whole level (`words_min_lod`):
   MIN_LOD's whole part counts where the level above it would leave a read with a
   LOD of its own without a bias in the words (3.75: level 3 without a sampler
   bias), and on a cube, whose words name level 0 and whose fraction USE has
-  ([`padded_min`](#the-level-of-a-power-of-two-cube)).
+  ([`padded_min`](#the-level-of-a-power-of-two-cube)). A resampled copy's words
+  hold two such biases, the sampler's and the one with the copy's part: they
+  start lower only where neither has room (33 x 33 texels start at level 4 for
+  3.75, and at 3 for 2.75).
 - Under linear mip filtering, where GL blends two levels, it is MIN_LOD's whole
   part.
 - Where MIN_LOD lies between 0.5 and 1 and nothing in the words holds it, a LINEAR
@@ -1971,7 +2075,7 @@ A 2D read of one level whose min and mag filters differ (`depth_levels` 1), of a
 wrap, is the bilinear read with GL's choice before it: the lambda of
 [a chain](#lod-and-level-selection), biased and clamped, sets a flag where the filter it takes is
 nearest, and the flag moves the place to that texel and its weights to 0. That is at most 40
-instructions more than the bilinear read. An implicit read inside control flow is refused.
+instructions more than the bilinear read.
 
 #### LOD and level selection
 
@@ -2009,24 +2113,38 @@ reads keep the form of the two filters:
 - a volume with a side that is not a power of two, under a mip filter and a
   MAX_LOD: USE clamps its LOD, and no other form takes a shader's bias.
 
+Where USE chooses a level or a filter from gradients, a read at a LOD of its own takes that LOD
+instead: in every form of a 2D chain, of a volume and of a cube. It needs no gradients. Where the
+choice compares rho squared, 2 · 4^(k − 1) for level k, the explicit read compares its LOD with
+k − 1/2 (`level_edge`). A shader's bias has fewer forms.
+
 Clamps that leave one level of a chain in rows make a read of one level: the
 words and the `TEXSIZE` constants that USE filters with name that level.
 
 GLSL 1.20 fragment programs name a LOD only through `GL_ARB_shader_texture_lod` (the screen's
-`fragment_shader_texture_lod` cap). It is not offered, as a program with another way would lose
-draws: refused are gradients of a rectangle texture and the LOD of a cube whose side is no power of
-two. `MESA_EXTENSION_OVERRIDE=+GL_ARB_shader_texture_lod` turns it on for a test. Its reads with
-gradients of their own (`texture2DGradARB` and the like) become reads at the LOD that
+`fragment_shader_texture_lod` cap; Mesa has no form of it for OpenGL ES). A program can ask for the
+extension and has another way without it, so an explicit read should draw wherever its implicit one
+does. It is refused by name where the words lack its bias, as above, and the sampler has no second
+words: under CLAMP_TO_BORDER, for RGBA16F and for a volume, in a program without room for them, and
+inside control flow of a program with per-pixel flow.
+
+Its reads with gradients of their own (`texture2DGradARB` and the like) become reads at the LOD that
 `nir_lower_tex` makes of the gradients and the texture's size, raised to −30 where it is less:
 gradients of zero would make it minus infinity. That costs one instruction for each read, and none
-where the gradients are the constant zero. A rectangle texture's are refused because the state
-tracker has divided its coordinates by the size, but not the gradients.
+where the gradients are the constant zero. The size is that of the view's first level (`TEXSIZE`),
+also where the words name a cube's chain from level 0 (`POT_BASE`). The state tracker divides a
+rectangle texture's coordinates by its size, but not its gradients: their LOD is made without the
+size (`sgx535_nir_gradient_level`).
 
-An explicit LOD still takes object/unit bias. GL 2.1 magnification uses
-only the base level, with its 0.5 crossover for mag LINEAR and either
-`NEAREST_MIPMAP_*` min filter. Nearest mip selection keeps the lower
-level at an exact half-level tie; linear mip selection blends two reads
-by the fractional lambda.
+An explicit LOD still takes object/unit bias, but not the part of the words' bias that makes up for
+the larger levels of a
+[resampled copy](../mesa/resources.md#bgra8-stride-mip-chains-with-a-linear-mip-filter): only
+gradients see those (`lod_copy`). GL 2.1 magnification uses only the base level, with its 0.5
+crossover for mag LINEAR and either `NEAREST_MIPMAP_*` min filter. Nearest mip selection in USE keeps
+the lower level at an exact half-level tie; where the unit chooses the level, a LOD of exactly
+k + 1/2 that a program names reads
+[one level higher](../../hardware/shaders.md#a-lod-of-a-half) than OpenGL says. Linear mip selection
+blends two reads by the fractional lambda.
 
 A shadow compare (GL table 3.27) on a chain passes per tap inside each level's
 read as the bilinear shadow read above (a nearest filter weights one tap), and a
@@ -2058,20 +2176,21 @@ R included:
 - each tap flags and clamps S and T;
 - every tap is the nearest volume read of three coordinates and no LOD.
 
-A single-plane NPOT volume's implicit nearest or linear read wraps each
+A single-plane NPOT volume's nearest or linear read, implicit or at a LOD, wraps each
 logical axis in USE, scales each nearest tap to the stored extent, and
 bounds it to logical texel centres. Linear weights and border flags use
 logical coordinates before that mapping.
 
 Under mixed filters (`SGX535_FS_VOLUME_MIN_LINEAR`, `_MAG_LINEAR`) the
 read first takes rho squared from the coarse gradients of all three
-coordinates at the logical size; at most 1 magnifies. A NEAREST choice
+coordinates at the logical size; at most 1 magnifies, as a LOD of the read's own does up to 0. A
+NEAREST choice
 runs the linear read with its fractions zeroed (tap 0 at floor(u N)).
 
 Under a mip filter (`SGX535_FS_VOLUME_MIP`, `volume_levels`,
 `volume_filter`):
 
-- lambda is 0.5 log2 of that rho squared plus the sampler's bias and a
+- lambda is 0.5 log2 of that rho squared, or the read's own LOD, plus the sampler's bias and a
   biased read's own (`texture3D(s, p, bias)`), clamped to the
   LOD range (`LOD`; the view keeps the whole chain, since a
   fractional MAX_LOD reads the level above it);
@@ -2111,11 +2230,9 @@ view.
 | --- | --- |
 | `REMAP` | one level whose filters agree (the unit's LOD does not matter) |
 | `FILTER` | a one-level cube whose min and mag filters differ (a mipmapped cube under them is refused by name), with the LOD of the quotient rule (plus the read's bias, or the read's own LOD) replacing the unit's |
-| `CHAIN` | min and mag NEAREST under NEAREST_MIPMAP_NEAREST over 2 to 11 levels, the level chosen in USE from thresholds of rho squared and read with that level as the LOD |
+| `CHAIN` | min and mag NEAREST under NEAREST_MIPMAP_NEAREST over 2 to 11 levels, the level chosen in USE from thresholds of rho squared, or of the read's own LOD, and read with that level as the LOD |
 
-`CHAIN` and a `FILTER` read without a LOD need the quad's gradients, so they are refused inside
-control flow, and a chain takes no explicit LOD and no bias. Texture compare, 2D reads and bordered
-wraps are refused.
+A chain takes no bias. Texture compare, 2D reads and bordered wraps are refused.
 
 #### The level of a power-of-two cube
 
@@ -2140,8 +2257,9 @@ adds to a replaced LOD, and only the whole part of MIN_LOD. A fraction that chan
 (`padded_min`) is one FMAX more in USE. With a bias in the shader, USE adds the sum of both biases
 within the limit, takes the sampler's off, within the limit too, and clamps. The draw's `LOD` bias
 is the sampler's own, since a shader's may take back what is past the limit; its clamps are less by
-the bias that the words hold. The level is up to 1/16 off under a sampler bias between eighths. A
-read whose level USE cannot make (inside control flow, or by a LOD of its own), and every such read
+the bias that the words hold. A read at a LOD of its own is the unit's, but for `padded_min`, where
+USE raises the LOD to MIN_LOD. The level is up to 1/16 off under a sampler bias between eighths. A
+read whose level USE does not make (from gradients inside control flow), and every such read
 of a program that does not fit, is the unit's.
 
 `POT_BASE` applies, where the minification and magnification filters agree, to a view that starts
@@ -2156,8 +2274,10 @@ reads that level, the unit's read.
   size of the first level (`padded_first`), adds the shader and sampler bias within the bias limit,
   clamps to MIN/MAX_LOD (`LOD`) and adds the first level again.
 - Without a mipmap filter, or on a one-level view, its levels end at the
-  first, which it reads without gradients (so also inside control flow).
-- It takes implicit and biased reads; no unit read stands in.
+  first, which it reads without gradients.
+- A LOD of the read's own counts from the first level already: USE adds the sampler's bias, clamps
+  and adds the first level, without gradients.
+- No unit read stands in.
 
 #### Evidence
 

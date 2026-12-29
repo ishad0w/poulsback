@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 /* Buffer storage (poulsback_slab.h) on fake BOs: placement, zeroing, slab
- * reuse, the empty-slab bound, busy storage, renames and their failure, and a
+ * reuse, the empty-slab bound and its trim, busy storage, renames and their failure, and a
  * seeded random run against a byte model of every buffer, including storage
  * kept for jobs, with pins and repeated and falling reports, that checks each
  * placement is first fit. Every BO the allocator took is freed at the end.
@@ -224,6 +224,40 @@ static void retention(void)
     CHECK(fake_live == POULSBACK_SLAB_KEEP + 1u);
     poulsback_slab_free(s, big);
     CHECK(fake_live == POULSBACK_SLAB_KEEP);
+    destroy(s);
+}
+
+/* A trim frees the empty slabs and no other: storage in use and storage kept for a job stay where
+ * they are. Afterwards empty slabs are kept again, as many as before. */
+static void trimmed(void)
+{
+    struct poulsback_slab *s = create();
+    struct poulsback_slab_entry *e[POULSBACK_SLAB_KEEP + 1], *used, *kept;
+    poulsback_slab_trim(s);
+    for (unsigned round = 0; round < 2; round++) {
+        const unsigned frees = fake_frees;
+        for (unsigned i = 0; i < POULSBACK_SLAB_KEEP + 1; i++)
+            e[i] = alloc(s, SLAB);
+        used = alloc(s, 1000);
+        kept = alloc(s, SLAB);
+        memset(used->cpu, 0x21, 1000);
+        memset(kept->cpu, 0x43, SLAB);
+        const uint8_t *kept_bytes = kept->cpu;
+        poulsback_slab_use(kept, round + 1u);
+        poulsback_slab_free(s, kept);
+        for (unsigned i = 0; i < POULSBACK_SLAB_KEEP + 1; i++)
+            poulsback_slab_free(s, e[i]);
+        CHECK(fake_live == POULSBACK_SLAB_KEEP + 2 && fake_frees == frees + 1);
+        poulsback_slab_trim(s);
+        CHECK(fake_live == 2 && filled(used->cpu, 1000, 0x21) && filled(kept_bytes, SLAB, 0x43));
+        poulsback_slab_trim(s);
+        CHECK(fake_live == 2);
+        poulsback_slab_complete(s, round + 1u);
+        poulsback_slab_free(s, used);
+        CHECK(fake_live == 2);
+        poulsback_slab_trim(s);
+        CHECK(!fake_live);
+    }
     destroy(s);
 }
 
@@ -496,9 +530,9 @@ static void random_run(void)
 {
     struct poulsback_slab *s = create();
     uint64_t submitted = 0, completed = 0, reported = 0;
-    unsigned renames = 0, kept_max = 0, allocations = 0, pins = 0, falls = 0;
+    unsigned renames = 0, kept_max = 0, allocations = 0, pins = 0, falls = 0, trims = 0;
     for (unsigned step = 0; step < 40000; step++) {
-        uint32_t op = random32() % 120u;
+        uint32_t op = random32() % 121u;
         struct model *m = live_count ? &live[random32() % live_count] : NULL;
         if (op < 20 && live_count < BUFFERS) {
             uint32_t bytes = random_size();
@@ -575,6 +609,17 @@ static void random_run(void)
                 unpin(k);
         } else if (op >= 114 && op < 117) {
             report(s, reported); /* the same report again */
+        } else if (op == 120) {
+            poulsback_slab_trim(s);
+            for (unsigned h = 1; h <= FAKES; h++) {
+                bool held = !fakes[h - 1u].live;
+                for (unsigned i = 0; i < live_count && !held; i++)
+                    held = live[i].e->handle == h;
+                for (unsigned i = 0; i < kept_count && !held; i++)
+                    held = kept[i].e->handle == h;
+                CHECK(held);
+            }
+            trims++;
         } else if (op >= 117) {
             /* A frame became a job: the report falls. */
             report(s, reported = random32() % (completed + 1u));
@@ -602,9 +647,9 @@ static void random_run(void)
         free(kept[--kept_count].bytes);
     CHECK(fake_live <= POULSBACK_SLAB_KEEP);
     destroy(s);
-    printf("poulsback-slab: random run: %u allocations, %u renames, %u pins, %u falls, %u kept at "
-           "most, %u BOs\n",
-           allocations, renames, pins, falls, kept_max, fake_allocs);
+    printf("poulsback-slab: random run: %u allocations, %u renames, %u pins, %u falls, %u trims, "
+           "%u kept at most, %u BOs\n",
+           allocations, renames, pins, falls, trims, kept_max, fake_allocs);
 }
 
 /* An open frame's pin keeps storage busy whatever the completion report;
@@ -705,6 +750,7 @@ int main(void)
     placement();
     reuse();
     retention();
+    trimmed();
     busy();
     pinned();
     repeated();
@@ -712,7 +758,8 @@ int main(void)
     rename_zero();
     failure();
     random_run();
-    printf("poulsback-slab: placement, reuse, retention, busy, pins, repeated reports, rename, "
-           "failure, random run PASS\n");
+    printf(
+        "poulsback-slab: placement, reuse, retention, trim, busy, pins, repeated reports, rename, "
+        "failure, random run PASS\n");
     return 0;
 }

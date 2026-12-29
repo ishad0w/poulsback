@@ -125,10 +125,10 @@ struct state {
             } stipple[2];
             uint8_t stipple_unit;
             struct poulsback_room room[ROOMS]; /* of BACKEND, UNGUARDED, STIPPLE and SPRITE */
-            /* the program with GL_COORD_REPLACE's reads for the units of SPRITE_MASK (0: none made
-             * yet); NULL with SPRITE_REFUSAL */
+            /* the program with GL_COORD_REPLACE's reads for the units of SPRITE_MASK, or with a
+             * smooth point's edge (0: none made yet); NULL with SPRITE_REFUSAL */
             struct poulsback_fragment *sprite;
-            uint8_t sprite_mask;
+            uint16_t sprite_mask;
             char sprite_refusal[64];
             /* Variants without the texture projector of units whose bound TEXk.w is known to be
              * 1.0. */
@@ -138,6 +138,7 @@ struct state {
                 bool tried;
             } unproj[4];
             uint8_t proj_mask;
+            uint16_t sprite_units; /* poulsback_nir_sprite_units */
             uint8_t unproj_next;
             /* the program without an if round its per-pixel loops, for the draws that test alpha or
              * write stencil, made at the first of them (TRIED); NULL: refused */
@@ -342,7 +343,9 @@ enum poulsback_capacity {
     CAPACITY_LOOP, /* a job started early by the loop budget */
     CAPACITY_KINDS
 };
-/* Submits the open frame and waits for the context's last job. Zero when a retry may find room. */
+/* Submits the open frame, waits for the context's last job and has the screen give back what it
+ * keeps idle (poulsback_resource_reclaim). Zero when a retry may find room; after a failed job
+ * nothing is given back. */
 int poulsback_context_reclaim(struct poulsback_context *);
 /* A frame dropped with refusal E: counted, named once per context. */
 void poulsback_context_frame_dropped(struct poulsback_context *, int e);
@@ -822,7 +825,8 @@ enum {
     DECLINED_TWIN = 2,
     DECLINED_FOLD = 4,
     DECLINED_ROOM = 8,
-    DECLINED_FOLD_ROOM = 16
+    DECLINED_FOLD_ROOM = 16,
+    DECLINED_FACES = 32
 };
 struct poulsback_context {
     struct pipe_context base;
@@ -924,8 +928,10 @@ struct poulsback_context {
     uint32_t run_extra;
     /* the backend refused the current call's fragment program, undrawn (0: it did not): its
      * containers within one period read without USE, else the twin or the uniform-value variant, or
-     * the program for a value that waits, or for its constants (DECLINED_*) */
+     * the program for a value that waits, or for its constants, or one list for two faces
+     * (DECLINED_*) */
     uint8_t declined;
+    bool faces_apart; /* the current call is an ordered pair for its stencil (polygon_pair) */
     /* of the draw being prepared (docs/internals/mesa/draw-state.md#cache-and-compile-budget): the
      * program draws a value that it has not seen in an earlier frame, unless it proves unable to;
      * a uniform-value variant was chosen, whether or not the backend then refused it, and it was

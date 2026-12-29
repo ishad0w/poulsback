@@ -269,9 +269,39 @@ move more only for a value that it computes anew and the code behind the loop re
 and the one the top found then exist side by side. When an outer loop
 leaves by its own exit in the round in which the cap ended an inner one, its values are the exit's.
 
-One gap remains: a fragment value that a round computes anew and does not hand on is undefined
-behind a loop that was entered with the cap used up: by an earlier or an outer loop, or at a cap of
-0 any loop.
+A fragment value that a round computes anew and does not hand on has no value behind a loop that was
+entered with the cap used up: by an earlier or an outer loop, or at a cap of 0 any loop. When the
+draw cannot know the bound of all the program's loops, a register holds such a value
+(`keep_values`): 0 from in front of the outermost loop it is read behind, then what each round
+stores. The values that every whole round of the program's first outermost loop makes, outside its
+inner loops, need none, since every draw gives that loop a round: only one with more than 100 reads
+a round (`SGX535_LOOP_SURE_READS`, each texture instruction counted as the most reads it can become)
+could get a cap of 0, and it keeps them (`sure_loop`). The code behind the loop reads what the last
+round stored, or 0 where none did. That costs an instruction in front of the loop, one a round and a
+temporary for each such component; a uniform needs none, and neither do the parts of a vector that
+the rounds hand on: the vector is put together behind the loop (`vectors_behind`). Under an `if`
+that pixels decide alone around loops that they run alike, the values are in registers already:
+those that only the rounds write get the 0 in front of the outermost loop (`keep_registers`), at
+most an instruction for each component and none in the rounds. Only the registers that a round reads
+before all its other code are read before the top tests the cap; one read later is a value that the
+round computes (`ahead_of_cap`).
+
+A loop the cap ends does not leave every value as one and the same round had it. The top hands the
+values of the next round on before it tests the cap. So a copy of such a value (`h = a; a = f(a);`)
+is the newest one behind the loop, as `a` is, and not the one before it. And where no round ran, a
+value is 0 or the one from before the loops, whichever its variable held: an outer loop hands what
+it has to the inner one before it tests the cap, and an `if` that became an exit of the loop leaves
+NIR no value from before it.
+
+Two gaps remain, where such a value is undefined behind a loop that no round entered. Only a draw
+whose rounds pass the cap meets them.
+
+- A program whose loops all have known bounds does not pay for this. Its draw is reported.
+- A program that has no room for these registers goes without all of them (`drop_kept`): where it
+  would be refused with them, or would need [local memory](fragment.md#temporaries-by-spill), it
+  computes what it would if no value were held; its registers and a few moves may differ. The
+  instructions that hold them bear a mark in the IR, so that this is decided for each compile, and
+  only a program that has some is compiled again.
 
 ### Known bounds
 

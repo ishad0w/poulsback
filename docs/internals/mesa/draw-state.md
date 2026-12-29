@@ -49,7 +49,33 @@ Which size a draw uses:
 - Otherwise the state size is. Where that is 1, st adds no store, so a draw links
   the default 1.0 and not the size the program stores, which GL does not draw.
 
-Smooth points have the range 1 to 1 and are drawn aliased.
+### Smooth points
+
+Under `GL_POINT_SMOOTH` without `GL_POINT_SPRITE` and multisampling (st's `point_smooth`) a point is
+a disc, and the alpha of each pixel is multiplied by the part of it that the disc covers. The
+hardware has no coverage, so the disc is a sprite with a program for its edge:
+
+- `create_rasterizer` makes the state a sprite's, with a unit of its own
+  (`POULSBACK_SMOOTH_POINT`) in place of the replaced ones, and its size one pixel larger. So the
+  draw goes the way of [point sprites](#point-sprite-coordinates) and no other draw has a test for
+  it.
+- The square is one pixel larger than the point and holds each pixel that the disc touches. The
+  vertex link adds the pixel to the program's size or to the default (`SGX535_VERTEX_LARGER`). The
+  greatest square has 17 pixels; the hardware was measured to draw up to 40.
+- The variant (`poulsback_nir_sprite_fragment`) takes the distance d of the pixel from the centre,
+  in pixels: the square's side is one over the sprite coordinate's derivative, so a size from the
+  program needs no word of its own. The coverage of a point of size s is s / 2 + 1/2 - d, held to 0
+  to 1. A pixel with less than 1/512 is discarded, so that it keeps its colour and depth without
+  blending too; at 0 a square root one rounding step low would keep the pixels that the disc only
+  meets. This happens before the alpha test, as in GL. The alpha is not clamped before the product:
+  at the edge an alpha above 1 gives a harder edge.
+- A program that has no such variant (a derivative cannot stand beside each loop, a tenth varying
+  leaves no slot, it has no temporaries left at the draw's link, or it
+  [draws only by its uniforms' values](#programs-refused-at-their-creation))
+  draws squares of the asked size without the edge (`hard_points_draw`).
+
+Without blending the edge is not soft: every pixel that the disc touches has the point's colour.
+The points of polygon mode `GL_POINT` stay aliased.
 
 ### Point sprite coordinates
 
@@ -116,7 +142,8 @@ Rasterizer flags:
 | --- | --- |
 | Primitive restart | Not advertised by the screen (`primitive_restart` 0), so no draw carries it. |
 | `GL_LINE_STIPPLE` | Lines only, served by the CPU's count along each line and a [program variant](#line-stipple); points and filled polygons ignore the flag. |
-| Smooth lines, points, polygons | Drawn aliased. Their smooth flags do not change the emitted state. |
+| Smooth lines, polygons | Drawn aliased, a line in the asked width. Their smooth flags do not change the emitted state. |
+| Smooth points | [Sprites with a soft edge](#smooth-points). |
 | Wide lines and points with multisampling on, over a target of one declared sample | Drawn as without multisampling. GL wants rectangular lines and round points there. |
 | Line width | An aliased line is 1 to 16 pixels wide (the screen advertises that range): `gpu_fragment_bind` rounds the rasterizer's `line_width` to the nearest pixel, clamps it, and ISPA 31:28 holds the width minus one; points and triangles keep the field clear. |
 | `GL_POLYGON_STIPPLE` | Filled polygons only, served by a [program variant](#polygon-stipple), with the depth test on or off. |
@@ -670,8 +697,9 @@ flags with a POINT face, are refused.
 
 ### Face-mode pairs
 
-A draw whose two faces have the same mode sends one list with one object. One whose faces differ
-goes out in one of two ways (`polygon_pair`), for every triangle, quad and polygon primitive:
+A draw whose two faces have the same mode sends one list with one object, but for some with
+[two stencil references](#pairs-for-two-stencil-references). One whose faces differ goes out in one
+of two ways (`polygon_pair`), for every triangle, quad and polygon primitive:
 
 | Route | When |
 | --- | --- |
@@ -693,6 +721,23 @@ draw's ISPC words.
 The cull applies per fan triangle, while GL culls a polygon by its whole area.
 Hypothesis: a culled LINE polygon with collinear vertices (a zero-area fan
 triangle) keeps the same boundary edges as without culling.
+
+### Pairs for two stencil references
+
+A program that discards, tests alpha or writes depth feeds back one stencil reference, value mask
+and write mask. Where the faces differ in one of these, the backend declines one list for both
+(`poulsback_two_references`), and the call is drawn again as the ordered pair above
+(`faces_apart`): for each triangle the front face with the back culled, then the back face with the
+front culled. Each half has its own face's stencil state for both faces
+(`poulsback_fragment_one_face`), so its words are those of a culled draw under a one-sided stencil
+test.
+
+- A draw whose other face is culled anyway, and one of points or lines, which take the front face's
+  state, needs no pair: it is one list with the state of the face that it has.
+- A pair costs two hardware draws a triangle, and the faces' order stays. An alpha test that always
+  passes is no test, so its draw stays one list, as does that of any program that does not decide
+  on its pixel.
+- The two halves' constants differ in the feedback words alone.
 
 ### Polygon offset in polygon mode
 
@@ -809,8 +854,9 @@ target and uses blend state slot zero for each pass:
 `GL_NONE` on a window without a depth buffer leaves nothing to draw into: draws and clears end
 there, uncounted. Under an occlusion query, which would count their samples, a draw is refused.
 
-A two-phase visibility test requires equal front/back stencil references, value
-masks and write masks, except the stencil variant below that tests the face.
+A two-phase visibility test feeds back one stencil reference, value mask and write mask, except in
+the stencil variant below that tests the face. A draw whose faces differ in them beside a discard,
+an alpha test or a depth output is a [pair for each primitive](#pairs-for-two-stencil-references).
 
 A program with derivatives draws on every target and in every state like another; only a
 [sampling form](../compiler/fragment.md#derivatives-with-sampling) can refuse its draw.
@@ -956,8 +1002,8 @@ Behind a per-pixel loop the plain program is refused when it writes stencil and 
 a blend or a logic op, unless it discards, tests alpha or writes depth ([per-pixel
 flow](../compiler/fragment.md#uniform-and-per-pixel-control-flow)).
 
-A body that discards, tests alpha or writes depth, with faces that differ, keeps the refusal of a
-visibility test with two stencil references or masks.
+A body that discards, tests alpha or writes depth, with faces that differ, does not test the face:
+its draw is a [pair for each primitive](#pairs-for-two-stencil-references).
 
 ### Varyings, viewport and scissor
 
@@ -1324,7 +1370,12 @@ a compile, is therefore only an attempt. Its call is drawn again with the varian
   program's link; or
 - the program has a loop that its [budget](../compiler/index.md#loop-budget) would cut, which
   gives a wrong picture. The bound of the rounds that the driver knows is never too low. Where it
-  knows none, the loop counts as cut.
+  knows none, the loop counts as cut; or
+- a read takes its gradients
+  [inside an if or a loop](../compiler/fragment.md#levels-and-filters-made-in-use), for a level or a
+  filter that USE makes (`poulsback_fragment_level_in_flow`). A container's read, and one at an LOD of
+  its own, do not count. The program's picture is right, but such a read
+  takes up to hundreds of instructions, and a variant may do without it or without the flow.
 
 Without a compile left, the program's draw stands as it is, or is skipped. Known limit: another
 value of the program can take the frame's one compile from a new value that needs it at once, so a
@@ -1414,9 +1465,8 @@ candidates](../compiler/fragment.md#fold-candidates)), and the program is kept a
   100 frames, and 36 of their draws are skipped.
 - A draw whose key has no variant is skipped with the reason of the program's own refusal: the
   variant is refused too, the budget is spent, or a dword lies past the constant buffer.
-- A draw whose variant is refused by the draw's state, as a discard is under a stencil test whose
-  faces have two references, is skipped with the variant's reason. The variant stays for draws in
-  another state.
+- A draw whose variant is refused by the draw's state is skipped with the variant's reason. The
+  variant stays for draws in another state.
 - A key whose variant is refused keeps its slot like any other, so it is not compiled again while it
   stays there. New keys that no variant can draw cost what the budget has: 16 compiles, then one
   every 64 frames.

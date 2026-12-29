@@ -163,12 +163,14 @@ enum sgx535_vertex_status sgx535_nir_vertex_ir_last(const struct nir_shader *,
  * - TWIN takes the output at TWIN | T, T the index in the link's list, when the program has one
  *   (sgx535_vertex_nir_bias), else LOCATION's: a second coordinate of the same output with another
  *   bias or scale. Without FROM_Z or a guest.
+ * - LARGER adds 1.0 to a point size, the default's too.
  * At POINT_SIZE (one component) the default is 1.0; the dword is the diameter in pixels, not
  * clamped. */
 #define SGX535_VERTEX_POINT_SIZE 12u /* VARYING_SLOT_PSIZ */
 #define SGX535_VERTEX_UNWRITTEN 0x8000u
 #define SGX535_VERTEX_FROM_Z 0x4000u
 #define SGX535_VERTEX_TWIN 0x2000u
+#define SGX535_VERTEX_LARGER 0x1000u
 #define SGX535_VERTEX_CLIP_DIST0 17u /* VARYING_SLOT_CLIP_DIST0; CLIP_DIST1 follows */
 #define SGX535_VERTEX_TCS 10u
 #define SGX535_VERTEX_LINK_TCS (SGX535_VERTEX_TCS + 1u) /* and a draw of points' size, the last */

@@ -41,6 +41,8 @@ struct sgx535_fs_nir {
     /* Its per-pixel loops were unrolled to their static bound: no loop cap stops the code, so a
      * draw charges all of it per pixel. */
     bool unrolled;
+    /* A table is in memory only as the counter of a loop indexes it (fs_nir.c move_arrays). */
+    bool counted_tables;
     /* A pixel may leave a loop of its own on what the rounds compute: usually long before the
      * bound. */
     bool leaves_early;

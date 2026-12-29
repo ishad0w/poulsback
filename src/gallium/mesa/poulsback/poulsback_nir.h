@@ -29,6 +29,11 @@ struct nir_shader *poulsback_nir_stipple_fragment(const struct nir_shader *, uns
 /* A copy for GL_COORD_REPLACE: reads of TEXk with bit k of MASK read gl_PointCoord as (x, y, 0, 1).
  * MASK is not 0 and names coordinates the program reads. NULL without memory. */
 struct nir_shader *poulsback_nir_sprite_fragment(const struct nir_shader *, unsigned mask);
+/* The same for a smooth point, drawn as a sprite one pixel larger: a pixel off the disc is
+ * discarded and the alpha of the others is multiplied by what the disc covers of them. */
+#define POULSBACK_SMOOTH_POINT 0x8000u /* a MASK alone, no unit's bit */
+/* The bits a MASK for the program may have: the coordinates it reads and POULSBACK_SMOOTH_POINT. */
+uint16_t poulsback_nir_sprite_units(const struct nir_shader *);
 /* Bit k: a texture operation takes its projector from TEXk.w, as fixed-function TXP does. */
 uint8_t poulsback_nir_proj_tex_mask(const struct nir_shader *);
 /* A copy without those projectors for the bits in MASK, whose TEXk.w must be 1.0. */

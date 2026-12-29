@@ -1,8 +1,9 @@
 {
- "rule": "Advertise the reference list (EMGD 1.8 on the reference devices) minus the names under absent, plus names whose conformance tests pass; hide the rest where Mesa allows it (mesa_extension_override, poulsback_extensions.c).",
+ "rule": "Advertise the reference list (EMGD 1.8 on the reference devices) minus the names under absent, plus names whose conformance tests pass or, so far, whose host fixtures do (host-tested); hide the rest where Mesa allows it (mesa_extension_override, poulsback_extensions.c).",
  "classes": {
   "reference": "in the reference list",
   "evidence": "extra name whose conformance tests pass, but for its known failures",
+  "host-tested": "extra name visible on the driver's host fixtures; not all of its conformance tests pass on a device, and known_failures names those that do not",
   "alias": "shares its enable with a reference or GL 2.1 name",
   "window-system": "needed by the EGL window-system path",
   "mesa-always-on": "Mesa enables it for every driver; visible without evidence, since the driver does not patch Mesa to hide such a name",
@@ -56,6 +57,7 @@
   "ARB_sampler_objects": "mesa-always-on",
   "ARB_separate_shader_objects": "mesa-always-on",
   "ARB_shader_objects": "reference",
+  "ARB_shader_texture_lod": "host-tested",
   "ARB_shading_language_100": "reference",
   "ARB_shading_language_include": "mesa-always-on",
   "ARB_shadow": "reference",
@@ -180,6 +182,7 @@
   "ARB_internalformat_query2": "piglit: 3 crashed, 7 passed",
   "ARB_provoking_vertex": "piglit: 4 crashed, 2 passed",
   "ARB_robust_buffer_access_behavior": "the robust_buffer_access_behavior cap, the promise EGL robust contexts need (egl_dri2.c)",
+  "ARB_shader_texture_lod": "the fragment_shader_texture_lod cap; poulsback-blitter-shaders runs in a fragment program a read with gradients of each kind of texture, all but the cube's also divided, the shadow ones for their level without the compare, and in a vertex program a 2D, a cube and a rectangle one; tests/compiler has GLSL forms",
   "ARB_texture_rg": "R8 and RG8 are render targets",
   "ARB_texture_swizzle": "the texture_swizzle cap: GL's texture swizzle is the view swizzle, applied per component in USE with the border colour",
   "ARB_vertex_array_bgra": "shares EXT_vertex_array_bgra's enable (extensions_table.h)",
@@ -200,6 +203,12 @@
   "named": {
    "ARB_framebuffer_object": {
     "fbo-attachments-blit-scaled-linear": "a linear scaled blit from a rectangle texture against the same blit from a 2D renderbuffer: 8 of 25 scales (0.7, 1.3, 1.7, 1.8, 2.2, 2.3, 2.4, 2.5) differ, each at one pixel by at most 4/255 (GMA 500). Cause unknown. Ruled out: FRCP, which rounded 14 of 15 values correctly and one an ulp low (docs/internals/compiler/vertex.md); the coordinate bias, since a constant shift of 2/4096 texel would fail 18 to 22 scales; a hardware limit"
+   },
+   "ARB_shader_texture_lod": {
+    "arb_shader_texture_lod-texgradcube": "one pixel beside the quad's far edge: the test asks that a read with gradients equal a plain read, whose LOD the texture unit makes itself; GL lets the two differ",
+    "tex-miplevel-selection *gradarb, *lod, *projgradarb and *projlod with 1d, 2d, cube, 1d_projvec4 and 2d_projvec4": "60 of 58212 combinations each, all with a sampler LOD bias of 5 or -5: GL clamps it to GL_MAX_TEXTURE_LOD_BIAS, which is 3.875",
+    "tex-miplevel-selection *gradarb, *lod, *projgradarb and *projlod with 3d": "1368 of 58212 draws are refused: a named level under a minimum LOD of 1 or more whose distance from the bias the words do not hold (docs/using/limits.md); the test compares no further than its hundredth failure",
+    "tex-miplevel-selection *gradarb, *lod, *projgradarb and *projlod with 1dshadow and 2dshadow": "no end within 60 seconds; cause unknown"
    },
    "ARB_texture_rg": {
     "fbo-blending-formats": "the GL_R16 and GL_RG16 subtests only: st stores both in B8G8R8A8 (no 16-bit render target), and DST_ALPHA read the stored fragment alpha there (0.851 for 0.800) when it was measured. fbo-force-alpha.patch now forces it to one for red and red-green colour; the test has not been run since"

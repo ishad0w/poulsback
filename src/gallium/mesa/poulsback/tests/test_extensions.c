@@ -8,13 +8,18 @@
  * follows each, so a user's -GLX_ARB_create_context_robustness still wins (Mesa
  * applies disables last). GL_EXT_EGL_image_storage (mpv's VA-API interop on desktop
  * GL) and its _compression name stay visible. A NULL config is left alone. No GPU or loader: the option
- * cache is the loader's, built from the same descriptions (no environment
- * overrides set: Mesa caches what it reads).
+ * cache is the loader's, built from the same descriptions. MESA_EXTENSION_OVERRIDE, which Mesa takes
+ * instead of the driconf value, and MESA_PROCESS_NAME and MESA_DRICONF_EXECUTABLE_OVERRIDE, which
+ * rename a process, are removed from the environment first.
  *
  * A compatibility context of the locked Mesa over the capability table's kernel
  * (test_captable_kernel.c) lists the names of gl-extensions.json, no more and no
  * fewer: all of them without an override, all but the class hidden under ours. Its GL_VENDOR is
  * the driver's name, not the one Mesa gives where a driver names none.
+ *
+ * A process under each file name of ioquake3's client gets no GL_ARB_texture_float, one under
+ * another name does, and a user's .drirc brings the name back. Each is this program again under
+ * that name, which reads the driconf files as an application does.
  *
  * usage: poulsback-extensions gl-extensions.json */
 #include "test_captable.h"
@@ -48,6 +53,9 @@ static unsigned checks;
         }                                                                                          \
         checks++;                                                                                  \
     } while (0)
+
+/* float_textures()'s exit codes; a failed CHECK exits with 1 */
+enum { NO_FLOAT_TEXTURES = 10, FLOAT_TEXTURES };
 
 static const driOptionDescription descriptions[] = {
     DRI_CONF_SECTION_MISCELLANEOUS DRI_CONF_MESA_EXTENSION_OVERRIDE()
@@ -103,6 +111,30 @@ static unsigned policy(const char *file, const char *skip, char names[][64], uns
     return count;
 }
 
+/* The names that a context with OVERRIDE lists, to be freed. */
+static char *context_names(char *override)
+{
+    struct pipe_screen *screen = poulsback_drm_screen_create(captable_device(), NULL);
+    CHECK(screen);
+    struct pipe_frontend_screen frontend = {.screen = screen};
+    /* the loader's default, under which Mesa decompresses LATC2 itself */
+    const struct st_context_attribs attribs = {
+        .profile = API_OPENGL_COMPAT,
+        .options = {.allow_compressed_fallback = true, .mesa_extension_override = override}};
+    enum st_context_error error;
+    struct st_context *st = st_api_create_context(&frontend, &attribs, &error, NULL);
+    CHECK(st && st_api_make_current(st, NULL, NULL));
+    const PFNGLGETSTRINGPROC get_string =
+        (PFNGLGETSTRINGPROC)_mesa_glapi_get_proc_address("glGetString");
+    CHECK(get_string);
+    CHECK(!strcmp((const char *)get_string(GL_VENDOR), "poulsback"));
+    char *names = strdup((const char *)get_string(GL_EXTENSIONS));
+    CHECK(names);
+    st_destroy_context(st);
+    screen->destroy(screen);
+    return names;
+}
+
 /* Whether a context with OVERRIDE lists those names. Mesa takes the override once a process, so
  * each runs in a child. */
 static bool listed(const char *file, char *override, const char *skip)
@@ -118,21 +150,7 @@ static bool listed(const char *file, char *override, const char *skip)
     static char names[512][64];
     const unsigned count = policy(file, skip, names, ARRAY_SIZE(names));
     bool found[ARRAY_SIZE(names)] = {false}, same = count > 0;
-    struct pipe_screen *screen = poulsback_drm_screen_create(captable_device(), NULL);
-    CHECK(screen);
-    struct pipe_frontend_screen frontend = {.screen = screen};
-    /* the loader's default, under which Mesa decompresses LATC2 itself */
-    const struct st_context_attribs attribs = {
-        .profile = API_OPENGL_COMPAT,
-        .options = {.allow_compressed_fallback = true, .mesa_extension_override = override}};
-    enum st_context_error error;
-    struct st_context *st = st_api_create_context(&frontend, &attribs, &error, NULL);
-    CHECK(st && st_api_make_current(st, NULL, NULL));
-    const PFNGLGETSTRINGPROC get_string =
-        (PFNGLGETSTRINGPROC)_mesa_glapi_get_proc_address("glGetString");
-    CHECK(get_string);
-    CHECK(!strcmp((const char *)get_string(GL_VENDOR), "poulsback"));
-    char *list = strdup((const char *)get_string(GL_EXTENSIONS)), *rest = list;
+    char *list = context_names(override), *rest = list;
     for (char *name; (name = strtok_r(rest, " ", &rest));) {
         unsigned i = 0;
         while (i < count && strcmp(name + strlen("GL_"), names[i]))
@@ -151,15 +169,90 @@ static bool listed(const char *file, char *override, const char *skip)
             same = false;
         }
     free(list);
-    st_destroy_context(st);
-    screen->destroy(screen);
     exit(!same);
+}
+
+/* What run() starts: whether this process, under its name, is offered float textures. */
+static int float_textures(void)
+{
+    driOptionCache info, cache;
+    const char *gl, *glx;
+    driParseOptionInfo(&info, descriptions, ARRAY_SIZE(descriptions));
+    configure(&info, &cache, NULL, NULL, &gl, &glx);
+    CHECK(!strcmp(glx, GLX_OURS));
+    char *override = strdup(gl), *list = context_names(override), *rest = list;
+    bool arb = false, ati = false;
+    for (char *name; (name = strtok_r(rest, " ", &rest));) {
+        arb |= !strcmp(name, "GL_ARB_texture_float");
+        ati |= !strcmp(name, "GL_ATI_texture_float");
+    }
+    CHECK(arb == ati); /* one enable in Mesa */
+    free(list);
+    free(override);
+    driDestroyOptionCache(&cache);
+    driDestroyOptionInfo(&info);
+    return arb ? FLOAT_TEXTURES : NO_FLOAT_TEXTURES;
+}
+
+/* What float_textures() returns in a process started as ARGV0 whose .drirc lies in HOME. */
+static int run(const char *argv0, const char *home)
+{
+    fflush(NULL);
+    const pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        setenv("HOME", home, 1);
+        execl("/proc/self/exe", argv0, (char *)NULL);
+        _exit(1);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child);
+    CHECK(WIFEXITED(status));
+    return WEXITSTATUS(status);
+}
+
+/* programs()'s folder, removed at every exit, a failed CHECK's too */
+static char home[] = "poulsback-extensions-XXXXXX", drirc[sizeof(home) + sizeof("/.drirc")];
+static void remove_home(void)
+{
+    unlink(drirc);
+    rmdir(home);
+}
+
+static void programs(void)
+{
+    static const char *const engine[] = {"/usr/lib/ioquake3/ioquake3", "ioquake3", "./ioquake3.x86",
+                                         "./ioquake3.x86_64", "./ioquake3_opengl2.x86"};
+    static const char *const others[] = {"/usr/bin/glxgears", "/usr/lib/ioquake3/other", "ioquake",
+                                         "ioquake3-tool"};
+    CHECK(mkdtemp(home));
+    snprintf(drirc, sizeof(drirc), "%s/.drirc", home);
+    CHECK(!atexit(remove_home));
+    for (unsigned i = 0; i < ARRAY_SIZE(engine); i++)
+        CHECK(run(engine[i], home) == NO_FLOAT_TEXTURES);
+    for (unsigned i = 0; i < ARRAY_SIZE(others); i++)
+        CHECK(run(others[i], home) == FLOAT_TEXTURES);
+
+    FILE *f = fopen(drirc, "w");
+    CHECK(f);
+    fputs("<driconf><device driver=\"poulsback\"><application name=\"engine\" "
+          "executable=\"ioquake3\"><option name=\"mesa_extension_override\" "
+          "value=\"+GL_ARB_texture_float\"/></application></device></driconf>\n",
+          f);
+    CHECK(!fclose(f));
+    CHECK(run("ioquake3", home) == FLOAT_TEXTURES);
+    CHECK(run("ioquake3.x86", home) == NO_FLOAT_TEXTURES); /* driconf takes the whole name */
 }
 
 int main(int argc, char **argv)
 {
-    CHECK(argc == 2);
     setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
+    unsetenv("MESA_EXTENSION_OVERRIDE");
+    unsetenv("MESA_PROCESS_NAME");
+    unsetenv("MESA_DRICONF_EXECUTABLE_OVERRIDE");
+    if (argc == 1)
+        return float_textures();
+    CHECK(argc == 2);
     driOptionCache info, cache;
     const char *gl, *glx;
     driParseOptionInfo(&info, descriptions, sizeof(descriptions) / sizeof(descriptions[0]));
@@ -186,6 +279,7 @@ int main(int argc, char **argv)
     driDestroyOptionCache(&cache);
 
     driDestroyOptionInfo(&info);
+    programs();
     printf("PASS: poulsback extension overrides (%u checks)\n", checks);
     return 0;
 }
