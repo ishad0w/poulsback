@@ -1386,6 +1386,7 @@ the pinned Mesa contains that commit.
 | `integer-precision.patch` | reports the range of integers that a driver computes in floats | no |
 | `lit-zero-power.patch` | LIT and the specular term of the fixed function's lighting give 1 for 0 to the power of 0 | not-needed |
 | `es-half-float-vertex.patch` | `GL_OES_vertex_half_float` can be hidden without `GL_ARB_half_float_vertex` | no |
+| `late-cached-program.patch` | a program from the on-disk cache or a program binary that contexts share is compiled for the GPU at its first draw instead of at its link | no |
 
 The libglvnd build configures `poulsback` as the vendor and the sole Gallium driver. Alpine instead
 builds the system Mesa layout with the Poulsback driver and softpipe.
@@ -1627,6 +1628,17 @@ The patch gives the ES name its own, on for every driver as before, and an ES 2 
 type by it. The versions of OpenGL and OpenGL ES still follow the shared one. Why this driver hides
 the name: [GL extension policy](../internals/mesa/index.md#gl-extension-policy). Fixture
 `poulsback-half-floats`.
+
+`late-cached-program.patch` (`src/mesa/state_tracker/st_program.c`). st/mesa compiles a program for
+the GPU at its link, in the context that links it. This driver's shaders belong to one context, so a
+toolkit that links in one context of a share group and draws in another had each program it draws
+compiled twice, and each other one once for nothing. A program from the on-disk cache or from a
+program binary has linked before, so its link has nothing to report: while the context shares its
+objects, the first draw compiles it. A program that the cache does not hold, and every program of a
+context that shares nothing, is compiled at its link, so that a game's first draw with it does not
+wait. The price: an application that draws in the context it links in, while another context shares
+its objects (to load textures, say), waits at the first draw with a cached program instead of at its
+link. Fixture `poulsback-disk-cache`.
 
 GBM is limited by the system libgbm. When `poulsback_gbm.so` declines a device (no GPU screen, or
 `GBM_ALWAYS_SOFTWARE`) it prints one line

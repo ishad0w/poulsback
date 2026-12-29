@@ -111,12 +111,15 @@ What a program found there skips and what it does not:
 | Work | Cached |
 | --- | --- |
 | GLSL parsing, compiling and linking, and the NIR passes st/mesa runs at link | yes |
-| `create_vs_state` and `create_fs_state`, at link for the program's first variant | no |
+| `create_vs_state` and `create_fs_state`, for the program's first variant | no |
 | st/mesa's further variants for a state (user clip planes, two-sided colour), made at a draw | no |
 | Fixed-function and ARB assembly programs, and the shaders Mesa builds for its own blits | no |
 | Fragment bodies, epilogues and vertex links, made at a draw | no |
 
-A hit moves no work from the link to a draw: st/mesa still makes the first variant at link.
+In a context that shares its objects with no other, a hit moves no work from the link to a draw:
+st/mesa still makes the first variant at link. In a share group the first draw in each context makes
+it, for a program from the cache as for one from a program binary
+([`late-cached-program.patch`](../../development/building.md#mesa)).
 
 The key of every entry holds:
 
