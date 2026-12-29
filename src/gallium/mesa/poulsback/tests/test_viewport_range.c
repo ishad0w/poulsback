@@ -346,9 +346,24 @@ static void wide_window(struct pipe_frontend_screen *frontend, const float (*ver
         pipe_resource_reference(&buffers[i], NULL);
 }
 
+/* The box of the last draw's cut holds all that the hardware can draw of it under the viewport that
+ * it has: the clip band, and half of a point or line of 17 pixels, the largest, past that. */
+static void box_held(void)
+{
+    const struct sgx535_rect *b = &driver->mask_box;
+    const int32_t from[2] = {b->x0, b->y0}, to[2] = {b->x1, b->y1},
+                  end[2] = {(int32_t)driver->fb.width, (int32_t)driver->fb.height};
+    for (unsigned a = 0; a < 2; a++) {
+        const float t = viewport[2 * a], far = 1.5f * fabsf(viewport[2 * a + 1]) + 8.5f;
+        CHECK(from[a] >= 0 && (!from[a] || (float)from[a] <= t - far));
+        CHECK(to[a] <= end[a] && (to[a] == end[a] || (float)to[a] >= t + far));
+    }
+}
 /* The last draw's mask, X0 to X1 and the rows Y0 to Y1. */
 static void masked(int x0, int y0, int x1, int y1)
 {
+    if (driver->mask_cut)
+        box_held();
     const struct sgx535_rect want = {x0, y0, x1, y1};
     if (memcmp(&cover, &want, sizeof(want)))
         fprintf(stderr, "%s: mask %d,%d,%d,%d\n", title, cover.x0, cover.y0, cover.x1, cover.y1);

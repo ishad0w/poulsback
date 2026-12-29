@@ -23,10 +23,19 @@ struct sgx535_mask_object {
     struct sgx535_rect rect;
 };
 
-/* The objects that take the draw mask from FROM to TO, two different rectangles, NULL being the
- * whole target. An empty TO only clears, so the scissored draws draw nothing. Returns the count
- * (0-2), or -1 for an empty target or one over 4096 pixels. */
-int sgx535_draw_mask_objects(const struct sgx535_rect *from, const struct sgx535_rect *to,
-                             uint32_t width, uint32_t height, struct sgx535_mask_object out[2]);
+/* A cut draw mask: PASS alone is set inside BOX, and every pixel outside BOX is. */
+struct sgx535_draw_mask {
+    struct sgx535_rect pass, box;
+};
+#define SGX535_MASK_OBJECTS 6u
+
+/* The objects that take the draw mask from FROM to TO, NULL being the whole target set. TO's box
+ * grows to hold FROM's, and only what it grows by is cleared: from the whole target through any
+ * cuts and back, the last box is cleared once and set once. An empty PASS sets nothing, so the
+ * scissored draws draw nothing. Returns the count (0 to SGX535_MASK_OBJECTS), or -1 for an empty
+ * target or one over 4096 pixels. */
+int sgx535_draw_mask_objects(const struct sgx535_draw_mask *from, struct sgx535_draw_mask *to,
+                             uint32_t width, uint32_t height,
+                             struct sgx535_mask_object out[SGX535_MASK_OBJECTS]);
 
 #endif

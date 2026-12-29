@@ -251,12 +251,13 @@ struct poulsback_rect_object {
     bool mask;
 };
 struct poulsback_object_plan {
-    struct poulsback_rect_object object[4];
+    /* a mask change, or the four of a stencil set-up under a cut: the mask set, the stencil, a cut */
+    struct poulsback_rect_object object[SGX535_MASK_OBJECTS];
     uint32_t count;
-    bool mask_cut, mask_local, stencil_ready, stencil_dirty;
+    bool mask_cut, stencil_ready, stencil_dirty;
     uint8_t stencil_value;
-    uint8_t mask_changes; /* object_plan_mask's changes, counted when emitted */
-    struct sgx535_rect mask;
+    uint8_t mask_changes;              /* object_plan_mask's changes, counted when emitted */
+    struct sgx535_rect mask, mask_box; /* the box only with MASK_CHANGES */
     /* the draw's pixel mask, the whole target included: its cover in the frame's use
      * (poulsback_frame_gpu_draw) */
     struct sgx535_rect cover;
@@ -879,6 +880,9 @@ struct poulsback_context {
     bool viewport_past; /* its clip band leaves the vertex range (POULSBACK_VERTEX_LOW, _HIGH) */
     /* range_draw may have to send another: VIEWPORT_PAST, or it leaves a part of the target out */
     bool viewport_apart;
+    /* The pixels that a draw under it can touch without a draw mask, the whole target when they are
+     * more than half of it (docs/internals/mesa/draw-state.md#the-box-of-a-draw-mask). */
+    struct sgx535_rect mask_reach;
     const struct pipe_viewport_state *sent_viewport; /* range_draw's for the hardware, or NULL */
     struct pipe_scissor_state scissor;
     struct pipe_blend_color blend_color;
@@ -1003,10 +1007,11 @@ struct poulsback_context {
      * frame has set it. */
     uint8_t stencil_value;
     bool stencil_dirty, stencil_ready;
-    /* With CUT, only MASK passes within reach of this viewport. LOCAL leaves the
-     * rest of the target outside the padded viewport enabled. */
-    bool mask_cut, mask_local;
-    struct sgx535_rect mask;
+    /* The ISP's draw mask in the open render: the whole target, or (CUT) MASK alone inside
+     * MASK_BOX, which holds all that a draw under a cut can reach (MASK_REACH), and every pixel
+     * outside it. */
+    bool mask_cut;
+    struct sgx535_rect mask, mask_box;
     /* The open frame's job cut the mask at some point: its partial renders keep it only through the
      * engine's mask scratch (docs/internals/mesa/frames.md#draw-mask-across-partial-renders). */
     bool job_mask_cut;
@@ -1127,7 +1132,8 @@ struct poulsback_context {
  * for any other framebuffer; negative without a stage or plane image. */
 int poulsback_context_wide_bind(struct poulsback_context *, const struct pipe_framebuffer_state *fb,
                                 struct pipe_framebuffer_state *staged);
-/* Sets the context's viewport and scissor from the caller's. */
+/* Sets the context's viewport and scissor from the caller's, and what the viewport and the target
+ * decide (VIEWPORT_PAST, VIEWPORT_APART, MASK_REACH). */
 void poulsback_context_wide_states(struct poulsback_context *);
 /* Sets S's gl_FragCoord offsets for the stage's origin. */
 void poulsback_context_wide_fragment(const struct poulsback_context *,
@@ -1345,6 +1351,10 @@ void poulsback_context_query_destroy(struct poulsback_context *c);
 /* The MTE cuts a primitive at this multiple of the viewport's half size from its centre, not at its
  * edge (docs/hardware/3d.md#geometry-and-raster-conventions). */
 #define POULSBACK_CLIP_BAND 1.5f
+/* No pixel of a point or line lies farther than this from its centre or centre line, which the band
+ * cuts: half of the largest size, that of a smooth point one pixel more, and the edge's rounding are
+ * within the whole size. */
+#define POULSBACK_SHAPE_REACH MAX2((float)POULSBACK_LINE_WIDTH_MAX, POULSBACK_POINT_SIZE_MAX)
 /* Whether the viewport reaches the framebuffer. */
 bool poulsback_context_viewport_reaches(const struct poulsback_context *c);
 void poulsback_context_frame_closed(struct poulsback_context *c);

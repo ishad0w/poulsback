@@ -1018,14 +1018,7 @@ Draw masks:
   [past the viewport](#wide-points-and-lines-at-the-viewports-edge).
 - Bounds use the pipe target orientation; odd integer GL viewport dimensions
   retain their pixel edges.
-- When entering a small integral viewport from the whole target, the unset and
-  restore objects need only span its [MTE clip band](../../hardware/3d.md#geometry-and-raster-conventions)
-  plus a full point or line width on each side. The cut itself stays pixel exact.
-  Use this when the padded box covers at most half the target. A narrower
-  scissor, a substituted viewport and the wide and banded paths keep the
-  target-wide rule. Moving away from a local cut clears the whole target
-  before setting a different cut, even for equal edges if the new viewport
-  reaches outside the box.
+- Outside [its box](#the-box-of-a-draw-mask) a cut leaves every pixel set.
 - Stencil initialization restores the whole-target mask.
 - An explicit clear rectangle retains the current mask when entirely contained in
   it; otherwise it restores the whole-target mask.
@@ -1038,6 +1031,27 @@ Backend draws also accept a positive-Y FBO viewport and nondefault depth range,
 and a viewport extending past the target: the hardware has the whole viewport and
 the mask cuts it, unless it reaches [past the vertex range](#viewports-past-the-vertex-range).
 A viewport that misses the target refuses.
+
+### The box of a draw mask
+
+A mask object costs the ISP a pass over its pixels, and an application that draws small pictures into a
+large target enters and leaves a cut for each. What a draw can reach is bounded: the hardware clips it
+[a quarter of the viewport's size outside it](../../hardware/3d.md#geometry-and-raster-conventions), and a
+wide point or line has half its size past its centre. So a cut clears a box (`mask_box`) and not the
+target. Inside the box only the cut's pixels are set, outside it all are.
+
+| Step | Mask objects |
+| --- | --- |
+| Into a cut | The box is cleared, the cut set. The box is the clip band of GL's viewport and 16 pixels, the largest size of a point or line, on every side (`mask_reach`), or the target when that is more than half of it. A scissor does not make it smaller |
+| To another cut whose viewport reaches no farther | The old cut is cleared, the new one set; the box stays. So it is for bands and scissors, and for wide points and lines, whose [own viewport](#wide-points-and-lines-at-the-viewports-edge) reaches less far than GL's |
+| To a viewport that reaches past the box | The box grows to the rectangle round both. What it grows by is cleared, in up to four objects, and the cut is moved as before, or stays when it is the same |
+| Out of the cut, also for a stencil setup | The box is set |
+
+Every pixel of the last box is cleared once and set at most once, so within one job no order of
+viewports and scissors costs more mask pixels than a box over the whole target would. A box that grows
+costs up to four objects more, and these fill the job's memory sooner; the next job begins with the
+whole target set. `poulsback-viewport-mask` compares the costs of random orders, and `mask_objects` and
+`mask_pixels` count them in a program ([metrics](../../development/diagnostics.md#run-metrics)).
 
 ### Wide points and lines at the viewport's edge
 

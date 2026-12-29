@@ -897,7 +897,7 @@ static int operation_prepare(struct poulsback_context *c, const struct poulsback
                              uint32_t foreground_count, uint32_t stream_bytes,
                              uint32_t anonymous_bos)
 {
-    struct poulsback_frame_prepare items[7];
+    struct poulsback_frame_prepare items[SGX535_MASK_OBJECTS + 3u]; /* the load, a pair */
     uint32_t count = 0;
     const bool first_cut = objects && objects->mask_cut && !c->job_mask_cut;
     if (!first_cut)
