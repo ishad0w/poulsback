@@ -40,7 +40,7 @@ model-specific kernel parameters. Xorg selects the Poulsback driver automaticall
 | External outputs | Untested | VGA disconnected |
 | Backlight | Works | Visible dimming and brightening through `acpi_video0` |
 | 2D and 3D | Works | X11 copies, scrolling and GLX gears, [Poulscube on X11 and Wayland](#desktop-comparison) |
-| Video decode (VA-API) | Partial | Four codecs decoded in hardware, [dropped frames with Xfce compositing](#desktop-comparison) |
+| Video decode (VA-API) | Partial | Four codecs decoded in hardware, [fullscreen drops with stock and patched xfwm4](#fullscreen-playback-on-xfce) |
 | Sleep (S3) | Works | 5/5 suspend-to-RAM cycles with RTC wake |
 | Hibernation (S4) | Works | 5/5 image restores in reboot mode, platform power-off untested |
 | CPU power controls | Untested | Optional controls disabled |
@@ -106,8 +106,9 @@ glmark2 ES 2.0 (2023.01). The rates below are medians of three 3 s runs at 640×
 
 mpv played each 300-frame H.264 clip once per session with the
 [fullscreen settings](#video). Every clip reached the end with VA-API active and
-zero decoder drops. With xfwm4 compositing enabled, mpv dropped over half the frames
-at 1080p on both builds. With it disabled, mpv dropped at most five frames per clip.
+zero decoder drops. With stock xfwm4 and compositing enabled, mpv dropped over half
+the frames at 1080p on both builds. With compositing disabled, it dropped at most
+five frames per clip in this comparison. See the [xfwm4 retest](#fullscreen-playback-on-xfce).
 
 The composited Xfce tests started 72 s after a fresh login. Each build had only one
 such session, so the increase in p99 frame time needs a repeat across boots.
@@ -117,6 +118,36 @@ Debian 12, 376 and 375 on the beta, and 372 and 376 on the development build. Ea
 pass combined three 1 s trials. With vblank disabled, 300×300 `glxgears` medians
 over three 5 s samples were 45.0 fps on stock Mesa 22.3.6 (llvmpipe), 178.3 and
 149.7 fps on the beta, and 212.6 and 217.8 fps on the development build.
+
+### Browser scrolling
+
+On `0.20261229.7848`, Epiphany 43.1 on JWM had the highest median callback rate.
+A local page with 120 text and SVG blocks scrolled at 1,200 CSS pixels/s in a
+1600×768 viewport. Each run targeted 8 s per scroll, with a return to the top
+and a 4.5 s pause between scrolls. The rates count `requestAnimationFrame`
+intervals during the second scroll. The test did not measure frames presented
+on the panel.
+
+| Desktop | Browser | Callbacks/s in three runs | Median |
+| --- | --- | --- | ---: |
+| JWM 2.4.3 (X11) | Firefox ESR 153.9 | 2.17, 0.65, 2.56 | 2.17 |
+| JWM 2.4.3 (X11) | Epiphany | 9.37, 5.10, 10.78 | 9.37 |
+| Sway 1.7 (Wayland) | Firefox ESR 153.9 | 1.83, 2.63, 1.61 | 1.83 |
+| Sway 1.7 (Wayland) | Epiphany | 4.44, 4.36, 4.33 | 4.36 |
+| Sway 1.7 (Wayland) | Epiphany with `GDK_GL=gles:legacy` | 7.12, 4.70, 6.74 | 6.74 |
+
+On JWM, `webkit://gpu` reported the Poulsback SGX535 renderer with OpenGL ES 2.0.
+On native Wayland, GTK could not create a GL context and WebKit reported an
+acceleration policy of `never`. With the [GTK 3 setting](../../using/troubleshooting.md#a-browser-is-slow-under-wayland-or-a-program-finds-no-opengl-3)
+applied only to Epiphany, WebKit reported the same renderer as on JWM. Captures of
+solid red, green and blue patches showed no colour swap with GTK 3.24.38 and
+WebKitGTK 2.50.6.
+
+The first JWM Epiphany test timed out on a blank page. Each measured Epiphany
+session used a fresh profile with content filtering and the default browser
+prompt disabled. Repeated runs in a session shared that profile.
+A separate pair of Sway runs favoured the default setting, with 3.74 callbacks/s
+versus 2.93 with GLES.
 
 ## Video
 
@@ -140,6 +171,26 @@ first sample after one second to the end of each clip. The initial runs exceeded
 | `video.ffmpeg.hwdownload-720p-cpu` | `VGN-P698E` | `3.608` | s | Debian 12 (FFmpeg 5.1.9) | `governor=schedutil, polling=on` | `0.20261222.1832` | H.264 to NV12, user + system CPU time, 3 warm runs, 3.587–3.657 |
 | `video.ffmpeg.hwdownload-1080p-wall` | `VGN-P698E` | `8.357` | s | Debian 12 (FFmpeg 5.1.9) | `governor=schedutil, polling=on` | `0.20261222.1832` | H.264 to NV12, wall time, 3 warm runs, 8.098–8.943 |
 
+### Fullscreen playback on Xfce
+
+With compositing enabled, the [optional `poulsback-xfwm4` package](../../using/playback.md#x11-desktops)
+reduced the median 1080p drop count from 170 to 6 frames out of 300 on
+`0.20261229.7848`. Each Xfce session started with a fresh login. After 72 s,
+mpv played the same 720p and 1080p H.264 clips three times each, then repeated
+the tests 6 s after compositing was disabled.
+
+| Window manager | Compositing | 720p drops per run | 1080p drops per run |
+| --- | --- | --- | --- |
+| Stock xfwm4 4.18.0 | On | 129, 132, 133 | 171, 164, 170 |
+| Stock xfwm4 4.18.0 | Off | 3, 1, 3 | 3, 3, 7 |
+| `poulsback-xfwm4` | On | 1, 2, 5 | 8, 6, 3 |
+| `poulsback-xfwm4` | Off | 4, 3, 3 | 4, 4, 3 |
+
+With the patch and compositing enabled, the drop counts in all six runs stayed
+constant from the first sample after one second to the end of playback. At 1080p,
+stock xfwm4 with compositing enabled dropped another 147–151 frames after that
+sample. All 24 runs reached the end with VA-API active and zero decoder drops.
+
 ## Sleep and power
 
 All five deep suspend-to-RAM cycles resumed on the RTC alarm. The kernel logged
@@ -161,7 +212,8 @@ Optional CPU power controls remained disabled.
 
 During video output setup, mpv logged an OpenGL framebuffer completeness error (36061)
 and a texture creation error. Error 36061 appeared twice per H.264 clip on both builds,
-including runs with few dropped frames.
+including runs with few dropped frames. In all 24 Xfce retest runs, mpv logged
+the error while testing `rgba16f` and then selected `rgba16`.
 
 Weston 10.0.1 rejected the Firefox ESR 153.9 fullscreen window on both builds with an
 `xdg_surface` geometry error (1×1 against a 0×0 fullscreen size). Windowed mode worked.
@@ -173,5 +225,5 @@ the `schedutil` governor and background polling active.
 
 - `0.20261222.1832` (Linux 6.1.193, Mesa 26.3.1) was used for the JWM 2.4.3
   benchmark collection, backlight, codec checksums and sleep cycles.
-- `0.20261229.7848` (Linux 6.1.196, Mesa 26.3.3) was tested alongside the beta
-  in the desktop comparison only.
+- `0.20261229.7848` (Linux 6.1.196, Mesa 26.3.3) was used for the desktop
+  comparison, browser scrolling and the fullscreen xfwm4 retest.
