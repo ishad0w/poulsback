@@ -2668,9 +2668,8 @@ static int call_draws(struct poulsback_context *c, const struct gpu_call *call,
     const struct pipe_draw_info *info = call->info;
     const struct pipe_draw_start_count_bias *draws = call->draws;
     struct poulsback_index_plan parts[POULSBACK_MERGE_PARTS];
-    const struct poulsback_index_plan none = {.parts = parts,
-                                              .spread = merge && poulsback_vertex_rows_in_place(c)};
-    struct poulsback_index_plan run = none;
+    const bool spread = merge && poulsback_vertex_rows_in_place(c);
+    struct poulsback_index_plan run = {.parts = parts, .spread = spread};
     struct pipe_draw_info part = *info;
     /* an application's glDrawRangeElements range, which Mesa passes on as valid, may be wrong */
     part.index_bounds_valid = open && open->indexed;
@@ -2704,7 +2703,8 @@ static int call_draws(struct poulsback_context *c, const struct gpu_call *call,
             continue;
         }
         const int drawn = run_draw(c, call, &draws[first], &run, true);
-        run = none;
+        if (run.part_count)
+            run = (struct poulsback_index_plan){.parts = parts, .spread = spread};
         if (call_redrawn(c, info->mode)) {
             poulsback_vertex_indices_release(&indices);
             return CALL_AGAIN;
