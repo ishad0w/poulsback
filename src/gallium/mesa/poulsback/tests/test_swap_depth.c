@@ -1462,7 +1462,7 @@ static void refused(void)
                 GL(Flush)();
                 draw(BOTH, 0.4375, GL_LESS, true);
             }
-            captable_refuse_jobs(times);
+            captable_refuse_jobs(times, ENOMEM);
             frame.lost = times == 2;
             CHECK(swap() == (times == 1) && right());
             CHECK(!poulsback_resource_zs_valid_mask(mine->depth) == (parts == 1 || times == 1));
@@ -1473,7 +1473,7 @@ static void refused(void)
     clean_frame(0);
     GL(Flush)();
     draw(BOTH, 0, GL_LESS, true);
-    captable_refuse_jobs(2);
+    captable_refuse_jobs(2, ENOMEM);
     frame.lost = true;
     CHECK(!swap() && reads_right());
     never_again();

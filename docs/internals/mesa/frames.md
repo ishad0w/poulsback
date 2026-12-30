@@ -339,6 +339,12 @@ A mipmap pass's level dropped in any of these ways is made on the CPU instead
 Besides the rows marked so, only a device error, any other failure after an append and any unknown
 publication stop the context.
 
+A stopped context submits nothing more, the frame that was open when it stopped included. Its
+destroy gives that frame up and frees the context with all its buffers. The same holds for a context
+that its destroy's own last flush stops. What still keeps a stopped context to the end of the process
+is a job of its own that failed or whose outcome is unknown, and a target drawn through a copy or a
+staged depth level with a submitted job whose result is not written back yet.
+
 At destroy a context that met capacity writes
 `poulsback: capacity: R reclaims, S splits, K skipped, D frames dropped, L loop-budget jobs`.
 L counts jobs started early because the open frame's charge would pass
