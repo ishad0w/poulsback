@@ -27,6 +27,8 @@
 
 #define PB_VA_MIN_WIDTH 16u
 #define PB_VA_MIN_HEIGHT 16u
+/* Five macroblocks: in rows of two to four the decoder gets H.264 wrong. */
+#define PB_VA_H264_MIN_WIDTH 80u
 #define PB_VA_MAX_WIDTH 1920u
 #define PB_VA_MAX_HEIGHT 1088u
 /* Larger Bob regions are refused before any GPU work, as they cost too much at field rate. A
@@ -41,6 +43,9 @@
 #define PB_VA_CAP_VC1 (1u << 2)
 #define PB_VA_CAP_MPEG4 (1u << 3)
 uint32_t pb_va_codec_caps_from_info(uint32_t caps);
+/* The smallest coded width that PROFILE's decoder takes; surfaces of every config start at
+ * PB_VA_MIN_WIDTH. */
+uint32_t pb_va_min_width(VAProfile profile);
 
 /* Of the bitstream and VC-1 bitplane BOs, which MSVDX reads after the submit returns. */
 #define PB_VA_CMDBUF_RING_LEN 8u

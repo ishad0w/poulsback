@@ -61,6 +61,7 @@ These limits are known; none of them hangs the player or the desktop:
 
 | Limit | What you see | Workaround |
 | --- | --- | --- |
+| H.264 narrower than 80 pixels, such as a thumbnail | The driver refuses the stream, and the player decodes it in software. | None needed in a player with a fallback, such as mpv; otherwise decode it in software. |
 | H.264 vector far above the picture | Rare, mostly 720p and larger: a small patch of pixels a few levels off, for under half a second. | None needed; for an exact decode, `mpv --hwdec=no FILE`. |
 | VC-1 Main profile (WMV9) with B pictures | Most pictures exact or off by 1 or 2 levels; up to one in four has a block wrong for one frame, a brief flicker. | None needed; software decoding keeps up only at 360p. |
 | MPEG-4 global motion with zoom or rotation (Xvid `-gmc`) | The driver refuses the stream, and the player decodes it in software. | `ffmpeg -hwaccel vaapi` has no fallback: leave out `-hwaccel` for these files. |

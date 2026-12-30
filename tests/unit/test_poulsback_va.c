@@ -2386,7 +2386,7 @@ static void test_multithread_va_safety(void)
     CHECK(vt.vaCreateConfig(&ctx, VAProfileH264ConstrainedBaseline, VAEntrypointVLD, &cattr, 1,
                             &cfg) == VA_STATUS_SUCCESS);
     CHECK(vt.vaCreateSurfaces(&ctx, 64, 64, VA_RT_FORMAT_YUV420, 4, surfs) == VA_STATUS_SUCCESS);
-    CHECK(vt.vaCreateContext(&ctx, cfg, 64, 64, VA_PROGRESSIVE, surfs, 4, &vactx) ==
+    CHECK(vt.vaCreateContext(&ctx, cfg, 80, 64, VA_PROGRESSIVE, surfs, 4, &vactx) ==
           VA_STATUS_SUCCESS);
 
     for (k = 0; k < 4u; ++k) {
@@ -3951,7 +3951,7 @@ static void test_surface_entry_guards(void)
     CHECK(vt.vaCreateConfig(&ctx, VAProfileH264Main, VAEntrypointVLD, NULL, 0, &cfg_h264) ==
           VA_STATUS_SUCCESS);
     CHECK(vt.vaCreateSurfaces(&ctx, 16, 16, VA_RT_FORMAT_YUV420, 1, &surf) == VA_STATUS_SUCCESS);
-    CHECK(vt.vaCreateContext(&ctx, cfg_h264, 16, 16, 0, &surf, 1, &vactx2) == VA_STATUS_SUCCESS);
+    CHECK(vt.vaCreateContext(&ctx, cfg_h264, 80, 16, 0, &surf, 1, &vactx2) == VA_STATUS_SUCCESS);
     {
         VAPictureParameterBufferH264 pic;
         VASliceParameterBufferH264 sp;
@@ -4013,6 +4013,61 @@ static void test_surface_entry_guards(void)
         CHECK(hw.live_bos == live);
     }
 
+    CHECK(vt.vaTerminate(&ctx) == VA_STATUS_SUCCESS);
+    CHECK(hw.live_bos == 0u && hw.live_syncobjs == 0u);
+}
+
+/* H.264 is offered from five macroblocks a row on, by the attribute and by the context; the other
+ * codecs and an unknown config from one. */
+static void test_smallest_width(void)
+{
+    static const struct {
+        VAProfile profile;
+        int least;
+    } cases[] = {{VAProfileH264ConstrainedBaseline, 80},
+                 {VAProfileH264Main, 80},
+                 {VAProfileH264High, 80},
+                 {VAProfileMPEG2Main, 16},
+                 {VAProfileMPEG4Simple, 16},
+                 {VAProfileVC1Advanced, 16}};
+    struct mock_hw hw;
+    struct pb_va_ops ops;
+    struct VADriverVTable vt = {0};
+    struct VADriverContext ctx = {.vtable = &vt};
+    struct pb_va_driver *drv;
+    VASurfaceAttrib attrs[6];
+    unsigned int count = 6u;
+
+    memset(&hw, 0, sizeof(hw));
+    hw.info.present = true;
+    hw.info.fw_ready = true;
+    hw.info.chip_id = 0x8108u;
+    hw.info.stride_mask = POULSBO_STRIDES;
+    hw.info.codec_caps = PB_VA_CAP_MPEG2 | PB_VA_CAP_H264 | PB_VA_CAP_MPEG4 | PB_VA_CAP_VC1;
+    hw.next_va = UINT32_C(0x60000000);
+    ops = make_ops(&hw);
+    CHECK(pb_va_init_with_ops(&ctx, 7, &ops) == VA_STATUS_SUCCESS);
+    drv = (struct pb_va_driver *)ctx.pDriverData;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        /* The shown width may end within the last macroblock. */
+        const int least = cases[i].least, shown = least == 16 ? 16 : least - 15;
+        const uint32_t refused = drv->counters.refused_dims;
+        VAConfigID cfg = VA_INVALID_ID;
+        VAContextID vc = VA_INVALID_ID;
+        CHECK(vt.vaCreateConfig(&ctx, cases[i].profile, VAEntrypointVLD, NULL, 0, &cfg) ==
+              VA_STATUS_SUCCESS);
+        CHECK(vt.vaQuerySurfaceAttributes(&ctx, cfg, attrs, &count) == VA_STATUS_SUCCESS &&
+              count == 6u && attrs[2].type == VASurfaceAttribMinWidth &&
+              attrs[2].value.value.i == least && attrs[4].value.value.i == 16);
+        CHECK(vt.vaCreateContext(&ctx, cfg, shown - 1, 240, 0, NULL, 0, &vc) ==
+              VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED);
+        CHECK(drv->counters.refused_dims == refused + 1u);
+        CHECK(vt.vaCreateContext(&ctx, cfg, shown, 16, 0, NULL, 0, &vc) == VA_STATUS_SUCCESS);
+        CHECK(vt.vaDestroyContext(&ctx, vc) == VA_STATUS_SUCCESS);
+        CHECK(vt.vaDestroyConfig(&ctx, cfg) == VA_STATUS_SUCCESS);
+    }
+    CHECK(vt.vaQuerySurfaceAttributes(&ctx, VA_INVALID_ID, attrs, &count) == VA_STATUS_SUCCESS &&
+          attrs[2].value.value.i == 16);
     CHECK(vt.vaTerminate(&ctx) == VA_STATUS_SUCCESS);
     CHECK(hw.live_bos == 0u && hw.live_syncobjs == 0u);
 }
@@ -8510,7 +8565,7 @@ static struct pb_va_driver *pack_open(struct mock_hw *hw, struct VADriverContext
     drv->info.codec_caps = PB_VA_CAP_MPEG2 | PB_VA_CAP_H264 | PB_VA_CAP_MPEG4 | PB_VA_CAP_VC1;
     CHECK(vt->vaDestroyContext(ctx, *vactx) == VA_STATUS_SUCCESS);
     CHECK(vt->vaCreateConfig(ctx, profile, VAEntrypointVLD, NULL, 0, &cfg) == VA_STATUS_SUCCESS);
-    CHECK(vt->vaCreateContext(ctx, cfg, 64, 64, 0, surfs, 3, vactx) == VA_STATUS_SUCCESS);
+    CHECK(vt->vaCreateContext(ctx, cfg, 80, 64, 0, surfs, 3, vactx) == VA_STATUS_SUCCESS);
     return drv;
 }
 
@@ -9549,6 +9604,7 @@ int main(void)
     test_mpeg2_interlaced_rows();
     test_mpeg4_end_picture_e2e();
     test_mpeg4_gmc();
+    test_smallest_width();
     test_vc1_end_picture_e2e();
     test_vc1_condover();
     test_vc1_intensity_comp();

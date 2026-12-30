@@ -152,6 +152,9 @@ The presentation paths use the decoded surface as follows.
     Firefox, GStreamer's `va` plugin) call `vaExportSurfaceHandle` without reading the list;
     GStreamer reads the `DRM_PRIME_2` bit for its DMABuf caps.
 
+    The smallest width it lists is 16, and 80 for an H.264 config
+    ([why](#h264-narrower-than-80-pixels)). The other values are the same for every config.
+
     An import (an external-buffer descriptor, or a memory type other than those two) is refused
     with `VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE` before anything is allocated; a `DRM_PRIME_2`
     memory type without a descriptor creates an ordinary surface, as the Mesa driver takes that
@@ -944,6 +947,28 @@ driver does, and what you can do. **Measured** means a decode on a GMA 500 machi
 by frame with FFmpeg's software decoder. **Inferred** means a reading of other drivers or a model
 that has not been run on a device. None of these limits hangs the decoder or the desktop, and none
 reports an error to the player unless the section says so.
+
+#### H.264: narrower than 80 pixels
+
+*What you see.* Nothing: the player decodes the film in software. Only thumbnails and test clips are
+this small.
+
+*When it happens.* The coded picture has fewer than five macroblocks in a row.
+
+*Why.* In rows of two to four macroblocks the first macroblock of a later row comes out wrong, by up
+to 157 of 255, from the first I picture on. The cause is not known.
+
+*How we know.* **Measured** on GMA 500, GMA 600 and Tunnel Creek, every run: 32x32, 48x48 and 64x48 are
+wrong, and 80, 96 and 128 pixels by 48 are exact. 16x16 is exact, too; the driver refuses it with the
+rest, since one macroblock in a row is no size of a film. Pictures higher than 48 were not measured at
+these widths, so the driver refuses those by their width alone.
+
+*What the driver does.* `vaQuerySurfaceAttributes` lists 80 as the smallest width of an H.264 config,
+and `vaCreateContext` refuses less with `VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED`. A shown width of
+65 to 79 is accepted there, since its coded picture has five macroblocks in a row. A picture narrower
+than its own context is not refused. The other codecs start at 16 pixels.
+
+*What you can do.* Use a player with a fallback, or decode in software.
 
 #### H.264: a vector far above the picture
 
