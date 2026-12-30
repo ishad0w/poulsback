@@ -56,7 +56,8 @@
    "paths": [
     "docs/", "assets/", "LICENSES/", "LICENSE", "AGENTS.md", "AUTHORS.md", "CODE_OF_CONDUCT.md",
     "CONTRIBUTING.md", "MAP.md", "MEMORY.md", "NOTICES.md", "PROVENANCE.md", "README.md",
-    "SECURITY.md", "SUPPORT.md", "TRADEMARK.md", "mkdocs.yml", "requirements-docs.txt"
+    "SECURITY.md", "SUPPORT.md", "TRADEMARK.md", "mkdocs.yml", "requirements-docs.in",
+    "requirements-docs.txt"
    ]
   },
   "devices": {

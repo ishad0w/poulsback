@@ -20,6 +20,7 @@ on:
       - '!kernel/linux/**'
       - 'kernel/linux/6.1/**'
       - '!mkdocs.yml'
+      - '!requirements-docs.in'
       - '!requirements-docs.txt'
       - '!quality-debts.txt'
       - '!.github/ISSUE_TEMPLATE/**'

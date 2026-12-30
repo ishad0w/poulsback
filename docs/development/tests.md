@@ -124,8 +124,22 @@ python3 -m venv build/docs-venv
 Install the [pinned site dependencies](../../requirements-docs.txt):
 
 ```sh
-build/docs-venv/bin/python -m pip install -r requirements-docs.txt
+build/docs-venv/bin/python -m pip install --only-binary :all: --require-hashes -r requirements-docs.txt
 ```
+
+[requirements-docs.in](../../requirements-docs.in) names the packages the site asks for.
+`requirements-docs.txt` is made from it and holds these packages and all they need, each with its
+version and checksums; pip refuses a file with another checksum, and `--only-binary` keeps it from
+running a package's build script. Where a package has no wheel for the computer, on 32-bit x86 for
+example, leave `--only-binary :all:` out: that package's build script then runs. The site needs
+Python 3.12 or newer. To change a version, edit `requirements-docs.in` and make the list anew with
+[uv](https://docs.astral.sh/uv/):
+
+```sh
+uv pip compile --universal --python-version 3.12 --generate-hashes requirements-docs.in -o requirements-docs.txt
+```
+
+An existing list keeps its other versions; `--upgrade` renews them all.
 
 The strict MkDocs build checks site configuration, navigation and page references:
 
