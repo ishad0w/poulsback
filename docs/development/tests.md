@@ -917,10 +917,9 @@ checks every push to a pull request.
 A repository with few Actions minutes sets the variable `CHECK_ON_DEMAND` to `true`: a pull request
 is then checked when it becomes ready for review, and on each push while it has the `check` label.
 
-SonarCloud reads every pull request beside these checks. It works from the sources alone, without a
-build, so some of what it reports is wrong; no merge waits for it. It leaves out the tests and
-most benchmarks; that list, and the rules that do not fit this code, are set in the project's
-settings there.
+SonarCloud reads every pull request beside these checks, the tests in it included. It works from the
+sources alone, without a build, so some of what it reports is wrong: such a finding is marked there
+with its reason. No merge waits for it.
 
 Every workflow runs on GitHub's runners unless the repository sets the variable `RUNS_ON` to a JSON
 list of runner labels, such as `["self-hosted", "Linux", "X64"]`: its jobs then run on the
@@ -1047,8 +1046,9 @@ The Gallium driver's host fixtures live in the overlay's
 `make check-gallium` (part of `make test`, `tools/quality.py gallium`) does the following:
 
 1. stages the locked Mesa with this checkout's overlay;
-2. configures it with the product's options, without its [profile](building.md#the-profile), and
-   Mesa's `build-tests` option;
+2. configures it with the product's options and Mesa's `build-tests` option, which compiles the
+   driver [file by file](building.md#the-driver-as-one-piece), and without the product's
+   [profile](building.md#the-profile);
 3. builds every fixture;
 4. runs the meson test suites `poulsback` and `captable` (the
    [capability table](#capability-table));

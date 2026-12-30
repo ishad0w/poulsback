@@ -10,6 +10,18 @@ if get_option('poulsback-selfcheck')
   poulsback_selfcheck = '-DPOULSBACK_SELFCHECK=1'
 endif
 inc_poulsback = include_directories('.', 'compiler', 'raster', 'uapi')
+# No function's frame passes 64 KiB: a GL call may run on a musl thread's 128 KiB default stack.
+poulsback_frames = '-Werror=frame-larger-than=65536'
+# The driver's files are compiled as one piece when libgallium is linked
+# (docs/development/building.md#the-driver-as-one-piece). The archive keeps plain code too, which
+# the DDX and the VA driver link. Not with Mesa's build-tests: many fixtures replace functions of the
+# driver by name (--wrap), and a call that is inlined passes by that.
+poulsback_one_piece = []
+poulsback_one_piece_link = []
+if cc.get_id() == 'gcc' and not get_option('build-tests')
+  poulsback_one_piece = ['-flto=auto', '-ffat-lto-objects']
+  poulsback_one_piece_link = ['-flto=auto', poulsback_frames]
+endif
 libpoulsback = static_library(
   'poulsback', ['poulsback_winsys.c', 'poulsback_screen.c', 'poulsback_image.c',
                'poulsback_engine.c',
@@ -54,13 +66,13 @@ libpoulsback = static_library(
                'raster/sgx535_mte_state.c',
                'poulsback_context_query.c'],
   include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_poulsback],
-  # No function's frame passes 64 KiB: a GL call may run on a musl thread's 128 KiB default stack.
-  c_args : [poulsback_selfcheck, '-Werror=frame-larger-than=65536'],
+  c_args : [poulsback_selfcheck, poulsback_frames] + poulsback_one_piece,
   dependencies : [dep_libdrm, dep_thread, idep_nir_headers],
 )
 driver_poulsback = declare_dependency(
   compile_args : '-DGALLIUM_POULSBACK',
   link_with : libpoulsback,
+  link_args : poulsback_one_piece_link,
   dependencies : [dep_libdrm, dep_thread, idep_nir],
 )
 subdir('tests')

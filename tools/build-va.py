@@ -54,6 +54,7 @@ CFLAGS = [
     "-Wstrict-prototypes",
     "-Wmissing-prototypes",
     "-O2",
+    "-fno-lto",  # libpoulsback.a holds both forms: take the plain code
     *TARGETS.I686_CPU_FLAGS,
 ]
 
