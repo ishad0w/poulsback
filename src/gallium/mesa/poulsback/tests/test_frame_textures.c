@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: MIT
 
 /* The open frame's room for a new texture (poulsback_context_textures.c, included for it): its
- * 96 holds, and the bytes of textures the application deleted while the frame samples them,
+ * texture holds, and the bytes of textures the application deleted while the frame samples them,
  * which stay charged against the kernel's BO budget until the frame's job completes. Past
- * 32 MiB of them (not 95 small ones) a new texture ends a frame that has draws; a texture the
+ * 32 MiB of them a new texture ends a frame that has draws; a texture the
  * frame already holds,
  * a frame without draws and a mipmap pass are never ended for it; a capture is adopted on its
  * slots alone. Each miss is counted by its cause, and an operation of every advertised unit with
@@ -15,7 +15,7 @@
  *
  * usage: poulsback-frame-textures */
 #define poulsback_ws_render_draws fixture_render_draws
-#define poulsback_ws_image_storage_info fixture_image_storage_info
+#define poulsback_ws_image_retained fixture_image_retained
 #define poulsback_metrics_texture_room fixture_texture_room
 #define poulsback_surface_mixed fixture_surface_mixed
 #define poulsback_ws_image_unref fixture_image_unref
@@ -32,7 +32,7 @@
         }                                                                                          \
     } while (0)
 
-enum { TEXTURES = 100, MIB = 1 << 20 };
+enum { TEXTURES = POULSBACK_CONTEXT_FRAME_TEXTURES + 4, MIB = 1 << 20 };
 static uint32_t draws;
 static uint64_t image_bytes = 4u * MIB;
 static struct pipe_resource resource[TEXTURES];
@@ -65,11 +65,10 @@ uint32_t fixture_render_draws(struct poulsback_ws_render *r)
     return draws;
 }
 /* each image holds IMAGE_BYTES: 4 MiB, a 1024 x 1024 RGBA8 texture, unless a case says otherwise */
-int fixture_image_storage_info(struct poulsback_ws_image *i, struct poulsback_ws_storage_info *out)
+uint64_t fixture_image_retained(const struct poulsback_ws_image *i)
 {
-    CHECK((char *)(void *)i >= image_storage[0] && (char *)(void *)i < image_storage[TEXTURES]);
-    *out = (struct poulsback_ws_storage_info){.handle = 1, .bytes = image_bytes};
-    return 0;
+    CHECK((const char *)i >= image_storage[0] && (const char *)i < image_storage[TEXTURES]);
+    return image_bytes;
 }
 
 /* the references dropped since the fixture last cleared them */
@@ -301,18 +300,18 @@ int main(void)
     shared_holds();
     static struct poulsback_context c;
     struct poulsback_mipmap_pass pass = {0};
-    struct poulsback_texture_capture cap = capture(97);
+    struct poulsback_texture_capture cap = capture(TEXTURES - 3);
     draws = 1;
     /* live textures are charged whether or not the frame ends: no bound */
-    frame(&c, 95, 0);
+    frame(&c, POULSBACK_CONTEXT_FRAME_TEXTURES - 1, 0);
     CHECK(poulsback_context_texture_capture_room(&c, &cap) && !miss());
     /* 32 MiB deleted is still room; 36 MiB ends the frame before a new texture */
     frame(&c, 9, 8);
     CHECK(poulsback_context_texture_capture_room(&c, &cap));
     frame(&c, 9, 9);
     CHECK(!poulsback_context_texture_capture_room(&c, &cap) && miss() == 2u);
-    /* small deleted textures stay under the bound: 95 of 4 KiB (a 32 x 32 RGBA8) */
-    frame(&c, 95, 95);
+    /* one slot remains after filling the rest with deleted 4 KiB textures */
+    frame(&c, POULSBACK_CONTEXT_FRAME_TEXTURES - 1, POULSBACK_CONTEXT_FRAME_TEXTURES - 1);
     image_bytes = 4096;
     CHECK(poulsback_context_texture_capture_room(&c, &cap));
     image_bytes = 4u * MIB;
@@ -327,7 +326,7 @@ int main(void)
     c.mipmap_pass = &pass;
     CHECK(poulsback_context_texture_capture_room(&c, &cap));
     c.mipmap_pass = NULL;
-    /* the 96 holds bound every frame */
+    /* the frame hold limit applies even without draws */
     frame(&c, POULSBACK_CONTEXT_FRAME_TEXTURES, 0);
     CHECK(!poulsback_context_texture_capture_room(&c, &cap) && miss() == 1u);
     draws = 0;
@@ -348,14 +347,15 @@ int main(void)
         pipe_resource_reference(&whole.resource[i], NULL);
     /* adoption takes the slots alone: a release after the operation's check refuses nothing */
     frame(&c, 9, 9);
-    pipe_reference_init(&resource[97].reference, 2);
+    pipe_reference_init(&resource[TEXTURES - 3].reference, 2);
     CHECK(!poulsback_context_texture_capture_adopt(&c, &cap));
-    CHECK(c.frame_texture_count == 10 && c.frame_texture[9] == &resource[97] &&
-          c.frame_image[9] == image(97) && !cap.count && !cap.resource[0]);
+    CHECK(c.frame_texture_count == 10 && c.frame_texture[9] == &resource[TEXTURES - 3] &&
+          c.frame_image[9] == image(TEXTURES - 3) && !cap.count && !cap.resource[0]);
     frame(&c, POULSBACK_CONTEXT_FRAME_TEXTURES, 0);
-    cap = capture(98);
+    cap = capture(TEXTURES - 2);
     CHECK(poulsback_context_texture_capture_adopt(&c, &cap) == -ENOSPC && cap.count == 1);
     c.frame_texture_count = 0;
-    puts("frame textures: 96 holds; a new texture past 32 MiB deleted ends a frame with draws");
+    printf("frame textures: %u holds, deleted textures checked at 32 MiB\n",
+           POULSBACK_CONTEXT_FRAME_TEXTURES);
     return 0;
 }

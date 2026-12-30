@@ -193,7 +193,7 @@ struct state {
         } fs;
     } u;
 };
-#define POULSBACK_CONTEXT_FRAME_TEXTURES 96u
+#define POULSBACK_CONTEXT_FRAME_TEXTURES 160u
 #define POULSBACK_CONTEXT_FRAME_HOLDS 256u /* a power of two */
 /* every unit of both stages, and the target's loads */
 #define POULSBACK_OPERATION_TEXTURES (2u * SGX535_FS_MAX_SAMPLERS + 2u)

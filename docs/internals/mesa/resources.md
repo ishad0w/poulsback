@@ -445,12 +445,12 @@ GMA 500 machine.
 | The levels of a mipmapped depth texture | Write-back: nothing moves them |
 | The rows of a stride image | Write-back: the CPU reads them for each shadow |
 | The copy of an import with a foreign pitch | Write-back: it is written again in each frame |
-| Any of these up to 16 KiB | Write-back: a BO of its own and its pages' attributes cost some 0.1 ms, and so few texels save a few microseconds a frame (estimated: a move pays after about 20 frames at 16 KiB, after 12 to 14 from 256 KiB on) |
+| Any of these up to 16 KiB except recurring samplers under BO pressure | Write-back: a BO of its own and its pages' attributes cost some 0.1 ms, and so few texels save a few microseconds a frame (estimated: a move pays after about 20 frames at 16 KiB, after 12 to 14 from 256 KiB on) |
 
 A new copy for which there is no memory leaves the draw to the texture's rows, as above. The rule is
 the same for every chip.
 
-**Own storage moves once** (`poulsback_resource_texture_move`): in the second picture that draws
+**Ordinary moves of own storage** (`poulsback_resource_texture_move`): in the second picture that draws
 from it, when texture words are derived, or when it is bound as a target that the chip itself
 writes. A texture of one picture would never pay for its move. A target does not wait, as each later
 picture may find a job that writes it. A picture ends at its swap, or after 64 frames without one. A
@@ -463,8 +463,8 @@ cost in write-back memory.
 - A picture moves 3 MiB at most, or one larger texture of up to 6 MiB. A small one counts as 64 KiB.
   A target counts, but moves in any case. The rest is drawn from where it is: the words of a texture
   that still has to move last until the picture ends, and the next picture asks again.
-- During the copy both kinds of storage exist: 6 MiB more for one texture, else 3 MiB for each
-  picture whose jobs have not ended.
+- During the copy both kinds of storage exist. The move limit counts texture bytes.
+  A shared BO also reserves room for its unused slots.
 - A texture does not move while a transfer is open, or while a frame, a slice or a 2D copy writes
   it. That counts from before the frame or the slice takes the storage's address, for the draw that
   loads the old texels, until its last job has ended. In that time no context gives the texture other
@@ -480,6 +480,45 @@ to 1 MiB. A write that replaces every texel takes new write-back storage without
 writes larger storage where it is, which reads nothing. Returns have no limit for a picture, as an
 access of the CPU waits for each. A move or a return that finds no memory leaves the texture as it
 was.
+
+**Packing private samplers.** A job using at least 85% of its available extra
+BO entries, including unused template places, enables packing for the rest
+of its picture and the next. The latter covers the ordinary delay before a new
+sampler moves. A quiet picture ends the prediction. Existing slots stay intact.
+
+The first successful crowded submission outside a mipmap pass records its
+standalone sampler handles in a 256-entry direct-mapped table in the context.
+The table retains no storage. A collision may hide a match and a recycled
+handle may suggest a different resource. Each move still requires the current
+held image under the resource lock, without a writer or an open transfer.
+
+- During ordinary moves after the first in a picture, eligible textures may
+  share a BO. A target move or a failed pack uses separate storage.
+- After submission, images seen in the previous picture's crowded job can
+  also move from dedicated write-combined storage, or from write-back storage
+  for textures of up to 16 KiB. This pass skips pictures that have already
+  paid for moves. It uses at most 256 KiB of the usual 3 MiB budget with a
+  minimum charge of 64 KiB per image. Failure leaves the original image
+  intact and stops this pass.
+
+Only private sampled 2D textures up to 128 KiB qualify. Their only other
+allowed binding is as a render target. The levels and texel layout stay intact.
+GPU addresses and CPU mappings start at the image's slot. The job lists the
+common handle once.
+
+Slots have the same size rounded up to 4 KiB. A BO holds one slot plus
+as many more as fit in 192 KiB, up to four in total. Four 24 KiB slots
+take 96 KiB, three 88 KiB slots take 264 KiB. A BO takes at most 288 KiB
+and a single survivor can hold at most 192 KiB of unused space. Each page
+count has one candidate BO with no reference of its own. The last view
+releases the BO.
+A fresh slot is immediately writable. A freed one is eligible only after the
+parent's last submitted use has completed. Later CPU accesses synchronise on the
+whole handle. A writable GPU target takes its own copy before acquisition, so
+earlier draws retain their original slots. Packed images cannot be exported.
+
+The Gallium fixtures `test_image_buffers.c` and `test_texture_memory.c` check
+slot reuse, final release and the separate addresses of images on one handle.
 
 ## Surface and sampler ownership
 

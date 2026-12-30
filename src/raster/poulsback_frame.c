@@ -575,6 +575,7 @@ uint64_t poulsback_frame_writer_trim(struct poulsback_frame_writer *w)
 }
 struct poulsback_frame_use *poulsback_frame_use(struct poulsback_frame_writer *w)
 {
+    w->use.bo_pressure = 100u * w->extra_count >= 85u * frame_extra_limit(w);
     return &w->use;
 }
 static void frame_reset(struct poulsback_frame_writer *w)

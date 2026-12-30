@@ -18,6 +18,7 @@ void __wrap_poulsback_metrics_refused(int e)
         reported[reports] = e;
     reports++;
 }
+static uint32_t image_size;
 static uint32_t image_flags; /* the last 2D-class BO_CREATE's flags */
 #define CHECK(x)                                                                                   \
     do {                                                                                           \
@@ -34,7 +35,9 @@ int drmIoctl(int fd, unsigned long request, void *arg)
     if (request == DRM_IOCTL_PB_BO_CREATE &&
         ((struct poulsback_bo_create *)arg)->bo_class == POULSBACK_BO_CLASS_2D) {
         struct poulsback_bo_create *bo = arg;
-        CHECK(bo->size == 4096);
+        CHECK(bo->size == 4096 || bo->size == 32768 || bo->size == 262144 ||
+              bo->size == (264u << 10));
+        image_size = (uint32_t)bo->size;
         image_flags = bo->flags;
         bo->handle = 23;
         bo->gpu_va = 0x20000;
@@ -44,7 +47,7 @@ int drmIoctl(int fd, unsigned long request, void *arg)
         struct poulsback_bo_info *bo = arg;
         CHECK(bo->handle == 23);
         bo->bo_class = POULSBACK_BO_CLASS_2D;
-        bo->size = 4096;
+        bo->size = image_size;
         bo->flags = image_flags;
         bo->gpu_va = 0x20000;
         return 0;
@@ -106,8 +109,60 @@ static void placements(void)
     CHECK(!pthread_mutex_destroy(&ws.lock));
 }
 
+static void sampled_pages(void)
+{
+    struct poulsback_ws ws = {.fd = open("/dev/zero", O_RDWR | O_CLOEXEC), .kms_fd = -1};
+    CHECK(ws.fd >= 0 && !pthread_mutex_init(&ws.lock, NULL));
+    uint8_t a[4097], b[141];
+    memset(a, 0x55, sizeof(a));
+    memset(b, 0xab, sizeof(b));
+    struct poulsback_ws_image *first = NULL, *next = NULL, *third = NULL;
+    CHECK(poulsback_ws_pack_sample(&ws, a, sizeof(a), 4096, &first) == -EINVAL && !first);
+    CHECK(!poulsback_ws_pack_sample(&ws, a, sizeof(a), 4224, &first));
+    CHECK(!poulsback_ws_pack_sample(&ws, b, sizeof(b), 8192, &next));
+    CHECK(first->storage.handle == next->storage.handle && ws.images == ws.pack[2]);
+    CHECK(first->gpu_va + 8192 == next->gpu_va && ws.pack[2]->refs == 2);
+    CHECK(poulsback_ws_image_retained(first) == 32768);
+    int fd;
+    uint32_t handle;
+    CHECK(poulsback_ws_image_export(next, &fd) == -EOPNOTSUPP);
+    CHECK(poulsback_ws_image_kms_handle(next, &handle) == -EOPNOTSUPP);
+    CHECK(!memcmp(first->mapping, a, sizeof(a)) && !memcmp(next->mapping, b, sizeof(b)));
+    CHECK(first->private_texture && next->private_texture && next->write_combined);
+    CHECK(!poulsback_ws_image_ref(next));
+    ws.pack[2]->last_use = 1;
+    CHECK(!poulsback_ws_image_unref(first) && ws.pack[2]->refs == 1);
+    CHECK(!poulsback_ws_image_unref(next) && !memcmp(next->mapping, b, sizeof(b)));
+    CHECK(!poulsback_ws_pack_sample(&ws, a, sizeof(a), 8192, &third));
+    CHECK(third->gpu_va == next->gpu_va + 8192 && !memcmp(next->mapping, b, sizeof(b)));
+    ws.sequence = 1;
+    CHECK(!poulsback_ws_pack_sample(&ws, a, sizeof(a), 8192, &first));
+    CHECK(first->gpu_va + 8192 == next->gpu_va && !memcmp(next->mapping, b, sizeof(b)));
+    CHECK(!poulsback_ws_image_unref(first));
+    CHECK(!poulsback_ws_image_unref(next) && !poulsback_ws_image_unref(third));
+    CHECK(!ws.images && !ws.pack[2]);
+    const unsigned span = 88u << 10;
+    CHECK(!poulsback_ws_pack_sample(&ws, a, sizeof(a), span, &first));
+    CHECK(!poulsback_ws_pack_sample(&ws, a, sizeof(a), span, &next));
+    CHECK(!poulsback_ws_pack_sample(&ws, b, sizeof(b), span, &third));
+    CHECK(first->parent == next->parent && first->parent == third->parent);
+    CHECK(third->gpu_va == first->gpu_va + 2 * span && !ws.pack[22]);
+    CHECK(!poulsback_ws_image_unref(first) && !poulsback_ws_image_unref(next));
+    CHECK(poulsback_ws_image_retained(third) == 3 * span && !memcmp(third->mapping, b, sizeof(b)));
+    CHECK(!poulsback_ws_image_unref(third) && !ws.images && !ws.pack[22]);
+    CHECK(!poulsback_ws_pack_sample(&ws, a, sizeof(a), POULSBACK_SAMPLE_MAX, &first));
+    CHECK(!poulsback_ws_pack_sample(&ws, b, sizeof(b), POULSBACK_SAMPLE_MAX, &next));
+    CHECK(!ws.pack[32] && poulsback_ws_image_retained(next) == 262144);
+    CHECK(!poulsback_ws_image_unref(first) && ws.pack[32] == next->parent);
+    CHECK(!poulsback_ws_image_unref(next) && !ws.pack[32]);
+    CHECK(!ws.images && !pthread_mutex_destroy(&ws.lock));
+    free(ws.own_image);
+    close(ws.fd);
+}
+
 int main(void)
 {
+    sampled_pages();
     placements();
     struct poulsback_ws ws = {0};
     struct poulsback_slab_ops ops;

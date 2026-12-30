@@ -654,22 +654,83 @@ static void changed_early(bool levels)
     case_ends(&t.name, 1, 0);
 }
 /* Many small textures: a picture moves 48. */
-static void small_textures(void)
+static void small_textures(unsigned count)
 {
-    enum { COUNT = 60 };
-    GLuint names[COUNT];
-    struct pipe_resource *r[COUNT];
-    for (unsigned i = 0; i < COUNT; i++)
+    GLuint names[120];
+    struct pipe_resource *r[120];
+    const bool pressure = count == 120;
+    CHECK(!context->moves.pack && count <= ARRAY_SIZE(names));
+    for (unsigned i = 0; i < count; i++)
         r[i] = levels_new(&names[i], GL_RGBA8, 64, 64, 6);
-    for (unsigned picture = 0; picture < 3; picture++) {
-        for (unsigned i = 0; i < COUNT; i++) {
+    for (unsigned picture = 0; picture < 4; picture++) {
+        for (unsigned i = 0; i < count; i++) {
             GL(BindTexture)(GL_TEXTURE_2D, names[i]);
             draw();
-            CHECK(own_combined(r[i]) == (picture == 2 || (picture && i < 48)));
+            CHECK(own_combined(r[i]) == (i < picture * 48));
         }
         picture_ends();
+        CHECK(context->moves.pack == (pressure && !picture) && !context->moves.pressure);
     }
-    case_ends(names, COUNT, 0);
+    /* Only the crowded job triggers packing. Its second picture fits, so later
+     * moves stay separate even though the first slots remain in use. */
+    struct poulsback_ws_image *a = NULL, *b = NULL;
+    uint32_t ha, hb;
+    uint64_t va, vb;
+    struct poulsback_ws_storage_info info;
+    GL(Finish)();
+    CHECK(!poulsback_resource_image_acquire(r[1], &a));
+    CHECK(!poulsback_resource_image_acquire(r[2], &b));
+    CHECK(a != b && poulsback_ws_packed(a) == pressure && poulsback_ws_packed(b) == pressure);
+    CHECK(!poulsback_ws_image_gpu(a, &ha, &va) && !poulsback_ws_image_gpu(b, &hb, &vb));
+    CHECK((ha == hb) == pressure);
+    if (pressure)
+        CHECK(!poulsback_ws_image_storage_info(a, &info) && vb >= va + info.bytes);
+    CHECK(!poulsback_ws_image_unref(a) && !poulsback_ws_image_unref(b));
+    CHECK(!poulsback_resource_image_acquire(r[49], &a));
+    CHECK(!poulsback_ws_packed(a) && !poulsback_ws_image_unref(a));
+    case_ends(names, count, 0);
+}
+/* Two quiet sets, then a busy but still fitting working set. The first busy
+ * picture trains the next. Only recurring images should move. */
+static void late_pressure(bool tiny)
+{
+    GLuint names[120];
+    struct pipe_resource *r[120];
+    for (unsigned i = 0; i < ARRAY_SIZE(r); i++)
+        r[i] = levels_new(&names[i], GL_RGBA8, tiny ? 32 : 64, tiny ? 32 : 64, tiny ? 5 : 6);
+    for (unsigned start = 0; start < ARRAY_SIZE(r); start += 60)
+        for (unsigned picture = 0; picture < 3; picture++) {
+            for (unsigned i = start; i < start + 60; i++) {
+                GL(BindTexture)(GL_TEXTURE_2D, names[i]);
+                draw();
+            }
+            picture_ends();
+            CHECK(!context->moves.pack);
+        }
+    GL(Finish)();
+    struct poulsback_ws_image *held = NULL, *now = NULL;
+    CHECK(!poulsback_resource_image_acquire(r[0], &held));
+    CHECK(poulsback_ws_image_write_combined(held) == !tiny && !poulsback_ws_packed(held));
+    for (unsigned picture = 0; picture < 2; picture++) {
+        for (unsigned i = 0; i < 96; i++) {
+            GL(BindTexture)(GL_TEXTURE_2D, names[picture && !i ? 97 : i]);
+            draw();
+        }
+        CHECK(!context->moves.pressure);
+        GL(Finish)();
+        CHECK(context->moves.pressure && context->moves.bytes == picture * (256u << 10));
+        picture_ends();
+        CHECK(!context->moves.pressure && context->moves.pack);
+    }
+    CHECK(!poulsback_resource_image_acquire(r[97], &now));
+    CHECK(!poulsback_ws_packed(now) && !poulsback_ws_image_unref(now));
+    CHECK(!poulsback_resource_image_acquire(r[0], &now));
+    CHECK(now == held && !poulsback_ws_image_unref(now) && !poulsback_ws_image_unref(held));
+    CHECK(!poulsback_resource_image_acquire(r[1], &now));
+    CHECK(poulsback_ws_packed(now) && !poulsback_ws_image_unref(now));
+    CHECK(!poulsback_resource_image_acquire(r[5], &now));
+    CHECK(!poulsback_ws_packed(now) && !poulsback_ws_image_unref(now));
+    case_ends(names, ARRAY_SIZE(names), tiny ? 0 : 4);
 }
 /* The CPU's reads of a texture that has moved: its texels are right, and the second read, a draw
  * and a change find write-back storage. */
@@ -1120,7 +1181,10 @@ int main(void)
     title = "rows and their copy changed in the frame that reads both", rows_and_copy();
     title = "a move without memory", move_refused();
     title = "what a frame moves", budget();
-    title = "small textures", small_textures();
+    title = "small textures", small_textures(60);
+    title = "small textures past the BO limit", small_textures(120);
+    title = "predict recurring samplers", late_pressure(false);
+    title = "predict tiny samplers", late_pressure(true);
     title = "textures of one picture", one_picture();
     title = "a texture changed before it moves", changed_early(false);
     title = "levels made by the CPU before the texture moves", changed_early(true);
