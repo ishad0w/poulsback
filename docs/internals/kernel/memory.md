@@ -662,6 +662,9 @@ is chosen:
   back ([when](../mesa/resources.md#write-combined-texture-memory)): up to 6 MiB for a read, 1 MiB
   for a write, unless that replaces every texel. Without memory for that copy, or while a frame of
   another context draws into it, the CPU reads it where it is.
+- A sampled texture of up to 128 KiB is read once when it moves from write-combined storage of its
+  own into a [shared BO](../mesa/resources.md#write-combined-texture-memory), at most 256 KiB a
+  picture, and once when it leaves that BO because a job is about to write it.
 - A `GetImage` under 4,096 pixels reads the WC pixmap through fb's `memcpy`: the glibc rate, or on
   the Atom Z5xx a third of it with musl.
 - glReadPixels of depth or stencil reads the WC depth plane per pixel and is never staged; the

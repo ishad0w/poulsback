@@ -12,7 +12,8 @@
  * is refused, it is small, or the CPU has read it or changed it after a draw. The first change, or
  * the CPU's first read, brings it back for good. Storage of over 1 MiB takes a write where it is.
  *
- * So the CPU reads write-combined storage once at most, each draw samples the texels of its time,
+ * So the CPU's own accesses read write-combined storage once at most, the driver's copies into a
+ * shared BO and out of it once each, each draw samples the texels of its time,
  * what a job draws and what another context uploads meanwhile both arrive in the texture (a volume
  * with an open slice may refuse the upload), and nothing that nothing reads stays in memory. A copy or a move that the kernel has no memory for
  * leaves the draw to the texture's own bytes.
@@ -972,7 +973,29 @@ static void mixed_chains(void)
             CHECK(h == handle[i] && address == va[i]);
         CHECK(!poulsback_ws_image_unref(image));
     }
-    case_ends(names, ARRAY_SIZE(names), 1);
+    /* What a job has written stays by itself, however crowded the next pictures are, and a texture
+     * that the application deletes in the picture that would share it is not copied. The first
+     * chain moves then, which reads it once. */
+    GLuint last;
+    (void)levels_new(&last, GL_RGBA8, 64, 64, 6);
+    for (unsigned picture = 0; picture < 3; picture++) {
+        GL(BindTexture)(GL_TEXTURE_2D, last);
+        draw();
+        for (unsigned i = 0; i < ARRAY_SIZE(names); i++) {
+            GL(BindTexture)(GL_TEXTURE_2D, names[i]);
+            draw();
+        }
+        if (picture == 2)
+            GL(DeleteTextures)(1, &last);
+        GL(Finish)();
+        picture_ends();
+        CHECK(context->moves.pack);
+    }
+    CHECK(!poulsback_resource_image_acquire(r[0], &image));
+    CHECK(poulsback_ws_packed(image) && !poulsback_ws_image_unref(image));
+    CHECK(!poulsback_resource_image_acquire(r[5], &image));
+    CHECK(!poulsback_ws_packed(image) && !poulsback_ws_image_unref(image));
+    case_ends(names, ARRAY_SIZE(names), 2);
 }
 /* A level that is drawn into, before the texture's first draw or after it. The chip's own target
  * moves then, before a job writes it and whatever the picture has moved, and stays, also where the

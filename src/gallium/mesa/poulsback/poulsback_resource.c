@@ -76,6 +76,9 @@ struct poulsback_resource {
     /* a texture's own storage, write-back as made, may still move
      * (poulsback_resource_texture_move); the picture in which a draw first read it, or 0 */
     bool move_due;
+    /* a job wrote it after it had been packed: it keeps a BO of its own, as the next picture may
+     * write it again and each way is a copy */
+    bool unpacked;
     uint32_t move_asked;
     uint32_t targets; /* poulsback_resource_targets */
     /* made here for scanout: a refused KMS handle on a KMS fd is reported */
@@ -581,8 +584,8 @@ static void drop_image_spares(struct poulsback_resource_domain *d)
         (void)drop_image_spare(d, r);
 }
 /* Where BYTES of texels go that the CPU has finished with and only the chip reads. Four pages and
- * less stay write-back outside packing: a BO and its pages' attributes cost some 0.1 ms, their reads save a few
- * microseconds a frame. */
+ * less stay write-back unless they are packed: a BO and its pages' attributes cost some 0.1 ms,
+ * their reads save a few microseconds a frame. */
 #define CHIP_ONLY_BYTES_MIN (UINT32_C(16) << 10)
 /* What moves in one picture, unless its first texture is larger, and the largest that moves: BGRA8
  * of 1024 x 1024 with its levels fits. Both kinds of storage exist during the copy. A small texture
@@ -663,9 +666,9 @@ static bool has_transfer_locked(const struct poulsback_resource_domain *d,
 }
 /* Before the CPU's access to a texture's own storage, of which no transfer is open: once a draw has
  * read the texture, storage that the CPU reads or changes stays write-back for good, and what moved
- * comes back, so that the CPU reads write-combined memory once at most. A write alone reads nothing
- * there and leaves storage of over RENAME_BYTES where it is; one that REPLACEs every byte needs no
- * copy. The access goes to the write-combined storage without memory for another, and while an open
+ * comes back, so that the CPU's own accesses read write-combined memory once at most. A write alone
+ * reads nothing there and leaves storage of over RENAME_BYTES where it is; one that REPLACEs every
+ * byte needs no copy. The access goes to the write-combined storage without memory for another, and while an open
  * frame, a slice or a job is about to write there: the caller's wait may have let a slice begin. */
 static void storage_to_cpu(struct poulsback_resource_domain *d, struct poulsback_resource *r,
                            bool read, bool replace)
@@ -2750,12 +2753,12 @@ int poulsback_resource_image_acquire_at(struct pipe_resource *base, struct pouls
     if (offset)
         *offset = r->plane_offset;
     int ret = wait_unmapped(d, r);
-    /* GL textures may be declared renderable but used only as samplers.
-     * Move a view out before acquiring a writable destination. The frame's
-     * holds keep any previously sampled pages alive until SUBMIT. */
-    if (!ret && (p_atomic_read(&r->targets) || r->slice_owner || r->stage_owner) &&
-        poulsback_ws_packed(r->image))
+    /* A packed texture leaves its shared BO before a job may write it. The frame's holds keep the
+     * slot that earlier draws sample until SUBMIT. */
+    if (!ret && poulsback_ws_packed(r->image) && p_atomic_read(&r->targets)) {
         ret = storage_move(d, r, POULSBACK_WS_PLACEMENT_WC, false, false);
+        r->unpacked |= !ret;
+    }
     if (!ret)
         ret = poulsback_ws_image_ref(r->image);
     if (!ret)
@@ -2972,9 +2975,9 @@ bool poulsback_resource_texture_move(struct pipe_resource *base,
     const bool waits = !target && (r->move_asked == moves->picture ||
                                    (moves->bytes && moves->bytes + bytes > PICTURE_MOVE_BYTES));
     if (r->move_due && !waits && !has_transfer_locked(d, r) && !written_by_jobs(d, r)) {
-        /* A refusal of memory is for good, and none of the picture's other textures asks. */
-        /* Avoid reserving a whole pack for a single migrating texture.
-         * The first ordinary move in a picture stays dedicated. */
+        /* A refusal of memory is for good, and none of the picture's other textures asks. The
+         * picture's first move takes a BO of its own: a shared one would have room for others that
+         * may never come. */
         const bool group = !target && moves->bytes && (moves->pressure || moves->pack);
         moves->bytes += storage_move(d, r, POULSBACK_WS_PLACEMENT_WC, false, group)
                             ? PICTURE_MOVE_BYTES
@@ -3004,13 +3007,16 @@ void poulsback_resource_pack_held(struct poulsback_texture_moves *moves, struct 
         next[at] = handle;
         if (!moves->pack || moves->sampled[at] != handle || room < MOVE_BYTES_LEAST)
             continue;
+        /* the application has deleted it: the frame's reference is the last */
+        if (p_atomic_read(&rs[i]->reference.count) == 1)
+            continue;
         struct poulsback_resource_domain *d;
         struct poulsback_resource *r = lock_image_resource(rs[i], &d);
         if (!r)
             continue;
         const uint64_t bytes = MAX2(r->storage_bytes, MOVE_BYTES_LEAST);
         const bool tiny = r->storage_bytes <= CHIP_ONLY_BYTES_MIN && !r->move_asked;
-        if (r->image == images[i] && r->texture && !r->move_due && !r->external &&
+        if (r->image == images[i] && r->texture && !r->move_due && !r->external && !r->unpacked &&
             (tiny || (r->move_asked && poulsback_ws_image_write_combined(images[i]))) &&
             r->base.target == PIPE_TEXTURE_2D && r->storage_bytes <= POULSBACK_SAMPLE_MAX &&
             (r->base.bind & ~(unsigned)PIPE_BIND_RENDER_TARGET) == PIPE_BIND_SAMPLER_VIEW &&

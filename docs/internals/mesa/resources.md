@@ -425,7 +425,7 @@ The chip reaches a write-back page through a snoop of the processor's cache, and
 one without. Texels that the CPU has finished with are therefore write-combined. The CPU reads such
 memory at about a sixth of the speed, and with musl on the Atom Z5xx at a seventeenth or less
 ([why](../kernel/memory.md#reading-gpu-memory-on-atom)), so the driver reads a texture's there once
-at most.
+at most for the CPU's own use, and once for each copy into a shared BO or out of it (below).
 
 Frames per second over the whole screen, beside the same driver with every texture write-back:
 
@@ -501,8 +501,11 @@ held image under the resource lock, without a writer or an open transfer.
   minimum charge of 64 KiB per image. Failure leaves the original image
   intact and stops this pass.
 
-Only private sampled 2D textures up to 128 KiB qualify. Their only other
+Only private sampled 2D textures up to 128 KiB in the chip's own layouts qualify.
+A one-level RGBA8 texture is rows of texels and stays where it is. Their only other
 allowed binding is as a render target. The levels and texel layout stay intact.
+A texture that the application has deleted is not copied, nor one that a job has
+written since it was packed: it may be written in the next picture again.
 GPU addresses and CPU mappings start at the image's slot. The job lists the
 common handle once.
 
@@ -511,7 +514,10 @@ as many more as fit in 192 KiB, up to four in total. Four 24 KiB slots
 take 96 KiB, three 88 KiB slots take 264 KiB. A BO takes at most 288 KiB
 and a single survivor can hold at most 192 KiB of unused space. Each page
 count has one candidate BO with no reference of its own. The last view
-releases the BO.
+releases the BO. Unused slots of a BO that is no candidate stay unused until
+another of its images goes, so textures deleted in large numbers can leave up to
+four times the bytes of the packed ones that remain, which a reclaim cannot give
+back.
 A fresh slot is immediately writable. A freed one is eligible only after the
 parent's last submitted use has completed. Later CPU accesses synchronise on the
 whole handle. A writable GPU target takes its own copy before acquisition, so
