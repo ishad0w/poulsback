@@ -1521,15 +1521,15 @@ def overlay_sync(overlay, target):
 
 
 def mesa_tree(root, inputs, cache, env, extra=(), link=()):
-    """The locked Mesa with this tree's Gallium overlay, configured with the product's options and
-    Mesa's build-tests (the overlay's tests/ fixtures), in CACHE/gallium/KEY: KEY digests the locked
-    archives, the patch series and the options, with the compiler's EXTRA and the linker's LINK
-    ones. A tree of the same KEY is reused with the overlay's changed files copied in
-    (packaging/tools/mesa.py overlay) and the files it no longer has removed, so a build rebuilds
-    what changed. (Mesa build directory, its environment)."""
+    """The locked Mesa with this tree's Gallium overlay, configured with the product's options, but
+    without its profile, and Mesa's build-tests (the overlay's tests/ fixtures), in
+    CACHE/gallium/KEY: KEY digests the locked archives, the patch series and the options, with the
+    compiler's EXTRA and the linker's LINK ones. A tree of the same KEY is reused with the overlay's
+    changed files copied in (packaging/tools/mesa.py overlay) and the files it no longer has
+    removed, so a build rebuilds what changed. (Mesa build directory, its environment)."""
     mesa_py = load_tool(root, "../packaging/tools/mesa.py")
     targets = load_tool(root, "build_targets.py")
-    mesa_flags = " ".join(  # as build-mesa.sh, so that the fixtures run the loops of the product
+    mesa_flags = " ".join(  # as build-mesa.sh, but without its profile
         [
             "-m32",
             *targets.I686_CPU_FLAGS,
