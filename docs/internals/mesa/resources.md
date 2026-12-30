@@ -298,7 +298,7 @@ be copied, and a draw looks at its own only while there are some.
 buffer:
 
 - `glBufferData` without data and with the buffer's current size, usage and storage flags. Mesa's
-  own `glBegin` vertex buffer is refilled this way;
+  own `glBegin` vertex buffer is refilled this way once it is full and unmapped;
 - `glInvalidateBufferData`, and `glInvalidateBufferSubData` of the whole buffer.
 
 A partial `glInvalidateBufferSubData` does nothing, and maps do not depend on the capability.

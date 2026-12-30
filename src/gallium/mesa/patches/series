@@ -34,3 +34,4 @@ late-cached-program.patch
 whole-screen-swap.patch
 display-list-pool.patch
 texture-gradients.patch
+vertex-buffer-mapped.patch

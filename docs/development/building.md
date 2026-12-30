@@ -1390,6 +1390,7 @@ the pinned Mesa contains that commit.
 | `whole-screen-swap.patch` | tells the driver at a GLX swap that the window covers the whole screen | not-needed |
 | `display-list-pool.patch` | keeps one shared buffer of display lists for new lists, whatever memory size the driver reports | not-needed |
 | `texture-gradients.patch` | a texture read with the derivatives of its own coordinate becomes a plain read for a driver whose derivatives are one per quad, but not under a projector | no |
+| `vertex-buffer-mapped.patch` | keeps the buffer of `glBegin` vertices mapped from draw to draw | not-needed |
 
 The libglvnd build configures `poulsback` as the vendor and the sole Gallium driver. Alpine instead
 builds the system Mesa layout with the Poulsback driver and softpipe.
@@ -1660,6 +1661,16 @@ read the buffer, and each such write copies the rest of its 1 MiB. With one buff
 go mostly into space that was never used. In the fixture `poulsback-buffer-writes`, 100 lists of
 which four are recorded again in each frame, 0.05 MiB are copied a frame, and 2.2 MiB with 28 buffers
 kept. The price can be memory, since a buffer stays until its last list is gone.
+
+`vertex-buffer-mapped.patch` (`src/mesa/vbo/vbo_exec_draw.c`). Mesa keeps the buffer of `glBegin`
+vertices mapped only on a driver with persistent maps, which the screen does not offer to programs.
+On ours it unmapped the buffer before each draw and mapped it again after. The driver draws from a
+buffer whose map names its writes with flushes
+([Maps beside open calls](../internals/mesa/draw-state.md#maps-beside-open-calls)), so the map stays
+and each draw only flushes what it wrote. The map discards nothing. It waits where the driver has to,
+for a refill without memory for new storage. With the option `force_gl_map_buffer_synchronized` every
+map waits for the GPU, and the buffer is unmapped for each draw as before. Fixture
+`poulsback-buffer-writes`.
 
 GBM is limited by the system libgbm. When `poulsback_gbm.so` declines a device (no GPU screen, or
 `GBM_ALWAYS_SOFTWARE`) it prints one line

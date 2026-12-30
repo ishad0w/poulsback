@@ -832,7 +832,8 @@ static void copy_beside_transfers(struct pipe_context *p, struct poulsback_resou
 }
 
 /* The vertex fetch beside open transfers (poulsback_resource_buffer_fetch, _fetch_borrow): served
- * beside an unsynchronized write-only map whose box is disjoint from it, refused when the box meets
+ * beside an unsynchronized write-only map whose box is disjoint from it or whose flushes name its
+ * writes, refused when the box meets
  * it by one byte, beside a map that may read, a synchronized one and a whole discard; a flush
  * keeps the transfer's claim on its box, an unmap ends it. Every other reader of a mapped buffer
  * (get, borrow, read, a snapshot, a copy) keeps -EBUSY. */
@@ -851,8 +852,8 @@ static void fetch_beside_maps(struct pipe_context *p, struct poulsback_resource_
     const void *cpu = NULL;
     size_t bytes = 0;
     struct pipe_transfer *tail = NULL, *other = NULL;
-    const unsigned vbo = PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_DISCARD_RANGE;
-    CHECK(map_range(p, a, vbo, 1024, 1024, &tail) && tail);
+    const unsigned part = PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_DISCARD_RANGE;
+    CHECK(map_range(p, a, part, 1024, 1024, &tail) && tail);
     CHECK(!poulsback_resource_buffer_fetch(a, 0, 0, 1024, &g) && g.cpu && g.bytes == BUFFER_BYTES);
     CHECK(!poulsback_resource_buffer_fetch(a, 0, 2048, 4096, &g));
     CHECK(!poulsback_resource_buffer_fetch_borrow(a, 0, 1024, &cpu, &bytes) && cpu == g.cpu &&
@@ -887,11 +888,30 @@ static void fetch_beside_maps(struct pipe_context *p, struct poulsback_resource_
         p->buffer_unmap(p, other);
     }
     /* two spared maps: both are checked */
-    CHECK(map_range(p, a, vbo, 1024, 64, &tail) && map_range(p, a, vbo, 3072, 64, &other));
+    CHECK(map_range(p, a, part, 1024, 64, &tail) && map_range(p, a, part, 3072, 64, &other));
     CHECK(!poulsback_resource_buffer_fetch(a, 0, 1088, 3072, &g));
     CHECK(poulsback_resource_buffer_fetch(a, 0, 1088, 3073, &g) == -EBUSY);
     p->buffer_unmap(p, tail);
     p->buffer_unmap(p, other);
+    /* over a map that names its writes there may be a map that only reads, and only over one that
+     * discards nothing */
+    const unsigned named = PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_FLUSH_EXPLICIT;
+    CHECK(map_range(p, a, named, 0, BUFFER_BYTES, &tail) && tail);
+    CHECK(!poulsback_resource_buffer_fetch(a, 0, 0, 64, &g));
+    CHECK(map_range(p, a, PIPE_MAP_READ, 0, 64, &other) && other);
+    p->buffer_unmap(p, other);
+    CHECK(!map_range(p, a, named, 0, 64, &other) && poulsback_resource_domain_error(d) == -EBUSY);
+    d->error = 0;
+    p->buffer_unmap(p, tail);
+    static const unsigned discards[] = {PIPE_MAP_DISCARD_RANGE, PIPE_MAP_DISCARD_WHOLE_RESOURCE};
+    for (unsigned k = 0; k < ARRAY_SIZE(discards); k++) {
+        CHECK(map_range(p, a, named | discards[k], 0, 64, &tail) && tail);
+        CHECK(poulsback_resource_buffer_fetch(a, 0, 0, 64, &g) == -EBUSY);
+        CHECK(!map_range(p, a, PIPE_MAP_READ, 0, 64, &other) &&
+              poulsback_resource_domain_error(d) == -EBUSY);
+        d->error = 0;
+        p->buffer_unmap(p, tail);
+    }
     CHECK(!poulsback_resource_domain_error(d) && open_transfers(d) == 0);
     pipe_resource_reference(&a, NULL);
     pipe_resource_reference(&b, NULL);

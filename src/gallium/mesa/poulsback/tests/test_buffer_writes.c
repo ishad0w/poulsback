@@ -14,6 +14,10 @@
  * - A program that maps a whole buffer unsynchronized for each draw, writes and flushes a part and
  *   draws it: nothing is copied, nothing waits, and the hardware gets 32 of the calls as one
  *   (docs/internals/mesa/draw-state.md#maps-beside-open-calls).
+ * - A program that draws with glBegin between changes of state: Mesa maps its buffer once for each
+ *   512 KiB of vertices, not for each draw, names every byte it writes and has nothing copied, and
+ *   each draw reads its own vertices (patches/vertex-buffer-mapped.patch). Feedback and selection
+ *   read them from the mapped buffer.
  * - No write of any kind changes a byte that a queued or running job reads, and the vertices that
  *   each draw names are what the program wrote last: 20000 writes and draws in any order, from two
  *   contexts, some in the middle of the other's draw.
@@ -25,6 +29,7 @@
 #include "poulsback_resource.h"
 #include "poulsback_slab.h"
 #include "pipe/p_screen.h"
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -122,6 +127,41 @@ static void reads_unchanged(void)
     }
     readings = kept;
 }
+/* The vertices of each glBegin batch: a colour and a position, whose x is the batch's number. */
+#define BATCHES 6000u
+#define BATCH_BYTES (4u * 8u * 4u)
+static struct {
+    bool on;
+    unsigned maps, batches;
+    uint64_t named;
+    struct {
+        const float *vertices;
+        unsigned job;
+    } read[BATCHES];
+    void *(*map)(struct pipe_context *, struct pipe_resource *, unsigned, unsigned,
+                 const struct pipe_box *, struct pipe_transfer **);
+    void (*flush)(struct pipe_context *, struct pipe_transfer *, const struct pipe_box *);
+} begin;
+static void begin_reads(uint64_t first, uint64_t end, const struct poulsback_resource_gpu *storage)
+{
+    const float *const vertices =
+        (const float *)(const void *)((const uint8_t *)storage->cpu + first);
+    const unsigned n = begin.batches;
+    CHECK(end - first == BATCH_BYTES);
+    if (n && begin.read[n - 1u].vertices == vertices)
+        return; /* a draw asks for its vertices twice */
+    CHECK(n < BATCHES);
+    begin.read[n].vertices = vertices;
+    begin.read[n].job = captable_kernel.submits + 1u;
+    begin.batches++;
+}
+/* Of the jobs that have not ended, whose storage nothing else may have. */
+static void begin_reads_right(void)
+{
+    for (unsigned n = begin.batches; n-- && begin.read[n].job > captable_jobs_ended();)
+        for (unsigned v = 0; v < 4; v++)
+            CHECK(begin.read[n].vertices[8u * v + 4u] == (float)n);
+}
 int __real_poulsback_resource_buffer_fetch(struct pipe_resource *, uint64_t, uint64_t, uint64_t,
                                            struct poulsback_resource_gpu *);
 int __wrap_poulsback_resource_buffer_fetch(struct pipe_resource *, uint64_t, uint64_t, uint64_t,
@@ -133,6 +173,8 @@ int __wrap_poulsback_resource_buffer_fetch(struct pipe_resource *base, uint64_t 
     const int e = __real_poulsback_resource_buffer_fetch(base, sequence, first, end, out);
     if (!e && sequence)
         job_reads(base, first, end, out);
+    if (!e && sequence && begin.on)
+        begin_reads(first, end, out);
     return e;
 }
 /* The other context writes a whole buffer again, with the same bytes, in the middle of a draw. Where
@@ -316,6 +358,88 @@ static void display_lists(void)
            (double)held / (1024 * 1024));
     CHECK(mib <= 0.2);
     GL(DeleteLists)(first, LISTS);
+}
+
+/* ---- glBegin ---- */
+static void *begin_map(struct pipe_context *p, struct pipe_resource *r, unsigned level,
+                       unsigned usage, const struct pipe_box *box, struct pipe_transfer **out)
+{
+    begin.maps++;
+    return begin.map(p, r, level, usage, box, out);
+}
+static void begin_flush(struct pipe_context *p, struct pipe_transfer *t, const struct pipe_box *box)
+{
+    begin.named += (unsigned)box->width;
+    begin.flush(p, t, box);
+}
+static void triangle(void)
+{
+    GL(Begin)(GL_TRIANGLES);
+    GL(Vertex2f)(0, 0);
+    GL(Vertex2f)(1, 0);
+    GL(Vertex2f)(0, 1);
+    GL(End)();
+}
+/* SYNCHRONIZED: with the option force_gl_map_buffer_synchronized every map waits for the GPU, and
+ * the buffer is unmapped for each draw, which may then copy its vertices. */
+static void begin_vertices(struct st_context *st, bool synchronized)
+{
+    struct pipe_context *const p = st->pipe;
+    GL(Finish)();
+    st->ctx->Const.ForceMapBufferSynchronized = synchronized;
+    begin.maps = begin.batches = 0;
+    begin.named = 0;
+    begin.map = p->buffer_map, p->buffer_map = begin_map;
+    begin.flush = p->transfer_flush_region, p->transfer_flush_region = begin_flush;
+    copied = 0;
+    draws = 0;
+    begin.on = !synchronized;
+    for (unsigned n = 0; n < BATCHES; n++) {
+        GL(PointSize)((float)(1u + n % 2u)); /* ends the batch before, and the open calls */
+        GL(Begin)(GL_QUADS);
+        for (unsigned v = 0; v < 4; v++) {
+            GL(Color4f)(0, 1, 0, 1);
+            GL(Vertex4f)((float)n, (float)v, 0, 1);
+        }
+        GL(End)();
+        if (n % 100u == 99u) {
+            GL(Flush)();
+            begin_reads_right();
+        }
+    }
+    begin.on = false;
+    CHECK(draws == BATCHES);
+    printf("glBegin%s: %u batches drawn, %u maps, %" PRIu64 " bytes named, %" PRIu64 " copied\n",
+           synchronized ? ", synchronized" : "", draws, begin.maps, begin.named, copied);
+    CHECK(begin.named == (uint64_t)BATCHES * BATCH_BYTES);
+    if (synchronized)
+        CHECK(begin.maps >= BATCHES);
+    else
+        CHECK(begin.batches == BATCHES && !copied &&
+              begin.maps <= 1u + BATCHES * BATCH_BYTES / (511u * 1024u));
+
+    /* Mesa's own drawing, from the vertices past those that the GPU still reads */
+    const unsigned maps = begin.maps;
+    GLfloat values[16] = {0};
+    GLuint hits[16] = {0};
+    GL(FeedbackBuffer)(16, GL_2D, values);
+    GL(RenderMode)(GL_FEEDBACK);
+    triangle();
+    CHECK(GL(RenderMode)(GL_RENDER) == 8 && values[0] == (GLfloat)GL_POLYGON_TOKEN);
+    CHECK(values[2] + values[4] + values[6] == 128 && values[3] + values[5] + values[7] == 128);
+    GL(SelectBuffer)(16, hits);
+    GL(RenderMode)(GL_SELECT);
+    GL(InitNames)();
+    GL(PushName)(7);
+    triangle();
+    CHECK(GL(RenderMode)(GL_RENDER) == 1 && hits[0] == 1 && hits[3] == 7);
+    CHECK(synchronized || begin.maps == maps + 2u); /* the two that read */
+    p->buffer_map = begin.map;
+    p->transfer_flush_region = begin.flush;
+    GL(PointSize)(1);
+    GL(Finish)();
+    CHECK(GL(GetError)() == GL_NO_ERROR);
+    st->ctx->Const.ForceMapBufferSynchronized = false;
 }
 
 /* ---- small writes ---- */
@@ -661,6 +785,8 @@ int main(void)
     captable_jobs_run(true);
 
     display_lists();
+    begin_vertices(st, false);
+    begin_vertices(st, true);
     small_writes("writes", SUBDATA, FORWARD);
     small_writes("writes, idle first", SUBDATA, RESTARTED);
     small_writes("writes here and there", SUBDATA, SCATTERED);

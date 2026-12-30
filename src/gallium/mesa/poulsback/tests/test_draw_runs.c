@@ -38,7 +38,8 @@
  * unsynchronized map keeps the draw open unless it reads the buffer, any other ends it; no open
  * call is drawn from bytes an open transfer maps), invalidate_resource and flush_resource draw the
  * open calls first; a write-only unsynchronized map of the vertex buffer they read past the bytes
- * they fetch keeps them (Mesa's vbo), a join whose vertices reach into it does not join, and
+ * they fetch keeps them, as does one of the whole buffer that names its writes with flushes, beside
+ * which calls join (Mesa's vbo), a join whose vertices reach into it does not join, and
  * every other map of it ends them. No GPU, GL or device.
  *
  * usage: poulsback-draw-runs */
@@ -2467,12 +2468,13 @@ static void close_points(struct poulsback_context *c)
     drawing = NULL;
 }
 
-/* Mesa's vbo maps the tail of the vertex buffer it has just drawn from, unsynchronized and
+/* A program maps the tail of the vertex buffer it has just drawn from, unsynchronized and
  * write-only, from the first byte past the vertices it drew, before the next hook: the open calls
  * stay open (open_map_kept), are drawn beside that map (no byte they fetch is in it) and take the
  * calls of the vertices written there once it is unmapped. A call whose vertices reach into a map
  * still open does not join; a map that meets the bytes they fetch, may read, waits for the GPU
- * (synchronized) or discards the whole buffer ends them. The
+ * (synchronized) or discards the whole buffer ends them. Mesa's vbo keeps the whole buffer mapped and
+ * names its writes with flushes: beside that map the calls stay open, and more join. The
  * bytes are fetched as the vertex elements do (16 per vertex, stride 16). */
 static void open_maps(struct poulsback_context *c)
 {
@@ -2508,7 +2510,7 @@ static void open_maps(struct poulsback_context *c)
     hook(c);
     CHECK(got.draws == 2 && !c->open.count);
 
-    /* the vbo cycle: unmapped, the next vertices at the next offset join (16 bytes each), and the
+    /* the next cycle: unmapped, the next vertices at the next offset join (16 bytes each), and the
      * next tail map from 128 keeps them; a hook draws both calls beside it */
     opened(c);
     MAP(&vbo[0], tail, 64, 1024);
@@ -2567,6 +2569,14 @@ static void open_maps(struct poulsback_context *c)
     STILL_OPEN(c);
     hook(c);
     ENDED(c);
+    /* a call joins while it is open: Mesa's vbo, whose next vertices lie at the next offset */
+    opened(c);
+    bind_vb(c, 1, 0, 64, false);
+    call(c, MESA_PRIM_POLYGON, 0, 4);
+    CHECK(transfers == 1 && !got.draws && c->open.count == 2 && c->open.hull[0][1] == 128);
+    hook(c);
+    CHECK(got.draws == 1 && got.count[0] == 12 && !c->open.count);
+    bind_vb(c, 1, 0, 0, false);
 
     /* each of these ends them first: a box meeting [0, 64) (one byte), a map that may read, a
      * synchronized one, a whole discard, an explicitly flushed one that may read, waits or discards

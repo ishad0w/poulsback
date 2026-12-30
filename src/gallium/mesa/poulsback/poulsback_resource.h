@@ -208,12 +208,13 @@ const void *poulsback_resource_buffer_lock(struct pipe_resource *);
 void poulsback_resource_buffer_unlock(struct pipe_resource *);
 /* A buffer's unsynchronized map with USAGE, whose flushes name the bytes that it writes: its box may
  * be the whole buffer and says nothing. The program promises to write no byte that an earlier draw
- * reads, so such draws need not go first. With a discarded range the box itself may lose its bytes. */
+ * reads, so such draws need not go first. With a discard the box itself may lose its bytes. */
 #define POULSBACK_RESOURCE_MAP_FLUSHES(usage)                                                      \
-    (((usage) & (PIPE_MAP_READ | PIPE_MAP_DISCARD_RANGE | PIPE_MAP_FLUSH_EXPLICIT)) ==             \
-     PIPE_MAP_FLUSH_EXPLICIT)
+    (((usage) & (PIPE_MAP_READ | PIPE_MAP_DISCARD_RANGE | PIPE_MAP_DISCARD_WHOLE_RESOURCE |        \
+                 PIPE_MAP_FLUSH_EXPLICIT)) == PIPE_MAP_FLUSH_EXPLICIT)
 /* A reference to the resource's image, which the caller drops with poulsback_ws_image_unref. It
- * waits for another thread's open transfer; -EBUSY when this thread has one open. */
+ * waits for another thread's open transfer; -EBUSY when this thread has one open, other than a
+ * buffer's unsynchronized map whose flushes name its writes. */
 struct sgx535_texture_layout;
 int poulsback_resource_image_acquire(struct pipe_resource *, struct poulsback_ws_image **);
 /* OFFSET: where the resource's texels start in the image (an imported video plane's; else 0). */
