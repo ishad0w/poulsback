@@ -16,13 +16,13 @@ struct sgx535_isp_stencil {
     uint8_t fail, zfail, zpass;
 };
 
+/* Compared as a whole (memcmp), so it has no unnamed bytes. */
 struct sgx535_isp_state {
+    float offset_factor, offset_units;
     uint8_t depth_test, depth_func, depth_write;
     uint8_t stencil_test;
     struct sgx535_isp_stencil front, back; /* GL's faces */
     uint8_t offset;                        /* polygon offset fill */
-    float offset_factor;
-    float offset_units;
     /* The y-flipped window's convention: the rasterizer's front_ccw, which already carries a
      * bottom-up FBO's flip. */
     uint8_t front_ccw;
@@ -36,6 +36,7 @@ struct sgx535_isp_state {
     /* Polygon mode LINE or POINT on one face only: GL's front face keeps object and width, its back
      * face takes back_object and back_width. 0: both faces the same. */
     uint8_t back_own, back_object, back_width;
+    uint8_t unused[3]; /* 0 */
 };
 #define SGX535_ISP_TRIANGLES 0u
 #define SGX535_ISP_LINES 1u

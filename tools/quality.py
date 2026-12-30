@@ -1347,7 +1347,9 @@ KERNEL_METADATA = re.compile(
     r"\.ibt_endbr_seal|\.orc_unwind\w*|\.discard\.\w*|\.note\.\w*|\.comment|__tracepoints_strings|"
     r"\.modinfo|__versions|\.static_call\.text|__tracepoint_str|\.data\.once"
 )
-KERNEL_NODES = re.compile(r"\.(?:text|data|rodata|bss|init|exit|ref|ro_after_init)|__tracepoints$")
+KERNEL_NODES = re.compile(
+    r"(?:\.(?:text|data|rodata|bss|init|exit|ref|ro_after_init))|(?:__tracepoints$)"
+)
 
 
 def section_edges(facts):

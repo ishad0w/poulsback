@@ -7639,10 +7639,7 @@ static void test_ta_start_after_hold(void)
             hold_lock_when = hold_when_ta_job;
             /* alone: the program's runs, USE_CACHE, the kick; beside: the DMS
              * disable first */
-            hold_lock_skip = pass == 1 || pass == 5 ? 0
-                             : pass == 2            ? g
-                             : pass == 3            ? g + 1U
-                                                    : g + 1U;
+            hold_lock_skip = pass == 1 || pass == 5 ? 0 : pass == 2 ? g : g + 1U;
             mock_irq_lock_hook = hold_lock_hook;
             mock_irq_lock_hook_at = 1;
         }

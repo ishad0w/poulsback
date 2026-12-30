@@ -95,9 +95,9 @@ bool poulsback_fragment_varying_readers(const struct poulsback_fragment *f, uint
 bool poulsback_fragment_unit_slots(const struct poulsback_fragment *f, unsigned unit,
                                    uint32_t *slots);
 /* A unit's coordinate: s and t of TC slot SLOT, each times uniform dword SCALE[0] and SCALE[1]
- * (UINT16_MAX: unscaled). */
+ * (UINT16_MAX: unscaled). Compared with memcmp: no byte without a name. */
 struct poulsback_fragment_coordinate {
-    uint8_t slot;
+    uint16_t slot;
     uint16_t scale[2];
 };
 /* Whether every read of UNIT takes one such coordinate at the implicit LOD, into *C

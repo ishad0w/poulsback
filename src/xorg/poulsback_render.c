@@ -241,7 +241,7 @@ static PixmapPtr job_target(const struct poulsback_render *r)
 static Bool composite_ok(int op, PicturePtr src, PicturePtr mask, PicturePtr dst)
 {
     if (op == PictOpDst)
-        return dst != NULL; /* The identity ignores every sampled picture. */
+        return TRUE; /* The identity ignores every sampled picture. */
     struct sgx535_fs_epilogue_key key;
     return picture_supported(dst, FALSE, FALSE) && blend(op, dst->format == PICT_x8r8g8b8, &key) &&
            picture_supported(src, TRUE, FALSE) && (!mask || picture_supported(mask, FALSE, TRUE));
@@ -270,8 +270,7 @@ static Bool turned_copy(int op, PicturePtr src, PicturePtr mask, PicturePtr dst)
 
 static Bool CheckComposite(int op, PicturePtr src, PicturePtr mask, PicturePtr dst)
 {
-    struct poulsback_render *r =
-        dst ? pb_of(xf86ScreenToScrn(dst->pDrawable->pScreen))->render : NULL;
+    struct poulsback_render *r = pb_of(xf86ScreenToScrn(dst->pDrawable->pScreen))->render;
     if (r && poulsback_route_fb_over_refuses(&r->fb_over, op == PictOpOver,
                                              op == PictOpOutReverse || op == PictOpAdd, src, mask,
                                              dst)) {

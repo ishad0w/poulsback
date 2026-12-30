@@ -1282,7 +1282,7 @@ int poulsback_frame_end(struct poulsback_frame_writer *w,
     static const uint8_t pixel[] = {4, 2, 2, 2, 1, 1, 2}, packmode[] = {0, 3, 4, 5, 8, 8, 7},
                          srcsel[] = {0, 0, 0, 0, 0, 1, 1};
     const uint32_t bytes =
-        target && target->format <= POULSBACK_FRAME_TARGET_LAST ? pixel[target->format] : 4u;
+        target->format <= POULSBACK_FRAME_TARGET_LAST ? pixel[target->format] : 4u;
     bool mixed_pitch, mip_tail;
     int ret = 0;
     if (POULSBACK_SELFCHECK && !w->open)
@@ -1296,8 +1296,7 @@ int poulsback_frame_end(struct poulsback_frame_writer *w,
     const uint32_t texture_width = w->fs->width;
     /* a region is asked only for a stride BGRA8 target, outside a depth chain */
     if (POULSBACK_SELFCHECK && target->region_width &&
-        ((depth && chain_of(depth)) || target->twiddled ||
-         target->format != POULSBACK_FRAME_TARGET_B8G8R8A8))
+        (chain_of(depth) || target->twiddled || target->format != POULSBACK_FRAME_TARGET_B8G8R8A8))
         return POULSBACK_REFUSED(-EINVAL);
     /* the frame's one sampled draw over a cleared, depthless frame of the target's whole extent
      * ends raster-only */
