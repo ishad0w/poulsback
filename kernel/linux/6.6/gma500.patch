@@ -7821,7 +7821,7 @@
  			}
  		} else
  			status = connector_status_disconnected;
-@@ -1297,32 +1366,27 @@
+@@ -1297,45 +1366,41 @@
  	}
  
  	if (status == connector_status_connected) {
@@ -7862,10 +7862,12 @@
  		return connector_status_unknown;
  
  	DRM_DEBUG_KMS("SDVO response %d %d [%x]\n",
-@@ -1332,10 +1396,14 @@
- 	if (response == 0)
- 		return connector_status_disconnected;
+ 		      response & 0xff, response >> 8,
+ 		      psb_intel_sdvo_connector->output_flag);
  
+-	if (response == 0)
+-		return connector_status_disconnected;
+-
 -	psb_intel_sdvo->attached_output = response;
 +	/* The poll, with a display still sensed: what its EDID said stays. */
 +	if (!force && IS_TMDS(psb_intel_sdvo_connector) &&
@@ -7880,7 +7882,7 @@
  
  	if ((psb_intel_sdvo_connector->output_flag & response) == 0)
  		ret = connector_status_disconnected;
-@@ -1346,8 +1414,6 @@
+@@ -1346,8 +1411,6 @@
  
  		/* if we have an edid check it matches the connection */
  		edid = psb_intel_sdvo_get_edid(connector);
@@ -7889,7 +7891,7 @@
  		if (edid != NULL) {
  			if (edid->input & DRM_EDID_INPUT_DIGITAL)
  				ret = connector_status_disconnected;
-@@ -1358,20 +1424,6 @@
+@@ -1358,20 +1421,6 @@
  			ret = connector_status_connected;
  	}
  
@@ -7910,7 +7912,7 @@
  	return ret;
  }
  
-@@ -1381,16 +1433,6 @@
+@@ -1381,16 +1430,6 @@
  
  	/* set the bus switch and get the modes */
  	edid = psb_intel_sdvo_get_edid(connector);
@@ -7927,7 +7929,7 @@
  	if (edid != NULL) {
  		struct psb_intel_sdvo_connector *psb_intel_sdvo_connector = to_psb_intel_sdvo_connector(connector);
  		bool monitor_is_digital = !!(edid->input & DRM_EDID_INPUT_DIGITAL);
-@@ -1484,15 +1526,14 @@
+@@ -1484,15 +1523,14 @@
  	memcpy(&tv_res, &format_map,
  	       min(sizeof(format_map), sizeof(struct psb_intel_sdvo_sdtv_resolution_request)));
  
@@ -7948,7 +7950,7 @@
  		return;
  
  	for (i = 0; i < ARRAY_SIZE(sdvo_tv_modes); i++)
-@@ -1541,14 +1582,25 @@
+@@ -1541,14 +1579,25 @@
  			drm_mode_set_crtcinfo(psb_intel_sdvo->sdvo_lvds_fixed_mode,
  					      0);
  
@@ -7976,7 +7978,7 @@
  {
  	struct psb_intel_sdvo_connector *psb_intel_sdvo_connector = to_psb_intel_sdvo_connector(connector);
  
-@@ -1562,6 +1614,17 @@
+@@ -1562,6 +1611,17 @@
  	return !list_empty(&connector->probed_modes);
  }
  
@@ -7994,7 +7996,7 @@
  static void psb_intel_sdvo_destroy(struct drm_connector *connector)
  {
  	struct gma_connector *gma_connector = to_gma_connector(connector);
-@@ -1587,7 +1650,7 @@
+@@ -1587,7 +1647,7 @@
  }
  
  static int
@@ -8003,7 +8005,7 @@
  			struct drm_property *property,
  			uint64_t val)
  {
-@@ -1596,11 +1659,13 @@
+@@ -1596,11 +1656,13 @@
  	struct drm_psb_private *dev_priv = to_drm_psb_private(connector->dev);
  	uint16_t temp_value;
  	uint8_t cmd;
@@ -8021,7 +8023,7 @@
  
  	if (property == dev_priv->force_audio_property) {
  		int i = val;
-@@ -1616,10 +1681,10 @@
+@@ -1616,10 +1678,10 @@
  		else
  			has_audio = i > 0;
  
@@ -8034,7 +8036,7 @@
  		goto done;
  	}
  
-@@ -1636,7 +1701,7 @@
+@@ -1636,7 +1698,7 @@
  		if (psb_intel_sdvo_connector->cur_##name == temp_value) return 0; \
  		if (psb_intel_sdvo_connector->max_##name < temp_value) return -EINVAL; \
  		cmd = SDVO_CMD_SET_##NAME; \
@@ -8043,7 +8045,7 @@
  		goto set_value; \
  	}
  
-@@ -1653,51 +1718,43 @@
+@@ -1653,51 +1715,43 @@
  	} else if (IS_TV_OR_LVDS(psb_intel_sdvo_connector)) {
  		temp_value = val;
  		if (psb_intel_sdvo_connector->left == property) {
@@ -8111,7 +8113,7 @@
  			cmd = SDVO_CMD_SET_OVERSCAN_V;
  			goto set_value;
  		}
-@@ -1721,19 +1778,36 @@
+@@ -1721,19 +1775,36 @@
  set_value:
  	if (!psb_intel_sdvo_set_value(psb_intel_sdvo, cmd, &temp_value, 2))
  		return -EIO;
@@ -8154,7 +8156,7 @@
  static void psb_intel_sdvo_save(struct drm_connector *connector)
  {
  	struct drm_device *dev = connector->dev;
-@@ -1743,7 +1817,7 @@
+@@ -1743,7 +1814,7 @@
  	sdvo->saveSDVO = REG_READ(sdvo->sdvo_reg);
  }
  
@@ -8163,7 +8165,7 @@
  {
  	struct drm_device *dev = connector->dev;
  	struct drm_encoder *encoder = &gma_attached_encoder(connector)->base;
-@@ -1752,33 +1826,81 @@
+@@ -1752,33 +1823,81 @@
  
  	REG_WRITE(sdvo->sdvo_reg, sdvo->saveSDVO);
  
@@ -8252,7 +8254,7 @@
  };
  
  static void psb_intel_sdvo_enc_destroy(struct drm_encoder *encoder)
-@@ -1884,6 +2006,11 @@
+@@ -1884,6 +2003,11 @@
  		speed = mapping->i2c_speed;
  	}
  
@@ -8264,7 +8266,7 @@
  	if (pin < GMBUS_NUM_PORTS) {
  		sdvo->i2c = &dev_priv->gmbus[pin].adapter;
  		gma_intel_gmbus_set_speed(sdvo->i2c, speed);
-@@ -1953,6 +2080,7 @@
+@@ -1953,6 +2077,7 @@
  
  	connector->base.save = psb_intel_sdvo_save;
  	connector->base.restore = psb_intel_sdvo_restore;
@@ -8272,7 +8274,7 @@
  
  	gma_connector_attach_encoder(&connector->base, &encoder->base);
  }
-@@ -1990,7 +2118,9 @@
+@@ -1990,7 +2115,9 @@
  
  	intel_connector = &psb_intel_sdvo_connector->base;
  	connector = &intel_connector->base;
@@ -8283,7 +8285,7 @@
  	encoder->encoder_type = DRM_MODE_ENCODER_TMDS;
  	connector->connector_type = DRM_MODE_CONNECTOR_DVID;
  
-@@ -2028,8 +2158,6 @@
+@@ -2028,8 +2155,6 @@
  	psb_intel_sdvo->controlled_output |= type;
  	psb_intel_sdvo_connector->output_flag = type;
  
@@ -8292,7 +8294,7 @@
  	psb_intel_sdvo->base.clone_mask = 1 << INTEL_SDVO_TV_CLONE_BIT;
  
  	psb_intel_sdvo_connector_init(psb_intel_sdvo_connector, psb_intel_sdvo);
-@@ -2061,7 +2189,8 @@
+@@ -2061,7 +2186,8 @@
  
  	intel_connector = &psb_intel_sdvo_connector->base;
  	connector = &intel_connector->base;
@@ -8302,7 +8304,7 @@
  	encoder->encoder_type = DRM_MODE_ENCODER_DAC;
  	connector->connector_type = DRM_MODE_CONNECTOR_VGA;
  
-@@ -2123,10 +2252,6 @@
+@@ -2123,10 +2249,6 @@
  static bool
  psb_intel_sdvo_output_setup(struct psb_intel_sdvo *psb_intel_sdvo, uint16_t flags)
  {
@@ -8313,7 +8315,7 @@
  	/* SDVO requires XXX1 function may not exist unless it has XXX0 function.*/
  
  	if (flags & SDVO_OUTPUT_TMDS0)
-@@ -2404,16 +2529,27 @@
+@@ -2404,16 +2526,27 @@
  {
  	struct psb_intel_sdvo *sdvo = adapter->algo_data;
  
@@ -8346,7 +8348,7 @@
  }
  
  static const struct i2c_algorithm psb_intel_sdvo_ddc_proxy = {
-@@ -2430,14 +2566,21 @@
+@@ -2430,14 +2563,21 @@
  	snprintf(sdvo->ddc.name, I2C_NAME_SIZE, "SDVO DDC proxy");
  	sdvo->ddc.dev.parent = dev->dev;
  	sdvo->ddc.algo_data = sdvo;
@@ -8368,7 +8370,7 @@
  	struct gma_encoder *gma_encoder;
  	struct psb_intel_sdvo *psb_intel_sdvo;
  	int i;
-@@ -2449,22 +2592,29 @@
+@@ -2449,22 +2589,29 @@
  	psb_intel_sdvo->sdvo_reg = sdvo_reg;
  	psb_intel_sdvo->slave_addr = psb_intel_sdvo_get_slave_addr(dev, sdvo_reg) >> 1;
  	psb_intel_sdvo_select_i2c_bus(dev_priv, psb_intel_sdvo, sdvo_reg);
@@ -8405,7 +8407,7 @@
  			DRM_DEBUG_KMS("No SDVO device found on SDVO%c\n",
  				      IS_SDVOB(sdvo_reg) ? 'B' : 'C');
  			goto err;
-@@ -2519,9 +2669,12 @@
+@@ -2519,9 +2666,12 @@
  	return true;
  
  err:

@@ -576,8 +576,8 @@ tells the device the output's timing and asks for the input's, in `TEST_ONLY` to
 of the encoder; the mode set asks again. For the other outputs the check sends nothing.
 
 One thing does come from a detection: whether a digital output's monitor takes HDMI, and sound. Its
-connector keeps what the EDID said in its own detection, whatever is detected on another output. Forced
-on without a detection, it gets a DVI signal.
+connector keeps what the EDID said in its own detection, whatever is detected on another output, until
+a detection finds the monitor gone. Forced on without a detection, it gets a DVI signal.
 
 ### SDVO detection
 

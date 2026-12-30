@@ -930,6 +930,7 @@ static void detect_digital(struct drm_connector *connector)
         detects(connector, false, connector_status_connected, 1);
         sensed = 0;
         detects(connector, false, connector_status_disconnected, 0);
+        assert(!digital->has_hdmi_monitor && !digital->has_hdmi_audio);
         sensed = output;
         no_edid = true;
         detects(connector, false, chip ? connector_status_connected : connector_status_unknown, 1);
@@ -1016,8 +1017,9 @@ static void commits(struct drm_connector *connector, bool hdmi)
     encoder->crtc = NULL;
 }
 /* Every output of the device in a commit: before anything was detected, as for a connector that the
- * user forces on, then after a display was detected on each of them in turn, and on all at once. A
- * digital output keeps HDMI from its own detection on, whatever is detected on another later. */
+ * user forces on, then after a display was detected on each of them in turn, and on all at once; then
+ * the same with a panel that has a mode of its own. A digital output keeps HDMI from its own
+ * detection on, whatever is detected on another later. */
 static void outputs(void)
 {
     struct list_head *const list = &drm.mode_config.connector_list;
