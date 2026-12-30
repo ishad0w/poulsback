@@ -308,6 +308,7 @@ int main(void)
     price("arrays", price_arrays, 256);
     CHECK(st_api_make_current(NULL, NULL, NULL));
     st_destroy_context(st);
+    st_screen_destroy(&frontend);
     frontend.screen->destroy(frontend.screen);
     printf("poulsback-draw-price: PASS\n");
     return 0;

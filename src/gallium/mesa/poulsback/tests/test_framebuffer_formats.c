@@ -260,6 +260,7 @@ int main(void)
     copies(st->pipe);
     CHECK(st_api_make_current(NULL, NULL, NULL));
     st_destroy_context(st);
+    st_screen_destroy(&frontend);
     frontend.screen->destroy(frontend.screen);
     printf("poulsback-framebuffer-formats: PASS, %u formats on %u images\n",
            (unsigned)ARRAY_SIZE(formats), (unsigned)ARRAY_SIZE(images));

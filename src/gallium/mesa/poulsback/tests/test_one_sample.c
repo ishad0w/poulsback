@@ -95,6 +95,9 @@ static void bind_state(struct pipe_screen *screen, struct pipe_context *p, const
                                 "FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE\nDCL OUT[0], COLOR\n"
                                 "MOV OUT[0], IN[0]\nEND\n"));
     p->set_framebuffer_state(p, &fb);
+    /* the context holds them now */
+    pipe_resource_reference(&fb.cbufs[0].texture, NULL);
+    pipe_resource_reference(&fb.zsbuf.texture, NULL);
     p->set_viewport_states(
         p, 0, 1,
         &(struct pipe_viewport_state){.scale = {32, 32, 0.5f},
@@ -137,6 +140,9 @@ static void drawn(struct samples s, bool clear, struct packed *packed)
         memcpy(&packed->shape, &c->packed[c->packed_at].shape.shape, sizeof(packed->shape));
         memcpy(&packed->fragment, &c->packed[c->packed_at].state.state, sizeof(packed->fragment));
     }
+    p->destroy(p);
+    screen->destroy(screen);
+    CHECK(!captable_held());
 }
 
 int main(void)

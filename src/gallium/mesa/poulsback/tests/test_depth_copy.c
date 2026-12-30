@@ -188,6 +188,7 @@ static void constant_buffers(void)
     constants(&c.base, MESA_SHADER_FRAGMENT, 0, &none);
     CHECK(c.error == -EINVAL);
     c.error = 0;
+    constants(&c.base, MESA_SHADER_FRAGMENT, 0, NULL); /* lets go of the copy */
 }
 
 /* A CPU map of planes that exist: none here, the depth resources have no storage yet. */

@@ -308,6 +308,7 @@ int main(void)
     expect("a line of the greatest width", GL_LINES, SGX535_ISP_LINES);
     CHECK(width == 16);
     st_destroy_context(st);
+    st_screen_destroy(&frontend);
     screen->destroy(screen);
     title = "the end";
     CHECK(!captable_held());

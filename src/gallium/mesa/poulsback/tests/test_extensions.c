@@ -134,6 +134,7 @@ static char *context_names(char *override)
     char *names = strdup((const char *)get_string(GL_EXTENSIONS));
     CHECK(names);
     st_destroy_context(st);
+    st_screen_destroy(&frontend);
     screen->destroy(screen);
     return names;
 }
@@ -250,6 +251,7 @@ static void memory(void)
     }
     CHECK(GL(GetError)() == GL_NO_ERROR);
     st_destroy_context(st);
+    st_screen_destroy(&frontend);
     frontend.screen->destroy(frontend.screen);
 }
 

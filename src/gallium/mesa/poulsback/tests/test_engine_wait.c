@@ -408,6 +408,13 @@ static void test_bo_sizes(void)
     CHECK(!grow_depth(&r, 4u << 20, false) && !created_bytes);
 }
 
+/* Lets go of the completions of R's slots, as poulsback_engine_destroy does. */
+static void completions_dropped(struct poulsback_engine *r)
+{
+    for (unsigned s = 0; s < ALL_SLOTS; s++)
+        poulsback_fence_reference(&r->slots[s].completion, NULL);
+}
+
 static void test_split_chain(void)
 {
     const struct poulsback_frame_bo_ops ops = {NULL, fake_alloc, fake_free, fake_idle};
@@ -537,6 +544,7 @@ static void test_split_chain(void)
     r.depth.size = 4096;
     r.chain_stencil = true;
     CHECK(chain_ready(&r, 300, 300, 0, false) < 0 && r.depth.size == 4096 && r.chain_stencil);
+    completions_dropped(&r);
 }
 
 /* The draw-mask scratch: a job whose draws cut the mask names it (SUBMIT's mask_bo, its stencil plane
@@ -699,6 +707,7 @@ static void test_mask_pending(void)
     CHECK(!poulsback_engine_submit(&r, &target, NULL, &out, &publication) && out &&
           bo_creates == asked && last_bo_count == 3 && !last_mask_bo);
     poulsback_fence_reference(&out, NULL);
+    completions_dropped(&r);
 }
 
 /* The resubmission of a cut job without its scratch waits for every slot's job before it asks for
@@ -1775,6 +1784,7 @@ int main(void)
         CHECK(submit_job(&r, &r.slots[r.next], &job, false, &out, &publication) == -EINVAL);
         CHECK(!poulsback_engine_resubmittable(&r) && r.next == 1);
         submit_errno = 0;
+        completions_dropped(&r);
     }
 
     test_code_write();

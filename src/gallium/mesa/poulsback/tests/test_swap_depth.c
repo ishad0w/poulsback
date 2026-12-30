@@ -1664,6 +1664,7 @@ static void run(struct pipe_screen *screen, enum pipe_format depth, const char *
     drawn = NULL, context = NULL;
     st_destroy_context(own);
     window_close(mine);
+    st_screen_destroy(&frontend);
 }
 #define RUN(screen, format, body) run(screen, PIPE_FORMAT_##format, #body " " #format, body)
 

@@ -757,6 +757,7 @@ int main(void)
     shapes_in_targets(&frontend, vertex);
     shapes_in_window(&frontend, vertex);
     shapes_es2(&frontend, vertex);
+    st_screen_destroy(&frontend);
     screen->destroy(screen);
     title = "the end";
     CHECK(!captable_held());

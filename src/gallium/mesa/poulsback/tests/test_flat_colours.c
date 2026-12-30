@@ -329,6 +329,7 @@ int main(void)
     unshared();
     another();
     st_destroy_context(st);
+    st_screen_destroy(&frontend);
     screen->destroy(screen);
     title = "the end";
     CHECK(!captable_held());

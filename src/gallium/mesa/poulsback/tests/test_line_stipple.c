@@ -926,6 +926,7 @@ int main(void)
     st_destroy_context(st);
     in_window(&frontend, SIZE, 0);
     in_window(&frontend, WIDE, 2100);
+    st_screen_destroy(&frontend);
     screen->destroy(screen);
     title = "the end";
     CHECK(!captable_held());

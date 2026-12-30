@@ -829,6 +829,7 @@ static void run(struct draw_case *d)
     free(ids);
     free(ref);
     free(got);
+    free(c->index_scratch);
     free(c);
     CHECK(!upload_live);
 }
@@ -1016,6 +1017,7 @@ static void test_edge_index_pipeline(void)
     }
     poulsback_vertex_indices_release(&p);
     free(flags);
+    free(c.index_scratch);
 }
 
 /* Every source edge flag, for both 16-bit widening and 32-bit narrowing, either way up. */
@@ -1155,6 +1157,7 @@ static void test_quad_edge_pipeline(void)
     CHECK(!p.edges && !p.quads && !p.edge_data);
     poulsback_vertex_indices_release(&p);
     free(flags);
+    free(c.index_scratch);
 }
 
 /* The default true edge flag also hides only fan diagonals, either way up. */
@@ -1309,6 +1312,7 @@ static void test_polygon_edge_pipeline(void)
                     poulsback_vertex_indices_release(&p);
                 }
     free(flags);
+    free(c.index_scratch);
 }
 
 /* The emitted flags follow the draw's viewport: the window and a part of it (top-down, Sy < 0)
@@ -1389,6 +1393,7 @@ static void test_edge_viewports(void)
             }
             poulsback_vertex_indices_release(&p);
         }
+    free(c.index_scratch);
 }
 
 /* Pair slicing retains each source primitive and its edge boundary. */
@@ -1459,6 +1464,7 @@ static void test_ordered_face_pairs(void)
     CHECK(!poulsback_vertex_indices_slice(&p, count - 3, &slice) && slice.count == 3);
     poulsback_vertex_indices_release(&p);
     free(large);
+    free(c.index_scratch);
 }
 
 /* ---- one draw_vbo call's sub-draws as one list ---- */
@@ -1629,6 +1635,7 @@ static void test_flat_skip(void)
         CHECK(!p.canonical == !k && p.provoking == (k ? 2u : 0));
         poulsback_vertex_indices_release(&p);
     }
+    free(c->index_scratch);
     free(c);
 }
 
@@ -1779,6 +1786,7 @@ static void test_merged_lists(const enum mesa_prim *modes, unsigned mode_count)
           run.count == 6 && run.low == 0 && run.high == 2);
     indexed.index.user = (const uint8_t *)words + 1;
     CHECK(!join_run(c, &indexed, biased, 2, parts, &run) && !run.part_count);
+    free(c->index_scratch);
     free(c);
 }
 

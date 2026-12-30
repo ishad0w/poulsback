@@ -6298,6 +6298,11 @@ int main(void)
 
     poulsback_fragment_destroy(states[FS].u.fs.backend);
     ralloc_free(nir);
+    /* the copies of the open calls and of the index lists, as the context's destroy frees them */
+    for (unsigned b = 0; b < PB_VERTEX_BUFFERS; b++)
+        free(c->open.row[b]);
+    free(c->open.index);
+    free(c->index_scratch);
     free(c);
     printf("poulsback-draw-runs: %u checks\n", checks);
     return 0;
