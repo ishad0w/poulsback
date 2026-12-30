@@ -1077,8 +1077,8 @@ mpv --hwdec=no FILE
 
 #### VC-1: a failed picture beside 3D
 
-Status: open. The cause is not known, but the pictures are right: the kernel decodes such a picture a
-second time.
+Status: open. The cause is not known. The kernel decodes such a picture a second time, which worked
+every time it was measured.
 
 *What you see.* Now and then one VC-1 picture fails to decode. The kernel log shows
 `MSVDX CMD_FAILED` and `MSVDX firmware panic reason=9`. When the second try decodes, that is all.
@@ -1108,9 +1108,10 @@ bitplane buffer again for every picture.
 Earlier decodes can therefore reach a VC-1 picture only through state the whole device shares,
 such as what the decoder and its firmware keep between jobs.
 
-In a window all failures of a run come at the same point of the time between two pictures, so the best
-lead is what the 3D and 2D engines do at that point. For decoding alone it is the CPU's deep idle states (C2 and
-deeper), but the second machine's one failure happened with them off. Neither is proven.
+In a window, the failures of a run lie at one moment of the 41.7 ms from one picture to the next, most
+of them within half a millisecond, so the best lead is what the 3D and 2D engines do at that moment.
+For decoding alone it is the CPU's deep idle states (C2 and deeper), but the second machine's one
+failure happened with them off. Neither is proven.
 
 *How we know.*
 

@@ -126,7 +126,7 @@ struct poulsback_frame_buffer {
     uint32_t handle, stride;
     uint64_t gpu_va, size;
     bool twiddled;
-    uint8_t format; /* a target's enum poulsback_frame_target */
+    uint8_t format; /* a target's enum poulsback_frame_target; whoever makes the target sets it */
     bool no_depth_load;
     /* A depth buffer's: its job stores neither plane, its contents discarded (ZLSCTL without
      * its store bits, FORCEZSTORE among them). Of a chain's jobs only the last may set it. */

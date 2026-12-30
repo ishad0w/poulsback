@@ -918,8 +918,9 @@ A repository with few Actions minutes sets the variable `CHECK_ON_DEMAND` to `tr
 is then checked when it becomes ready for review, and on each push while it has the `check` label.
 
 SonarCloud reads every pull request beside these checks. It works from the sources alone, without a
-build, so some of what it reports is wrong; no merge waits for it. What it leaves out is set in the
-project's settings there.
+build, so some of what it reports is wrong; no merge waits for it. It leaves out the tests and
+most benchmarks; that list, and the rules that do not fit this code, are set in the project's
+settings there.
 
 Every workflow runs on GitHub's runners unless the repository sets the variable `RUNS_ON` to a JSON
 list of runner labels, such as `["self-hosted", "Linux", "X64"]`: its jobs then run on the
