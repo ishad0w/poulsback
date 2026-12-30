@@ -1064,17 +1064,18 @@ The Gallium driver's host fixtures live in the overlay's
 2. configures it with the product's options and Mesa's `build-tests` option, which compiles the
    driver [file by file](building.md#the-driver-as-one-piece), and without the product's
    [profile](building.md#the-profile);
-3. builds every fixture twice: as the product is compiled, and with the driver and the fixture under
-   AddressSanitizer (in the build's `tests-asan/`), over the same objects of the rest of Mesa;
+3. builds every fixture, with a driver of their own under AddressSanitizer
+   (`-Dpoulsback-asan-fixtures=true`); the rest of Mesa is as in the product;
 4. runs the meson test suites `poulsback` and `captable` (the
-   [capability table](#capability-table)) in both forms;
-5. counts the [price of a plain draw](#price-of-a-plain-draw) in the plain form.
+   [capability table](#capability-table));
+5. counts the [price of a plain draw](#price-of-a-plain-draw), whose fixture links the driver as the
+   product compiles it.
 
 The configured tree is kept in `BUILD_DIR/gallium/`, keyed by the locked inputs, the Mesa patch
 series and the build options, so a later run rebuilds only what changed; `make check`'s quality gates link from the same
 tree.
 
-The second form fails a fixture in which the driver reads or writes past the end of a buffer or in
+AddressSanitizer fails a fixture in which the driver reads or writes past the end of a buffer or in
 memory already freed, and one that leaks: a fixture destroys what it creates.
 [leaks.supp](../../src/gallium/mesa/poulsback/tests/leaks.supp) lists the leaks of Mesa's own. An
 access in Mesa's code is seen only where it goes through the C library, such as a `memcpy`.

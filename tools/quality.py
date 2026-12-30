@@ -869,7 +869,7 @@ class BuildLists:
         block = re.search(r"libpoulsback\s*=\s*static_library\((.*?)\n\)", text, re.S).group(1)
         names = re.findall(
             r"'([^']+\.c)'",
-            re.search(r"^poulsback_sources = \[(.*?)^\]", text, re.S | re.M).group(1),
+            re.search(r"^poulsback_sources = files\((.*?)^\)", text, re.S | re.M).group(1),
         )
         # a c_args entry is a string or a string variable of the file (poulsback_selfcheck)
         # poulsback_one_piece, added to the list, is empty with -Dbuild-tests=true, as in the gates
@@ -1528,9 +1528,9 @@ def mesa_tree(root, inputs, cache, env, extra=(), link=()):
     """The locked Mesa with this tree's Gallium overlay, configured with the product's options, but
     without its profile, and Mesa's build-tests (the overlay's tests/ fixtures), in
     CACHE/gallium/KEY: KEY digests the locked archives, the patch series and the options, with the
-    compiler's EXTRA and the linker's LINK ones. Without EXTRA it holds the fixtures twice, the
-    second time for AddressSanitizer (the overlay's meson.build). A tree of the same KEY is reused
-    with the overlay's changed files copied in (packaging/tools/mesa.py overlay) and the files it no
+    compiler's EXTRA and the linker's LINK ones. Without EXTRA the fixtures are under
+    AddressSanitizer (their meson.build says which are not). A tree of the same KEY is reused with
+    the overlay's changed files copied in (packaging/tools/mesa.py overlay) and the files it no
     longer has removed, so a build rebuilds what changed. (Mesa build directory, its environment)."""
     mesa_py = load_tool(root, "../packaging/tools/mesa.py")
     targets = load_tool(root, "build_targets.py")
@@ -1547,9 +1547,10 @@ def mesa_tree(root, inputs, cache, env, extra=(), link=()):
     order = Path(root).resolve() / "packaging/tools/mesa-order.ld"
     # as build-mesa.sh links libgallium
     link_flags = " ".join(["-Wl,-Bsymbolic-functions", f"-Wl,-T,{order}", *link])
+    options = [*MESA_OPTIONS, f"-Dpoulsback-asan-fixtures={'false' if extra else 'true'}"]
     key = hashlib.sha256(
         json.dumps(
-            [inputs["mesa"].name, inputs["wayland"].name, MESA_OPTIONS, mesa_flags, link_flags,
+            [inputs["mesa"].name, inputs["wayland"].name, options, mesa_flags, link_flags,
              [(p.name, p.read_text()) for p in mesa_py.series(root)]]
         ).encode()
     ).hexdigest()[:16]  # fmt: skip
@@ -1564,25 +1565,18 @@ def mesa_tree(root, inputs, cache, env, extra=(), link=()):
         CXXFLAGS=mesa_flags,
         LDFLAGS=link_flags,
     )
-    overlay = staging / "mesa-source" / mesa_py.OVERLAY
-
-    def staged(target, copy=shutil.copy2):
-        mesa_py.overlay(root, target, copy)
-        if not extra:
-            mesa_py.fixtures(root, target / "tests-asan", copy)
-
     if (build / "build.ninja").is_file():
-        overlay_sync(staged, overlay)
+        overlay_sync(lambda target, copy: mesa_py.overlay(root, target, copy=copy),
+                     staging / "mesa-source" / mesa_py.OVERLAY)  # fmt: skip
         return build, env
     shutil.rmtree(staging, ignore_errors=True)
     staging.mkdir(parents=True)
     mesa_py.stage(staging, inputs["mesa"], root, inputs["wayland"])
-    staged(overlay)
     log = staging / "setup.log"
     for command in (
         ["meson", "setup", "wl-build", "wayland-protocols", f"--prefix={deps}", "-Dtests=false"],
         ["ninja", "-C", "wl-build", "install"],
-        ["meson", "setup", str(build), "mesa-source", *MESA_OPTIONS],
+        ["meson", "setup", str(build), "mesa-source", *options],
     ):
         try:
             logged(command, log, cwd=staging, env=env)
@@ -2534,8 +2528,7 @@ def reconcile(args):
 def gallium_fixtures(root, directory, build_dir, jobs, extra=(), link=()):
     """The Gallium driver's host fixtures (meson suite poulsback) and the capability table (suite
     captable), built with the EXTRA compiler and LINK linker options and run in the Mesa tree of
-    those options (mesa_tree) in BUILD_DIR, without EXTRA also under AddressSanitizer: (the build
-    directory, how many programs, meson test's result)."""
+    those options (mesa_tree) in BUILD_DIR: (the build directory, how many programs, meson test's result)."""
     if not re.fullmatch(r"i[3-6]86(?:-[-\w]+)?-linux-gnu", run(["gcc", "-dumpmachine"]).strip()):
         raise ValueError("The Gallium fixtures require a native 32-bit x86 GNU toolchain")
     helper = load_tool(root, "check-inputs.py")
@@ -2559,7 +2552,7 @@ def gallium_fixtures(root, directory, build_dir, jobs, extra=(), link=()):
         PurePosixPath(t["filename"][0]).relative_to(build).as_posix()
         for t in json.loads(run(["meson", "introspect", "--targets", str(build)], env=env))
         if t["type"] == "executable"
-        and re.search(r"/drivers/poulsback/tests(-asan)?/meson\.build$", t["defined_in"])
+        and PurePosixPath(t["defined_in"]).parent.as_posix().endswith("drivers/poulsback/tests")
     ]
     logged(["ninja", "-j", str(jobs), "-C", str(build), *targets], log, env=env)
     for counts in build.rglob("*.gcda"):  # of an earlier run

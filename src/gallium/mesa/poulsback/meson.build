@@ -22,7 +22,7 @@ if cc.get_id() == 'gcc' and not get_option('build-tests')
   poulsback_one_piece = ['-flto=auto', '-ffat-lto-objects']
   poulsback_one_piece_link = ['-flto=auto', poulsback_frames]
 endif
-poulsback_sources = [
+poulsback_sources = files(
   'poulsback_winsys.c',
   'poulsback_screen.c',
   'poulsback_image.c',
@@ -77,7 +77,7 @@ poulsback_sources = [
   'raster/sgx535_pixel_pds.c',
   'raster/sgx535_mte_state.c',
   'poulsback_context_query.c',
-]
+)
 libpoulsback = static_library(
   'poulsback', poulsback_sources,
   include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_poulsback],
@@ -91,19 +91,3 @@ driver_poulsback = declare_dependency(
   dependencies : [dep_libdrm, dep_thread, idep_nir],
 )
 subdir('tests')
-# The fixtures once more under AddressSanitizer, with a driver of their own; the rest of Mesa stays
-# as it is. tests-asan is a second copy of tests, since meson enters a directory only once;
-# tools/quality.py stages it.
-if import('fs').is_dir('tests-asan')
-  poulsback_selfcheck = [poulsback_selfcheck, '-fsanitize=address', '-fno-omit-frame-pointer']
-  libpoulsback = static_library(
-    'poulsback-asan', poulsback_sources,
-    include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_poulsback],
-    c_args : poulsback_selfcheck,
-    dependencies : [dep_libdrm, dep_thread, idep_nir_headers],
-  )
-  dep_thread_plain = dep_thread
-  dep_thread = declare_dependency(dependencies : dep_thread, link_args : '-fsanitize=address')
-  subdir('tests-asan')
-  dep_thread = dep_thread_plain
-endif

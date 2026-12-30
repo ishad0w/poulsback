@@ -2,8 +2,49 @@
 # SPDX-License-Identifier: MIT
 
 # The Gallium driver's host fixtures (docs/development/tests.md). Every fixture compiles in
-# libpoulsback's mode (poulsback_selfcheck) and links dep_thread, which brings AddressSanitizer's
-# runtime where the fixtures are built for it (../meson.build).
+# libpoulsback's mode (poulsback_selfcheck).
+# These two are compiled as the driver of the product is: the first one's instructions are counted,
+# and the quality gates run the second one.
+if with_tests
+  # Plain draws through a GL context over the modelled kernel; tools/draw_price.py counts their
+  # instructions.
+  poulsback_draw_price_test = executable(
+    'poulsback-draw-price', ['test_draw_price.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    link_args : ['-Wl,--wrap=poulsback_ws_render_draw_gpu,--wrap=poulsback_metrics_skipped'],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-draw-price', poulsback_draw_price_test, suite : 'poulsback')
+
+  # The fragment backend against NIR on one supplied GLSL pair.
+  # Fixture contract and arguments: tests/unit/test_fs_nir.cpp.
+  poulsback_fs_nir_check = executable(
+    'poulsback-fs-nir', ['test_fs_nir.cpp', 'sgx535_use_sim.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium,
+                           inc_gallium_aux, inc_poulsback],
+    dependencies : [dep_clock, dep_thread, dep_libdrm, idep_getopt,
+                    idep_mesautil, idep_nir_headers, idep_xmlconfig],
+    link_with : [libglsl_standalone, libpoulsback, libgallium], # --link-verdict: create_vs's
+    c_args : [poulsback_selfcheck],
+    cpp_args : [poulsback_selfcheck],
+  )
+endif
+# With -Dpoulsback-asan-fixtures=true all others, and the driver that they link, are under
+# AddressSanitizer; the rest of Mesa stays as it is. dep_thread, which every fixture links, brings
+# the runtime.
+poulsback_dep_thread = dep_thread
+if get_option('poulsback-asan-fixtures')
+  poulsback_selfcheck = [poulsback_selfcheck, '-fsanitize=address', '-fno-omit-frame-pointer']
+  libpoulsback = static_library(
+    'poulsback-asan', poulsback_sources,
+    include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_poulsback],
+    c_args : poulsback_selfcheck,
+    dependencies : [dep_libdrm, dep_thread, idep_nir_headers],
+  )
+  dep_thread = declare_dependency(dependencies : dep_thread, link_args : '-fsanitize=address')
+endif
 # The release build runs these two fixtures against the locked Mesa (packaging/tools/build-mesa.sh,
 # build-tests off), so they are declared whatever the option says.
 if with_glvnd and host_machine.cpu_family() == 'x86'
@@ -168,19 +209,6 @@ if with_tests
     link_with : [libpoulsback, libgallium],
     dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
     c_args : [poulsback_selfcheck],
-  )
-
-  # The fragment backend against NIR on one supplied GLSL pair.
-  # Fixture contract and arguments: tests/unit/test_fs_nir.cpp.
-  poulsback_fs_nir_check = executable(
-    'poulsback-fs-nir', ['test_fs_nir.cpp', 'sgx535_use_sim.c'],
-    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium,
-                           inc_gallium_aux, inc_poulsback],
-    dependencies : [dep_clock, dep_thread, dep_libdrm, idep_getopt,
-                    idep_mesautil, idep_nir_headers, idep_xmlconfig],
-    link_with : [libglsl_standalone, libpoulsback, libgallium], # --link-verdict: create_vs's
-    c_args : [poulsback_selfcheck],
-    cpp_args : [poulsback_selfcheck],
   )
 
   poulsback_vertex_elements_test = executable(
@@ -654,17 +682,6 @@ if with_tests
   )
   test('poulsback-client-arrays', poulsback_client_arrays_test, suite : 'poulsback')
 
-  # Plain draws through a GL context as above; tools/draw_price.py counts their instructions.
-  poulsback_draw_price_test = executable(
-    'poulsback-draw-price', ['test_draw_price.c', 'test_captable_kernel.c'],
-    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
-    link_with : [libpoulsback, libmesa, libglapi, libgallium],
-    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
-    link_args : ['-Wl,--wrap=poulsback_ws_render_draw_gpu,--wrap=poulsback_metrics_skipped'],
-    c_args : [poulsback_selfcheck],
-  )
-  test('poulsback-draw-price', poulsback_draw_price_test, suite : 'poulsback')
-
   # Half-float vertex arrays through GL contexts on the published screen, under the driver's own
   # extension override.
   poulsback_half_floats_test = executable(
@@ -747,3 +764,4 @@ if with_tests
          suite : 'captable')
   endforeach
 endif
+dep_thread = poulsback_dep_thread
