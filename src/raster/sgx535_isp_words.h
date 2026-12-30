@@ -63,15 +63,15 @@ bool sgx535_isp_words(const struct sgx535_isp_state *state, struct sgx535_isp_wo
 
 /* Whether the ISP words an object or draw sends read or write the depth/stencil buffer: a depth
  * compare other than ALWAYS, a depth write, or a stencil word with a value or write mask on either
- * face. ISP holds ISPA, ISPB, ISPC, BF-ISPA, BF-ISPB and BF-ISPC, and bit n of GROUPS sends word n.
- * A word GROUPS leaves out (the group's own) counts as using them: ISPA, ISPC under an ISPA with C
- * present, and the back face's ISPA under a two-sided ISPA
- * (docs/internals/mesa/frames.md#z-free-frames). */
-bool sgx535_isp_uses_zs(const uint32_t isp[6], uint32_t groups);
+ * face. ISP holds ISPA, ISPB and ISPC, then BF-ISPA, BF-ISPB and BF-ISPC, which are read only when
+ * BF-ISPA is sent: bit n of GROUPS sends word n. A word GROUPS leaves out (the group's own) counts
+ * as using them: ISPA, ISPC under an ISPA with C present, and the back face's ISPA under a two-sided
+ * ISPA (docs/internals/mesa/frames.md#z-free-frames). */
+bool sgx535_isp_uses_zs(const uint32_t *isp, uint32_t groups);
 /* Whether those words may write the depth/stencil buffer: a depth write, whatever its compare, or,
  * on a face whose ISPA has C present, a stencil op other than KEEP under a nonzero write mask. A
  * word GROUPS leaves out counts as writing (docs/internals/mesa/frames.md#unchanged-depth). */
-bool sgx535_isp_writes_zs(const uint32_t isp[6], uint32_t groups);
+bool sgx535_isp_writes_zs(const uint32_t *isp, uint32_t groups);
 
 /* The face STATE's ISPA and ISPC describe; the other is BF-ISPA's. */
 const struct sgx535_isp_stencil *sgx535_isp_main_face(const struct sgx535_isp_state *state);

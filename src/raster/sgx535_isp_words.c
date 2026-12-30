@@ -119,7 +119,7 @@ static bool face_writes_zs(uint32_t ispa, bool has_ispc, uint32_t ispc)
 }
 /* The group's own ISPA, or its back face's under a two-sided ISPA sent without one, counts as
  * true. */
-static bool any_face(const uint32_t isp[6], uint32_t groups,
+static bool any_face(const uint32_t *isp, uint32_t groups,
                      bool (*face)(uint32_t ispa, bool has_ispc, uint32_t ispc))
 {
     if (!(groups & 1u) || ((isp[0] & ISPA_TWO_SIDED) && !(groups & 8u)))
@@ -127,11 +127,11 @@ static bool any_face(const uint32_t isp[6], uint32_t groups,
     return face(isp[0], groups & 4u, isp[2]) ||
            ((groups & 8u) && face(isp[3], groups & 32u, isp[5]));
 }
-bool sgx535_isp_writes_zs(const uint32_t isp[6], uint32_t groups)
+bool sgx535_isp_writes_zs(const uint32_t *isp, uint32_t groups)
 {
     return any_face(isp, groups, face_writes_zs);
 }
-bool sgx535_isp_uses_zs(const uint32_t isp[6], uint32_t groups)
+bool sgx535_isp_uses_zs(const uint32_t *isp, uint32_t groups)
 {
     return any_face(isp, groups, face_uses_zs);
 }
