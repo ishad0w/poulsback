@@ -362,7 +362,7 @@ static void test_nv12(void)
 }
 
 /* A BT.709 frame on the fallback port (the overlay's read-back of a BT.709 VA surface) keeps its
- * matrix, drawn directly and staged; Xv's own images stay BT.601 staged too. */
+ * matrix, drawn directly and staged; Xv's own images are BT.601 by default, staged too. */
 static void test_bt709_fallback(void)
 {
     const struct poulsback_video_put p = {0, 0, 640, 360, 100, 100, 640, 360};
@@ -382,6 +382,44 @@ static void test_bt709_fallback(void)
     screen_of(3200, 1080);
     CHECK(put_on(ports[0].ptr, FOURCC_I420, 640, 360, 960, 100, 640, 360, FALSE) == Success);
     CHECK(call_count == 1 && calls[0].target != &screen_pixmap);
+    CHECK(calls[0].matrix == SGX535_RENDER_BT601);
+}
+
+Atom MakeAtom(const char *name, unsigned len, Bool create)
+{
+    CHECK(create && len == 13 && !strcmp(name, "XV_ITURBT_709"));
+    return 77;
+}
+
+/* XV_ITURBT_709 chooses the matrix of its own port's images, direct and staged; the other port and
+ * the hidden one keep theirs; no other attribute is taken. */
+static void test_port_matrix(void)
+{
+    const struct poulsback_video_put p = {0, 0, 640, 360, 100, 100, 640, 360};
+    INT32 value = 5;
+    CHECK(adaptor.nAttributes == 1 && !strcmp(adaptor.pAttributes[0].name, "XV_ITURBT_709"));
+    CHECK(adaptor.pAttributes[0].flags == (XvSettable | XvGettable));
+    CHECK(!adaptor.pAttributes[0].min_value && adaptor.pAttributes[0].max_value == 1);
+    CHECK(adaptor.GetPortAttribute(&model_scrn, 77, &value, ports[0].ptr) == Success && !value);
+    CHECK(adaptor.SetPortAttribute(&model_scrn, 77, 1, ports[0].ptr) == Success);
+    CHECK(adaptor.GetPortAttribute(&model_scrn, 77, &value, ports[0].ptr) == Success && value == 1);
+    CHECK(adaptor.GetPortAttribute(&model_scrn, 77, &value, ports[1].ptr) == Success && !value);
+    CHECK(adaptor.SetPortAttribute(&model_scrn, 78, 1, ports[0].ptr) == BadMatch);
+    CHECK(adaptor.GetPortAttribute(&model_scrn, 78, &value, ports[0].ptr) == BadMatch);
+    screen_of(1920, 1080);
+    CHECK(put_on(ports[0].ptr, FOURCC_YV12, 720, 480, 100, 50, 720, 480, FALSE) == Success);
+    CHECK(put_on(ports[1].ptr, FOURCC_YV12, 720, 480, 100, 50, 720, 480, FALSE) == Success);
+    set_clip(1, &(BoxRec){100, 100, 740, 460});
+    CHECK(poulsback_video_fallback_put(&model_scrn, &p, FOURCC_NV12, frame, 640, 360, FALSE, &clip,
+                                       &window.drawable) == Success);
+    CHECK(call_count == 3 && calls[0].matrix == SGX535_RENDER_BT709);
+    CHECK(calls[1].matrix == SGX535_RENDER_BT601 && calls[2].matrix == SGX535_RENDER_BT601);
+    screen_of(3200, 1080);
+    CHECK(put_on(ports[0].ptr, FOURCC_I420, 640, 360, 960, 100, 640, 360, FALSE) == Success);
+    CHECK(copy_count == 1 && calls[0].matrix == SGX535_RENDER_BT709);
+    CHECK(adaptor.SetPortAttribute(&model_scrn, 77, 0, ports[0].ptr) == Success);
+    screen_of(1920, 1080);
+    CHECK(put_on(ports[0].ptr, FOURCC_YUY2, 720, 480, 100, 50, 720, 480, FALSE) == Success);
     CHECK(calls[0].matrix == SGX535_RENDER_BT601);
 }
 
@@ -467,6 +505,7 @@ int main(void)
     test_tile_failure_before_drawable_publication();
     test_nv12();
     test_bt709_fallback();
+    test_port_matrix();
     test_replaced_pixmaps_release_buffers();
     test_refused();
     printf("PASS: DDX textured Xv direct, staged past the 3D target limit, tiles and NV12 (%lu "

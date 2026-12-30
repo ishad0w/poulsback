@@ -43,16 +43,13 @@ static void uevent_readable(int fd, int ready, void *data)
     ScrnInfoPtr scrn = data;
     struct poulsback *pb = pb_of(scrn);
     char msg[4097];
-    struct sockaddr_nl from;
-    socklen_t from_len = sizeof(from);
     Bool ours = FALSE;
-    ssize_t n;
     (void)ready;
     for (;;) {
-        n = recvfrom(fd, msg, sizeof(msg) - 1, MSG_DONTWAIT, (struct sockaddr *)&from, &from_len);
-        const Bool kernel =
-            from_len == sizeof(from) && from.nl_family == AF_NETLINK && !from.nl_pid;
-        from_len = sizeof(from);
+        struct sockaddr_nl from = {0};
+        socklen_t from_len = sizeof(from);
+        const ssize_t n =
+            recvfrom(fd, msg, sizeof(msg) - 1, MSG_DONTWAIT, (struct sockaddr *)&from, &from_len);
         /* The socket's queue overflowed: one of the lost events may be ours. */
         if (n < 0 && errno == ENOBUFS) {
             ours = TRUE;
@@ -61,7 +58,8 @@ static void uevent_readable(int fd, int ready, void *data)
         if (n <= 0)
             break;
         msg[n] = 0;
-        if (kernel)
+        /* from the kernel */
+        if (from_len == sizeof(from) && from.nl_family == AF_NETLINK && !from.nl_pid)
             ours = ours || uevent_ours(msg, (size_t)n, pb->card);
     }
     if (!ours)

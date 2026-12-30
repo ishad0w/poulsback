@@ -345,8 +345,9 @@ board, at least three of each: at about 17 events per load run on the Dell, thre
 events, enough to see a halving.
 
 Check that the change ran (a register read-back or a counter), that decode and composited frame
-times hold, and that decoded output stays bit-exact. Count events with `retries`; `failed` counts
-only pictures whose last resubmit failed too.
+times hold, and that decoded output stays bit-exact. Count events with `retries`, in clips other
+than VC-1, whose own decode errors it counts too; `failed` counts only pictures that no resubmit
+saved.
 
 ## Reproduce and measure
 
@@ -385,8 +386,9 @@ only pictures whose last resubmit failed too.
 
     The `MSVDX resubmit` line is one per resubmitted picture, whether it then completed or failed.
     The log lines are rate-limited and can undercount a burst. `retries` is exact, but counts the
-    resubmits of every codec and no event that was not resubmitted: a picture's third failure, a
-    refusal by the storm guard (`retry_storms`), or a later part of a split picture.
+    resubmits of every codec, those after a VC-1 decode error too, and no event that was not
+    resubmitted: a picture's third failure, a refusal by the storm guard (`retry_storms`), or a later
+    part of a split picture.
 
     `busy_ns` divided by `completed` is the decoder's busy time per picture (the `video.*` keys of
     [run metrics](../internals/kernel/diagnostics.md#run-metrics) carry the same counts). mpv's own

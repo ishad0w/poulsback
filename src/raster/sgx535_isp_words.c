@@ -5,6 +5,8 @@
 
 #include <math.h>
 
+_Static_assert(sizeof(struct sgx535_isp_state) == 2u * sizeof(float) + 32u, "no unnamed bytes");
+
 #define ISPA_ALWAYS 7u
 #define ISPA_NO_TAG_WRITE (1u << 21)
 #define ISPA_NO_DEPTH_WRITE (1u << 20)

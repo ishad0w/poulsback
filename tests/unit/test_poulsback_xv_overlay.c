@@ -446,9 +446,10 @@ void drmModeFreeProperty(drmModePropertyPtr p)
 Atom MakeAtom(const char *name, unsigned len, Bool create)
 {
     static const char *const known[] = {"XV_COLORKEY",   "XV_AUTOPAINT_COLORKEY", "XV_PIPE",
-                                        "XV_BRIGHTNESS", "XV_CONTRAST",           "XV_SATURATION"};
+                                        "XV_BRIGHTNESS", "XV_CONTRAST",           "XV_SATURATION",
+                                        "XV_ITURBT_709"};
     CHECK(create && strlen(name) == len);
-    for (unsigned i = 0; i < 6; i++)
+    for (unsigned i = 0; i < 7; i++)
         if (!strcmp(name, known[i]))
             return generation_base + i;
     UNREACHED();
@@ -899,14 +900,16 @@ static void test_regeneration(void)
 {
     INT32 value = 0;
     reset(TRUE);
-    CHECK(adaptor.nAttributes == 6 && !strcmp(adaptor.pAttributes[5].name, "XV_SATURATION"));
+    CHECK(adaptor.nAttributes == 7 && !strcmp(adaptor.pAttributes[5].name, "XV_SATURATION"));
+    CHECK(!strcmp(adaptor.pAttributes[6].name, "XV_ITURBT_709"));
     CHECK(adaptor.GetPortAttribute(&model_scrn, 105, &value, ov) == Success && value == 128);
     CHECK(adaptor.SetPortAttribute(&model_scrn, 105, 2000, ov) == Success);
     CHECK(plane.saturation == 1023);
     poulsback_xv_overlay_close(&model_pb, ov);
     generation_base = 300;
     reset(FALSE);
-    CHECK(adaptor.nAttributes == 5 && !strcmp(adaptor.pAttributes[4].name, "XV_CONTRAST"));
+    CHECK(adaptor.nAttributes == 6 && !strcmp(adaptor.pAttributes[4].name, "XV_CONTRAST"));
+    CHECK(!strcmp(adaptor.pAttributes[5].name, "XV_ITURBT_709"));
     CHECK(adaptor.GetPortAttribute(&model_scrn, 105, &value, ov) == BadMatch);
     CHECK(adaptor.GetPortAttribute(&model_scrn, 305, &value, ov) == BadMatch);
     /* BRIGHTNESS is a signed range: its negative half reaches the plane, sign-extended. */
@@ -1337,8 +1340,8 @@ static void reopen(int encodings, uint64_t value)
 }
 
 /* COLOR_ENCODING follows the frame: BT.709 for a PBS1 frame with the flag, before the plane
- * shows it; BT.601 for every other frame, Xv images included; written only when it changes; back
- * to BT.601 when the port stops for good and at CloseScreen, after the plane is off. */
+ * shows it; BT.601 for one without, and for Xv images by default; written only when it changes;
+ * back to BT.601 when the port stops for good and at CloseScreen, after the plane is off. */
 static void test_encoding(void)
 {
     reset(TRUE);
@@ -1488,6 +1491,61 @@ static void test_attributes(void)
     poulsback_xv_overlay_close(&model_pb, ov);
 }
 
+/* A stop leaves the key in the window: nothing is painted over what the player may have drawn. So the
+ * default key is black to the eye, but no grey, black included, which other pixels often are. */
+static void test_default_key(void)
+{
+    reset(TRUE);
+    const uint32_t key = (uint32_t)get_attr(0), r = key >> 16 & 255, g = key >> 8 & 255,
+                   b = key & 255;
+    CHECK(r <= 16 && g <= 16 && b <= 16 && !(r == g && g == b));
+    CHECK(put(FOURCC_I420, 720, 480, 100, 100, 720, 480) == Success && plane.fb && keys == 1);
+    CHECK(plane.colorkey == (KEY_ON | key));
+    adaptor.StopVideo(&model_scrn, ov, TRUE);
+    CHECK(!plane.fb && keys == 1);
+    poulsback_xv_overlay_close(&model_pb, ov);
+}
+
+/* XV_ITURBT_709: Xv images follow it on the plane, in a reput, and drawn textured (at once or read
+ * back); a PBS1 frame follows its own flag. It stays over a stop for good, as the VT switch makes
+ * one during a film, and starts at 0 with the screen. */
+static void test_image_encoding(void)
+{
+    reset(TRUE);
+    CHECK(adaptor.pAttributes[6].min_value == 0 && adaptor.pAttributes[6].max_value == 1);
+    CHECK(get_attr(6) == 0 && set_attr(6, 1) == Success && get_attr(6) == 1);
+    CHECK(plane.encoding == ENC_BT601); /* nothing is shown yet */
+    event_count = 0;
+    CHECK(put(FOURCC_I420, 720, 480, 100, 100, 720, 480) == Success && plane.fb);
+    CHECK(plane.encoding == ENC_BT709 && events[0] == EV_BT709 && !ov->bt709_on_bt601);
+    CHECK(reput(720, 480, 120, 100, 720, 480) == Success && plane.encoding == ENC_BT709);
+    /* The next frame's matrix does not change the one shown. */
+    CHECK(set_attr(6, 0) == Success);
+    CHECK(reput(720, 480, 100, 100, 720, 480) == Success && plane.encoding == ENC_BT709);
+    /* Across both CRTCs: read back and drawn as it was shown. */
+    CHECK(reput(720, 480, 1000, 100, 720, 480) == Success && !plane.fb);
+    CHECK(tex.calls == 1 && tex.bt709);
+    CHECK(put(FOURCC_I420, 720, 480, 1000, 100, 720, 480) == Success);
+    CHECK(tex.calls == 2 && !tex.bt709);
+    CHECK(set_attr(6, 7) == Success && get_attr(6) == 1);
+    CHECK(put(FOURCC_YUY2, 720, 480, 1000, 100, 720, 480) == Success);
+    CHECK(tex.calls == 3 && tex.bt709);
+    surface(0x400001);
+    CHECK(put_pbs1(1920, 1080, 1280, 0, 1920, 1080) == Success && plane.encoding == ENC_BT601);
+    adaptor.StopVideo(&model_scrn, ov, TRUE);
+    CHECK(plane.encoding == ENC_BT601 && get_attr(6) == 1);
+    CHECK(put(FOURCC_I420, 720, 480, 100, 100, 720, 480) == Success);
+    CHECK(plane.encoding == ENC_BT709);
+    adaptor.StopVideo(&model_scrn, ov, TRUE);
+    /* A plane without BT.709: shown as BT.601 and counted; a new screen starts at 0. */
+    reopen(1, ENC_BT601);
+    CHECK(get_attr(6) == 0 && set_attr(6, 1) == Success);
+    CHECK(put(FOURCC_I420, 720, 480, 100, 100, 720, 480) == Success && plane.fb);
+    CHECK(!plane.encoding_sets && ov->bt709_on_bt601 == 1);
+    adaptor.StopVideo(&model_scrn, ov, TRUE);
+    poulsback_xv_overlay_close(&model_pb, ov);
+}
+
 /* A colour control set off the VT, or refused by a held overlay, is kept and answered Success:
  * written at once on the VT, at EnterVT otherwise. */
 static void test_control_off_vt(void)
@@ -1623,7 +1681,8 @@ static void test_hidden_reput(void)
 }
 
 /* A retained BT.709 PBS1 frame that ReputImage reads back for the textured port keeps BT.709 (the
- * plane showed it so); a BT.601 surface and the ring's Xv frames stay BT.601. */
+ * plane showed it so); a BT.601 surface stays BT.601, and so do the ring's Xv frames while
+ * XV_ITURBT_709 is 0. */
 static void test_reput_pbs1_preserves_matrix(void)
 {
     reset(TRUE);
@@ -1641,7 +1700,7 @@ static void test_reput_pbs1_preserves_matrix(void)
     CHECK(put_pbs1(1920, 1080, 1280, 0, 1920, 1080) == Success);
     CHECK(put(FOURCC_NV12, 720, 480, 100, 100, 720, 480) == Success && plane.fb);
     CHECK(reput(720, 480, 960, 100, 720, 480) == Success && tex.calls == 3 && !tex.bt709);
-    /* An Xv frame that never fits is BT.601. */
+    /* An Xv frame that never fits is BT.601 by default. */
     CHECK(put(FOURCC_NV12, 720, 480, 960, 100, 720, 480) == Success && tex.calls == 4);
     CHECK(!tex.bt709);
     poulsback_xv_overlay_close(&model_pb, ov);
@@ -1827,6 +1886,8 @@ int main(void)
     test_encoding();
     test_range();
     test_attributes();
+    test_default_key();
+    test_image_encoding();
     test_enter_vt();
     test_control_off_vt();
     test_pbs1_layout();

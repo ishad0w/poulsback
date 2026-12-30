@@ -731,7 +731,7 @@ static bool read_coordinate(const struct sgx535_fs_nir *ir, const struct sgx535_
         if (input->op != SGX535_FS_INPUT || input->comp != k || (k && input->index != c->slot) ||
             (k && (c->scale[0] == UINT16_MAX) != !uniform))
             return false;
-        c->slot = (uint8_t)input->index;
+        c->slot = input->index;
         c->scale[k] = uniform ? uniform->index : UINT16_MAX;
     }
     /* never gl_PointCoord, which the sprite fills in slot 0 alone, nor a colour */

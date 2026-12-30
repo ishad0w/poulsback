@@ -38,7 +38,7 @@ struct poulsback_pbs1 {
 #define POULSBACK_PBS1_SIZE 32u
 _Static_assert(sizeof(struct poulsback_pbs1) == POULSBACK_PBS1_SIZE, "PBS1's payload is 32 bytes");
 /* The source is BT.709: the plane converts it so where the kernel offers BT.709 (its
- * COLOR_ENCODING), otherwise as BT.601 like every other frame; limited range either way. */
+ * COLOR_ENCODING), otherwise as BT.601; limited range either way. */
 #define POULSBACK_PBS1_BT709 (1u << 0)
 #define POULSBACK_PBS1_FLAGS POULSBACK_PBS1_BT709
 

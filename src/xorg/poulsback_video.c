@@ -38,6 +38,7 @@ struct video_port {
     /* stage_frame's pixmaps, one per tile, and their driver records. */
     PixmapPtr stage[VIDEO_TILES];
     struct poulsback_pixmap *stage_priv[VIDEO_TILES];
+    Bool bt709; /* XV_ITURBT_709; the hidden port's frames bring their own */
 };
 
 struct poulsback_video {
@@ -292,14 +293,18 @@ static int put_frame(ScrnInfoPtr scrn, struct video_port *port, const struct pou
     return drawn == count ? Success : refuse(video);
 }
 
-/* Xv's images are BT.601. */
+/* Which matrix an image was made for: the port attribute players set, BT.601 until they do. */
+static Atom xv_iturbt_709;
+
 static int PutImage(ScrnInfoPtr scrn, short src_x, short src_y, short drw_x, short drw_y,
                     short src_w, short src_h, short drw_w, short drw_h, int image,
                     unsigned char *buf, short width, short height, Bool sync, RegionPtr clip,
                     void *data, DrawablePtr draw)
 {
+    const struct video_port *port = data;
     const struct poulsback_video_put put = {src_x, src_y, src_w, src_h, drw_x, drw_y, drw_w, drw_h};
-    return put_frame(scrn, data, &put, image, buf, width, height, SGX535_RENDER_BT601, clip, draw);
+    return put_frame(scrn, data, &put, image, buf, width, height,
+                     port->bt709 ? SGX535_RENDER_BT709 : SGX535_RENDER_BT601, clip, draw);
 }
 
 int poulsback_video_fallback_put(ScrnInfoPtr scrn, const struct poulsback_video_put *p, int image,
@@ -320,12 +325,20 @@ static void StopVideo(ScrnInfoPtr scrn, void *data, Bool Exit)
 
 static int SetPortAttribute(ScrnInfoPtr scrn, Atom attribute, INT32 value, void *data)
 {
-    return BadMatch;
+    struct video_port *port = data;
+    if (attribute != xv_iturbt_709)
+        return BadMatch;
+    port->bt709 = value != 0;
+    return Success;
 }
 
 static int GetPortAttribute(ScrnInfoPtr scrn, Atom attribute, INT32 *value, void *data)
 {
-    return BadMatch;
+    const struct video_port *port = data;
+    if (attribute != xv_iturbt_709)
+        return BadMatch;
+    *value = port->bt709;
+    return Success;
 }
 
 void poulsback_video_query_best_size(ScrnInfoPtr scrn, Bool motion, short vid_w, short vid_h,
@@ -342,6 +355,7 @@ void poulsback_video_screen_init(ScreenPtr screen, struct poulsback *pb)
         0, "XV_IMAGE", POULSBACK_VIDEO_MAX_DIM, POULSBACK_VIDEO_MAX_DIM, {1, 1}};
     static XF86VideoFormatRec format = {24, TrueColor};
     static XF86ImageRec images[] = {XVIMAGE_YV12, XVIMAGE_I420, XVIMAGE_YUY2, XVIMAGE_UYVY};
+    static XF86AttributeRec attribute = {XvSettable | XvGettable, 0, 1, "XV_ITURBT_709"};
     struct poulsback_video *video = calloc(1, sizeof(*video));
     DevUnion ports[VIDEO_PORTS];
     XF86VideoAdaptorRec adaptor = {.type = XvInputMask | XvImageMask | XvWindowMask,
@@ -352,6 +366,8 @@ void poulsback_video_screen_init(ScreenPtr screen, struct poulsback *pb)
                                    .pFormats = &format,
                                    .nPorts = VIDEO_PORTS,
                                    .pPortPrivates = ports,
+                                   .nAttributes = 1,
+                                   .pAttributes = &attribute,
                                    .nImages = sizeof(images) / sizeof(images[0]),
                                    .pImages = images,
                                    .StopVideo = StopVideo,
@@ -367,6 +383,7 @@ void poulsback_video_screen_init(ScreenPtr screen, struct poulsback *pb)
         return;
     for (unsigned i = 0; i < VIDEO_PORTS; i++)
         ports[i].ptr = &video->port[i];
+    xv_iturbt_709 = MakeAtom("XV_ITURBT_709", strlen("XV_ITURBT_709"), TRUE);
     /* The overlay adaptor first: players take the first adaptor that has their image. */
     video->overlay = poulsback_xv_overlay_init(screen, pb, &overlay);
     if (video->overlay)

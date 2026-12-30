@@ -628,7 +628,7 @@ unknown outcome it keeps what the decoder may still reach in HOLD.
     the four times; the state-check line then says the window tripped.
 
 - **S4, reload admission.** The kernel's side of a failed job (custody of its buffers, which
-  panics allow a reset, the bit-26 resubmit) is in the
+  panics allow a reset, the resubmits) is in the
   [VA driver](../internals/video/va-driver.md#completion-recovery-and-hold). An expired DMA
   wait of the firmware is a HOLD: the channel's progress is unknown.
 

@@ -176,6 +176,11 @@ static uint32_t profile_cap_bit(VAProfile profile)
     }
 }
 
+uint32_t pb_va_min_width(VAProfile profile)
+{
+    return profile_cap_bit(profile) == PB_VA_CAP_H264 ? PB_VA_H264_MIN_WIDTH : PB_VA_MIN_WIDTH;
+}
+
 static bool profile_enabled(const struct pb_va_driver *drv, VAProfile profile)
 {
     if (profile == VAProfileNone)
@@ -666,7 +671,9 @@ static VAStatus pb_create_context(VADriverContextP ctx, VAConfigID config_id, in
         st = create_vpp_context(drv, context_out);
         goto out;
     }
+    /* A player may give the shown width, which ends within the last macroblock. */
     if (picture_width < (int)PB_VA_MIN_WIDTH || picture_width > (int)PB_VA_MAX_WIDTH ||
+        (((uint32_t)picture_width + 15u) & ~15u) < pb_va_min_width(cfg->profile) ||
         picture_height < (int)PB_VA_MIN_HEIGHT || picture_height > (int)PB_VA_MAX_HEIGHT) {
         ++drv->counters.refused_dims;
         st = VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED;

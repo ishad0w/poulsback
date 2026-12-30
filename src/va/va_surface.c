@@ -206,8 +206,9 @@ static VAStatus pb_query_surface_attrs(VADriverContextP dpy, VAConfigID config,
                                        VASurfaceAttrib *attrib_list, unsigned int *num_attribs)
 {
     struct pb_va_driver *drv = drv_of(dpy);
+    const struct pb_va_config *cfg;
+    uint32_t min_width = PB_VA_MIN_WIDTH;
     unsigned int i;
-    (void)config; /* decode and VideoProc configs take the same surfaces */
     if (!drv || !num_attribs)
         return VA_STATUS_ERROR_INVALID_PARAMETER;
     if (!attrib_list) {
@@ -218,12 +219,21 @@ static VAStatus pb_query_surface_attrs(VADriverContextP dpy, VAConfigID config,
         *num_attribs = 6u;
         return VA_STATUS_ERROR_MAX_NUM_EXCEEDED;
     }
+    /* The configs differ in the smallest width alone: a player that reads it decodes a narrower
+     * H.264 film in software. */
+    pthread_mutex_lock(&drv->lock);
+    cfg = (const struct pb_va_config *)PB_VA_LOOKUP(drv, configs, PB_VA_ID_TAG_CONFIG, config);
+    if (cfg)
+        min_width = pb_va_min_width(cfg->profile);
+    pthread_mutex_unlock(&drv->lock);
     for (i = 0; i < 6u; ++i) {
         memset(&attrib_list[i], 0, sizeof(attrib_list[i]));
         attrib_list[i].type = surface_attr_specs[i].type;
         attrib_list[i].flags = surface_attr_specs[i].flags;
         attrib_list[i].value.type = VAGenericValueTypeInteger;
-        attrib_list[i].value.value.i = surface_attr_specs[i].value;
+        attrib_list[i].value.value.i = surface_attr_specs[i].type == VASurfaceAttribMinWidth
+                                           ? (int)min_width
+                                           : surface_attr_specs[i].value;
     }
     *num_attribs = 6u;
     return VA_STATUS_SUCCESS;

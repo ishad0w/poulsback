@@ -76,10 +76,10 @@ pocket laptop with a 1600×768 ultra-wide LVDS panel. For the `VGN-P` series, se
   (on Alpine, 720p30 GStreamer rises from 7.0 fps in software to 16.8 fps at 37 % CPU busy).
 - **VC-1 skipped pictures:** A VC-1 skipped picture copies the forward surface WC-to-WC (about
   47 ms for 1080p with glibc, 145 ms with musl on `VPCP115JC`).
-- **Rare VC-1 decode error (`HW-MSVDX-010`):** On `VPCP115JC` at 1.6 GHz with deep CPU idle states
+- **VC-1 decode error (`HW-MSVDX-010`):** On `VPCP115JC` at 1.6 GHz with deep CPU idle states
   enabled, occasional valid VC-1 pictures fail with `MSVDX CMD_FAILED` (roughly 1 in 600 to 1 in
-  7,000 pictures; cause open, see
-  [VC-1 rare failed picture](../../internals/video/va-driver.md#vc-1-a-rare-failed-picture)).
+  7,000 pictures; far more in a window beside 3D; cause open, see
+  [VC-1: a failed picture beside 3D](../../internals/video/va-driver.md#vc-1-a-failed-picture-beside-3d)).
 - **MTX clock:** Event-poll sampling during H.264 and MPEG-2 decode puts the MSVDX MTX clock at
   about 200 MHz (281 ns per `.Lev_poll` pass;
   [Slice engine](../../hardware/video-firmware.md#slice-engine)).

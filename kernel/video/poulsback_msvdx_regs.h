@@ -54,6 +54,9 @@
  * CR_MTX_COMMAND_TIMEOUT_IRQ mask); what raises it:
  * docs/hardware/video-firmware.md, slice engine. */
 #define MSVDX_IRQ_MTX_COMMAND_TIMEOUT 0x04000000U
+/* The bits seen, one at a time, where a VC-1 picture failed that decodes at another time
+ * (docs/internals/video/va-driver.md). A damaged picture sets them too, also several at once. */
+#define MSVDX_IRQ_VC1_PASSING (0x00000006U | MSVDX_IRQ_FE_WDT_CM0)
 
 #define MSVDX_MAN_CLK_ENABLE 0x0620U
 #define MSVDX_CLK_ALL 0x0000007FU
