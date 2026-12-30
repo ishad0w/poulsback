@@ -46,8 +46,8 @@ The [package builder](../../packaging/build.py) invokes the tracked
 helpers against the locked sources and the selected target SDK. See [Building](building.md#mesa) for
 those inputs and runtime layouts.
 
-`make check-gallium` builds and runs the [Gallium fixtures](tests.md#gallium-fixtures) and counts the
-[price of a plain draw](tests.md#price-of-a-plain-draw).
+`make check-gallium` builds and runs the [Gallium fixtures](tests.md#gallium-fixtures), plain and
+under AddressSanitizer, and counts the [price of a plain draw](tests.md#price-of-a-plain-draw).
 
 ## Kernel checks
 

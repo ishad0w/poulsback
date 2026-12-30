@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: MIT
 
 # The Gallium driver's host fixtures (docs/development/tests.md). Every fixture compiles in
-# libpoulsback's mode (poulsback_selfcheck).
+# libpoulsback's mode (poulsback_selfcheck) and links dep_thread, which brings AddressSanitizer's
+# runtime where the fixtures are built for it (../meson.build).
 # The release build runs these two fixtures against the locked Mesa (packaging/tools/build-mesa.sh,
 # build-tests off), so they are declared whatever the option says.
 if with_glvnd and host_machine.cpu_family() == 'x86'
@@ -67,7 +68,7 @@ if with_tests
     'poulsback-lost', ['test_lost.c', '../poulsback_lost.c'],
     include_directories : [inc_include, inc_src, inc_gallium, inc_poulsback],
     # p_state.h includes the generated util/format/u_format_gen.h
-    dependencies : [idep_mesautil, idep_xmlconfig],
+    dependencies : [dep_thread, idep_mesautil, idep_xmlconfig],
     c_args : [poulsback_selfcheck],
   )
   test('poulsback-lost', poulsback_lost_test, suite : 'poulsback')
@@ -146,6 +147,7 @@ if with_tests
   poulsback_slab_test = executable(
     'poulsback-slab', ['test_slab.c', '../poulsback_slab.c'],
     include_directories : [inc_poulsback],
+    dependencies : [dep_thread],
     c_args : [poulsback_selfcheck],
   )
   test('poulsback-slab', poulsback_slab_test, suite : 'poulsback')
@@ -275,7 +277,7 @@ if with_tests
     link_args : ['-Wl,--wrap=poulsback_ws_render_witness,--wrap=poulsback_metrics_loop_unwitnessed'],
     c_args : [poulsback_selfcheck],
   )
-  test('poulsback-blitter-shaders', poulsback_blitter_shaders_test, suite : 'poulsback')
+  test('poulsback-blitter-shaders', poulsback_blitter_shaders_test, suite : 'poulsback', timeout : 120)
   # Includes poulsback_fragment.c to count its searches and compiles and to refuse one.
   poulsback_fragment_bodies_test = executable(
     'poulsback-fragment-bodies', 'test_fragment_bodies.c',
@@ -580,7 +582,7 @@ if with_tests
       include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_loader],
       dependencies : [dep_libdrm, dep_thread, idep_mesautil, dep_xcb.partial_dependency(compile_args : true, includes : true)],
       link_args : ['-Wl,--gc-sections'],
-      c_args : ['-ffunction-sections', '-fdata-sections'],
+      c_args : [poulsback_selfcheck, '-ffunction-sections', '-fdata-sections'],
     )
     test('poulsback-swap-mark', poulsback_swap_mark_test, suite : 'poulsback')
   endif

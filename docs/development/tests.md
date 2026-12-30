@@ -1063,14 +1063,28 @@ The Gallium driver's host fixtures live in the overlay's
 2. configures it with the product's options and Mesa's `build-tests` option, which compiles the
    driver [file by file](building.md#the-driver-as-one-piece), and without the product's
    [profile](building.md#the-profile);
-3. builds every fixture;
+3. builds every fixture twice: as the product is compiled, and with the driver and the fixture under
+   AddressSanitizer (in the build's `tests-asan/`), over the same objects of the rest of Mesa;
 4. runs the meson test suites `poulsback` and `captable` (the
-   [capability table](#capability-table));
-5. counts the [price of a plain draw](#price-of-a-plain-draw).
+   [capability table](#capability-table)) in both forms;
+5. counts the [price of a plain draw](#price-of-a-plain-draw) in the plain form.
 
 The configured tree is kept in `BUILD_DIR/gallium/`, keyed by the locked inputs, the Mesa patch
 series and the build options, so a later run rebuilds only what changed; `make check`'s quality gates link from the same
 tree.
+
+The second form fails a fixture in which the driver reads or writes past the end of a buffer or in
+memory already freed, and one that leaks: a fixture destroys what it creates.
+[leaks.supp](../../src/gallium/mesa/poulsback/tests/leaks.supp) lists the leaks of Mesa's own. An
+access in Mesa's code is seen only where it goes through the C library, such as a `memcpy`.
+
+The search for leaks needs `ptrace`, which QEMU's emulation of single programs does not have: a
+fixture then hangs at its end. In such an environment, a 32-bit container on a computer with an ARM
+processor for example, leave the search out:
+
+```sh
+ASAN_OPTIONS=detect_leaks=0 make check-gallium
+```
 
 Each source's header comment and the comments of its cases own the list of what it checks:
 

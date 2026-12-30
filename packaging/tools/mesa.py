@@ -59,9 +59,23 @@ def overlay(driver, target, copy=shutil.copy2):
         (driver / "src/raster", target / "raster"),
         (driver / "include/uapi/poulsback", target / "uapi"),
     ):
-        shutil.copytree(source, destination, dirs_exist_ok=True, copy_function=copy)
+        shutil.copytree(
+            source,
+            destination,
+            dirs_exist_ok=True,
+            copy_function=copy,
+            ignore=shutil.ignore_patterns("tests"),
+        )
+    fixtures(driver, target / "tests", copy)
+
+
+def fixtures(driver, target, copy=shutil.copy2):
+    """The driver's fixtures with their shared sources, at TARGET."""
+    shutil.copytree(
+        driver / "src/gallium/mesa/poulsback/tests", target, dirs_exist_ok=True, copy_function=copy
+    )
     for name in FIXTURE_SOURCES:
-        copy(driver / name, target / "tests" / Path(name).name)
+        copy(driver / name, target / Path(name).name)
 
 
 def stage(output, archive, driver, protocols):
