@@ -241,6 +241,8 @@ int poulsback_resource_texture_rename(struct pipe_resource *, uint64_t budget, b
 /* A context's pictures, counted from 1, and what the present one has moved. */
 struct poulsback_texture_moves {
     uint32_t picture;
+    bool pressure, pack;
+    uint32_t sampled[256]; /* previous crowded job's handles, hints only */
     uint64_t bytes;
 };
 /* Before a draw reads a laid-out texture's own storage, or writes into it (TARGET): moves it, once,
@@ -250,6 +252,9 @@ struct poulsback_texture_moves {
  * it; it asks again in the next picture. */
 bool poulsback_resource_texture_move(struct pipe_resource *, struct poulsback_texture_moves *,
                                      bool target);
+/* Remember one crowded job per picture and pack recurring sampler images. */
+void poulsback_resource_pack_held(struct poulsback_texture_moves *, struct pipe_resource **,
+                                  struct poulsback_ws_image **, uint32_t);
 /* Gives back the storage that the screen keeps idle: what renamed textures keep for their next
  * rename, what buffers freed before their jobs ended, and empty slabs. Called before the one retry
  * of what the kernel refused for room. It waits for no job: a context waits for its own first. */

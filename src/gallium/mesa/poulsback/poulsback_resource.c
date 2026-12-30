@@ -581,7 +581,7 @@ static void drop_image_spares(struct poulsback_resource_domain *d)
         (void)drop_image_spare(d, r);
 }
 /* Where BYTES of texels go that the CPU has finished with and only the chip reads. Four pages and
- * less stay write-back: a BO and its pages' attributes cost some 0.1 ms, their reads save a few
+ * less stay write-back outside packing: a BO and its pages' attributes cost some 0.1 ms, their reads save a few
  * microseconds a frame. */
 #define CHIP_ONLY_BYTES_MIN (UINT32_C(16) << 10)
 /* What moves in one picture, unless its first texture is larger, and the largest that moves: BGRA8
@@ -618,14 +618,33 @@ static int storage_copy(struct poulsback_ws_image *to, struct poulsback_ws_image
  * all. The frames and jobs that read the old storage keep it, and nothing else does. On a failure
  * the texture stays as it was. */
 static int storage_move(struct poulsback_resource_domain *d, struct poulsback_resource *r,
-                        enum poulsback_ws_placement placement, bool replace)
+                        enum poulsback_ws_placement placement, bool replace, bool sample)
 {
     struct poulsback_ws_image *fresh = NULL;
     poulsback_ws_creation_nowait(d->ws, true);
-    int ret =
-        poulsback_ws_image_create_storage(d->ws, (uint32_t)r->storage_bytes, placement, &fresh);
+    bool packed = false;
+    if (sample && placement == POULSBACK_WS_PLACEMENT_WC && !replace && !r->external &&
+        r->base.target == PIPE_TEXTURE_2D &&
+        (r->base.bind & ~(unsigned)PIPE_BIND_RENDER_TARGET) == PIPE_BIND_SAMPLER_VIEW &&
+        r->storage_bytes <= POULSBACK_SAMPLE_MAX) {
+        void *data;
+        uint64_t bytes;
+        if (!poulsback_ws_image_cpu_begin(r->image, POULSBACK_WS_CPU_READ, &data, &bytes)) {
+            packed = bytes >= r->texture->size &&
+                     !poulsback_ws_pack_sample(d->ws, data, (uint32_t)r->texture->size,
+                                               (uint32_t)r->storage_bytes, &fresh);
+            poulsback_ws_image_cpu_end(r->image);
+        }
+    }
+    if (!packed && sample && !r->move_due) {
+        poulsback_ws_creation_nowait(d->ws, false);
+        return -ENOMEM;
+    }
+    int ret = packed ? 0
+                     : poulsback_ws_image_create_storage(d->ws, (uint32_t)r->storage_bytes,
+                                                         placement, &fresh);
     poulsback_ws_creation_nowait(d->ws, false);
-    if (!ret && !replace && (ret = storage_copy(fresh, r->image, r->texture->size)))
+    if (!ret && !packed && !replace && (ret = storage_copy(fresh, r->image, r->texture->size)))
         (void)poulsback_ws_image_unref(fresh);
     if (ret)
         return ret;
@@ -654,7 +673,7 @@ static void storage_to_cpu(struct poulsback_resource_domain *d, struct poulsback
     const bool stays = read || r->storage_bytes <= RENAME_BYTES;
     if (stays && r->texture && !r->external && poulsback_ws_image_write_combined(r->image) &&
         !r->slice_owner && !p_atomic_read(&r->targets) && !has_transfer_locked(d, r))
-        (void)storage_move(d, r, POULSBACK_WS_PLACEMENT_WB, replace);
+        (void)storage_move(d, r, POULSBACK_WS_PLACEMENT_WB, replace, false);
     r->move_due &= !(stays && r->move_asked);
 }
 static int release_storage(struct poulsback_resource_domain *d, struct poulsback_resource *r)
@@ -2731,6 +2750,12 @@ int poulsback_resource_image_acquire_at(struct pipe_resource *base, struct pouls
     if (offset)
         *offset = r->plane_offset;
     int ret = wait_unmapped(d, r);
+    /* GL textures may be declared renderable but used only as samplers.
+     * Move a view out before acquiring a writable destination. The frame's
+     * holds keep any previously sampled pages alive until SUBMIT. */
+    if (!ret && (p_atomic_read(&r->targets) || r->slice_owner || r->stage_owner) &&
+        poulsback_ws_packed(r->image))
+        ret = storage_move(d, r, POULSBACK_WS_PLACEMENT_WC, false, false);
     if (!ret)
         ret = poulsback_ws_image_ref(r->image);
     if (!ret)
@@ -2948,13 +2973,60 @@ bool poulsback_resource_texture_move(struct pipe_resource *base,
                                    (moves->bytes && moves->bytes + bytes > PICTURE_MOVE_BYTES));
     if (r->move_due && !waits && !has_transfer_locked(d, r) && !written_by_jobs(d, r)) {
         /* A refusal of memory is for good, and none of the picture's other textures asks. */
-        moves->bytes +=
-            storage_move(d, r, POULSBACK_WS_PLACEMENT_WC, false) ? PICTURE_MOVE_BYTES : bytes;
+        /* Avoid reserving a whole pack for a single migrating texture.
+         * The first ordinary move in a picture stays dedicated. */
+        const bool group = !target && moves->bytes && (moves->pressure || moves->pack);
+        moves->bytes += storage_move(d, r, POULSBACK_WS_PLACEMENT_WC, false, group)
+                            ? PICTURE_MOVE_BYTES
+                            : bytes;
         r->move_due = false;
     }
     const bool due = r->move_due;
     pthread_mutex_unlock(&d->lock);
     return due;
+}
+/* A crowded job predicts the next picture's working set. Handles are hints,
+ * never references: check the current resource and image under the domain lock.
+ * Do not add slow copies to a picture already paying for ordinary moves. */
+void poulsback_resource_pack_held(struct poulsback_texture_moves *moves, struct pipe_resource **rs,
+                                  struct poulsback_ws_image **images, uint32_t count)
+{
+    uint32_t next[ARRAY_SIZE(moves->sampled)] = {0};
+    uint64_t room = moves->bytes ? 0 : (256u << 10);
+    moves->pressure = true;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t handle;
+        uint64_t va;
+        if (!images[i] || poulsback_ws_packed(images[i]) ||
+            poulsback_ws_image_gpu(images[i], &handle, &va))
+            continue;
+        const unsigned at = handle % ARRAY_SIZE(next);
+        next[at] = handle;
+        if (!moves->pack || moves->sampled[at] != handle || room < MOVE_BYTES_LEAST)
+            continue;
+        struct poulsback_resource_domain *d;
+        struct poulsback_resource *r = lock_image_resource(rs[i], &d);
+        if (!r)
+            continue;
+        const uint64_t bytes = MAX2(r->storage_bytes, MOVE_BYTES_LEAST);
+        const bool tiny = r->storage_bytes <= CHIP_ONLY_BYTES_MIN && !r->move_asked;
+        if (r->image == images[i] && r->texture && !r->move_due && !r->external &&
+            (tiny || (r->move_asked && poulsback_ws_image_write_combined(images[i]))) &&
+            r->base.target == PIPE_TEXTURE_2D && r->storage_bytes <= POULSBACK_SAMPLE_MAX &&
+            (r->base.bind & ~(unsigned)PIPE_BIND_RENDER_TARGET) == PIPE_BIND_SAMPLER_VIEW &&
+            bytes <= room && !has_transfer_locked(d, r) && !written_by_jobs(d, r)) {
+            if (tiny)
+                r->move_asked = moves->picture;
+            if (storage_move(d, r, POULSBACK_WS_PLACEMENT_WC, false, true))
+                room = 0;
+            else {
+                room -= bytes;
+                moves->bytes += bytes;
+            }
+        }
+        pthread_mutex_unlock(&d->lock);
+    }
+    memcpy(moves->sampled, next, sizeof(next));
 }
 int poulsback_resource_shadow_retire(struct pipe_resource *base,
                                      struct poulsback_ws_image *const *held, uint32_t count,

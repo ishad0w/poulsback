@@ -189,11 +189,9 @@ static uint64_t deleted_bytes(const struct poulsback_context *c)
 {
     uint64_t bytes = 0;
     for (uint32_t i = 0; i < c->frame_texture_count; i++) {
-        struct poulsback_ws_storage_info storage;
-        /* the frame's reference is the last: the application's texture and views are gone */
-        if (c->frame_image[i] && p_atomic_read(&c->frame_texture[i]->reference.count) == 1 &&
-            !poulsback_ws_image_storage_info(c->frame_image[i], &storage))
-            bytes += storage.bytes;
+        /* Charge the whole BO conservatively: even a single view can keep it alive. */
+        if (c->frame_image[i] && p_atomic_read(&c->frame_texture[i]->reference.count) == 1)
+            bytes += poulsback_ws_image_retained(c->frame_image[i]);
     }
     return bytes;
 }
@@ -2226,6 +2224,9 @@ void poulsback_context_texture_units_release(struct poulsback_context *c)
 
 void poulsback_context_picture_ended(struct poulsback_context *c)
 {
+    /* A newly sampled texture cannot move until its second picture. */
+    c->moves.pack = c->moves.pressure;
+    c->moves.pressure = false;
     c->moves.picture++;
     c->moves.bytes = 0;
     c->picture_frames = 0;

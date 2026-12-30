@@ -34,6 +34,9 @@ What the driver does today, and where each limit is explained.
   full texture/FBO and API qualification remain open.
 - [Regular frame slots](docs/internals/mesa/frames.md#vertex-stream-sizing) adapt their
   vertex streams to recent demand. A stream with live addresses never moves.
+- [Private samplers](docs/internals/mesa/resources.md#write-combined-texture-memory)
+  can share write-combined storage as the job nears its BO limit. Each view
+  retains its own slot and frame hold.
 - [Graphics](docs/internals/mesa/index.md) owns exact integration limits;
   [Compiler](docs/internals/compiler/index.md) owns shader limits. Source
   integration and device qualification have separate evidence scopes.

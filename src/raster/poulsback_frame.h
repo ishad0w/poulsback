@@ -430,6 +430,7 @@ struct poulsback_frame_use {
      * group's count as writing), a GPU draw without fragment words, or a clear of either
      * (docs/internals/mesa/frames.md#unchanged-depth) */
     bool zs_written;
+    bool bo_pressure; /* at least 85% of the available extra BOs are in use */
 };
 struct poulsback_frame_use *poulsback_frame_use(struct poulsback_frame_writer *);
 /* Drops the open frame. */
