@@ -78,6 +78,12 @@ int poulsback_ws_image_create(struct poulsback_ws *ws, const struct poulsback_ws
 int poulsback_ws_image_create_storage(struct poulsback_ws *ws, uint32_t bytes,
                                       enum poulsback_ws_placement placement,
                                       struct poulsback_ws_image **out);
+/* A private sampler may share a WC BO with other images of the same page count. */
+#define POULSBACK_SAMPLE_MAX (128u << 10)
+uint64_t poulsback_ws_image_retained(const struct poulsback_ws_image *image);
+bool poulsback_ws_packed(const struct poulsback_ws_image *image);
+int poulsback_ws_pack_sample(struct poulsback_ws *ws, const void *data, uint32_t size,
+                             uint32_t storage, struct poulsback_ws_image **out);
 /* Whether LAYOUT is that of the mode shown now. */
 bool poulsback_ws_scanout_matches(const struct poulsback_ws *ws,
                                   const struct poulsback_ws_layout *layout);

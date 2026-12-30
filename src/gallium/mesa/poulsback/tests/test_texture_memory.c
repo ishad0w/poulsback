@@ -12,7 +12,8 @@
  * is refused, it is small, or the CPU has read it or changed it after a draw. The first change, or
  * the CPU's first read, brings it back for good. Storage of over 1 MiB takes a write where it is.
  *
- * So the CPU reads write-combined storage once at most, each draw samples the texels of its time,
+ * So the CPU's own accesses read write-combined storage once at most, the driver's copies into a
+ * shared BO and out of it once each, each draw samples the texels of its time,
  * what a job draws and what another context uploads meanwhile both arrive in the texture (a volume
  * with an open slice may refuse the upload), and nothing that nothing reads stays in memory. A copy or a move that the kernel has no memory for
  * leaves the draw to the texture's own bytes.
@@ -653,23 +654,125 @@ static void changed_early(bool levels)
     }
     case_ends(&t.name, 1, 0);
 }
-/* Many small textures: a picture moves 48. */
-static void small_textures(void)
+/* One PDS and one fragment template chunk leave 105 places. A quiet picture
+ * between trials clears the prediction so the same images stay separate. */
+static void pressure_edges(void)
 {
-    enum { COUNT = 60 };
-    GLuint names[COUNT];
-    struct pipe_resource *r[COUNT];
-    for (unsigned i = 0; i < COUNT; i++)
-        r[i] = levels_new(&names[i], GL_RGBA8, 64, 64, 6);
-    for (unsigned picture = 0; picture < 3; picture++) {
-        for (unsigned i = 0; i < COUNT; i++) {
+    static const unsigned counts[] = {87, 88, 89, 90, 91, 104, 105, 106};
+    GLuint names[106];
+    for (unsigned i = 0; i < ARRAY_SIZE(names); i++)
+        levels_new(&names[i], GL_RGBA8, 32, 32, 5);
+    for (unsigned k = 0; k < ARRAY_SIZE(counts); k++) {
+        const unsigned before = captable_kernel.submits, count = counts[k];
+        CHECK(!context->moves.pack);
+        for (unsigned i = 0; i < count; i++) {
             GL(BindTexture)(GL_TEXTURE_2D, names[i]);
             draw();
-            CHECK(own_combined(r[i]) == (picture == 2 || (picture && i < 48)));
         }
+        GL(Finish)();
+        CHECK(context->moves.pressure == (count >= 90));
+        CHECK(captable_kernel.submits - before == (count > 105 ? 2u : 1u));
+        CHECK(!context->moves.bytes);
+        picture_ends();
+        CHECK(context->moves.pack == (count >= 90));
+        draw();
         picture_ends();
     }
-    case_ends(names, COUNT, 0);
+    case_ends(names, ARRAY_SIZE(names), 0);
+}
+/* Many small textures: a picture moves 48. */
+static void small_textures(unsigned count)
+{
+    GLuint names[120];
+    struct pipe_resource *r[120];
+    const bool pressure = count == 120;
+    CHECK(!context->moves.pack && count <= ARRAY_SIZE(names));
+    for (unsigned i = 0; i < count; i++)
+        r[i] = levels_new(&names[i], GL_RGBA8, 64, 64, 6);
+    for (unsigned picture = 0; picture < 4; picture++) {
+        for (unsigned i = 0; i < count; i++) {
+            GL(BindTexture)(GL_TEXTURE_2D, names[i]);
+            draw();
+            CHECK(own_combined(r[i]) == (i < picture * 48));
+        }
+        picture_ends();
+        CHECK(context->moves.pack == (pressure && !picture) && !context->moves.pressure);
+    }
+    /* Only the crowded job triggers packing. Its second picture fits, so later
+     * moves stay separate even though the first slots remain in use. */
+    struct poulsback_ws_image *a = NULL, *b = NULL;
+    uint32_t ha, hb;
+    uint64_t va, vb;
+    struct poulsback_ws_storage_info info;
+    GL(Finish)();
+    CHECK(!poulsback_resource_image_acquire(r[1], &a));
+    CHECK(!poulsback_resource_image_acquire(r[2], &b));
+    CHECK(a != b && poulsback_ws_packed(a) == pressure && poulsback_ws_packed(b) == pressure);
+    CHECK(!poulsback_ws_image_gpu(a, &ha, &va) && !poulsback_ws_image_gpu(b, &hb, &vb));
+    CHECK((ha == hb) == pressure);
+    if (pressure)
+        CHECK(!poulsback_ws_image_storage_info(a, &info) && vb >= va + info.bytes);
+    CHECK(!poulsback_ws_image_unref(a) && !poulsback_ws_image_unref(b));
+    CHECK(!poulsback_resource_image_acquire(r[49], &a));
+    CHECK(!poulsback_ws_packed(a) && !poulsback_ws_image_unref(a));
+    case_ends(names, count, 0);
+}
+/* Two quiet sets, then a busy but still fitting working set. The first busy
+ * picture trains the next. Only recurring images should move. */
+static void late_pressure(bool tiny)
+{
+    GLuint names[120];
+    struct pipe_resource *r[120];
+    for (unsigned i = 0; i < ARRAY_SIZE(r); i++)
+        r[i] = levels_new(&names[i], GL_RGBA8, tiny ? 32 : 64, tiny ? 32 : 64, tiny ? 5 : 6);
+    for (unsigned start = 0; start < ARRAY_SIZE(r); start += 60)
+        for (unsigned picture = 0; picture < 3; picture++) {
+            for (unsigned i = start; i < start + 60; i++) {
+                GL(BindTexture)(GL_TEXTURE_2D, names[i]);
+                draw();
+            }
+            picture_ends();
+            CHECK(!context->moves.pack);
+        }
+    GL(Finish)();
+    struct poulsback_ws_image *held = NULL, *now = NULL;
+    CHECK(!poulsback_resource_image_acquire(r[0], &held));
+    CHECK(poulsback_ws_image_write_combined(held) == !tiny && !poulsback_ws_packed(held));
+    for (unsigned picture = 0; picture < 2; picture++) {
+        for (unsigned i = 0; i < 96; i++) {
+            GL(BindTexture)(GL_TEXTURE_2D, names[picture && !i ? 97 : i]);
+            draw();
+        }
+        CHECK(!context->moves.pressure);
+        GL(Finish)();
+        CHECK(context->moves.pressure && context->moves.bytes == picture * (256u << 10));
+        picture_ends();
+        CHECK(!context->moves.pressure && context->moves.pack);
+        if (!picture && tiny) {
+            /* A different handle from the preceding job occupies the same
+             * prediction bucket. It must not match the current image. */
+            uint32_t handle;
+            uint64_t va;
+            CHECK(!poulsback_resource_image_acquire(r[2], &now));
+            CHECK(!poulsback_ws_image_gpu(now, &handle, &va) && !poulsback_ws_image_unref(now));
+            const unsigned n = ARRAY_SIZE(context->moves.sampled);
+            CHECK(context->moves.sampled[handle % n] == handle);
+            context->moves.sampled[handle % n] = handle + n;
+        }
+    }
+    CHECK(!poulsback_resource_image_acquire(r[97], &now));
+    CHECK(!poulsback_ws_packed(now) && !poulsback_ws_image_unref(now));
+    CHECK(!poulsback_resource_image_acquire(r[0], &now));
+    CHECK(now == held && !poulsback_ws_image_unref(now) && !poulsback_ws_image_unref(held));
+    CHECK(!poulsback_resource_image_acquire(r[1], &now));
+    CHECK(poulsback_ws_packed(now) && !poulsback_ws_image_unref(now));
+    CHECK(!poulsback_resource_image_acquire(r[2], &now));
+    CHECK(poulsback_ws_packed(now) == !tiny && !poulsback_ws_image_unref(now));
+    CHECK(!poulsback_resource_image_acquire(r[5], &now));
+    CHECK(poulsback_ws_packed(now) == tiny && !poulsback_ws_image_unref(now));
+    CHECK(!poulsback_resource_image_acquire(r[6], &now));
+    CHECK(!poulsback_ws_packed(now) && !poulsback_ws_image_unref(now));
+    case_ends(names, ARRAY_SIZE(names), tiny ? 0 : 4);
 }
 /* The CPU's reads of a texture that has moved: its texels are right, and the second read, a draw
  * and a change find write-back storage. */
@@ -816,6 +919,83 @@ static void draw_into(GLuint framebuffer, GLuint name)
     draw();
     GL(Enable)(GL_TEXTURE_2D);
     GL(BindFramebuffer)(GL_FRAMEBUFFER, (GLuint)bound);
+}
+/* A crowded first picture enables sharing on the second. Alternate two
+ * packable sizes, a tiny chain and one too large to share. */
+static void mixed_chains(void)
+{
+    static const unsigned sides[] = {64, 128, 32, 64, 256, 128, 64, 128, 64, 64};
+    GLuint names[96];
+    struct pipe_resource *r[ARRAY_SIZE(names)];
+    for (unsigned i = 0; i < ARRAY_SIZE(names); i++) {
+        const unsigned side = i < ARRAY_SIZE(sides) ? sides[i] : 32;
+        r[i] = levels_new(&names[i], GL_RGBA8, side, side, util_logbase2(side));
+    }
+    for (unsigned picture = 0; picture < 2; picture++) {
+        for (unsigned i = 0; i < ARRAY_SIZE(names); i++) {
+            GL(BindTexture)(GL_TEXTURE_2D, names[i]);
+            draw();
+        }
+        picture_ends();
+        CHECK(context->moves.pack);
+    }
+    GL(Finish)();
+    /* The first ordinary move stays separate. A single BO holds the three
+     * 88 KiB chains and another holds the following four 64x64 chains. */
+    struct poulsback_ws_image *image;
+    uint32_t handle[ARRAY_SIZE(sides)];
+    uint64_t va[ARRAY_SIZE(sides)];
+    for (unsigned i = 0; i < ARRAY_SIZE(sides); i++) {
+        CHECK(!poulsback_resource_image_acquire(r[i], &image));
+        CHECK(poulsback_ws_packed(image) == (i != 0 && i != 2 && i != 4));
+        CHECK(!poulsback_ws_image_gpu(image, &handle[i], &va[i]));
+        for (unsigned j = 0; j < i; j++) {
+            CHECK((handle[i] == handle[j]) == (j && sides[i] == sides[j]));
+            CHECK(va[i] != va[j]);
+        }
+        CHECK(!poulsback_ws_image_unref(image));
+    }
+    CHECK(va[5] - va[1] == (88u << 10) && va[7] - va[5] == (88u << 10));
+    /* Making the middle view writable must leave its neighbours in place. */
+    GLuint framebuffer;
+    GL(GenFramebuffers)(1, &framebuffer);
+    draw_into(framebuffer, names[5]);
+    GL(Finish)();
+    GL(DeleteFramebuffers)(1, &framebuffer);
+    for (unsigned i = 0; i < ARRAY_SIZE(sides); i++) {
+        uint32_t h;
+        uint64_t address;
+        CHECK(!poulsback_resource_image_acquire(r[i], &image));
+        CHECK(!poulsback_ws_image_gpu(image, &h, &address));
+        if (i == 5)
+            CHECK(!poulsback_ws_packed(image) && h != handle[i]);
+        else
+            CHECK(h == handle[i] && address == va[i]);
+        CHECK(!poulsback_ws_image_unref(image));
+    }
+    /* What a job has written stays by itself, however crowded the next pictures are, and a texture
+     * that the application deletes in the picture that would share it is not copied. The first
+     * chain moves then, which reads it once. */
+    GLuint last;
+    (void)levels_new(&last, GL_RGBA8, 64, 64, 6);
+    for (unsigned picture = 0; picture < 3; picture++) {
+        GL(BindTexture)(GL_TEXTURE_2D, last);
+        draw();
+        for (unsigned i = 0; i < ARRAY_SIZE(names); i++) {
+            GL(BindTexture)(GL_TEXTURE_2D, names[i]);
+            draw();
+        }
+        if (picture == 2)
+            GL(DeleteTextures)(1, &last);
+        GL(Finish)();
+        picture_ends();
+        CHECK(context->moves.pack);
+    }
+    CHECK(!poulsback_resource_image_acquire(r[0], &image));
+    CHECK(poulsback_ws_packed(image) && !poulsback_ws_image_unref(image));
+    CHECK(!poulsback_resource_image_acquire(r[5], &image));
+    CHECK(!poulsback_ws_packed(image) && !poulsback_ws_image_unref(image));
+    case_ends(names, ARRAY_SIZE(names), 2);
 }
 /* A level that is drawn into, before the texture's first draw or after it. The chip's own target
  * moves then, before a job writes it and whatever the picture has moved, and stays, also where the
@@ -1120,7 +1300,12 @@ int main(void)
     title = "rows and their copy changed in the frame that reads both", rows_and_copy();
     title = "a move without memory", move_refused();
     title = "what a frame moves", budget();
-    title = "small textures", small_textures();
+    title = "packing pressure edges", pressure_edges();
+    title = "mixed mip chains", mixed_chains();
+    title = "small textures", small_textures(60);
+    title = "small textures past the BO limit", small_textures(120);
+    title = "predict recurring samplers", late_pressure(false);
+    title = "predict tiny samplers", late_pressure(true);
     title = "textures of one picture", one_picture();
     title = "a texture changed before it moves", changed_early(false);
     title = "levels made by the CPU before the texture moves", changed_early(true);

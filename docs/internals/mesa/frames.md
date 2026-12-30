@@ -254,12 +254,14 @@ A new texture also ends a frame in two cases:
   application has deleted (the frame holds their last reference) pass 32 MiB. They
   stay charged against the kernel's BO budget until the frame's job completes, and
   new textures, each drawn and deleted, would otherwise fill the budget within one
-  frame.
-- **Hold count.** A new texture past the frame's 96 texture holds ends it too,
+  frame. Each deleted [packed image](resources.md#write-combined-texture-memory)
+  counts its whole BO, even when another deleted image shares it.
+- **Hold count.** A new texture past the frame's 160 texture holds ends it too,
   whatever its draws. The operation then runs in the next frame, whose holds its own
   textures always fit (every advertised unit and the target load of each attempt).
 
-`texture_room_holds` and `texture_room_deleted` count those ends
+Each packed image takes its own hold. Their common handle takes one place in the
+128-entry submission list. `texture_room_holds` and `texture_room_deleted` count those ends
 ([run metrics](../../development/diagnostics.md#run-metrics)).
 
 Each draw asks whether the frame holds its textures already. The context keeps, by a

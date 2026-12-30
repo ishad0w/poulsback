@@ -669,6 +669,9 @@ static int flush(struct poulsback_context *c, bool split)
             e = cleanup;
     }
     if (!kept) {
+        if (!e && use.bo_pressure && !c->moves.pressure && !c->mipmap_pass)
+            poulsback_resource_pack_held(&c->moves, c->frame_texture, c->frame_image,
+                                         c->frame_texture_count);
         int cleanup = poulsback_context_textures_release(c);
         if (!e)
             e = cleanup;

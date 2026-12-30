@@ -50,6 +50,8 @@ struct poulsback_ws {
     /* the own images by GEM handle, for a submit to number those that its job names */
     struct poulsback_ws_image **own_image;
     uint32_t own_images;
+    /* One weak candidate per page count. Only the views own the BO. */
+    struct poulsback_ws_image *pack[POULSBACK_SAMPLE_MAX / 4096u + 1u];
 };
 
 struct poulsback_ws_image {
@@ -66,6 +68,9 @@ struct poulsback_ws_image {
     bool own;
     uint64_t last_use;
     uint64_t gpu_va, mmap_offset;
+    struct poulsback_ws_image *parent;
+    unsigned slot; /* view's bit in its parent's masks */
+    unsigned live, used;
 };
 
 static int checked_layout(const struct poulsback_ws_layout *layout)
@@ -600,6 +605,20 @@ static int image_unref_locked(struct poulsback_ws_image *image)
         image->refs--;
     } else if (image->mapped) {
         ret = -EBUSY;
+    } else if (image->parent) {
+        struct poulsback_ws_image *bo = image->parent;
+        struct poulsback_ws_image **pack = &ws->pack[image->storage.bytes / 4096u];
+        if (bo->refs == 1) {
+            if (*pack == bo)
+                *pack = NULL;
+        } else {
+            bo->live &= ~image->slot;
+            if (!*pack)
+                *pack = bo;
+        }
+        ret = image_unref_locked(bo);
+        if (!ret)
+            free(image);
     } else if (!(ret = image_cpu_release(image)) && !(ret = close_image_handles(image))) {
         for (link = &ws->images; *link != image; link = &(*link)->next) {
         }
@@ -733,6 +752,74 @@ static int image_cpu_cache(struct poulsback_ws_image *image)
     if (mapping == MAP_FAILED)
         return -errno;
     image->mapping = mapping;
+    return 0;
+}
+uint64_t poulsback_ws_image_retained(const struct poulsback_ws_image *image)
+{
+    return image->parent ? image->parent->storage.bytes : image->storage.bytes;
+}
+bool poulsback_ws_packed(const struct poulsback_ws_image *image)
+{
+    return image && image->parent;
+}
+static bool own_idle(const struct poulsback_ws_image *image);
+/* Views keep the parent mapping and handle alive. A fresh slot has never been
+ * sampled. Reusing a released slot also needs completion of the BO's jobs:
+ * a submit can drop the last view reference while the GPU still reads it. */
+int poulsback_ws_pack_sample(struct poulsback_ws *ws, const void *data, uint32_t size,
+                             uint32_t storage, struct poulsback_ws_image **out)
+{
+    if (!ws || !data || !size || !out || size > storage || storage > POULSBACK_SAMPLE_MAX)
+        return -EINVAL;
+    const uint32_t span = (storage + 4095u) & ~4095u;
+    /* One remaining view may pin at most 192 KiB of empty slots. */
+    const unsigned count = MIN2(4u, 1u + (192u << 10) / span);
+    const unsigned full = (1u << count) - 1u;
+    struct poulsback_ws_image *view = calloc(1, sizeof(*view));
+    if (!view)
+        return -ENOMEM;
+    pthread_mutex_lock(&ws->lock);
+    struct poulsback_ws_image **pack = &ws->pack[span / 4096u];
+    struct poulsback_ws_image *bo = *pack;
+    if (bo && bo->used != bo->live && own_idle(bo))
+        bo->used = bo->live;
+    if (bo && bo->used != full) {
+        bo->refs++;
+    } else {
+        pthread_mutex_unlock(&ws->lock);
+        int ret =
+            poulsback_ws_image_create_storage(ws, span * count, POULSBACK_WS_PLACEMENT_WC, &bo);
+        if (ret) {
+            free(view);
+            return ret;
+        }
+        pthread_mutex_lock(&ws->lock);
+        ret = image_cpu_cache(bo);
+        if (ret) {
+            (void)image_unref_locked(bo);
+            pthread_mutex_unlock(&ws->lock);
+            free(view);
+            return ret;
+        }
+    }
+    unsigned index = 0;
+    while (bo->used & (1u << index))
+        index++;
+    view->slot = 1u << index;
+    bo->live |= view->slot;
+    bo->used |= view->slot;
+    *pack = bo->live == full ? NULL : bo;
+    view->ws = ws;
+    view->refs = 1;
+    view->parent = bo;
+    view->private_texture = true;
+    view->write_combined = true;
+    view->storage = (struct poulsback_ws_storage_info){bo->storage.handle, span};
+    view->gpu_va = bo->gpu_va + span * index;
+    view->mapping = (uint8_t *)bo->mapping + span * index;
+    pthread_mutex_unlock(&ws->lock);
+    memcpy(view->mapping, data, size);
+    *out = view;
     return 0;
 }
 static int image_cpu_release(struct poulsback_ws_image *image)
@@ -944,8 +1031,10 @@ int poulsback_ws_image_kms_handle(struct poulsback_ws_image *image, uint32_t *ha
         return -EINVAL;
     pthread_mutex_lock(&image->ws->lock);
     /* a write-back image can be no framebuffer */
-    if (!image->kms_handle &&
-        (image->ws->kms_fd < 0 || (image->layout.width && !image->write_combined)))
+    if (image->parent)
+        ret = -EOPNOTSUPP;
+    else if (!image->kms_handle &&
+             (image->ws->kms_fd < 0 || (image->layout.width && !image->write_combined)))
         ret = -EOPNOTSUPP;
     else if (!image->storage.handle)
         ret = -EIO;
@@ -1756,8 +1845,8 @@ int poulsback_ws_render_submit_engine(struct poulsback_ws_render *r,
         ret = r->error ? r->error : -EIO;
         goto done;
     }
-    if (!target || target->ws != r->ws || (depth && depth->ws != r->ws) || !place ||
-        (place->mixed_pitch && !depth) || place->offset >= target->storage.bytes ||
+    if (!target || target->parent || target->ws != r->ws || (depth && depth->ws != r->ws) ||
+        !place || (place->mixed_pitch && !depth) || place->offset >= target->storage.bytes ||
         (place->offset & 3u)) {
         ret = -EINVAL;
         goto unpublished;
@@ -1953,9 +2042,10 @@ int poulsback_ws_render_copy_views(struct poulsback_ws_render *r, struct poulsba
 {
     if (!copy_result_prepare(completion, publication))
         return -EINVAL;
-    if (!dst || !src || dst == src || dst->storage.handle == src->storage.handle ||
-        !copy_view_valid(dst, dst_view) || !copy_view_valid(src, src_view) ||
-        dst_view->width != src_view->width || dst_view->height != src_view->height)
+    if (!dst || !src || dst->parent || src->parent || dst == src ||
+        dst->storage.handle == src->storage.handle || !copy_view_valid(dst, dst_view) ||
+        !copy_view_valid(src, src_view) || dst_view->width != src_view->width ||
+        dst_view->height != src_view->height)
         return -EINVAL;
     const struct poulsback_engine_image d = {dst->storage.handle,   dst_view->stride,
                                              dst_view->width,       dst_view->height,
