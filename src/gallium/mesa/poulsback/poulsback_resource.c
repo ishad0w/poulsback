@@ -568,8 +568,10 @@ static struct poulsback_ws_image *take_image_spare(struct poulsback_resource_dom
 static int drop_image_spare(struct poulsback_resource_domain *d, struct poulsback_resource *r)
 {
     const int ret = r->image_spare ? poulsback_ws_image_unref(r->image_spare) : 0;
-    if (!ret)
-        (void)take_image_spare(d, r);
+    if (r->image_spare && !ret) {
+        r->image_spare = NULL;
+        d->image_spare_bytes -= r->storage_bytes;
+    }
     return ret;
 }
 /* Jobs and frames that still use a spare hold it themselves. */
