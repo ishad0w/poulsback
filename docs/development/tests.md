@@ -1064,12 +1064,12 @@ The Gallium driver's host fixtures live in the overlay's
 2. configures it with the product's options and Mesa's `build-tests` option, which compiles the
    driver [file by file](building.md#the-driver-as-one-piece), and without the product's
    [profile](building.md#the-profile);
-3. builds every fixture, with a driver of their own under AddressSanitizer
-   (`-Dpoulsback-asan-fixtures=true`); the rest of Mesa is as in the product;
+3. builds every fixture but `poulsback-draw-price` and `poulsback-fs-nir`, with a driver of their
+   own, under AddressSanitizer (`-Dpoulsback-asan-fixtures=true`); the rest of Mesa is without it;
 4. runs the meson test suites `poulsback` and `captable` (the
    [capability table](#capability-table));
-5. counts the [price of a plain draw](#price-of-a-plain-draw), whose fixture links the driver as the
-   product compiles it.
+5. counts the [price of a plain draw](#price-of-a-plain-draw), whose fixture links the driver without
+   AddressSanitizer.
 
 The configured tree is kept in `BUILD_DIR/gallium/`, keyed by the locked inputs, the Mesa patch
 series and the build options, so a later run rebuilds only what changed; `make check`'s quality gates link from the same

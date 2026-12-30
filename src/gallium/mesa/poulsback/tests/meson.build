@@ -3,8 +3,8 @@
 
 # The Gallium driver's host fixtures (docs/development/tests.md). Every fixture compiles in
 # libpoulsback's mode (poulsback_selfcheck).
-# These two are compiled as the driver of the product is: the first one's instructions are counted,
-# and the quality gates run the second one.
+# These two are never under AddressSanitizer: the first one's instructions are counted, and the
+# quality gates run the second one.
 if with_tests
   # Plain draws through a GL context over the modelled kernel; tools/draw_price.py counts their
   # instructions.
