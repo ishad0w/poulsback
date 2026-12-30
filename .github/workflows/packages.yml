@@ -231,6 +231,7 @@ jobs:
           # The Mesa source and build trees stay behind: packaging reads graphics/{mesa,ddx,ddx-xlibre,va}.
           tar --zstd -cf "$RUNNER_TEMP/userspace.tar.zst" -C "$RUNNER_TEMP/out" \
             --exclude="$TARGET-linux-$SERIES/graphics/mesa-source" \
+            --exclude="$TARGET-linux-$SERIES/graphics/mesa-counts" \
             --exclude="$TARGET-linux-$SERIES/graphics/mesa-build" "$TARGET-linux-$SERIES"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

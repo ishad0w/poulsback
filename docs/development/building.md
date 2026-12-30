@@ -592,7 +592,8 @@ without 16-byte alignment (the X server loads the DDX, any VA-API application th
 
 The copy strategy keeps copies of variable size or of more than 64 bytes on libc's `memcpy`:
 `-mtune=bonnell` alone inlines them as `rep movsl`, whose 4-byte reads halve readback from
-write-combined GPU maps; copies of up to 64 known bytes stay unrolled moves.
+write-combined GPU maps; copies of up to 64 known bytes stay unrolled moves. Mesa needs one more
+flag for that, because of its [profile](#the-profile).
 
 The kernel is built for the same core (`MATOM`, GCC's `-march=atom`, see
 [Kernel configuration](#kernel-configuration)) and stops at boot on a CPU without
@@ -1701,20 +1702,55 @@ pixels. A loop that tests the size of its elements in every pass can only be vec
 `-funswitch-loops` has taken the test out.
 
 The functions that a program's processor time goes to lie side by side at the start of `libgallium`.
-Scattered over its more than 9 MiB of code they need more pages than the Atom's code TLB holds, and
+Scattered over its 9 MiB of code they need more pages than the Atom's code TLB holds, and
 more sets of its second-level cache. The setups compile with `-ffunction-sections`, and the linker
-script `packaging/tools/mesa-order.ld` names them, some 900 functions of 700 KiB. They were found by
+script `packaging/tools/mesa-order.ld` names them, some 900 functions of 640 KiB. They were found by
 sampling the processor under games, and those with the most samples a byte come first, as not
 all of them fit the TLB either. The script changes no code: a function that a compiler inlines or names
 otherwise stays in the rest. `readelf -SW` shows them as the section `.text.first`.
 
 The build stops when `libgallium` has less than 512 KiB in that section. The linker flags hold for
 every library of the build: each has a few of the functions, at least the compiler's
-`__x86.get_pc_thunk.bx`, and pays up to a page of padding for them. The script needs GNU ld (gold and
-mold refuse it). A Mesa that is built
-without it, as by a distribution, works the same, only slower. `make check` fails when a listed
-function has no section and no source file names it any more; then its line goes too, or gets the new
-name.
+`__x86.get_pc_thunk.bx`, and pays up to a page of padding for them. The script needs GNU ld (gold
+and mold refuse it). A Mesa that is built without it, as by a distribution, works the same, only
+slower. `make check` fails when a listed function has no section and no source file names it any
+more; then its line goes too, or gets the new name.
+
+#### The profile
+
+`build-mesa.sh` builds Mesa twice. The first build counts how often each branch of the code is taken
+(`-fprofile-generate`), and five of the driver's [Gallium fixtures](tests.md#gallium-fixtures) run
+with it: they draw through a real GL context, but the kernel under it is a model, so no GPU is
+needed. The second build is the product and is compiled with these counts (`-fprofile-use`). The
+compiler then lays the usual way through a draw out in one line, moves what is rare out of it, and
+inlines calls where they run often.
+
+The counts are taken anew in every build. A file of counts fits one version of the compiler and one
+state of the sources only, so none is kept in the repository, and nobody has to renew it.
+
+- The script's list `fixtures` names what runs, and how often: plain draws first, then kept draws,
+  uploads of textures and writes to buffers, as games do them. A fixture that includes a source file
+  of the driver counts into its own object, not into the product's, and is of no use here.
+- GCC calls code hot when its count reaches a fraction of the largest count. The script leaves the
+  fixtures' own sources out (`-fprofile-exclude-files`), as a loop that checks a picture runs a
+  hundred times as often as anything in a draw.
+- A function that no fixture runs is compiled for speed as before, not for size
+  (`-fprofile-partial-training`).
+- `-fprofile-use` turns on most of what `-O3` has beyond `-O2`, and some more. The script turns off
+  three of these passes: unrolled and peeled loops and `-ftracer`, which copies the ends of paths.
+  With GCC 12 they make the code a quarter larger and the games up to 4 % slower on the Atoms.
+- With counts GCC writes a copy that it finds rare or short as `rep movs`, whatever
+  `-mmemcpy-strategy` says. With `-mstringop-strategy=libcall` every copy and clear that does not
+  become a few plain moves is a call of `memcpy` or `memset`. The build stops when `libgallium` has
+  one `rep movs`.
+- The compiler moves functions that run often to sections `.text.hot.NAME`. The script adds these
+  names to a copy of `mesa-order.ld`.
+- The counts of one thread are exact. Those of Mesa's compile threads may miss some
+  (`-fprofile-correction`), so two builds can differ in a few places.
+- The fixtures of `make check-gallium` are built without the profile, and so are the instructions that
+  `draw-price.txt` keeps. `POULSBACK_MESA_BUILD_TESTS=true` builds all of them with it.
+
+#### Layouts and options
 
 Both setups build Mesa with `-Dlegacy-wayland=bind-wayland-display`: the compositor's EGL display
 then offers `EGL_WL_bind_wayland_display`, so Weston creates the `wl_drm` global through which a
@@ -1729,7 +1765,7 @@ buffer import).
 The `make check` quality gate builds the libglvnd Mesa configuration and uses its linker flags, with
 `--buildtype=debugoptimized`, `-Db_ndebug=false` and `-Dtools=glsl`. The libglvnd package build uses
 release settings with `-Db_ndebug=true` and runs `poulsback-glvnd-patch` and
-`poulsback-loader-refusal`.
+`poulsback-loader-refusal` on the product.
 
 Alpine's system Mesa release branch runs `poulsback-loader-refusal` and checks the system library
 sonames and DRI modules.
@@ -1746,7 +1782,7 @@ of a `true`/`false` variable stops the build:
 | `POULSBACK_MESA_NDEBUG` | `true` | Mesa's `-Db_ndebug`; `false` keeps Mesa's assertions in a debug test build |
 | `POULSBACK_MESA_SELFCHECK` | `false` | `-Dpoulsback-selfcheck`; `true` builds the driver and its fixtures with `POULSBACK_SELFCHECK=1` (the driver re-verifies its own data) |
 | `POULSBACK_MESA_BUILD_TESTS` | `false` | Mesa's `-Dbuild-tests`; `true` also builds the driver's other host fixtures, which `meson test -C mesa-build --suite poulsback` runs |
-| `POULSBACK_MESA_TARGETS` | unset | space-separated ninja targets, for example the driver's static library in Mesa's build tree; only they are built, and the script ends before the fixtures and the staging |
+| `POULSBACK_MESA_TARGETS` | unset | space-separated ninja targets, for example the driver's static library in Mesa's build tree; of the product only they are built, after the counts, and the script ends before the fixtures and the staging |
 | `POULSBACK_BUILD_TARGETS` | `../../tools/build_targets.py` beside the script | the `build_targets.py` that checks the compilers, for a script run outside its tree |
 
 The loader fixture's capability dump checks the `pipe_caps` and `pipe_shader_caps` layouts.

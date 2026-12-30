@@ -614,8 +614,9 @@ routine's name (rates below):
   both run at about the same rate.
 - Compilers may expand a copy into `rep movs` on their own. Every i686 product build calls libc's
   `memcpy` for variable-size copies (`I686_CPU_FLAGS` in
-  [`build_targets.py`](../../../tools/build_targets.py)); the `rep movs` left in the Mesa, DDX
-  and VA libraries copy fixed structures of at most 236 bytes.
+  [`build_targets.py`](../../../tools/build_targets.py)); the `rep movs` left in the DDX and VA
+  libraries copy fixed structures of at most 236 bytes, and Mesa's libraries have none
+  ([profile](../../development/building.md#the-profile)).
 
     In the kernel module every variable-size `memcpy` and `memcpy_fromio` is `rep movsl`. Programs
     built elsewhere may inline `rep movsb` (fortified builds, some distributions' GStreamer): 6 to

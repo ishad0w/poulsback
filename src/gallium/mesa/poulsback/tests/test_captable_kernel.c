@@ -519,13 +519,17 @@ int drmIoctl(int fd, unsigned long request, void *arg)
 {
     return kernel(fd, request, arg);
 }
+#ifdef __GLIBC__
 int ioctl(int fd, unsigned long request, ...)
+#else /* musl */
+int ioctl(int fd, int request, ...)
+#endif
 {
     va_list ap;
     va_start(ap, request);
     void *arg = va_arg(ap, void *);
     va_end(ap);
-    return kernel(fd, request, arg);
+    return kernel(fd, (unsigned int)request, arg);
 }
 
 int drmPrimeHandleToFD(int fd, uint32_t handle, uint32_t flags, int *out)
