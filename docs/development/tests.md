@@ -1046,8 +1046,9 @@ The Gallium driver's host fixtures live in the overlay's
 `make check-gallium` (part of `make test`, `tools/quality.py gallium`) does the following:
 
 1. stages the locked Mesa with this checkout's overlay;
-2. configures it with the product's options, without its [profile](building.md#the-profile), and
-   Mesa's `build-tests` option;
+2. configures it with the product's options and Mesa's `build-tests` option, which compiles the
+   driver [file by file](building.md#the-driver-as-one-piece), and without the product's
+   [profile](building.md#the-profile);
 3. builds every fixture;
 4. runs the meson test suites `poulsback` and `captable` (the
    [capability table](#capability-table));

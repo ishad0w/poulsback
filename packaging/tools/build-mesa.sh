@@ -11,7 +11,8 @@ export PYTHONDONTWRITEBYTECODE=1
 # POULSBACK_MESA_SELFCHECK: -Dpoulsback-selfcheck, false for a release; true builds the
 #   self-check driver and fixtures.
 # POULSBACK_MESA_BUILD_TESTS: Mesa's build-tests, false for a release; true also builds the
-#   driver's other host fixtures (meson test -C mesa-build --suite poulsback runs them).
+#   driver's other host fixtures (meson test -C mesa-build --suite poulsback runs them), and the
+#   driver without link-time optimisation.
 # POULSBACK_MESA_TARGETS: ninja targets (space-separated); when set, only they are built of the
 #   product and the script ends after them, before the fixtures and the staging.
 # POULSBACK_BUILD_TARGETS: tools/build_targets.py, by default the one of this script's tree.
@@ -66,7 +67,7 @@ export CFLAGS="$CFLAGS $loop_flags -ffunction-sections" CXXFLAGS="$CXXFLAGS $loo
 order=$PWD/mesa-order.ld
 sed 's/^\( *\)\*(\.text\.\([^ ]*\) .*)$/&\n\1*(.text.hot.\2 .text.hot.\2.*)/' \
     "$(dirname -- "$0")/mesa-order.ld" >"$order"
-# The library $1 has the listed functions side by side, 640 KiB of them and not a stray few, and
+# The library $1 has the listed functions side by side, 630 KiB of them and not a stray few, and
 # copies with libc's memcpy (I686_CPU_FLAGS in build_targets.py).
 check_library() {
     size=$(readelf -SW "$1" | sed -n 's/.* \.text\.first *PROGBITS *[0-9a-f]* [0-9a-f]* \([0-9a-f]*\) .*/\1/p')

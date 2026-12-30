@@ -135,6 +135,7 @@ def main():
         *compiler,
         "-std=gnu11",
         "-O2",
+        "-fno-lto",  # libpoulsback.a holds both forms: take the plain code
         "-fPIC",
         "-shared",
         "-fvisibility=hidden",

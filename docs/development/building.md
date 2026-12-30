@@ -1704,10 +1704,11 @@ pixels. A loop that tests the size of its elements in every pass can only be vec
 The functions that a program's processor time goes to lie side by side at the start of `libgallium`.
 Scattered over its 9 MiB of code they need more pages than the Atom's code TLB holds, and
 more sets of its second-level cache. The setups compile with `-ffunction-sections`, and the linker
-script `packaging/tools/mesa-order.ld` names them, some 900 functions of 640 KiB. They were found by
+script `packaging/tools/mesa-order.ld` names some 900 of them. They were found by
 sampling the processor under games, and those with the most samples a byte come first, as not
 all of them fit the TLB either. The script changes no code: a function that a compiler inlines or names
-otherwise stays in the rest. `readelf -SW` shows them as the section `.text.first`.
+otherwise stays in the rest. `readelf -SW` shows them as the section `.text.first`, 630 KiB in the
+product, where many of the driver's are inlined into others.
 
 The build stops when `libgallium` has less than 512 KiB in that section. The linker flags hold for
 every library of the build: each has a few of the functions, at least the compiler's
@@ -1750,6 +1751,30 @@ state of the sources only, so none is kept in the repository, and nobody has to 
 - The fixtures of `make check-gallium` are built without the profile, and so are the instructions that
   `draw-price.txt` keeps. `POULSBACK_MESA_BUILD_TESTS=true` builds all of them with it.
 
+#### The driver as one piece
+
+The driver's files are compiled as one piece when `libgallium` is linked (`-flto=auto` in the
+driver's `meson.build`), with the counts of the profile at hand. A draw passes through many of them:
+only now can the compiler inline calls from one file into another and drop arguments that never
+change.
+
+- Mesa's own files are compiled one by one as before. Mesa takes no reports about builds with
+  link-time optimisation, and its setup stops at `-Db_lto=true`.
+- The driver's objects hold plain code as well (`-ffat-lto-objects`), so each is compiled twice. The
+  DDX and the VA driver need that: they link the driver's archive `libpoulsback.a` and are compiled
+  and linked without it (`-fno-lto`).
+- The limit of 64 KiB for a function's stack frame is given to the link, too, as functions that are
+  joined there have a larger one.
+- The compiler renames functions that it splits or copies (`.part.0`, `.constprop.0`,
+  `.lto_priv.0`). `mesa-order.ld` takes a name with any ending, so nearly all stay with their
+  function. A few that the counts call rare go to the end of the code.
+- Many of the driver's fixtures replace functions of it by name (`--wrap`), and a call that is inlined
+  passes by that. So with `-Dbuild-tests=true` the driver is compiled file by file, in
+  `make check-gallium` and with `POULSBACK_MESA_BUILD_TESTS=true`. Any other compiler than GCC does
+  the same.
+- So `make check` does not see what only the joined code shows, such as a stack frame above the limit
+  or a warning of the link. The package build does.
+
 #### Layouts and options
 
 Both setups build Mesa with `-Dlegacy-wayland=bind-wayland-display`: the compositor's EGL display
@@ -1763,7 +1788,8 @@ and calls `wl_global_create`, and `poulsback_gbm.so` calls `wl_resource_instance
 buffer import).
 
 The `make check` quality gate builds the libglvnd Mesa configuration and uses its linker flags, with
-`--buildtype=debugoptimized`, `-Db_ndebug=false` and `-Dtools=glsl`. The libglvnd package build uses
+`--buildtype=debugoptimized`, `-Db_ndebug=false`, `-Dtools=glsl` and the driver
+[file by file](#the-driver-as-one-piece). The libglvnd package build uses
 release settings with `-Db_ndebug=true` and runs `poulsback-glvnd-patch` and
 `poulsback-loader-refusal` on the product.
 
@@ -1781,7 +1807,7 @@ of a `true`/`false` variable stops the build:
 | --- | --- | --- |
 | `POULSBACK_MESA_NDEBUG` | `true` | Mesa's `-Db_ndebug`; `false` keeps Mesa's assertions in a debug test build |
 | `POULSBACK_MESA_SELFCHECK` | `false` | `-Dpoulsback-selfcheck`; `true` builds the driver and its fixtures with `POULSBACK_SELFCHECK=1` (the driver re-verifies its own data) |
-| `POULSBACK_MESA_BUILD_TESTS` | `false` | Mesa's `-Dbuild-tests`; `true` also builds the driver's other host fixtures, which `meson test -C mesa-build --suite poulsback` runs |
+| `POULSBACK_MESA_BUILD_TESTS` | `false` | Mesa's `-Dbuild-tests`; `true` also builds the driver's other host fixtures, which `meson test -C mesa-build --suite poulsback` runs, and compiles [the driver file by file](#the-driver-as-one-piece) |
 | `POULSBACK_MESA_TARGETS` | unset | space-separated ninja targets, for example the driver's static library in Mesa's build tree; of the product only they are built, after the counts, and the script ends before the fixtures and the staging |
 | `POULSBACK_BUILD_TARGETS` | `../../tools/build_targets.py` beside the script | the `build_targets.py` that checks the compilers, for a script run outside its tree |
 

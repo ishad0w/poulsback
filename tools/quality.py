@@ -871,6 +871,7 @@ class BuildLists:
             r"'([^']+\.c)'", re.search(r"\s*'poulsback',\s*\[(.*?)\]", block, re.S).group(1)
         )
         # a c_args entry is a string or a string variable of the file (poulsback_selfcheck)
+        # poulsback_one_piece, added to the list, is empty with -Dbuild-tests=true, as in the gates
         strings = dict(re.findall(r"^(\w+)\s*=\s*'([^']*)'\s*$", text, re.M))
         self.mesa_c_args = [
             quoted or strings[variable]
