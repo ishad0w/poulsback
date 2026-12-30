@@ -352,7 +352,7 @@ It has one port, the same encoding and visual, and six images:
 
 | Attribute | Meaning |
 | --- | --- |
-| `XV_COLORKEY` | Default `0xFE01FE` |
+| `XV_COLORKEY` | Default `0x100010`, [nearly black](#colour-key-and-pacing) |
 | `XV_AUTOPAINT_COLORKEY` | Default on |
 | `XV_PIPE` | `-1` picks the CRTC, `0..n-1` pins one |
 | `XV_ITURBT_709` | The [colour matrix](#colour-matrix) of Xv images, default 0 |
@@ -587,6 +587,13 @@ frame.
 The key is painted when the plane first shows in a window or clip and again after the plane was
 off. A frame drawn over the key in place is not seen, so a sender that draws its own frame into the
 window (VA's SGX path) stops the port first (XvStopVideo), as the header requires.
+
+When the plane goes off, the key stays in the window until the client or the server draws there. The
+driver does not paint over it: the client may have drawn its own picture there before it stopped the
+port, and the driver would erase it. So the default key is a colour that looks black, `0x100010`. A
+compositor that blends or scales the window, and a screenshot, show that colour too. Where another
+window or the player's own controls lie over the film and have a pixel of exactly this colour, the
+film shows through that pixel.
 
 Pacing is the sender's. The kernel loads one image per vblank and makes SetPlane wait for the
 previous load (the X server waits at most one refresh when two frames come within one). As a

@@ -1491,6 +1491,21 @@ static void test_attributes(void)
     poulsback_xv_overlay_close(&model_pb, ov);
 }
 
+/* A stop leaves the key in the window: nothing is painted over what the player may have drawn. So the
+ * default key is black to the eye, but no grey, black included, which other pixels often are. */
+static void test_default_key(void)
+{
+    reset(TRUE);
+    const uint32_t key = (uint32_t)get_attr(0), r = key >> 16 & 255, g = key >> 8 & 255,
+                   b = key & 255;
+    CHECK(r <= 16 && g <= 16 && b <= 16 && !(r == g && g == b));
+    CHECK(put(FOURCC_I420, 720, 480, 100, 100, 720, 480) == Success && plane.fb && keys == 1);
+    CHECK(plane.colorkey == (KEY_ON | key));
+    adaptor.StopVideo(&model_scrn, ov, TRUE);
+    CHECK(!plane.fb && keys == 1);
+    poulsback_xv_overlay_close(&model_pb, ov);
+}
+
 /* XV_ITURBT_709: Xv images follow it on the plane, in a reput, and drawn textured (at once or read
  * back); a PBS1 frame follows its own flag. It stays over a stop for good, as the VT switch makes
  * one during a film, and starts at 0 with the screen. */
@@ -1871,6 +1886,7 @@ int main(void)
     test_encoding();
     test_range();
     test_attributes();
+    test_default_key();
     test_image_encoding();
     test_enter_vt();
     test_control_off_vt();

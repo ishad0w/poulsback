@@ -30,8 +30,9 @@
 #define RING 3
 /* COLORKEY: bit 24 enables the key, bits 23..0 are the primary pixel it matches. */
 #define KEY_ON (1u << 24)
-/* A near-magenta no desktop draws by chance. */
-#define KEY_DEFAULT 0x00fe01feu
+/* It looks black when the plane goes off and the key stays in the window until somebody draws there;
+ * no grey and no pure blue, which dark pictures are full of. */
+#define KEY_DEFAULT 0x00100010u
 
 struct ring_buffer {
     uint32_t handle, fb;
