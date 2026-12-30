@@ -8,11 +8,11 @@
  * stipple_prepare and draw_fragment run on a bare context with a fake screen and
  * fake transfers behind the context's own texture_map (map_texture in
  * poulsback_context_state.c: before a write into storage the open frame samples, the
- * storage is renamed or the frame submitted); the resource layer's current image and
- * rename are wrapped by a storage model; the variants are compiled by the real fragment
- * backend. Also the unit projector mask that is kept between binds, against every state it is made
- * from (unproj_kept), and the texel that GL_LINE_STIPPLE's variant reads (line_variant). No GPU, GL
- * or device.
+ * storage is renamed or the frame submitted); the resource layer's current image,
+ * rename and depth history are wrapped by a storage model; the variants are compiled by the
+ * real fragment backend. Also the unit projector mask that is kept between binds, against every
+ * state it is made from (unproj_kept), and the texel that GL_LINE_STIPPLE's variant reads
+ * (line_variant). No GPU, GL or device.
  *
  * usage: poulsback-polygon-stipple */
 #include "poulsback_context.c"
@@ -97,6 +97,14 @@ int __wrap_poulsback_resource_texture_rename(struct pipe_resource *r, uint64_t b
     *charged = sizeof(storage[0]);
     renames++;
     return 0;
+}
+/* The depth history that a map of the texture notes: the fake texture has no driver fields. */
+static struct poulsback_depth_history wrap_depth_history;
+struct poulsback_depth_history *__wrap_poulsback_resource_depth_history(struct pipe_resource *r);
+struct poulsback_depth_history *__wrap_poulsback_resource_depth_history(struct pipe_resource *r)
+{
+    CHECK(r == &fake_texture);
+    return &wrap_depth_history;
 }
 /* Whether the open frame reads the storage a write now goes into: it holds the current
  * image, or the planes. */
@@ -313,6 +321,7 @@ static struct poulsback_fragment *const backend = (struct poulsback_fragment *)&
 static void bind_fragment(nir_shader *nir)
 {
     poulsback_fragment_destroy(states[FS].u.fs.stipple[0].fragment);
+    poulsback_fragment_destroy(states[FS].u.fs.stipple[1].fragment);
     ralloc_free(states[FS].u.fs.nir);
     memset(&states[FS], 0, sizeof(states[FS]));
     states[FS].kind = FS;

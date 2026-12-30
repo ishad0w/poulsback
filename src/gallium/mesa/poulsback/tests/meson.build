@@ -301,7 +301,7 @@ if with_tests
     include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_poulsback],
     dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
     link_with : [libpoulsback, libgallium],
-    link_args : ['-Wl,--wrap=poulsback_resource_current_image,--wrap=poulsback_resource_texture_rename'],
+    link_args : ['-Wl,--wrap=poulsback_resource_current_image,--wrap=poulsback_resource_texture_rename,--wrap=poulsback_resource_depth_history'],
     c_args : [poulsback_selfcheck],
   )
   test('poulsback-polygon-stipple', poulsback_polygon_stipple_test, suite : 'poulsback')
@@ -321,7 +321,7 @@ if with_tests
     include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_poulsback],
     dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
     link_with : [libpoulsback, libgallium],
-    link_args : ['-Wl,--wrap=poulsback_context_flush_frame,--wrap=poulsback_ws_render_destroy,--wrap=poulsback_resource_texture,--wrap=poulsback_resource_layout,--wrap=poulsback_metrics_skipped,--wrap=poulsback_vertex_shader_position_input,--wrap=poulsback_vertex_shader_position_passed,--wrap=poulsback_resource_depth_writes'],
+    link_args : ['-Wl,--wrap=poulsback_context_flush_frame,--wrap=poulsback_ws_render_destroy,--wrap=poulsback_resource_texture,--wrap=poulsback_resource_layout,--wrap=poulsback_metrics_skipped,--wrap=poulsback_vertex_shader_position_input,--wrap=poulsback_vertex_shader_position_passed,--wrap=poulsback_resource_depth_writes,--wrap=poulsback_resource_texture_move'],
     c_args : [poulsback_selfcheck],
   )
   test('poulsback-fanout', poulsback_fanout_test, suite : 'poulsback')
