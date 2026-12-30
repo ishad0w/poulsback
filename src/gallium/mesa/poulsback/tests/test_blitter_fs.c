@@ -12874,6 +12874,8 @@ static int draw_of(struct poulsback_context *c, struct poulsback_vertex_shader *
     c->constant[0].bytes = sizeof(cb0);
     result = gpu_draw(c, &info, NULL, &none, 1, false);
     *refusal = c->refusal;
+    poulsback_fragment_destroy(fs.u.fs.backend);
+    ralloc_free(b.shader);
     return result;
 }
 static int local_draw(struct poulsback_context *c, struct poulsback_vertex_shader *gpu,
@@ -14003,6 +14005,7 @@ int main(void)
                first && first->id == id));
         poulsback_vertex_shader_destroy(v);
     }
+    ralloc_free(nir);
     free(fs);
     free(vs);
     gamma_draws();

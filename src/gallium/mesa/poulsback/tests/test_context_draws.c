@@ -162,6 +162,10 @@ void __wrap_poulsback_metrics_skipped(enum poulsback_metrics_skip what, const ch
     __real_poulsback_metrics_skipped(what, why);
 }
 
+/* The contexts and images of the open screen, gone with it (screen_closed). */
+static struct pipe_context *made_context[8];
+static struct pipe_resource *made_image[8];
+static unsigned contexts_made, images_made;
 static void *program(struct pipe_context *p, bool vertex, const char *text)
 {
     struct tgsi_token tokens[2048];
@@ -182,14 +186,26 @@ static struct pipe_resource *image(struct pipe_screen *screen, enum pipe_format 
                                                                 .depth0 = 1,
                                                                 .array_size = 1,
                                                                 .bind = bind});
-    CHECK(r);
-    return r;
+    CHECK(r && images_made < ARRAY_SIZE(made_image));
+    return made_image[images_made++] = r;
 }
 static struct pipe_screen *screen_made(void)
 {
     struct pipe_screen *screen = poulsback_drm_screen_create(captable_device(), NULL);
     CHECK(screen);
     return screen;
+}
+/* No BO of the screen's contexts and images stays in the kernel. */
+static void screen_closed(struct pipe_screen *screen)
+{
+    while (contexts_made) {
+        struct pipe_context *p = made_context[--contexts_made];
+        p->destroy(p);
+    }
+    while (images_made)
+        pipe_resource_reference(&made_image[--images_made], NULL);
+    screen->destroy(screen);
+    CHECK(!captable_held());
 }
 /* P's viewport over WIDTH x HEIGHT pixels from column LEFT, rows upwards. */
 static void view_at(struct pipe_context *p, unsigned left, unsigned width, unsigned height)
@@ -214,7 +230,8 @@ static struct pipe_context *context_made(struct pipe_screen *screen, struct pipe
                                          const char *fs)
 {
     struct pipe_context *p = screen->context_create(screen, NULL, 0);
-    CHECK(p);
+    CHECK(p && contexts_made < ARRAY_SIZE(made_context));
+    made_context[contexts_made++] = p;
     const struct pipe_blend_state blend = {.rt[0].colormask = PIPE_MASK_RGBA};
     const struct pipe_depth_stencil_alpha_state z = {.depth_enabled = depth != NULL,
                                                      .depth_writemask = depth != NULL,
@@ -328,6 +345,7 @@ static void face_pair(void)
                   taken[n].count == taken[n + 1].count);
         CHECK(taken[0].index_address != taken[2].index_address && taken[0].count == taken[2].count);
     }
+    screen_closed(screen);
 }
 
 /* A program of HEAD and BODY whose OUT is the one that IN's x names of an array of ARRAY vec4, each
@@ -399,6 +417,7 @@ static void scratch_areas(void)
     CHECK(!skipped[0] && takes == 2 && pairs == 1 && area_count == 2);
     CHECK(areas[1].stage == POULSBACK_LOCAL_FRAGMENT && areas[1].address);
     fragment_area(2);
+    screen_closed(screen);
 }
 
 /* The number of KEY in the last sample that the run metrics wrote for SCREEN. */
@@ -476,6 +495,9 @@ static void chained_draws(void)
         CHECK(!skipped[0] && takes == 1 && counted(screen, file, key) == 1);
         triangle(p, PIPE_FACE_NONE, PIPE_POLYGON_MODE_LINE, PIPE_POLYGON_MODE_FILL);
         CHECK(!skipped[0] && pairs == 1 && counted(screen, file, key) == 3);
+        for (unsigned k = 0; k < 2; k++)
+            p->sampler_view_release(p, views[k]);
+        screen_closed(screen);
         exit(0);
     }
     CHECK(waitpid(child, &status, 0) == child);
@@ -534,6 +556,7 @@ static void wide_depths(void)
     CHECK(!skipped[0] && takes);
     filled(two);
     CHECK(!strcmp(skipped, lost) && !takes);
+    screen_closed(screen);
 }
 
 /* A wide window's whole clear of depth and stencil is due at every stage origin: the first draw at
@@ -575,6 +598,7 @@ static void wide_clears(void)
     view(p, 1024, 768);
     filled(p);
     CHECK(!skipped[0] && takes == 1 && !wide->view.x && object_count == loads);
+    screen_closed(screen);
 }
 
 /* A rectangle over a whole wide window, larger than the stage, and what decides whether its corners
@@ -637,6 +661,7 @@ static void wide_rectangles(void)
               wide->tiles[1].x1 == 2944);
         CHECK(!wide->rect.x0 && !wide->rect.y0 && wide->rect.x1 == 2944 && wide->rect.y1 == 1080);
     }
+    screen_closed(screen);
 }
 
 int main(void)

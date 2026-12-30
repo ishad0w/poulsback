@@ -173,6 +173,7 @@ int main(void)
 
     CHECK(st_api_make_current(NULL, NULL, NULL));
     st_destroy_context(st);
+    st_screen_destroy(&frontend);
     frontend.screen->destroy(frontend.screen);
     printf("poulsback-client-arrays: PASS\n");
     return 0;

@@ -1194,6 +1194,45 @@ with the refusal taken out.
 
 *What you can do.* Use a player with a fallback, or decode in software.
 
+#### MPEG-4 Part 2: interlaced B-VOPs
+
+*What you see.* Moving parts of the picture tear and flicker in most B-VOPs. Single pixels are off by
+up to 177 of 255. No error is reported.
+
+*When it happens.* MPEG-4 Advanced Simple streams that are interlaced and have B-VOPs with
+field-predicted macroblocks. Interlaced streams without B-VOPs decode correctly, and so did a clip
+whose B-VOPs only use the field transform.
+
+*Why.* The errors follow a rule. In a B-VOP the decoder predicts the bottom field's vector
+from an old value: a macroblock that codes no bottom vector leaves the predictor as it was, where
+ISO/IEC 14496-2 7.7.2.2 sets it anew after a frame-predicted one. In the top row and the last column
+the predictor is the mean of the top and the bottom one if the macroblock to the left is
+field-predicted. In some rows that begin with a field-predicted macroblock the decoder also loses that
+macroblock's top vector, so the result changes from run to run.
+
+It is most likely the decoder itself: the driver sends one set of parameters per picture and nothing
+between the rows, and it never sees a vector.
+
+*What is not known.* Direct mode where the co-located macroblock is field-predicted: most of these
+macroblocks are wrong, the same way in every run, and no rule fits them. The driver supplies `TRB`,
+`TRD` and the co-located buffer for this mode, so its own mistake is possible there. Nor is it proven
+that no register changes the prediction.
+
+*How we know.*
+
+- Measured on a GMA 500 and a GMA 600 machine: one 320x240 clip, three runs each, ten B-VOPs compared
+  whole with a software decode and with a model of the rule. With the lost top vectors counted in, the
+  rule gives the decoded pixels, within 4 levels, for 1,182 of 1,204 field-predicted macroblocks and
+  for all 1,745 others that are not in direct mode over fields. Of the 51 in that mode, 44 are wrong.
+- Measured: the 22 exceptions all lie in the top row. Of 150 rows 14 had two results over the six
+  runs, never a third.
+- Inferred: the lost top vector is a matter of time inside the decoder. The part of the rule for the
+  last column was found in these same pictures and not yet tried on another clip.
+
+*What the driver does.* It decodes such streams and does not refuse them.
+
+*What you can do.* Decode the file in software. With its default `hwdec-codecs`, mpv does so anyway.
+
 #### H.264 without chroma
 
 *What you see.* Not measured. A monochrome (4:0:0) H.264 stream may play with wrong colours: green, or

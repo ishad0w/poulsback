@@ -103,6 +103,7 @@ static void placements(void)
         CHECK(poulsback_ws_image_write_combined(image) == (cases[i].flags != 0));
         CHECK(!poulsback_ws_image_unref(image) && !ws.images);
     }
+    free(ws.own_image); /* as poulsback_ws_destroy does */
     CHECK(!pthread_mutex_destroy(&ws.lock));
 }
 

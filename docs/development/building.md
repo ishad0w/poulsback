@@ -1355,7 +1355,7 @@ the pinned Mesa contains that commit.
 
 | Patch | Change | Forwarded |
 | --- | --- | --- |
-| `poulsback-driver.patch` | registers the `poulsback` Gallium driver and its `poulsback-selfcheck` option in Mesa's build options, pipe loader, DRM target helpers, DRI and DRIL targets and the loader's PCI map | not-needed |
+| `poulsback-driver.patch` | registers the `poulsback` Gallium driver and its `poulsback-selfcheck` and `poulsback-asan-fixtures` options in Mesa's build options, pipe loader, DRM target helpers, DRI and DRIL targets and the loader's PCI map | not-needed |
 | `glvnd-vendor-layout.patch` | names and places the libglvnd vendor files in the table below | not-needed |
 | `gpu-only-vendor.patch` | claims only Poulsback displays and devices, with no software fallback | not-needed |
 | `glvnd-entrypoint-patching.patch` | lets libglvnd patch its i386 entrypoints | not-needed |

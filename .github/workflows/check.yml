@@ -75,8 +75,9 @@ jobs:
           --volume "$PWD:$PWD" --workdir "$PWD" poulsback-check
           setarch i686 python3 -I -B tools/check-inputs.py fetch --inputs build/inputs
       # The container leaves the runner 1 GiB of its memory, takes at most 16 GiB and 256 tasks,
-      # and runs without seccomp's default profile (it refuses socket() to i386 programs). A
-      # private repository's runner has 2 slower cores: the CPU suites' time limits are tripled.
+      # and runs without seccomp's default profile (it refuses socket() to i386 programs). The CPU
+      # suites share a few slow cores with the fixtures' build: their time limits are four times as
+      # long.
       - name: make check
         run: |
           memory=$(( $(free -b | awk '/^Mem:/ { print $2 }') - (1 << 30) ))
@@ -84,4 +85,4 @@ jobs:
           docker run --rm --platform linux/386 --network none --memory "$memory" --pids-limit 256 \
             --security-opt seccomp=unconfined --user "$(id -u):$(id -g)" --env HOME=/tmp \
             --volume "$PWD:$PWD" --workdir "$PWD" poulsback-check \
-            setarch i686 make check KERNEL=yes JOBS="$(nproc)" CPU_TIME_SCALE=3 INPUTS=build/inputs
+            setarch i686 make check KERNEL=yes JOBS="$(nproc)" CPU_TIME_SCALE=4 INPUTS=build/inputs

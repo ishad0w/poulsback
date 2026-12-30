@@ -20,6 +20,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+_Static_assert(sizeof(struct poulsback_fragment_coordinate) == 3u * sizeof(uint16_t),
+               "no unnamed bytes");
 _Static_assert(SGX535_FS_MAX_VARYINGS == SGX535_VERTEX_TCS &&
                    SGX535_VERTEX_TCS == POULSBACK_FRAME_TCS,
                "a varying per texture coordinate");

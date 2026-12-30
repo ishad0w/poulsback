@@ -10,7 +10,9 @@
  * have one hold of the bus, with the wait between them; a device with a TV output gets that wait
  * when it is asked for its displays, and its TV modes come from all three bytes of the answer. And
  * the DDC transfer: the bus switch and the
- * monitor's messages on one hold of the bus, behind the gate. */
+ * monitor's messages on one hold of the bus, behind the gate. And a commit on each of the device's
+ * outputs, whatever was detected before or nothing at all: its check, mode set and DPMS name that
+ * output alone. */
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
@@ -27,10 +29,6 @@ typedef uint32_t u32;
 #define GFP_KERNEL 0
 #define I2C_NAME_SIZE 48
 #define I2C_CLASS_DDC (1 << 3)
-#define SDVOB 0x61140
-#define SDVOC 0x61160
-#define SDVOB_HOTPLUG_INT_STATUS (1 << 6)
-#define SDVOC_HOTPLUG_INT_STATUS (1 << 7)
 #define INTEL_OUTPUT_SDVO 3
 #define INTEL_OUTPUT_LVDS 4
 #define INTEL_SDVO_NON_TV_CLONE_BIT 1
@@ -47,7 +45,15 @@ enum { DRM_MODE_ENCODER_DAC = 1, DRM_MODE_ENCODER_TMDS, DRM_MODE_ENCODER_LVDS };
 #define DRM_MODE_CONNECTOR_SVIDEO 6
 #define DRM_MODE_CONNECTOR_LVDS 7
 #define DRM_MODE_CONNECTOR_HDMIA 11
+#define DRM_DEBUG(...) ((void)0)
 #define DRM_DEBUG_KMS(...) ((void)0)
+#define DRM_MODE_FLAG_PHSYNC (1 << 0)
+#define DRM_MODE_FLAG_PVSYNC (1 << 2)
+#define DRM_MODE_FLAG_DBLSCAN (1 << 5)
+enum { DRM_MODE_DPMS_ON, DRM_MODE_DPMS_STANDBY, DRM_MODE_DPMS_SUSPEND, DRM_MODE_DPMS_OFF };
+enum drm_mode_status { MODE_OK, MODE_NO_DBLESCAN, MODE_CLOCK_HIGH, MODE_CLOCK_LOW, MODE_PANEL };
+#define min(a, b) ((a) < (b) ? (a) : (b))
+#define BUILD_BUG_ON(condition) _Static_assert(!(condition), #condition)
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
 #define list_entry(p, pos, member) container_of(p, __typeof__(*pos), member)
@@ -83,7 +89,10 @@ struct i2c_adapter {
     } dev;
 };
 struct drm_display_mode {
-    int unused;
+    int clock, hdisplay, hsync_start, hsync_end, htotal, vdisplay, vsync_start, vsync_end, vtotal;
+    int crtc_hdisplay, crtc_hblank_start, crtc_hblank_end, crtc_hsync_start, crtc_hsync_end;
+    int crtc_vdisplay, crtc_vblank_start, crtc_vblank_end, crtc_vsync_start, crtc_vsync_end;
+    u32 flags;
 };
 struct edid {
     u8 input;
@@ -103,8 +112,19 @@ struct drm_device {
         struct list_head connector_list;
     } mode_config;
 };
+struct drm_crtc {
+    int unused;
+};
+struct gma_crtc {
+    struct drm_crtc base;
+    int pipe;
+};
+struct drm_crtc_state {
+    struct drm_display_mode mode, adjusted_mode;
+};
 struct drm_connector {
     struct drm_device *dev;
+    struct drm_encoder *encoder;
     struct list_head head;
     enum drm_connector_status status;
     int connector_type, polled;
@@ -113,8 +133,12 @@ struct drm_connector {
         int subpixel_order;
     } display_info;
 };
+struct drm_connector_state {
+    struct drm_connector *connector;
+};
 struct drm_encoder {
     struct drm_device *dev;
+    struct drm_crtc *crtc;
     int encoder_type;
 };
 struct drm_encoder_funcs {
@@ -123,7 +147,6 @@ struct drm_encoder_funcs {
 struct gma_encoder {
     struct drm_encoder base;
     int type, clone_mask, crtc_mask;
-    bool needs_tv_clock;
 };
 struct gma_connector {
     struct drm_connector base;
@@ -147,6 +170,7 @@ struct drm_psb_private {
     struct sdvo_device_mapping sdvo_mappings[2];
     struct intel_gmbus *gmbus;
 };
+#define to_gma_crtc(c) container_of(c, struct gma_crtc, base)
 #define to_gma_encoder(e) container_of(e, struct gma_encoder, base)
 #define to_gma_connector(c) container_of(c, struct gma_connector, base)
 #include "psb_intel_sdvo_regs.h"
@@ -476,6 +500,141 @@ static struct edid *psb_intel_sdvo_get_edid(struct drm_connector *connector)
 }
 #include "sdvo-init.current.inc"
 
+/* The device as a check and a commit see it, from its commands. It works on one output at a time and
+ * refuses to target none, or two. Each output timing makes it prefer an input timing of its own, a
+ * step of the clock faster and with a stall. It sleeps until it is woken. */
+static struct {
+    int commands;
+    u16 target, targets, mapped, active; /* outputs; TARGETS: every one it was told to target */
+    u16 output_clock, input_clock;       /* 10 kHz */
+    u8 encode, power;
+    bool tv_format, scaled;
+} converter;
+static u32 port_word;
+static bool psb_intel_sdvo_set_value(struct psb_intel_sdvo *sdvo, u8 cmd, const void *value,
+                                     int len)
+{
+    struct psb_intel_sdvo_in_out_map map;
+    const u8 *bytes = value;
+    u16 word = 0;
+
+    assert(sdvo && len > 0);
+    memcpy(&word, value, len > 1 ? 2 : 1);
+    converter.commands++;
+    switch (cmd) {
+    case SDVO_CMD_SET_TARGET_OUTPUT:
+        converter.target = word;
+        converter.targets |= word;
+        return word && !(word & (word - 1));
+    case SDVO_CMD_SET_IN_OUT_MAP:
+        memcpy(&map, value, sizeof(map));
+        assert(!map.in1);
+        converter.mapped = map.in0;
+        return true;
+    case SDVO_CMD_SET_ACTIVE_OUTPUTS:
+        converter.active = word;
+        return true;
+    case SDVO_CMD_SET_OUTPUT_TIMINGS_PART1:
+        converter.output_clock = word;
+        return true;
+    case SDVO_CMD_SET_INPUT_TIMINGS_PART1:
+        converter.input_clock = word;
+        return true;
+    case SDVO_CMD_CREATE_PREFERRED_INPUT_TIMING:
+        converter.scaled =
+            ((const struct psb_intel_sdvo_preferred_input_timing_args *)value)->scaled;
+        return true;
+    case SDVO_CMD_SET_TV_FORMAT:
+        converter.tv_format = true;
+        return true;
+    case SDVO_CMD_SET_ENCODE:
+        converter.encode = bytes[0];
+        return true;
+    case SDVO_CMD_SET_DISPLAY_POWER_STATE:
+        converter.power = (u8)((converter.power & 0x0f) | bytes[0] << 4);
+        return true;
+    case SDVO_CMD_SET_ENCODER_POWER_STATE:
+        converter.power = (u8)((converter.power & 0xf0) | bytes[0]);
+        return true;
+    case SDVO_CMD_SET_TARGET_INPUT:
+    case SDVO_CMD_SET_OUTPUT_TIMINGS_PART2:
+    case SDVO_CMD_SET_INPUT_TIMINGS_PART2:
+    case SDVO_CMD_SET_COLORIMETRY:
+    case SDVO_CMD_SET_CLOCK_RATE_MULT:
+        return true;
+    default:
+        assert(!"a command that no check and no commit sends");
+        return false;
+    }
+}
+static bool psb_intel_sdvo_get_value(struct psb_intel_sdvo *sdvo, u8 cmd, void *value, int len)
+{
+    static const struct psb_intel_sdvo_dtd stall = {.part2.sdvo_flags = SDVO_NEED_TO_STALL};
+    const u16 clock = (u16)(converter.output_clock + 1);
+
+    assert(sdvo && len > 0);
+    converter.commands++;
+    memset(value, 0, (size_t)len);
+    if (cmd == SDVO_CMD_GET_PREFERRED_INPUT_TIMING_PART1)
+        memcpy(value, &clock, sizeof(clock));
+    else if (cmd == SDVO_CMD_GET_PREFERRED_INPUT_TIMING_PART2)
+        memcpy(value, &stall.part2, sizeof(stall.part2));
+    else if (cmd == SDVO_CMD_GET_POWER_STATE)
+        *(u8 *)value = converter.power;
+    else
+        assert(cmd == SDVO_CMD_GET_TRAINED_INPUTS);
+    return true;
+}
+static void psb_intel_sdvo_write_sdvox(struct psb_intel_sdvo *sdvo, u32 val)
+{
+    (void)sdvo;
+    port_word = val;
+}
+static bool psb_intel_sdvo_set_avi_infoframe(struct psb_intel_sdvo *sdvo)
+{
+    (void)sdvo;
+    return false;
+}
+#define REG_READ(reg) ((void)(reg), port_word)
+#define REG_READ_AUX(reg) REG_READ(reg)
+#define IS_MRST(dev) ((void)(dev), false)
+#define drm_warn(...) assert(!"the receiver does not wake")
+static void gma_wait_for_vblank(struct drm_device *dev)
+{
+    assert(dev == &drm);
+}
+static void drm_mode_set_crtcinfo(struct drm_display_mode *mode, int flags)
+{
+    (void)flags;
+    mode->crtc_hdisplay = mode->crtc_hblank_start = mode->hdisplay;
+    mode->crtc_hsync_start = mode->hsync_start;
+    mode->crtc_hsync_end = mode->hsync_end;
+    mode->crtc_hblank_end = mode->htotal;
+    mode->crtc_vdisplay = mode->crtc_vblank_start = mode->vdisplay;
+    mode->crtc_vsync_start = mode->vsync_start;
+    mode->crtc_vsync_end = mode->vsync_end;
+    mode->crtc_vblank_end = mode->vtotal;
+}
+struct drm_connector_list_iter {
+    struct drm_device *dev;
+};
+static int walks;
+static void drm_connector_list_iter_begin(struct drm_device *dev,
+                                          struct drm_connector_list_iter *iter)
+{
+    assert(!walks++);
+    iter->dev = dev;
+}
+static void drm_connector_list_iter_end(struct drm_connector_list_iter *iter)
+{
+    assert(iter->dev == &drm && !--walks);
+}
+#define drm_for_each_connector_iter(connector, iter)                                               \
+    list_for_each_entry(connector, &(iter)->dev->mode_config.connector_list, head)
+#define psb_intel_sdvo_set_target_input commit_set_target_input
+#include "sdvo-commit.current.inc"
+#undef psb_intel_sdvo_set_target_input
+
 /* The driver's own command path, for the DDC transfer and the exchanges; the init above keeps its
  * stand-ins. */
 #define I2C_M_RD 1
@@ -516,12 +675,6 @@ static void drm_mode_probed_add(struct drm_connector *connector,
     (void)connector;
     modes_added |= 1u << (mode - sdvo_tv_modes);
 }
-static bool psb_intel_sdvo_set_target_output(struct psb_intel_sdvo *sdvo, u16 outputs)
-{
-    return outputs == sdvo->attached_output;
-}
-#define min(a, b) ((a) < (b) ? (a) : (b))
-#define BUILD_BUG_ON(condition) _Static_assert(!(condition), #condition)
 #define psb_intel_sdvo_read_byte sdvo_read_byte
 #define psb_intel_sdvo_write_cmd sdvo_write_cmd
 #define psb_intel_sdvo_read_response sdvo_read_response
@@ -601,7 +754,8 @@ static void exchanges(void)
 static void tv_modes(void)
 {
     struct psb_intel_sdvo sdvo = {.base.base.dev = &drm, .i2c = &ports[5].adapter};
-    struct psb_intel_sdvo_connector connector = {.base = {.base.dev = &drm, .encoder = &sdvo.base}};
+    struct psb_intel_sdvo_connector connector = {.base = {.base.dev = &drm, .encoder = &sdvo.base},
+                                                 .output_flag = SDVO_OUTPUT_SVID0};
 
     for (int refused = 0; refused < 2; refused++) {
         memset(&bus_seen, 0, sizeof(bus_seen));
@@ -613,6 +767,7 @@ static void tv_modes(void)
             modes_added ==
             (refused ? 0 : SDVO_I2C_RETURN_0 | SDVO_I2C_RETURN_1 << 8 | SDVO_I2C_RETURN_2 << 16));
         assert(bus_seen.holds == 1 && !bus_seen.held);
+        assert(converter.target == connector.output_flag);
     }
 }
 
@@ -751,7 +906,8 @@ static void detect_vga(struct drm_connector *connector)
 static void detect_digital(struct drm_connector *connector)
 {
     struct psb_intel_sdvo *sdvo = intel_attached_sdvo(connector);
-    const u16 output = to_psb_intel_sdvo_connector(connector)->output_flag;
+    const struct psb_intel_sdvo_connector *digital = to_psb_intel_sdvo_connector(connector);
+    const u16 output = digital->output_flag;
 
     sdvo->is_hdmi = true;
     sdvo->caps.output_flags = output;
@@ -763,9 +919,9 @@ static void detect_digital(struct drm_connector *connector)
         detects(connector, true, connector_status_disconnected, 0);
         sensed = output;
         detects(connector, false, connector_status_connected, 1);
-        assert(sdvo->has_hdmi_monitor && sdvo->has_hdmi_audio);
+        assert(digital->has_hdmi_monitor && digital->has_hdmi_audio);
         detects(connector, false, connector_status_connected, 0);
-        assert(sdvo->has_hdmi_monitor && sdvo->has_hdmi_audio);
+        assert(digital->has_hdmi_monitor && digital->has_hdmi_audio);
         detects(connector, true, connector_status_connected, 1);
         /* Another output's display is not this one's. */
         sensed = SDVO_OUTPUT_RGB0;
@@ -774,17 +930,145 @@ static void detect_digital(struct drm_connector *connector)
         detects(connector, false, connector_status_connected, 1);
         sensed = 0;
         detects(connector, false, connector_status_disconnected, 0);
+        assert(!digital->has_hdmi_monitor && !digital->has_hdmi_audio);
         sensed = output;
         no_edid = true;
         detects(connector, false, chip ? connector_status_connected : connector_status_unknown, 1);
-        assert(!sdvo->has_hdmi_monitor);
+        assert(!digital->has_hdmi_monitor && !digital->has_hdmi_audio);
     }
     tunnel_creek = no_edid = false;
 }
 
-/* Init with step FAIL failing (-1: none). The other encoder's connector stays listed. */
+/* Another encoder's output. */
 static struct gma_encoder panel_encoder = {.type = INTEL_OUTPUT_LVDS};
 static struct gma_connector panel;
+
+static struct drm_display_mode mode(int clock, int hdisplay, int vdisplay)
+{
+    struct drm_display_mode m = {.clock = clock,
+                                 .hdisplay = hdisplay,
+                                 .hsync_start = hdisplay + 40,
+                                 .hsync_end = hdisplay + 160,
+                                 .htotal = hdisplay + 256,
+                                 .vdisplay = vdisplay,
+                                 .vsync_start = vdisplay + 1,
+                                 .vsync_end = vdisplay + 5,
+                                 .vtotal = vdisplay + 28};
+
+    drm_mode_set_crtcinfo(&m, 0);
+    return m;
+}
+/* The check of a state with MODE on CONNECTOR. Only a TV and a panel make it ask the device, and it
+ * leaves the encoder as it was. */
+static struct drm_crtc_state checks(struct drm_connector *connector, struct drm_display_mode m)
+{
+    const struct psb_intel_sdvo_connector *output = to_psb_intel_sdvo_connector(connector);
+    struct drm_connector_state conn_state = {connector};
+    struct drm_crtc_state state = {m, m};
+    struct psb_intel_sdvo *sdvo = intel_attached_sdvo(connector), before;
+
+    memset(&converter, 0, sizeof(converter));
+    memcpy(&before, sdvo, sizeof(before));
+    assert(!psb_intel_sdvo_atomic_check(&sdvo->base.base, &state, &conn_state));
+    assert(!memcmp(&before, sdvo, sizeof(before)));
+    if (IS_TV(output) || (IS_LVDS(output) && sdvo->sdvo_lvds_fixed_mode)) {
+        assert(converter.targets == output->output_flag);
+        assert(state.adjusted_mode.clock == (converter.output_clock + 1) * 10);
+    } else
+        assert(!converter.commands && !memcmp(&state.adjusted_mode, &m, sizeof(m)));
+    return state;
+}
+/* A commit on CONNECTOR's output, with a check of another mode on it in between: every command names
+ * that output, and what the device is told is what that output is and the committed mode. HDMI: a
+ * digital output whose own detection found an HDMI monitor with sound. */
+static void commits(struct drm_connector *connector, bool hdmi)
+{
+    const struct psb_intel_sdvo_connector *output = to_psb_intel_sdvo_connector(connector);
+    struct psb_intel_sdvo *sdvo = intel_attached_sdvo(connector);
+    const struct drm_display_mode *lvds = IS_LVDS(output) ? sdvo->sdvo_lvds_fixed_mode : NULL;
+    const bool preferred = IS_TV(output) || lvds;
+    struct drm_encoder *encoder = &sdvo->base.base;
+    struct gma_crtc crtc = {.pipe = tunnel_creek};
+    struct drm_crtc_state state = checks(connector, mode(40000, 800, 600));
+    int clock = lvds ? lvds->clock / 10 : 4000;
+
+    checks(connector, mode(65000, 1024, 768));
+    memset(&converter, 0, sizeof(converter));
+    port_word = 0;
+    connector->encoder = encoder;
+    encoder->crtc = &crtc.base;
+    psb_intel_sdvo_mode_set(encoder, &state.mode, &state.adjusted_mode);
+    psb_intel_sdvo_dpms(encoder, DRM_MODE_DPMS_ON);
+    assert(converter.targets == output->output_flag);
+    assert(converter.mapped == output->output_flag && converter.active == output->output_flag);
+    assert(converter.output_clock == clock && converter.input_clock == clock + preferred);
+    assert(converter.scaled == !!lvds);
+    assert(converter.tv_format == !!IS_TV(output));
+    assert(converter.encode == (hdmi ? SDVO_ENCODE_HDMI : SDVO_ENCODE_DVI));
+    assert(converter.power == (tunnel_creek ? 0x11 : 0));
+    assert(port_word & SDVO_ENABLE);
+    if (!tunnel_creek) {
+        assert(!(port_word & SDVO_STALL_SELECT) == !preferred);
+        assert(!(port_word & SDVO_AUDIO_ENABLE) == !hdmi);
+    }
+    psb_intel_sdvo_dpms(encoder, DRM_MODE_DPMS_OFF);
+    assert(!converter.active && !(port_word & SDVO_ENABLE));
+    connector->encoder = NULL;
+    encoder->crtc = NULL;
+}
+/* Every output of the device in a commit: before anything was detected, as for a connector that the
+ * user forces on, then after a display was detected on each of them in turn, and on all at once; then
+ * the same with a panel that has a mode of its own. A digital output keeps HDMI from its own
+ * detection on, whatever is detected on another later. */
+static void outputs(void)
+{
+    struct list_head *const list = &drm.mode_config.connector_list;
+    struct drm_display_mode lvds = mode(50000, 1024, 600), big = mode(65000, 1024, 768);
+    struct drm_connector *connector, *other;
+    struct psb_intel_sdvo *sdvo = NULL;
+    u16 hdmi = 0; /* the outputs with an HDMI monitor detected */
+
+    monitor.input = DRM_EDID_INPUT_DIGITAL;
+    for (int with_panel = 0; with_panel < 2; with_panel++) {
+        list_for_each_entry(connector, list, head)
+        {
+            if (connector == &panel.base)
+                continue;
+            sdvo = intel_attached_sdvo(connector);
+            sdvo->pixel_clock_max = 200000;
+            sdvo->sdvo_lvds_fixed_mode = with_panel ? &lvds : NULL;
+            /* The panel's size bounds its own modes only. */
+            assert(psb_intel_sdvo_mode_valid(connector, &big) ==
+                   (with_panel && IS_LVDS(to_psb_intel_sdvo_connector(connector)) ? MODE_PANEL
+                                                                                  : MODE_OK));
+            commits(connector, hdmi & to_psb_intel_sdvo_connector(connector)->output_flag);
+        }
+        list_for_each_entry(other, list, head)
+        {
+            if (other == &panel.base)
+                continue;
+            sensed = to_psb_intel_sdvo_connector(other)->output_flag;
+            psb_intel_sdvo_detect_body(other, true);
+            hdmi |= sensed & (SDVO_OUTPUT_TMDS0 | SDVO_OUTPUT_TMDS1);
+            list_for_each_entry(connector, list, head)
+            {
+                if (connector != &panel.base)
+                    commits(connector, hdmi & to_psb_intel_sdvo_connector(connector)->output_flag);
+            }
+        }
+        sensed = SDVO_OUTPUT_MASK;
+        list_for_each_entry(connector, list, head)
+        {
+            if (connector == &panel.base)
+                continue;
+            psb_intel_sdvo_detect_body(connector, true);
+            commits(connector, hdmi & to_psb_intel_sdvo_connector(connector)->output_flag);
+        }
+    }
+    sdvo->sdvo_lvds_fixed_mode = NULL;
+}
+
+/* Init with step FAIL failing (-1: none). The other encoder's connector stays listed. */
 static bool init(int fail)
 {
     step = 0;
@@ -848,6 +1132,7 @@ int main(void)
         tunnel_creek = creek;
         assert(init(-1));
         steps = step;
+        outputs();
         list_for_each_entry_safe(connector, next, &drm.mode_config.connector_list, head)
         {
             if (connector == &panel.base)

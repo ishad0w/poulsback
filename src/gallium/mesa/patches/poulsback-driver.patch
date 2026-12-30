@@ -1,4 +1,4 @@
-Description: Register the poulsback Gallium driver, its driconf options and its poulsback-selfcheck option in Mesa's build, pipe loader, DRI and DRIL targets.
+Description: Register the poulsback Gallium driver, its driconf options and its poulsback-selfcheck and poulsback-asan-fixtures options in Mesa's build, pipe loader, DRI and DRIL targets.
 Forwarded: not-needed
 --- a/meson.build
 +++ b/meson.build
@@ -21,7 +21,7 @@ Forwarded: not-needed
    ],
    description : 'List of gallium drivers to build. If this is set to auto ' +
                  'all drivers applicable to the target OS/architecture ' +
-@@ -923,3 +923,11 @@
+@@ -923,3 +923,19 @@
    value : true,
    description : 'Build panfrost disassemblers. Explicitly setting this option to false will cause the panfrost stack to build without disassemblers. This should be left enabled for distro builds.'
  )
@@ -32,6 +32,14 @@ Forwarded: not-needed
 +  value : false,
 +  description : 'Build the poulsback driver and its fixtures with the driver\'s own data ' +
 +                're-verification (POULSBACK_SELFCHECK). Release builds leave it off.'
++)
++
++option(
++  'poulsback-asan-fixtures',
++  type : 'boolean',
++  value : false,
++  description : 'Build the poulsback driver\'s fixtures, with a driver of their own, under ' +
++                'AddressSanitizer. The product stays as it is.'
 +)
 --- a/src/gallium/auxiliary/pipe-loader/pipe_loader_drm.c
 +++ b/src/gallium/auxiliary/pipe-loader/pipe_loader_drm.c

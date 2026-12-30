@@ -695,6 +695,7 @@ static void rebased_indices(bool indexed, bool user)
         CHECK(g.index_handle == 91 && g.index_address == 0x50000000u);
     }
     index_case = false;
+    free(c.index_scratch);
 }
 
 static void rebased_elements(void)
@@ -912,6 +913,7 @@ static void canonical_chunks(enum mesa_prim mode)
     CHECK(gathered == (fan ? 2u : 0u));
     poulsback_vertex_indices_release(&whole);
     CHECK(!whole.canonical);
+    free(c.index_scratch);
 }
 
 /* A capacity split normalizes a one-slice plan into source rows, then each
@@ -1008,6 +1010,7 @@ static void unaligned_indices(unsigned size, bool fan, bool high)
         poulsback_vertex_indices_release(&whole);
         CHECK(!whole.canonical);
     }
+    free(c.index_scratch);
 }
 /* A job split before a looped draw only past the job budget, whether or not it keeps depth exact
  * (a depth attachment without its F32Z scratch splits through its own store, rounded). */

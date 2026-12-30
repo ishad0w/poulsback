@@ -49,6 +49,19 @@ The desktop then shows a notification at login that says so.
     comes within some 10 seconds. If the screen stays dark longer than that, restart the machine with
     the monitor connected and switched on, and report it.
 
+    A VGA monitor that the output does not sense, behind a switch box for example, stays
+    `disconnected`. Force its output on, then choose a mode; without the monitor's data there are modes
+    up to 1024x768. `xrandr` is for an X session; under Wayland choose the mode in the compositor's
+    settings:
+
+    ```sh
+    echo on | sudo tee /sys/class/drm/card*-VGA-1/status
+    xrandr --output VGA-1 --mode 1024x768
+    ```
+
+    `detect` in place of `on` ends it. `video=VGA-1:e` on the
+    [kernel command line](install.md#boot-and-check-the-stack) forces the output on from the start.
+
 - **A game left the panel in a small mode:** a killed SDL 1.2 or Quake-engine game cannot switch
   back itself. This restores the preferred mode:
 

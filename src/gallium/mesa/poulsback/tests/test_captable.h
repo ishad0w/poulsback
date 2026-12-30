@@ -26,8 +26,8 @@ unsigned captable_held(void);
 uint32_t captable_bo(uint32_t handle, void *out, size_t bytes);
 /* The next TIMES creations of a BO of BYTES or more are refused for want of memory. */
 void captable_refuse(uint64_t bytes, unsigned times);
-/* So are the next TIMES jobs. */
-void captable_refuse_jobs(unsigned times);
+/* The next TIMES jobs are refused with ERROR. */
+void captable_refuse_jobs(unsigned times, int error);
 /* The bytes of those BOs, and how many they may be from now on (0: any number): a creation past it
  * is refused with ENOSPC. */
 uint64_t captable_bytes(void);

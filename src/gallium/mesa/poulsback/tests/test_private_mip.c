@@ -10147,8 +10147,9 @@ static int engine_draw(struct poulsback_ws_render *render, const poulsback_frame
  * fake BOs. Its child exits retaining them, so the parent never releases a held owner. */
 static void engine_callbacks(int fd, bool unknown)
 {
-    struct poulsback_ws *ws = NULL;
-    struct poulsback_ws_render *render = NULL;
+    /* static: what the child retains stays in sight of a leak checker */
+    static struct poulsback_ws *ws;
+    static struct poulsback_ws_render *render;
     struct poulsback_ws_image *image = NULL, *alias = NULL;
     const struct poulsback_ws_layout layout = {64, 64, 256, POULSBACK_IMAGE_FORMAT_ARGB8888, 0, 0};
     const struct poulsback_engine_copy copy = {
@@ -11184,6 +11185,8 @@ static void depth_mip_pipeline(int fd, enum pipe_format format, bool lost, bool 
     const struct pipe_framebuffer_state empty = {0};
     c.base.set_framebuffer_state(&c.base, &empty);
     CHECK(!c.error && !c.depth_mip.canonical && !c.depth_mip.native);
+    poulsback_fragment_destroy(c.load_fragment);
+    screen.fence_reference(&screen, &c.last_fence, NULL);
     CHECK(!poulsback_ws_render_destroy(c.render));
     pipe_resource_reference(&c.depth_only_sink, NULL);
     pipe_resource_reference(&chain, NULL);

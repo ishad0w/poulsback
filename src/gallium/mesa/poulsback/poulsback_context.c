@@ -4082,6 +4082,14 @@ static void destroy(struct pipe_context *p)
         fprintf(stderr, "poulsback: held clear not rendered at context destroy (%d)\n", e);
     poulsback_context_pending_release(c);
     e = poulsback_context_flush_frame(c);
+    /* A context that stopped, before or in this flush, submits no frame: nothing of its last one is
+     * queued, and it goes with the context. A job whose outcome is unknown holds the render, which
+     * keeps everything. */
+    if (c->error && !poulsback_ws_render_error(c->render)) {
+        poulsback_ws_render_discard(c->render);
+        poulsback_context_frame_closed(c);
+        e = poulsback_context_flush_frame(c);
+    }
     /* A frame refused for capacity queued nothing: it is dropped by name. Its slice is cancelled
      * when no part was published, else resolved from its published parts; a resolve refused for
      * capacity gives the slice up and the volume keeps its bytes. A held slice, or a part whose

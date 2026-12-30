@@ -760,6 +760,7 @@ int main(void)
     pause_();
     CHECK(st_api_make_current(NULL, NULL, NULL));
     st_destroy_context(st);
+    st_screen_destroy(&frontend);
     frontend.screen->destroy(frontend.screen);
     printf("poulsback-kept-draws: %s\n", failed ? "FAILED" : "PASS");
     return failed != 0;

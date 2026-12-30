@@ -333,15 +333,16 @@ def write_psb_blank_fixture(stage, output):
 
 
 def write_sdvo_init_fixture(stage, output):
-    """The SDVO encoder's init, output setup and destroys, its commands and its DDC transfer, for
-    test_sdvo_init.c."""
+    """The SDVO encoder's init, output setup and destroys, its check, mode set and DPMS, its commands
+    and its DDC transfer, for test_sdvo_init.c."""
     sdvo = (stage / "psb_intel_sdvo.c").read_text()
     masks = re.findall(
-        r"(?m)^#define (?:SDVO_\w+_MASK|IS_SDVOB\(reg\)|IS_TMDS\(c\)|SDVO_NAME\(svdo\)|MAX_ARG_LEN)[ \t]+(?:[^\n]*\\\n)*[^\n]*",
+        r"(?m)^#define (?:SDVO_\w+_MASK|IS_SDVOB\(reg\)|IS_(?:TV|TMDS|LVDS)\(c\)|SDVO_NAME\(svdo\)|MAX_ARG_LEN)[ \t]+(?:[^\n]*\\\n)*[^\n]*",
         sdvo,
     )
+    port = re.findall(r"(?m)^#define SDVO\w+[ \t][^\n]*", (stage / "psb_intel_reg.h").read_text())
     (output / "sdvo-init-types.current.inc").write_text(
-        "\n".join(masks)
+        "\n".join(port + masks)
         + "\n"
         + "".join(
             item(sdvo, pattern, "psb_intel_sdvo.c")
@@ -377,6 +378,43 @@ def write_sdvo_init_fixture(stage, output):
                 "psb_intel_sdvo_multifunc_encoder",
                 "psb_intel_sdvo_hdmi_sink_detect",
                 "psb_intel_sdvo_detect_body",
+            )
+        )
+    )
+    (output / "sdvo-commit.current.inc").write_text(
+        item(
+            (stage / "psb_intel_drv.h").read_text(),
+            r"static inline int gma_sdvo_pixel_multiplier\(",
+            "psb_intel_drv.h",
+        )
+        + "".join(
+            item(sdvo, pattern + r"\(", "psb_intel_sdvo.c")
+            for pattern in (
+                r"static struct psb_intel_sdvo_connector \*\npsb_intel_sdvo_driven_connector",
+                r"static const struct drm_display_mode \*\npsb_intel_sdvo_panel_mode",
+                r"static bool psb_intel_sdvo_set_target_input",
+                r"static bool psb_intel_sdvo_get_trained_inputs",
+                r"static bool psb_intel_sdvo_set_active_outputs",
+                r"static bool psb_intel_sdvo_set_encoder_power_state",
+                r"static bool psb_intel_sdvo_set_target_output",
+                r"static bool psb_intel_sdvo_set_timing",
+                r"static bool psb_intel_sdvo_set_input_timing",
+                r"static bool psb_intel_sdvo_set_output_timing",
+                r"static bool\npsb_intel_sdvo_create_preferred_input_timing",
+                r"static bool psb_intel_sdvo_get_preferred_input_timing",
+                r"static bool psb_intel_sdvo_set_clock_rate_mult",
+                r"static void psb_intel_sdvo_get_dtd_from_mode",
+                r"static void psb_intel_sdvo_get_mode_from_dtd",
+                r"static bool psb_intel_sdvo_set_encode",
+                r"static bool psb_intel_sdvo_set_colorimetry",
+                r"static bool psb_intel_sdvo_set_tv_format",
+                r"static bool\npsb_intel_sdvo_set_output_timings_from_mode",
+                r"static bool\npsb_intel_sdvo_get_input_timings_for_mode",
+                r"static int psb_intel_sdvo_atomic_check",
+                r"static void psb_intel_sdvo_wake",
+                r"static void psb_intel_sdvo_mode_set",
+                r"static void psb_intel_sdvo_dpms",
+                r"static enum drm_mode_status psb_intel_sdvo_mode_valid",
             )
         )
     )

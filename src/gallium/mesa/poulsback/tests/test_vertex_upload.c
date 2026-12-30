@@ -1000,7 +1000,9 @@ int main(int argc, char **argv)
     CHECK(owned_r);
     owned_r->ws = owned_ws;
     struct pipe_screen screen = {0};
-    struct poulsback_resource_domain *owned_d = calloc(1, sizeof(*owned_d));
+    /* static: what a HOLD keeps to the end of the process stays in sight of a leak checker */
+    static struct poulsback_resource_domain *owned_d;
+    owned_d = calloc(1, sizeof(*owned_d));
     CHECK(owned_d);
     owned_d->screen = &screen;
     owned_d->ws = owned_ws;

@@ -230,10 +230,15 @@ static void rasterizer(struct pipe_context *p, bool pair)
 {
     rasterizer_with(p, pair, false);
 }
-/* The draws' buffers live until the scene is closed or the next begins, so that no later BO takes a
- * handle. */
-static struct pipe_resource *kept[256];
+#define FULL_LIST_DRAWS (2 * POULSBACK_SUBMIT_MAX_BOS + 8) /* full_list, the scene with the most */
+/* The draws' buffers live until the scene is closed, so that no later BO takes a handle. */
+static struct pipe_resource *kept[FULL_LIST_DRAWS];
 static unsigned kept_count;
+static struct pipe_resource *keep(struct pipe_resource *b)
+{
+    CHECK(kept_count < ARRAY_SIZE(kept));
+    return kept[kept_count++] = b;
+}
 static void let_go(void)
 {
     while (kept_count)
@@ -242,7 +247,7 @@ static void let_go(void)
 static unsigned held; /* the kernel's BOs before the scene */
 static struct scene scene_of(enum pipe_format format, bool depth, unsigned side)
 {
-    let_go();
+    CHECK(!kept_count);
     held = captable_held();
     struct scene s = {.screen = poulsback_drm_screen_create(captable_device(), NULL)};
     struct pipe_context *p = s.p = s.screen ? s.screen->context_create(s.screen, NULL, 0) : NULL;
@@ -353,13 +358,11 @@ static void draw_now(const struct scene *s)
 /* A small triangle from a buffer of its own, whose BO's handle it returns. */
 static uint32_t draw(const struct scene *s)
 {
-    struct pipe_resource *b = buffer(s, 0.5f);
+    struct pipe_resource *b = keep(buffer(s, 0.5f));
     struct poulsback_resource_gpu gpu;
     draw_from(s, b, 3);
     draw_now(s);
     CHECK(!poulsback_resource_buffer_peek(b, &gpu) && gpu.handle);
-    if (kept_count < ARRAY_SIZE(kept))
-        kept[kept_count++] = b;
     return gpu.handle;
 }
 static uint32_t refused_draw(const struct scene *s)
@@ -381,7 +384,8 @@ static bool listed(uint32_t handle)
     return false;
 }
 
-/* A few open scenes of large targets would fill a class of the kernel's addresses. */
+/* The context, its targets, what its draws read and its screen go: none of their BOs is left in the
+ * kernel. */
 static void closed(struct scene *s)
 {
     s->p->destroy(s->p);
@@ -396,7 +400,7 @@ static void closed(struct scene *s)
 /* ---- skipped draws ---- */
 static void between_draws(bool late)
 {
-    const struct scene s = scene(PIPE_FORMAT_B8G8R8A8_UNORM);
+    struct scene s = scene(PIPE_FORMAT_B8G8R8A8_UNORM);
     struct pipe_resource *t = image(s.screen, PIPE_FORMAT_B8G8R8A8_UNORM);
     struct pipe_sampler_view template;
     u_sampler_view_default_template(&template, t, t->format);
@@ -426,6 +430,9 @@ static void between_draws(bool late)
     CHECK(s.c->frame_texture_count == 1);
     flush(&s);
     CHECK(!s.c->error && s.c->skipped == 1 && ended.frames == 2 && listed(made) && listed(texture));
+    s.p->sampler_view_release(s.p, view);
+    pipe_resource_reference(&t, NULL);
+    closed(&s);
 }
 /* A draw that tests and writes depth and stencil in a scissor makes helper objects. Skipped, it
  * leaves them, and the same draw after it makes none again: the frame has what it has without the
@@ -435,7 +442,7 @@ static void helpers(void)
     for (unsigned cleared = 0; cleared < 2; cleared++) {
         unsigned draws[3];
         for (unsigned refusal = 0; refusal < 3; refusal++) {
-            const struct scene s = scene_with(PIPE_FORMAT_B8G8R8A8_UNORM, true);
+            struct scene s = scene_with(PIPE_FORMAT_B8G8R8A8_UNORM, true);
             const struct pipe_stencil_state stencil = {.enabled = 1,
                                                        .func = PIPE_FUNC_ALWAYS,
                                                        .zpass_op = PIPE_STENCIL_OP_INCR,
@@ -467,6 +474,7 @@ static void helpers(void)
             CHECK(!s.c->error && s.c->skipped == (refusal != 0));
             CHECK(captable_kernel.submits == 2u - cleared);
             draws[refusal] = ended.draws;
+            closed(&s);
         }
         CHECK(draws[0] > 1 && draws[1] == draws[0] && draws[2] == draws[0]);
     }
@@ -480,6 +488,7 @@ static void alone(void)
     refused_draw(&s);
     flush(&s);
     CHECK(!s.c->error && s.c->skipped == 1 && captable_kernel.submits == 1 && !ended.color_load);
+    closed(&s);
     static const enum pipe_format formats[] = {PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_R8G8_UNORM};
     for (unsigned i = 0; i < ARRAY_SIZE(formats); i++) {
         s = scene(formats[i]);
@@ -490,6 +499,7 @@ static void alone(void)
         CHECK(!at.draw && !s.c->error && s.c->skipped == 1);
         flush(&s);
         CHECK(!s.c->error && captable_kernel.submits == 2 && ended.color_load && !listed(skipped));
+        closed(&s);
     }
 }
 /* A first draw over the whole target spares its load. Skipped, it leaves no frame, and the next
@@ -504,14 +514,14 @@ static void covering(bool depth)
         flush(&s);
         captable_kernel.submits = 0;
     }
-    draw_from(&s, buffer(&s, 1.0f), 4);
+    draw_from(&s, keep(buffer(&s, 1.0f)), 4);
     draw_now(&s);
     flush(&s);
     CHECK(!s.c->error && captable_kernel.submits == 1 && !ended.color_load);
     const uint8_t valid = planes ? poulsback_resource_zs_valid_mask(planes) : 0;
     CHECK(!depth || valid);
     at.draw = 1;
-    draw_from(&s, buffer(&s, 1.0f), 4);
+    draw_from(&s, keep(buffer(&s, 1.0f)), 4);
     draw_now(&s);
     CHECK(!at.draw && !s.c->error && s.c->skipped == 1 && !s.c->frame && !s.c->frame_texture_count);
     flush(&s);
@@ -520,6 +530,7 @@ static void covering(bool depth)
     draw(&s);
     flush(&s);
     CHECK(!s.c->error && s.c->skipped == 1 && captable_kernel.submits == 2 && ended.color_load);
+    closed(&s);
 }
 /* The same draw by a program whose uniform value is new, not its first (9), and waits: the writer
  * refuses the program, and the value's variant draws the call at once. It comes in a frame of its
@@ -529,7 +540,7 @@ static void covering(bool depth)
 static void covering_waits(enum pipe_format format, bool late)
 {
     const bool load_draw = format != PIPE_FORMAT_B8G8R8A8_UNORM;
-    const struct scene s = scene(format);
+    struct scene s = scene(format);
     s.p->bind_fs_state(s.p, program(s.p, false,
                                     "FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE\nDCL OUT[0], COLOR\n"
                                     "DCL CONST[0][0]\nDCL TEMP[0]\nIMM[0] INT32 {3, 0, 0, 0}\n"
@@ -548,7 +559,7 @@ static void covering_waits(enum pipe_format format, bool late)
                                                                 .user_buffer = constants});
         asked.count = asked.made = ended.draws = 0;
         at.draw = refused, at.again = always ? 8 : 0, at.late = late;
-        draw_from(&s, buffer(&s, 1.0f), 4);
+        draw_from(&s, keep(buffer(&s, 1.0f)), 4);
         draw_now(&s);
         CHECK(!s.c->error && asked.count == 1u + refused + loads);
         CHECK(asked.made == (always ? 0u : 1u + loads));
@@ -565,11 +576,12 @@ static void covering_waits(enum pipe_format format, bool late)
     draw(&s);
     flush(&s);
     CHECK(!s.c->error && s.c->skipped == !load_draw && ended.color_load);
+    closed(&s);
 }
 static void queries(void)
 {
     for (unsigned beside = 0; beside < 2; beside++) {
-        const struct scene s = scene(PIPE_FORMAT_B8G8R8A8_UNORM);
+        struct scene s = scene(PIPE_FORMAT_B8G8R8A8_UNORM);
         struct pipe_query *q = s.p->create_query(s.p, PIPE_QUERY_OCCLUSION_COUNTER, 0);
         union pipe_query_result result = {.u64 = 7};
         clear(&s, NULL);
@@ -584,6 +596,7 @@ static void queries(void)
         flush(&s);
         CHECK(!s.c->error && s.c->skipped == 1 && captable_kernel.submits == 1);
         s.p->destroy_query(s.p, q);
+        closed(&s);
     }
 }
 /* Calls drawn as one: refused as one they are drawn apart, and one refused again is skipped alone.
@@ -591,8 +604,8 @@ static void queries(void)
 static void joined_calls(void)
 {
     for (unsigned again = 0; again < 2; again++) {
-        const struct scene s = scene(PIPE_FORMAT_B8G8R8A8_UNORM);
-        struct pipe_resource *b = buffer(&s, 0.5f);
+        struct scene s = scene(PIPE_FORMAT_B8G8R8A8_UNORM);
+        struct pipe_resource *b = keep(buffer(&s, 0.5f));
         clear(&s, NULL);
         draw_from(&s, b, 3);
         draw_from(&s, b, 3);
@@ -601,6 +614,7 @@ static void joined_calls(void)
         flush(&s);
         CHECK(!at.draw && !s.c->error && s.c->skipped == again);
         CHECK(captable_kernel.submits == 1 && ended.draws == 2u - again);
+        closed(&s);
     }
 }
 
@@ -941,7 +955,7 @@ static void one_line(void)
     CHECK(f && stderr_was >= 0 && dup2(fileno(f), STDERR_FILENO) >= 0);
     unsigned skipped = 0;
     for (unsigned k = 0; k < 2; k++) {
-        const struct scene s = scene(PIPE_FORMAT_B8G8R8A8_UNORM);
+        struct scene s = scene(PIPE_FORMAT_B8G8R8A8_UNORM);
         void *other = program(s.p, false,
                               "FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE\nDCL OUT[0], COLOR\n"
                               "MOV OUT[0], IN[0].yxzw\nEND\n");
@@ -952,6 +966,7 @@ static void one_line(void)
         }
         flush(&s);
         skipped += s.c->skipped;
+        closed(&s);
     }
     fflush(stderr);
     CHECK(dup2(stderr_was, STDERR_FILENO) >= 0);
@@ -961,13 +976,14 @@ static void one_line(void)
 }
 
 /* ---- what still stops ---- */
-static void stopped(const struct scene *s, int error)
+static void stopped(struct scene *s, int error)
 {
     const unsigned submits = captable_kernel.submits;
     CHECK(s->c->error == error && !s->c->skipped);
     draw(s);
     flush(s);
     CHECK(captable_kernel.submits == submits && s->c->error == error);
+    closed(s);
 }
 static void stops(void)
 {
@@ -1016,15 +1032,22 @@ static void stops(void)
     flush(&s);
     CHECK(!at.end && !captable_kernel.submits);
     stopped(&s, -EOPNOTSUPP);
+    /* the last frame, whose job the destroy asks for */
+    s = scene(PIPE_FORMAT_B8G8R8A8_UNORM);
+    clear(&s, NULL);
+    draw(&s);
+    CHECK(!s.c->error && s.c->frame);
+    captable_refuse_jobs(1, EIO);
+    closed(&s);
+    CHECK(!captable_kernel.submits);
 }
 
 /* ---- more buffers than a frame lists ---- */
 static void full_list(void)
 {
-    enum { DRAWS = 2 * POULSBACK_SUBMIT_MAX_BOS + 8 };
-    const struct scene s = scene(PIPE_FORMAT_B8G8R8A8_UNORM);
+    struct scene s = scene(PIPE_FORMAT_B8G8R8A8_UNORM);
     clear(&s, NULL);
-    for (unsigned i = 0; i < DRAWS; i++) {
+    for (unsigned i = 0; i < FULL_LIST_DRAWS; i++) {
         draw(&s);
         CHECK(!s.c->error && !s.c->skipped);
     }
@@ -1032,8 +1055,9 @@ static void full_list(void)
     CHECK(!s.c->error && !s.c->skipped && captable_kernel.submits == ended.frames);
     /* the plan ended the frames, no failed draw */
     CHECK(!s.c->capacity[CAPACITY_RECLAIM] && !s.c->capacity[CAPACITY_SPLIT]);
-    CHECK(ended.frames >= 3 && ended.color_load && ended.draws >= DRAWS);
+    CHECK(ended.frames >= 3 && ended.color_load && ended.draws >= FULL_LIST_DRAWS);
     CHECK(s.c->t_draws == 0);
+    closed(&s);
 }
 
 /* ---- no room in the kernel ---- */

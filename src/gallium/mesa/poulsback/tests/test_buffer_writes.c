@@ -803,6 +803,7 @@ int main(void)
     st_destroy_context(second);
     st_destroy_context(st);
     CHECK(!*poulsback_resource_buffers_in_parts(frontend.screen));
+    st_screen_destroy(&frontend);
     frontend.screen->destroy(frontend.screen);
     printf("poulsback-buffer-writes: PASS\n");
     return 0;

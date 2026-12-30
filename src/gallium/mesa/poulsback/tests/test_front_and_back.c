@@ -369,6 +369,7 @@ int main(void)
     window(&frontend, PIPE_FORMAT_Z24X8_UNORM);
     window(&frontend, PIPE_FORMAT_Z16_UNORM);
     window(&frontend, PIPE_FORMAT_NONE);
+    st_screen_destroy(&frontend);
     screen->destroy(screen);
     title = "the end";
     CHECK(!captable_held());

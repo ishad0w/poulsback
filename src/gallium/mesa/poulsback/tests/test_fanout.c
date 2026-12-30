@@ -83,6 +83,15 @@ uint32_t *__wrap_poulsback_resource_depth_writes(struct pipe_resource *r)
     (void)r;
     return &wrap_depth_writes;
 }
+/* nor a storage that could still move */
+bool __wrap_poulsback_resource_texture_move(struct pipe_resource *r,
+                                            struct poulsback_texture_moves *moves, bool target);
+bool __wrap_poulsback_resource_texture_move(struct pipe_resource *r,
+                                            struct poulsback_texture_moves *moves, bool target)
+{
+    assert(r && moves && target);
+    return false;
+}
 int __wrap_poulsback_vertex_shader_position_passed(const struct poulsback_vertex_shader *vs,
                                                    float *w, uint32_t *clamped, uint32_t *colour);
 int __wrap_poulsback_vertex_shader_position_passed(const struct poulsback_vertex_shader *vs,

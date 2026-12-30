@@ -3064,9 +3064,13 @@ static struct drm_framebuffer cursor_fb = {
 static struct drm_framebuffer cursor_fb_32 = {.width = 32, .height = 32, .obj = {&cursor_bo.base}};
 
 /* The SDVO encoder of the commit scenarios, a stand-in that records its DPMS
- * (sdvo_checks runs the encoder's own bodies). */
+ * (sdvo_checks runs the encoder's own bodies). DPMS on needs the connector that
+ * the encoder drives. */
+static struct drm_connector vga_connector;
 static void sdvo_dpms(struct drm_encoder *encoder, int mode)
 {
+    if (mode == DRM_MODE_DPMS_ON && vga_connector.encoder != encoder)
+        fail("the SDVO encoder's DPMS on without its connector");
     event("sdvo-dpms", mode);
 }
 static const struct drm_encoder_helper_funcs sdvo_funcs = {.dpms = sdvo_dpms};
@@ -11529,6 +11533,22 @@ static void sdvo_mode(struct drm_display_mode *m, int clock, int h, int hs, int 
                                    .flags = flags};
     drm_mode_set_crtcinfo(m, 0);
 }
+/* PORT, the encoder on SDVO B, drives a connector with OUTPUT from PIPE, in the VGA connector's place. */
+static struct sdvo_connector_model sdvo_sink;
+static void sdvo_drive(struct psb_intel_sdvo *port, u16 output, unsigned int pipe)
+{
+    port->base.type = INTEL_OUTPUT_SDVO;
+    port->base.base =
+        (struct drm_encoder){&owner.dev, &crtcs[pipe].base, NULL, {NULL, NULL}, 1U << pipe};
+    port->sdvo_reg = SDVOB;
+    sdvo_sink = (struct sdvo_connector_model){.connector = {.dev = &owner.dev,
+                                                            .name = "VGA-1",
+                                                            .status = connector_status_connected,
+                                                            .encoder = &port->base.base,
+                                                            .attached = &port->base},
+                                              .sdvo = {.output_flag = output}};
+    connectors[1] = &sdvo_sink.connector;
+}
 static void sdvo_checks(void)
 {
     static struct drm_property margin = {.name = "left_margin"};
@@ -11537,8 +11557,6 @@ static void sdvo_checks(void)
                                SDVO_CLOCK_RATE_MULT_1X};
     struct psb_intel_sdvo port = {0};
     struct drm_display_mode modes[3];
-    struct drm_connector connector = {
-        .dev = &owner.dev, .name = "VGA-1", .status = connector_status_connected};
     struct gma_connector_state *gs;
     struct drm_atomic_state s;
     struct capture c;
@@ -11551,11 +11569,7 @@ static void sdvo_checks(void)
     sdvo_mode(&modes[1], 65000, 1024, 1048, 1184, 1344, 768, 771, 777, 806, 0);
     sdvo_mode(&modes[2], 108000, 1280, 1328, 1440, 1688, 1024, 1025, 1028, 1066,
               DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC);
-    port.base.type = INTEL_OUTPUT_SDVO;
-    port.base.base = (struct drm_encoder){&owner.dev, &crtcs[0].base, NULL, {NULL, NULL}, 1U << 0};
-    port.sdvo_reg = SDVOB;
-    port.attached_output = SDVO_OUTPUT_RGB0;
-    connector.attached = &port.base;
+    sdvo_drive(&port, SDVO_OUTPUT_RGB0, 0);
     for (i = 0; i < 3; i++) {
         printf("sdvo mode_set clock %d\n", modes[i].clock);
         sdvo_rate = 0;
@@ -11571,29 +11585,30 @@ static void sdvo_checks(void)
     *slot(SDVOB) = 0;
     puts("sdvo restore pipe A on");
     sdvo_rate = 0;
-    psb_intel_sdvo_restore(&connector);
+    psb_intel_sdvo_restore(&sdvo_sink.connector);
     if (sdvo_rate != SDVO_CLOCK_RATE_MULT_2X || sdvo_last_cmd != SDVO_CMD_SET_ACTIVE_OUTPUTS ||
         !(*slot(SDVOB) & SDVO_ENABLE))
         fail("SDVO restore on a running pipe did not set the mode and enable the port");
     puts("sdvo restore pipe A off");
     crtcs[0].base.state->active = false;
     before = sdvo_commands;
-    psb_intel_sdvo_restore(&connector);
+    psb_intel_sdvo_restore(&sdvo_sink.connector);
     /* A pipe that a refused mode left off under an active state. */
     crtcs[0].base.state->active = crtcs[0].mode_failed = true;
     capture_begin(&c);
-    psb_intel_sdvo_restore(&connector);
+    psb_intel_sdvo_restore(&sdvo_sink.connector);
     free(capture_end(&c));
     if (sdvo_commands != before)
         fail("SDVO restore lit the port of a pipe that a refused mode left off");
     crtcs[0].mode_failed = false;
-    connector.status = connector_status_disconnected;
+    sdvo_sink.connector.status = connector_status_disconnected;
     puts("sdvo restore no sink");
-    psb_intel_sdvo_restore(&connector);
+    psb_intel_sdvo_restore(&sdvo_sink.connector);
     if (sdvo_commands != before || *slot(SDVOB) != port.saveSDVO)
         fail("SDVO restore without a running pipe and sink sent a command");
     crtcs[0].base.state->active = false;
     /* A connector property set, in the last slot: the committed value again, then another. */
+    connectors[1] = &vga_connector;
     vga_connector.dev = &owner.dev;
     props.count = DRM_OBJECT_MAX_PROPERTY;
     props.values[last] = 10;
@@ -12004,14 +12019,13 @@ static void tnc_sdvo_divisors(void)
  * of the word before, and nothing to the graphics function. */
 static void tnc_sdvo_port(void)
 {
-    struct psb_intel_sdvo port = {.sdvo_reg = SDVOB, .attached_output = SDVO_OUTPUT_TMDS0};
+    struct psb_intel_sdvo port = {0};
     struct drm_display_mode mode;
     struct capture c;
 
     reset_device(&panels[0]);
     sdvo_mode(&mode, 65000, 1024, 1048, 1184, 1344, 768, 771, 777, 806, 0);
-    port.base.type = INTEL_OUTPUT_SDVO;
-    port.base.base = (struct drm_encoder){&owner.dev, &crtcs[1].base, NULL, {NULL, NULL}, 1U << 1};
+    sdvo_drive(&port, SDVO_OUTPUT_TMDS0, 1);
     *slot(SDVOB) = 0xffffffffU;
     model_tnc = true;
     tnc_port_writes = 0;
@@ -12041,7 +12055,7 @@ static void tnc_sdvo_wake(void)
     struct drm_display_mode mode;
 
     for (unsigned int i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        struct psb_intel_sdvo port = {.sdvo_reg = SDVOB, .attached_output = SDVO_OUTPUT_TMDS0};
+        struct psb_intel_sdvo port = {0};
         unsigned int warned = drm_warnings;
         const char *sent, *map;
         struct capture c;
@@ -12049,9 +12063,7 @@ static void tnc_sdvo_wake(void)
 
         reset_device(&panels[0]);
         sdvo_mode(&mode, 65000, 1024, 1048, 1184, 1344, 768, 771, 777, 806, 0);
-        port.base.type = INTEL_OUTPUT_SDVO;
-        port.base.base =
-            (struct drm_encoder){&owner.dev, &crtcs[1].base, NULL, {NULL, NULL}, 1U << 1};
+        sdvo_drive(&port, SDVO_OUTPUT_TMDS0, 1);
         model_tnc = cases[i].tunnel_creek;
         sdvo_power = cases[i].power;
         sdvo_power_stuck = cases[i].stuck;

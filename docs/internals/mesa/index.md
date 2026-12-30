@@ -535,10 +535,10 @@ a KMS handle is given.
 
 A context's other failed jobs count no more once a reap or that check has counted one of them, or
 once the context, with a loss counted since its creation, has stopped or reported the reset: a
-context created after that does not report them. A context's destroy first finishes an open frame or
-slice, which counts as any flush does; the release of its jobs after that does not. A context
-records the count at creation and reports only a later loss, so a robust client that recreates its
-context after a recovery goes on.
+context created after that does not report them. The destroy of a context that has not stopped first
+finishes an open frame or slice, which counts as any flush does; the release of its jobs after that
+does not. A context records the count at creation and reports only a later loss, so a robust client
+that recreates its context after a recovery goes on.
 
 A loss an older context first reads after a new context was created counts for the new one too
 (one report; a count per device file is not implemented). So does another failed job of an older

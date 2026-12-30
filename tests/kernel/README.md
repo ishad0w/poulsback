@@ -88,7 +88,10 @@ These need a staged kernel build or the locked Linux source:
   A DDC transfer sends its bus switch and the monitor's messages on one hold too, and touches no port
   behind a closed gate; and a command keeps its hold until its answer is read, whatever fails.
   A device with a TV output gets 30 ms to sense its displays, and its TV modes come from all three
-  bytes of the answer.
+  bytes of the answer. A commit on each output of the device, with nothing detected before, after a
+  detection on any other output and with all of them sensed at once, names its connector's output in
+  every command; a digital output keeps HDMI and sound while others are detected. Its check changes no
+  encoder field, and sends something for a TV and a panel only.
   And [test_probe_takeover.c](test_probe_takeover.c): the module's load stops what it started when a
   later start fails, and its unload waits for the RCU callbacks before the page pools go; the probe
   and load remove the firmware framebuffer and vgacon only after the SGX identity gate passed (once

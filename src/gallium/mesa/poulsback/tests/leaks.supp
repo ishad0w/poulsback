@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+# SPDX-License-Identifier: MIT
+
+# What the fixtures may leak under AddressSanitizer (LeakSanitizer's suppressions).
+# Mesa's GL_FEEDBACK stage: nothing destroys it with its context.
+leak:draw_glfeedback_stage

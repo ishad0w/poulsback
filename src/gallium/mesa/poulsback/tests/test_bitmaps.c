@@ -397,6 +397,7 @@ int main(void)
     title = "the end";
     CHECK(st_api_make_current(NULL, NULL, NULL));
     st_destroy_context(st);
+    st_screen_destroy(&frontend);
     screen->destroy(screen);
     CHECK(!captable_held());
     printf("poulsback-bitmaps: PASS\n");

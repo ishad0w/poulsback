@@ -972,6 +972,7 @@ int main(void)
     CHECK(vbo->base.reference.count == 1 && ibo->base.reference.count == 1);
     release_cache(c);
     CHECK(live == live0);
+    free(c);
 
     printf("poulsback-flat-cache: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;

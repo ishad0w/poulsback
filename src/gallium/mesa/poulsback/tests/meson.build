@@ -3,6 +3,48 @@
 
 # The Gallium driver's host fixtures (docs/development/tests.md). Every fixture compiles in
 # libpoulsback's mode (poulsback_selfcheck).
+# These two are never under AddressSanitizer: the first one's instructions are counted, and the
+# quality gates run the second one.
+if with_tests
+  # Plain draws through a GL context over the modelled kernel; tools/draw_price.py counts their
+  # instructions.
+  poulsback_draw_price_test = executable(
+    'poulsback-draw-price', ['test_draw_price.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    link_args : ['-Wl,--wrap=poulsback_ws_render_draw_gpu,--wrap=poulsback_metrics_skipped'],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-draw-price', poulsback_draw_price_test, suite : 'poulsback')
+
+  # The fragment backend against NIR on one supplied GLSL pair.
+  # Fixture contract and arguments: tests/unit/test_fs_nir.cpp.
+  poulsback_fs_nir_check = executable(
+    'poulsback-fs-nir', ['test_fs_nir.cpp', 'sgx535_use_sim.c'],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium,
+                           inc_gallium_aux, inc_poulsback],
+    dependencies : [dep_clock, dep_thread, dep_libdrm, idep_getopt,
+                    idep_mesautil, idep_nir_headers, idep_xmlconfig],
+    link_with : [libglsl_standalone, libpoulsback, libgallium], # --link-verdict: create_vs's
+    c_args : [poulsback_selfcheck],
+    cpp_args : [poulsback_selfcheck],
+  )
+endif
+# With -Dpoulsback-asan-fixtures=true all others, and the driver that they link, are under
+# AddressSanitizer; the rest of Mesa stays as it is. dep_thread, which every fixture links, brings
+# the runtime.
+poulsback_dep_thread = dep_thread
+if get_option('poulsback-asan-fixtures')
+  poulsback_selfcheck = [poulsback_selfcheck, '-fsanitize=address', '-fno-omit-frame-pointer']
+  libpoulsback = static_library(
+    'poulsback-asan', poulsback_sources,
+    include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_poulsback],
+    c_args : poulsback_selfcheck,
+    dependencies : [dep_libdrm, dep_thread, idep_nir_headers],
+  )
+  dep_thread = declare_dependency(dependencies : dep_thread, link_args : '-fsanitize=address')
+endif
 # The release build runs these two fixtures against the locked Mesa (packaging/tools/build-mesa.sh,
 # build-tests off), so they are declared whatever the option says.
 if with_glvnd and host_machine.cpu_family() == 'x86'
@@ -67,7 +109,7 @@ if with_tests
     'poulsback-lost', ['test_lost.c', '../poulsback_lost.c'],
     include_directories : [inc_include, inc_src, inc_gallium, inc_poulsback],
     # p_state.h includes the generated util/format/u_format_gen.h
-    dependencies : [idep_mesautil, idep_xmlconfig],
+    dependencies : [dep_thread, idep_mesautil, idep_xmlconfig],
     c_args : [poulsback_selfcheck],
   )
   test('poulsback-lost', poulsback_lost_test, suite : 'poulsback')
@@ -146,6 +188,7 @@ if with_tests
   poulsback_slab_test = executable(
     'poulsback-slab', ['test_slab.c', '../poulsback_slab.c'],
     include_directories : [inc_poulsback],
+    dependencies : [dep_thread],
     c_args : [poulsback_selfcheck],
   )
   test('poulsback-slab', poulsback_slab_test, suite : 'poulsback')
@@ -166,19 +209,6 @@ if with_tests
     link_with : [libpoulsback, libgallium],
     dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
     c_args : [poulsback_selfcheck],
-  )
-
-  # The fragment backend against NIR on one supplied GLSL pair.
-  # Fixture contract and arguments: tests/unit/test_fs_nir.cpp.
-  poulsback_fs_nir_check = executable(
-    'poulsback-fs-nir', ['test_fs_nir.cpp', 'sgx535_use_sim.c'],
-    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium,
-                           inc_gallium_aux, inc_poulsback],
-    dependencies : [dep_clock, dep_thread, dep_libdrm, idep_getopt,
-                    idep_mesautil, idep_nir_headers, idep_xmlconfig],
-    link_with : [libglsl_standalone, libpoulsback, libgallium], # --link-verdict: create_vs's
-    c_args : [poulsback_selfcheck],
-    cpp_args : [poulsback_selfcheck],
   )
 
   poulsback_vertex_elements_test = executable(
@@ -275,7 +305,7 @@ if with_tests
     link_args : ['-Wl,--wrap=poulsback_ws_render_witness,--wrap=poulsback_metrics_loop_unwitnessed'],
     c_args : [poulsback_selfcheck],
   )
-  test('poulsback-blitter-shaders', poulsback_blitter_shaders_test, suite : 'poulsback')
+  test('poulsback-blitter-shaders', poulsback_blitter_shaders_test, suite : 'poulsback', timeout : 120)
   # Includes poulsback_fragment.c to count its searches and compiles and to refuse one.
   poulsback_fragment_bodies_test = executable(
     'poulsback-fragment-bodies', 'test_fragment_bodies.c',
@@ -301,7 +331,7 @@ if with_tests
     include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_poulsback],
     dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
     link_with : [libpoulsback, libgallium],
-    link_args : ['-Wl,--wrap=poulsback_resource_current_image,--wrap=poulsback_resource_texture_rename'],
+    link_args : ['-Wl,--wrap=poulsback_resource_current_image,--wrap=poulsback_resource_texture_rename,--wrap=poulsback_resource_depth_history'],
     c_args : [poulsback_selfcheck],
   )
   test('poulsback-polygon-stipple', poulsback_polygon_stipple_test, suite : 'poulsback')
@@ -321,7 +351,7 @@ if with_tests
     include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_poulsback],
     dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
     link_with : [libpoulsback, libgallium],
-    link_args : ['-Wl,--wrap=poulsback_context_flush_frame,--wrap=poulsback_ws_render_destroy,--wrap=poulsback_resource_texture,--wrap=poulsback_resource_layout,--wrap=poulsback_metrics_skipped,--wrap=poulsback_vertex_shader_position_input,--wrap=poulsback_vertex_shader_position_passed,--wrap=poulsback_resource_depth_writes'],
+    link_args : ['-Wl,--wrap=poulsback_context_flush_frame,--wrap=poulsback_ws_render_destroy,--wrap=poulsback_resource_texture,--wrap=poulsback_resource_layout,--wrap=poulsback_metrics_skipped,--wrap=poulsback_vertex_shader_position_input,--wrap=poulsback_vertex_shader_position_passed,--wrap=poulsback_resource_depth_writes,--wrap=poulsback_resource_texture_move'],
     c_args : [poulsback_selfcheck],
   )
   test('poulsback-fanout', poulsback_fanout_test, suite : 'poulsback')
@@ -580,7 +610,7 @@ if with_tests
       include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_loader],
       dependencies : [dep_libdrm, dep_thread, idep_mesautil, dep_xcb.partial_dependency(compile_args : true, includes : true)],
       link_args : ['-Wl,--gc-sections'],
-      c_args : ['-ffunction-sections', '-fdata-sections'],
+      c_args : [poulsback_selfcheck, '-ffunction-sections', '-fdata-sections'],
     )
     test('poulsback-swap-mark', poulsback_swap_mark_test, suite : 'poulsback')
   endif
@@ -651,17 +681,6 @@ if with_tests
     c_args : [poulsback_selfcheck],
   )
   test('poulsback-client-arrays', poulsback_client_arrays_test, suite : 'poulsback')
-
-  # Plain draws through a GL context as above; tools/draw_price.py counts their instructions.
-  poulsback_draw_price_test = executable(
-    'poulsback-draw-price', ['test_draw_price.c', 'test_captable_kernel.c'],
-    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
-    link_with : [libpoulsback, libmesa, libglapi, libgallium],
-    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
-    link_args : ['-Wl,--wrap=poulsback_ws_render_draw_gpu,--wrap=poulsback_metrics_skipped'],
-    c_args : [poulsback_selfcheck],
-  )
-  test('poulsback-draw-price', poulsback_draw_price_test, suite : 'poulsback')
 
   # Half-float vertex arrays through GL contexts on the published screen, under the driver's own
   # extension override.
@@ -745,3 +764,4 @@ if with_tests
          suite : 'captable')
   endforeach
 endif
+dep_thread = poulsback_dep_thread
