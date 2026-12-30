@@ -1105,8 +1105,7 @@ static bool end_fits(const struct state *fs, const struct poulsback_frame_buffer
                 width <= 8 && height == width;
     /* The MONO forms are stride rows only; LINESTRIDE (10 bits of pixel pairs less one) reaches
      * 2048 pixels at most. */
-    return target->format <= POULSBACK_FRAME_TARGET_LAST &&
-           !(target->twiddled && target->format >= POULSBACK_FRAME_TARGET_A8) &&
+    return !(target->twiddled && target->format >= POULSBACK_FRAME_TARGET_A8) &&
            (target->twiddled || target->stride / bytes <= 2048u) &&
            !(target->twiddled
                  ? (!*mip_tail && (width < 16 || height < 16)) ||
@@ -1281,8 +1280,7 @@ int poulsback_frame_end(struct poulsback_frame_writer *w,
     /* a target's pixel, PACKMODE (HW-TEX-004; MONO16 7, MONO8 8) and final-emit SRCSEL */
     static const uint8_t pixel[] = {4, 2, 2, 2, 1, 1, 2}, packmode[] = {0, 3, 4, 5, 8, 8, 7},
                          srcsel[] = {0, 0, 0, 0, 0, 1, 1};
-    const uint32_t bytes =
-        target->format <= POULSBACK_FRAME_TARGET_LAST ? pixel[target->format] : 4u;
+    const uint32_t bytes = pixel[target->format];
     bool mixed_pitch, mip_tail;
     int ret = 0;
     if (POULSBACK_SELFCHECK && !w->open)

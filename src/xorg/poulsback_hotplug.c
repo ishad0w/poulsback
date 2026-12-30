@@ -46,7 +46,7 @@ static void uevent_readable(int fd, int ready, void *data)
     Bool ours = FALSE;
     (void)ready;
     for (;;) {
-        struct sockaddr_nl from;
+        struct sockaddr_nl from = {0};
         socklen_t from_len = sizeof(from);
         const ssize_t n =
             recvfrom(fd, msg, sizeof(msg) - 1, MSG_DONTWAIT, (struct sockaddr *)&from, &from_len);

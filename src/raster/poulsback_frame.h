@@ -120,7 +120,6 @@ enum poulsback_frame_target {
     POULSBACK_FRAME_TARGET_R8,
     POULSBACK_FRAME_TARGET_R8G8,
 };
-#define POULSBACK_FRAME_TARGET_LAST POULSBACK_FRAME_TARGET_R8G8
 /* A target or depth buffer of a frame; TWIDDLED: a target that is a twiddled texture level (sides
  * powers of two of 16 or more) at GPU_VA. */
 struct poulsback_frame_buffer {
