@@ -557,6 +557,28 @@ times (from 50 MHz) or four times the dot clock, on every chip. The PLL's multip
 field and the encoder's clock rate name the same factor (`gma_sdvo_pixel_multiplier`), while the
 adjusted mode and the encoder's timings keep the dot clock.
 
+### SDVO outputs
+
+An SDVO device can have several outputs, VGA beside S-Video for example. They share one encoder, and
+each has a connector of its own. A commit programs the output of the connector in its state
+(`output_flag`), and as what that output is: a TV, a panel, a digital one or VGA. Which output was
+detected has no part in it:
+
+- A connector that the user forces on (`video=VGA-1:e`, or `on` in its sysfs `status`) is never
+  detected, and takes a mode like any other. Without an EDID the kernel offers it modes up to 1024x768.
+- A display sensed on another output of the device changes nothing for the one that is lit.
+
+The DRM core gives an encoder to one connector at a time, so two outputs of one device are never lit
+together.
+
+For a TV and for a panel with a mode of its own, the device chooses the timing of its input. The check
+tells the device the output's timing and asks for the input's, in `TEST_ONLY` too, but changes no field
+of the encoder; the mode set asks again. For the other outputs the check sends nothing.
+
+One thing does come from a detection: whether a digital output's monitor takes HDMI, and sound. Its
+connector keeps what the EDID said in its own detection, whatever is detected on another output. Forced
+on without a detection, it gets a DVI signal.
+
 ### SDVO detection
 
 Nothing polls Poulsbo's VGA from the load on: a monitor is noticed when user space asks for a probe
@@ -608,7 +630,8 @@ An atomic commit takes:
 - the connectors' `CRTC_ID` and driver properties.
 
 `TEST_ONLY` runs the whole check and returns its answer with nothing stored, written, fenced or
-sent. It refuses `PAGE_FLIP_EVENT` (`EINVAL`, the core).
+sent, but for the question to an SDVO device about a TV or a panel ([SDVO outputs](#sdvo-outputs)). It
+refuses `PAGE_FLIP_EVENT` (`EINVAL`, the core).
 
 ### Gamma
 
