@@ -40,11 +40,13 @@
         }                                                                                          \
     } while (0)
 static const char *title = "setup";
+#include "test_draw_gpu.h"
 #include "test_gl_context.h"
 
 enum { SIZE = 256, MOST = 64, WIDE = 2560 };
 static unsigned skipped, draws, calls;
 static const char *skip_reason;
+static const struct poulsback_context *driver;
 /* what a list goes without: the buffer of its corners, or the memory of its indices */
 static enum { NOTHING, BUFFER, INDICES } without;
 static bool no_malloc;
@@ -137,21 +139,12 @@ void __wrap_poulsback_metrics_skipped(enum poulsback_metrics_skip what, const ch
     skipped++;
     __real_poulsback_metrics_skipped(what, why);
 }
-static const struct poulsback_context *driver;
-int __real_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *, const poulsback_frame_shape *,
-                                        const struct poulsback_frame_gpu_draw *);
-int __wrap_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *, const poulsback_frame_shape *,
-                                        const struct poulsback_frame_gpu_draw *);
 int __wrap_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *r,
                                         const poulsback_frame_shape *shape,
                                         const struct poulsback_frame_gpu_draw *g)
 {
-    /* A twiddled target loads its old colour with a quad before the application draw. */
-    if (driver && g->program == &driver->load_program) {
-        CHECK(g->count == 6 && g->element_count == 2 && g->fragment &&
-              g->fragment->texture_bo_count);
+    if (is_load_quad(driver, g))
         return __real_poulsback_ws_render_draw_gpu(r, shape, g);
-    }
     draws++;
     if (listed) { /* the program passes the last input, the numbers, to the pattern's varying */
         const struct state *ve = driver->bound[ELEMENTS], *fs = driver->bound[FS];
