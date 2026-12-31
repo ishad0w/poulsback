@@ -281,11 +281,18 @@ bool poulsback_texture_layout(const struct pipe_resource *t, struct sgx535_textu
         sgx535_texture_layout_encoded(out, target, format, t->width0, t->height0, t->last_level) ==
             SGX535_TEXTURE_OK)
         return true;
-    /* the PBE writes stride rows at any size */
-    return sgx535_texture_layout_init(
-               out, target, format, t->width0, t->height0, t->depth0, t->last_level,
-               mono_target || (target == SGX535_TEXTURE_2D && !t->last_level &&
-                               (t->bind & PIPE_BIND_RENDER_TARGET))) == SGX535_TEXTURE_OK;
+    /* A private packed colour level that the PBE writes in place keeps the unit's wrap and
+     * bilinear filter after rendering. Other one-level targets keep rows. */
+    const bool rows =
+        target == SGX535_TEXTURE_2D && !t->last_level && (t->bind & PIPE_BIND_RENDER_TARGET);
+    const bool packed_square =
+        rows && t->target == PIPE_TEXTURE_2D && t->usage == PIPE_USAGE_DEFAULT &&
+        (t->flags & PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY) && t->width0 == t->height0 &&
+        t->width0 >= 32 && t->width0 <= 2048 && !(t->width0 & (t->width0 - 1)) &&
+        (format == SGX535_TEXEL_B5G6R5_UNORM || format == SGX535_TEXEL_B4G4R4A4_UNORM ||
+         format == SGX535_TEXEL_B5G5R5A1_UNORM);
+    return sgx535_texture_layout_init(out, target, format, t->width0, t->height0, t->depth0,
+                                      t->last_level, rows && !packed_square) == SGX535_TEXTURE_OK;
 }
 
 bool poulsback_texture_storage_bytes(const struct sgx535_texture_layout *layout, uint32_t *out)

@@ -892,7 +892,7 @@ static void copy_source(GLenum format, unsigned width, unsigned height, bool cha
 static void copy_source_late(void)
 {
     GLuint name;
-    struct pipe_resource *r = levels_new(&name, GL_RGB5, 128, 128, 0);
+    struct pipe_resource *r = levels_new(&name, GL_RGB5, 256, 128, 0);
     GL(TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     GL(TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     draw();
@@ -919,6 +919,24 @@ static void draw_into(GLuint framebuffer, GLuint name)
     draw();
     GL(Enable)(GL_TEXTURE_2D);
     GL(BindFramebuffer)(GL_FRAMEBUFFER, (GLuint)bound);
+}
+static void packed_square(void)
+{
+    static const uint8_t texels[20 * 12 * 4] = {255};
+    GLuint name, fb;
+    struct pipe_resource *r = levels_new(&name, GL_RGB5, 128, 128, 0);
+    GL(GenFramebuffers)(1, &fb);
+    for (unsigned step = 0; step < 3; step++) {
+        if (step == 1)
+            GL(TexSubImage2D)(GL_TEXTURE_2D, 0, 9, 7, 20, 12, GL_BGRA, GL_UNSIGNED_BYTE, texels);
+        if (step == 2)
+            draw_into(fb, name);
+        draw();
+        CHECK(context->texture_unit[0].resource == r && !context->texture_unit[0].kept.shadow);
+        GL(Finish)();
+    }
+    GL(DeleteFramebuffers)(1, &fb);
+    case_ends(&name, 1, 0);
 }
 /* A crowded first picture enables sharing on the second. Alternate two
  * packable sizes, a tiny chain and one too large to share. */
@@ -1316,7 +1334,9 @@ int main(void)
     title = "RGB565 levels made by the CPU", mipmaps(GL_RGB5, 256, 256, false);
     title = "a texture mapped as it would move", mapped();
     title = "an odd-sized chain's copy", copy_source(GL_RGBA8, 100, 60, true);
-    title = "an RGB565 texture's copy", copy_source(GL_RGB5, 128, 128, false);
+    /* Keep the rows and shadow above 16 KiB on a rectangle. The square needs no copy. */
+    title = "an RGB5 rectangle's copy", copy_source(GL_RGB5, 256, 128, false);
+    title = "a packed square after an upload and a draw", packed_square();
     title = "an R8 texture's copy", copy_source(GL_R8, 256, 128, false);
     title = "a copy after its source has moved", copy_source_late();
     title = "a target first, then drawn", target(128, 128, false, false);

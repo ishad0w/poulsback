@@ -17048,6 +17048,29 @@ static void private_storage_forms(int fd)
             pipe_resource_reference(&r, NULL);
         }
     }
+    static const enum pipe_format packed_colours[] = {
+        PIPE_FORMAT_B5G6R5_UNORM, PIPE_FORMAT_B4G4R4A4_UNORM, PIPE_FORMAT_B5G5R5A1_UNORM,
+        PIPE_FORMAT_B5G5R5X1_UNORM};
+    for (unsigned i = 0; i < ARRAY_SIZE(packed_colours); i++) {
+        struct pipe_resource t = {.target = PIPE_TEXTURE_2D,
+                                  .format = packed_colours[i],
+                                  .width0 = 64,
+                                  .height0 = 64,
+                                  .depth0 = 1,
+                                  .array_size = 1,
+                                  .bind = both,
+                                  .flags = PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY};
+        for (unsigned j = 0; j < 3; j++) {
+            t.height0 = j == 1 ? 32 : 64;
+            t.flags = j == 2 ? 0 : PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY;
+            struct pipe_resource *r = screen.resource_create(&screen, &t);
+            struct poulsback_resource_view v;
+            CHECK(r && screen.can_create_resource(&screen, &t));
+            CHECK(!poulsback_resource_view_get(r, 0, 0, &v));
+            CHECK(v.layout == (j ? SGX535_TEXTYPE_STRIDE : SGX535_TEXTYPE_2D));
+            pipe_resource_reference(&r, NULL);
+        }
+    }
     for (unsigned i = 0; i < sizeof(forms) / sizeof(*forms); i++) {
         const struct pipe_resource t = {.target = forms[i].target,
                                         .format = forms[i].format,
