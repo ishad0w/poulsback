@@ -1360,11 +1360,14 @@ static void test_utility_ring(void)
     }
     CHECK(!waits && e.next == 3 && e.utility_next == 20);
     ring_frame(&e, false);
-    CHECK(!waits && !blocking_waits && e.open == 3 && e.next == 0 && e.utility_next == 20);
-    /* the utility ring's own length is its bound: a frame of more passes than it has slots
-     * still draws, and only its pass after the ring's length waits, for its first pass's job;
-     * a frame that needs a fifth frame slot (the next region part A) still draws, and waits
-     * once, for W0's job */
+    CHECK(!waits && !blocking_waits && e.open == 3 && e.next == 4 && e.utility_next == 20);
+    for (unsigned i = 4; i < SLOTS; i++) {
+        ring_frame(&e, false);
+        CHECK(!waits && !blocking_waits && e.open == i && e.utility_next == 20);
+    }
+    CHECK(e.next == 0);
+    /* The utility ring wraps independently. Its first reuse waits for its first pass,
+     * and the next regular job waits once for W0. */
     for (unsigned i = 20; i < UTILITY_SLOTS; i++)
         ring_frame(&e, true);
     CHECK(!blocking_waits && e.utility_next == 0);

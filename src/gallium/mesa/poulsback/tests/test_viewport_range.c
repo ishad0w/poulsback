@@ -59,7 +59,7 @@ static struct {
     const uint8_t *cpu;
     uint64_t va;
     uint32_t bytes;
-} stream;
+} stream, previous_stream;
 int __real_poulsback_ws_render_stream(struct poulsback_ws_render *, uint32_t, uint32_t, void **,
                                       uint64_t *, uint32_t *);
 int __wrap_poulsback_ws_render_stream(struct poulsback_ws_render *, uint32_t, uint32_t, void **,
@@ -69,6 +69,7 @@ int __wrap_poulsback_ws_render_stream(struct poulsback_ws_render *r, uint32_t by
                                       uint32_t *handle)
 {
     const int e = __real_poulsback_ws_render_stream(r, bytes, alignment, cpu, va, handle);
+    previous_stream = stream;
     stream.cpu = *cpu, stream.va = *va, stream.bytes = bytes;
     return e;
 }
@@ -127,6 +128,7 @@ void __wrap_poulsback_metrics_skipped(enum poulsback_metrics_skip what, const ch
     skipped++;
     __real_poulsback_metrics_skipped(what, why);
 }
+static const struct poulsback_context *driver;
 int __real_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *, const poulsback_frame_shape *,
                                         const struct poulsback_frame_gpu_draw *);
 int __wrap_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *, const poulsback_frame_shape *,
@@ -135,6 +137,15 @@ int __wrap_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *r,
                                         const poulsback_frame_shape *shape,
                                         const struct poulsback_frame_gpu_draw *g)
 {
+    /* A twiddled target loads its old colour with a quad before the application draw. */
+    if (driver && g->program == &driver->load_program) {
+        CHECK(g->count == 6 && g->element_count == 2 && g->fragment &&
+              g->fragment->texture_bo_count);
+        /* This quad reserved its rows after the application's. */
+        CHECK(g->element[0].address == stream.va);
+        stream = previous_stream;
+        return __real_poulsback_ws_render_draw_gpu(r, shape, g);
+    }
     CHECK(g->fragment && g->fragment->has_viewport);
     memcpy(viewport, g->fragment->viewport, sizeof(viewport));
     memcpy(constants, g->constants, 4u * g->constant_count);
@@ -149,7 +160,6 @@ int __wrap_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *r,
 }
 
 enum { SIZE = 2048 };
-static const struct poulsback_context *driver;
 static void draw(GLenum shade)
 {
     draws = 0, row = NULL;

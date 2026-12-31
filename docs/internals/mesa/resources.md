@@ -29,6 +29,21 @@ Canonical colour resources are one-level, one-layer LINEAR B8G8R8A8/B8G8R8X8
 images with FD import/export and CPU maps. Modifier allocation makes LINEAR images only: it takes a
 list that holds LINEAR, whatever else is in it, or INVALID alone.
 
+For a private one-level 2D BGRA8 or BGRX8 UNORM image bound for exactly rendering and sampling,
+the state tracker's TEXTURING_MORE_LIKELY hint selects the square twiddled layout. This applies
+to DEFAULT usage and a power-of-two side from 128 through 2048. The hint distinguishes GL
+textures from renderbuffers. A direct Gallium allocation without the hint keeps rows.
+The PBE writes the level that the sampler wraps and filters directly. A stride target loses
+its POT shadow after rendering and can need four nearest reads per filtered read under REPEAT.
+The trade-off is a separate draw to load the old colour where rows can use the sampled
+background, and staging on a CPU map. A plain copy involving this layout takes the existing texture
+copy path in place of a two-dimensional transfer between rows. Small images keep rows
+for frequent short draws.
+
+As for a private mip chain, there is no LINEAR descriptor for later export. A caller needing
+one requests SHARED, LINEAR or a modifier at creation. Imports, scanout, display targets and
+allocations with an explicit modifier list retain their original layout.
+
 `resource_get_param` supports plane/layer/level zero. It returns stride, offset,
 modifier, plane count or an owned FD.
 

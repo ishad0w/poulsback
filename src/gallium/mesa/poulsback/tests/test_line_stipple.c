@@ -146,6 +146,12 @@ int __wrap_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *r,
                                         const poulsback_frame_shape *shape,
                                         const struct poulsback_frame_gpu_draw *g)
 {
+    /* A twiddled target loads its old colour with a quad before the application draw. */
+    if (driver && g->program == &driver->load_program) {
+        CHECK(g->count == 6 && g->element_count == 2 && g->fragment &&
+              g->fragment->texture_bo_count);
+        return __real_poulsback_ws_render_draw_gpu(r, shape, g);
+    }
     draws++;
     if (listed) { /* the program passes the last input, the numbers, to the pattern's varying */
         const struct state *ve = driver->bound[ELEMENTS], *fs = driver->bound[FS];
