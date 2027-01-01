@@ -76,8 +76,7 @@ struct poulsback_reasons {
 };
 /* A CSO: one reference of its creator, one per binding or draw that uses it. */
 enum state_kind { RASTER, BLEND, DEPTH, ELEMENTS, VS, FS, STATE_KINDS };
-#define POULSBACK_FOLD_SLOTS 4u         /* of a program that can draw itself */
-#define POULSBACK_FOLD_SLOTS_REFUSED 8u /* of one that only its variants draw */
+#define POULSBACK_FOLD_SLOTS 12u /* the uniform-value variants a program keeps */
 #define POULSBACK_FOLD_NOTES 128u
 /* the programs of a state that are made again for constants (room_make) */
 enum { ROOM_BOUND, ROOM_UNGUARDED, ROOM_POLYGONS, ROOM_LINES, ROOM_SPRITE, ROOMS };
@@ -162,12 +161,12 @@ struct state {
             /* a form of the program has such an if (poulsback_fragment_guarded) */
             bool guarded;
             /* Uniform-value variants (docs/internals/mesa/draw-state.md#uniform-value-variants):
-             * the FOLDS dwords the guards test, the cached variants (USED 0: empty; FRAGMENT NULL:
+             * the FOLDS dwords that key them, the FOLD_HELD cached variants (FRAGMENT NULL:
              * not made, or refused at a draw that the program drew: the program draws, where it is
              * not refused), the compile budget (FOLD_FRAME: the context's FRAMES at the last
              * compile, 0: none), and FOLD_CURRENT, set only while a draw is prepared. */
             struct sgx535_fs_fold fold[SGX535_FS_FOLDS];
-            uint8_t folds, fold_last, fold_spent;
+            uint8_t folds, fold_held, fold_last, fold_spent;
             struct {
                 uint32_t key[SGX535_FS_FOLDS];
                 struct poulsback_fragment *fragment;
@@ -176,7 +175,7 @@ struct state {
                 /* it had too few constant words for a draw that the program drew, and the program
                  * draws first */
                 bool aside;
-            } fold_slot[POULSBACK_FOLD_SLOTS_REFUSED];
+            } fold_slot[POULSBACK_FOLD_SLOTS];
             uint64_t fold_uses, fold_refill, fold_frame;
             struct poulsback_fragment *fold_current;
             /* Coordinates of their own (docs/internals/mesa/resources.md#coordinates-of-their-own):

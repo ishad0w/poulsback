@@ -19,7 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define VARIANTS 4u
+#define VARIANTS 8u /* the fragment stage's variants read different coordinates */
 /* eight layouts, and room for the two with biases that a draw can ask for before its plain one takes
  * their place */
 #define REFUSED 10u

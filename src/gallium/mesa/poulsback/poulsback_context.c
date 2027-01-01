@@ -541,7 +541,11 @@ static bool fold_key(const struct state *fs, const uint8_t *cb, uint32_t bytes,
         if (!cb || f->dword >= bytes / 4u)
             return false;
         memcpy(&u, cb + 4u * f->dword, sizeof(u));
-        key[k] = f->kind == 1 ? u : f->kind == 2 ? u != 0 : u == 0;
+        key[k] = f->kind == 1       ? u
+                 : f->kind == 2     ? u != 0
+                 : u == 0           ? SGX535_FS_FOLD_ZERO
+                 : u == 0x3f800000u ? SGX535_FS_FOLD_ONE
+                                    : 0;
         folds |= f->kind || key[k];
     }
     return folds;
@@ -617,11 +621,10 @@ static struct poulsback_fragment *fold_create(enum sgx_use_core core, const stru
 static struct poulsback_fragment *fold_variant(struct poulsback_context *c, struct state *fs,
                                                const uint32_t key[SGX535_FS_FOLDS], bool now)
 {
-    const unsigned slots = fs->u.fs.refused ? POULSBACK_FOLD_SLOTS_REFUSED : POULSBACK_FOLD_SLOTS;
+    const unsigned held = fs->u.fs.fold_held;
     unsigned at = fs->u.fs.fold_last, victim = 0;
-    for (unsigned n = 0; n < slots; n++, at = (at + 1u) % slots) {
-        if (fs->u.fs.fold_slot[at].used &&
-            !memcmp(fs->u.fs.fold_slot[at].key, key, sizeof(fs->u.fs.fold_slot[at].key))) {
+    for (unsigned n = 0; n < held; n++, at = at + 1u < held ? at + 1u : 0u) {
+        if (!memcmp(fs->u.fs.fold_slot[at].key, key, sizeof(fs->u.fs.fold_slot[at].key))) {
             fs->u.fs.fold_slot[at].used = ++fs->u.fs.fold_uses;
             fs->u.fs.fold_last = (uint8_t)at;
             c->fold_short = fs->u.fs.fold_slot[at].aside;
@@ -652,6 +655,8 @@ static struct poulsback_fragment *fold_variant(struct poulsback_context *c, stru
     /* no property of KEY: a later draw tries it again, as often as the budget allows */
     if (!f && !strcmp(refusal, "uniform fold: memory"))
         return NULL;
+    if (held < POULSBACK_FOLD_SLOTS)
+        victim = fs->u.fs.fold_held++;
     poulsback_fragment_destroy(fs->u.fs.fold_slot[victim].fragment);
     memcpy(fs->u.fs.fold_slot[victim].key, key, sizeof(fs->u.fs.fold_slot[victim].key));
     fs->u.fs.fold_slot[victim].fragment = f;

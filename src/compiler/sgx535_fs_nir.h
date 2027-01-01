@@ -77,9 +77,9 @@ void sgx535_fs_nir_integers(const struct sgx535_fs_nir *, const void *cb0, void 
 uint32_t sgx535_fs_nir_fold_candidates(const struct nir_shader *,
                                        struct sgx535_fs_fold[SGX535_FS_FOLDS]);
 /* Replaces the reads, at constant offsets, of the dwords FOLD names by what VALUE keys: a
- * bool (kind 2) true or false by VALUE being nonzero, an int (1) VALUE's bits, a float (0) +0.0
- * when VALUE is 1 and no change when it is 0. Exact only for a draw whose constant buffer holds
- * those keys. */
+ * bool (kind 2) true or false by VALUE being nonzero, an int (1) VALUE's bits, a float (0) +0.0 or
+ * 1.0 when VALUE is SGX535_FS_FOLD_ZERO or SGX535_FS_FOLD_ONE and no change when it is 0. Exact
+ * only for a draw whose constant buffer holds those keys. */
 void sgx535_fs_nir_fold(struct nir_shader *, const struct sgx535_fs_fold *, const uint32_t *value,
                         uint32_t count);
 #endif

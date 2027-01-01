@@ -732,8 +732,10 @@ bool sgx535_fs_alpha_one(const struct sgx535_fs_instruction *, uint32_t count,
  * when its three values lie in [0, 1]. */
 int32_t sgx535_fs_fog_uniform(const struct sgx535_fs_instruction *, uint32_t count);
 /* A constant-buffer dword whose value a draw may fold into a variant. KIND: 2 a bool, folded by
- * being nonzero; 1 an int, by its bits; 0 a float, only when its bits are +0.0. */
+ * being nonzero; 1 an int, by its bits; 0 a float, only when its bits are +0.0 (the key
+ * SGX535_FS_FOLD_ZERO) or 1.0 (SGX535_FS_FOLD_ONE). */
 #define SGX535_FS_FOLDS 8u
+enum { SGX535_FS_FOLD_ZERO = 1, SGX535_FS_FOLD_ONE };
 struct sgx535_fs_fold {
     uint16_t dword;
     uint8_t kind;

@@ -21,8 +21,9 @@ and flat shading reach the hardware.
 
 ### Shader creation
 
-`create_vs` reads NIR for the USSE program, and keeps up to four encoded variants
-per CSO for element layout and colour output. A refused shader names its
+`create_vs` reads NIR for the USSE program, and keeps up to eight encoded variants
+per CSO for element layout, colour output and the coordinates that the fragment program reads, which
+differ among a program's [variants](#uniform-value-variants). A refused shader names its
 construct under `POULSBACK_TRACE`; its draws are skipped, named and counted.
 
 ### Point size
@@ -1456,7 +1457,8 @@ that snapshot, the one the upload reads:
 
 - a bool's truth, as the upload's "nonzero is true", so ~0 and 1 share a variant;
 - an int's bits;
-- a float's bits being +0.0, so −0.0 and other values keep that dword read.
+- a float's bits being +0.0 or 1.0, the two values of a switch that is a float. Any other value,
+  −0.0 too, keeps that dword read.
 
 The draw's every reader of its program (binding, texture capture, box and bias
 units, the vertex link's texture coordinates) sees the variant until `draw_end`, or until the call
@@ -1475,9 +1477,10 @@ Exceptions:
 
 ### Cache and compile budget
 
-Each program keeps four variants (`POULSBACK_FOLD_SLOTS`), one
-[refused at its creation](#programs-refused-at-their-creation) eight, the last hit looked up
-first and the least recently used replaced.
+Each program keeps twelve variants (`POULSBACK_FOLD_SLOTS`), the last hit looked up first and the
+least recently used replaced. A program that stands for a whole fixed pipeline has about ten
+combinations of its switches in a frame. With fewer places than that, its steady keys would push
+each other out, and most of its draws would run the whole program.
 
 A miss compiles (a NIR clone, the fold, the adapter, the backend; off the per-draw path) only
 when the program's budget admits it: one compile per frame, from a bucket of 16 tokens that
@@ -1602,7 +1605,7 @@ candidates](../compiler/fragment.md#fold-candidates)), and the program is kept a
   frame's 16 are spent, it compiles when a later frame draws it again; what a client draws once
   only is missing for good. Where the program's own 16 tokens are spent, the next one comes after up
   to 64 frames, and another key can take it first: 14 keys in turn, one a frame, compile 17 times in
-  100 frames, and 36 of their draws are skipped.
+  100 frames, and 12 of their draws are skipped.
 - A draw whose key has no variant is skipped with the reason of the program's own refusal: the
   variant is refused too, the budget is spent, or a dword lies past the constant buffer.
 - A draw whose variant is refused by the draw's state is skipped with the variant's reason. The
@@ -1616,11 +1619,11 @@ candidates](../compiler/fragment.md#fold-candidates)), and the program is kept a
   with the reason of the program's refusal, and nothing is compiled for it.
 
 A key is a combination of values, for example a gradient's number of stops, its direction and its
-repeat. So these programs keep eight variants
-(`POULSBACK_FOLD_SLOTS_REFUSED`), where a missing one is a missing picture and not a slower draw.
-More keys than that in every frame take each other's place at each compile. The budget is then spent
-within a few frames, and from there on eight of the keys draw and the others are skipped; each
-refilled compile gives a skipped key a place that another one loses.
+repeat. A missing variant is a missing picture here and not a slower draw. More keys than a program
+keeps variants (`POULSBACK_FOLD_SLOTS`) in every frame take each other's place at each compile. The
+budget is then spent within a few frames, and from there on as many of the keys as there are places
+draw and the others are skipped; each refilled compile gives a skipped key a place that another one
+loses.
 
 A program without such a dword is refused for good: its line in the log and its count come at
 creation, and its draws are skipped before a frame opens. A refusal that fails the link
@@ -1640,8 +1643,9 @@ A variant is its own program, with its own:
 
 A variant takes about 150 KB, 18 KB more for each state that it is linked for (up to 16) and 20 KB
 for each further form of a body: without the alpha, with its work on uniforms in the program, or
-both (up to twelve): 170 to 200 KB where it draws in one state, at most about 680 KB. The eight of a
-program refused at its creation take about 1.5 MB in one state, at most about 5.4 MB.
+both (up to twelve): 170 to 200 KB where it draws in one state, at most about 680 KB. The twelve that
+a program can keep take 2.0 to 2.4 MB in one state, at most about 8.2 MB. They stay until the program
+is deleted.
 `fs_fold_compiles` and `cpu_ns_fs_fold` count the compiles
 ([diagnostics](../../development/diagnostics.md)).
 

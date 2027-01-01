@@ -69,7 +69,7 @@ void poulsback_context_release_state(struct poulsback_context *c, struct state *
         poulsback_fragment_destroy(s->u.fs.unguarded);
         for (unsigned i = 0; i < ROOMS; i++)
             poulsback_fragment_destroy(s->u.fs.room[i].other);
-        for (unsigned i = 0; i < POULSBACK_FOLD_SLOTS_REFUSED; i++) {
+        for (unsigned i = 0; i < POULSBACK_FOLD_SLOTS; i++) {
             poulsback_fragment_destroy(s->u.fs.fold_slot[i].fragment);
             poulsback_fragment_destroy(s->u.fs.fold_slot[i].room.other);
         }
