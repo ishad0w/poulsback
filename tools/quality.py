@@ -1723,10 +1723,10 @@ def prepared_linux(builder, kernel_config, inputs, cache, jobs, env, series, arc
     return tree, lock
 
 
-def build_module(source, inputs, out, jobs, cache, series=None, arch="i686"):
+def build_module(source, inputs, out, jobs, cache, series=None, arch="i686", flags=()):
     """The module in out/physical, staged as an external-module build stages it, with the gate's
-    flags; the stack bound and the compiler's warnings are checked. SERIES and ARCH: the packaged
-    ones by default."""
+    flags and FLAGS behind them; the stack bound, the compiler's warnings and its calls of libgcc
+    are checked. SERIES and ARCH: the packaged ones by default."""
     builder = load_tool(source, "build-kernel.py")
     env = builder.kernel_source.kernel_env()
     config = load_tool(source, "kernel_config.py")
@@ -1735,7 +1735,10 @@ def build_module(source, inputs, out, jobs, cache, series=None, arch="i686"):
     out.mkdir()
     stage = out / "physical"
     builder.stage_module(
-        stage, builder.project_sources(root=source), extra_flags=KERNEL_FLAGS, selfcheck=False
+        stage,
+        builder.project_sources(root=source),
+        extra_flags=(*KERNEL_FLAGS, *flags),
+        selfcheck=False,
     )
     log = out / "kernel-build.log"
     # The prepared tree has no Module.symvers: only the full kernel build resolves the symbols.
@@ -1751,6 +1754,18 @@ def build_module(source, inputs, out, jobs, cache, series=None, arch="i686"):
     logged(command, log, env=env)
     builder.verify_stack(stage, linux / ".config", lock["stack_policy"], log)
     refuse_warnings(log.read_text(errors="replace"))
+    refuse_libgcc(run(["nm", "-u", str(stage / "poulsback.ko")]))
+
+
+def refuse_libgcc(undefined):
+    """Refuse a module whose UNDEFINED symbols (nm -u) have one of libgcc's, such as __udivdi3 for
+    a 64-bit division: the kernel has none of them, and modpost only warns here."""
+    found = sorted(set(re.findall(r"\b__[a-z]+[sdt]i\d\b", undefined)))
+    if found:
+        raise ValueError(
+            "The module calls libgcc, which the kernel does not have (64-bit divisions go through "
+            "linux/math64.h): " + ", ".join(found)
+        )
 
 
 def refuse_warnings(log):
@@ -1765,7 +1780,8 @@ def refuse_warnings(log):
 
 def series(args):
     """The module against one kernel series for one architecture as the module gate builds it
-    (build_module), and no warning in our sources."""
+    (build_module), and no warning in our sources. On i686 it is built for size as well: GCC turns
+    a division by a constant into a multiplication at -O2, and into a call of libgcc at -Os."""
     root = args.root.resolve()
     build_dir = (root / args.build_dir).resolve()
     build_dir.mkdir(parents=True, exist_ok=True)
@@ -1775,6 +1791,11 @@ def series(args):
         inputs = input_directory(root, args.inputs)
         build_module(root, inputs, out, args.jobs, build_dir, args.series, args.arch)
         log = (out / "kernel-build.log").read_text(errors="replace")
+        if args.arch == "i686":
+            small = Path(scratch) / "small"
+            build_module(
+                root, inputs, small, args.jobs, build_dir, args.series, args.arch, flags=("-Os",)
+            )
     found = gate_warning([log], lambda file: staged.get(PurePosixPath(file).name))
     errors = [f"warning {subject}: {detail}" for subject, (_, detail) in found.items()]
     if errors:

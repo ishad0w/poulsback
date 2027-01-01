@@ -872,7 +872,9 @@ make check-series
 
 `SERIES="6.6 7.3"` names some of them. On each series it:
 
-1. builds the module as the module gate does, with its stack bound and its refusal of warnings;
+1. builds the module as the module gate does, with its stack bound and its refusal of warnings and
+   of calls into libgcc, which the kernel does not have; on i686 a second time with `-Os`, as a
+   kernel with `CONFIG_CC_OPTIMIZE_FOR_SIZE` does, where GCC calls libgcc for more 64-bit divisions;
 2. runs both [display fixtures](#display-fixtures) as that series compiles the sources.
 
 `ARCH=x86_64` builds the x86_64 module instead, in a native x86_64 environment: from the same sources,
