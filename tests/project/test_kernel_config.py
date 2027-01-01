@@ -108,7 +108,13 @@ class Resolve(unittest.TestCase):
         )
         (self.series / "sources.lock.json").write_text(
             json.dumps(
-                {"config": "r", "config_base": "b", "config_common": "c", "config_fragment": "f"}
+                {
+                    "config": "r",
+                    "config_base": "b",
+                    "config_common": "c",
+                    "config_fragment": "f",
+                    "x86_64": {"config_base": "b64", "config_fragment": "f64"},
+                }
             )
         )
         self.hardening = "".join(f"CONFIG_{name}=y\n" for name in self.kc.KEPT_HARDENING)
@@ -142,10 +148,22 @@ class Resolve(unittest.TestCase):
             self.resolve("CONFIG_SECCOMP_FILTER=y\n", "")
 
     def test_the_module_gate_checks_the_fragments_only(self):
-        """Its tree lacks the integration patch's Kconfig, so the results differ there."""
+        """Its tree has Linux's own gma500 Kconfig, so the results differ there."""
         self.resolve("CONFIG_A=m\n", "", compare=False)
         with self.assertRaisesRegex(ValueError, "CONFIG_GONE_X=y requested, absent"):
             self.resolve("CONFIG_GONE_X=y\n", "", compare=False)
+
+    def test_x86_64_has_its_own_base_and_fragment(self):
+        (self.series / "b64").write_text(self.BASE + "CONFIG_64BIT=y\n")
+        (self.series / "f64").write_text("CONFIG_C=y\n")
+        config = self.resolve("CONFIG_B=y\n", "", arch="x86_64", compare=False)
+        self.assertIn("CONFIG_64BIT=y\n", config)
+        self.assertTrue(config.endswith(self.hardening + "CONFIG_C=y\n"))
+
+    def test_an_architecture_without_a_checked_in_result_compares_none(self):
+        (self.series / "b64").write_text(self.BASE)
+        (self.series / "f64").write_text("CONFIG_C=y\n")
+        self.assertIn("CONFIG_C=y\n", self.resolve("", "CONFIG_OTHER=y\n", arch="x86_64"))
 
     def test_a_different_result_stops_and_is_kept_without_the_local_version(self):
         with self.assertRaisesRegex(ValueError, "resolves to .config.resolved"):
@@ -162,17 +180,19 @@ class CheckedInConfiguration(unittest.TestCase):
     def setUp(self):
         self.kc = load_kernel_config()
 
-    def each(self):
+    def each(self, arch="i686"):
         """(directory, {lock key: its file's text}) of every series."""
         for directory in SERIES:
-            lock = json.loads((directory / "sources.lock.json").read_text())
-            keys = self.kc.kernel_source.CONFIG_INPUTS
+            lock = self.kc.kernel_source.load_lock(directory, arch)
+            keys = [key for key in self.kc.kernel_source.CONFIG_INPUTS if key in lock]
             yield directory, {key: (directory / lock[key]).read_text() for key in keys}
 
     def test_the_resolved_configuration_has_every_fragment_value(self):
         """The build resolves base and fragments and requires `config`; here, without a Linux tree,
         `config` must already hold every fragment value and the kept hardening."""
-        for directory, read in self.each():
+        for directory, read in (*self.each(), *self.each("x86_64")):
+            if "config" not in read:  # an x86_64 series without a package
+                continue
             with self.subTest(series=directory.name):
                 fragments = read["config_common"] + read["config_fragment"]
                 errors = self.kc.fragment_errors(fragments, read["config"])
@@ -189,23 +209,23 @@ class CheckedInConfiguration(unittest.TestCase):
     def test_hibernation_is_offered_only_with_every_driver_callback(self):
         """A kernel that offers hibernation lets logind's critical-battery action choose it, so
         the display driver must have each of its transitions."""
+        driver = (ROOT / "kernel/gma500/psb_drv.c").read_text()
+        for callback, body in (
+            ("freeze", "gma_system_freeze"),
+            ("thaw", "gma_system_resume"),
+            ("poweroff", "gma_system_poweroff"),
+            ("restore", "gma_system_restore"),
+        ):
+            with self.subTest(callback=callback):
+                self.assertIn(f"\t.{callback} = {body},\n", driver)
         for directory, read in self.each():
-            patch = (directory / "gma500.patch").read_text()
-            for callback, body in (
-                ("freeze", "gma_system_freeze"),
-                ("thaw", "gma_system_resume"),
-                ("poweroff", "gma_system_poweroff"),
-                ("restore", "gma_system_restore"),
-            ):
-                with self.subTest(series=directory.name, callback=callback):
-                    self.assertIn(f"+\t.{callback} = {body},\n", patch)
             with self.subTest(series=directory.name):
                 self.assertIn("\nCONFIG_HIBERNATION=y\n", read["config"])
 
     def test_fragment_comments_name_no_symbol(self):
         """merge_config.sh greps a fragment for each symbol; a comment naming one would join
         that symbol's value in its messages."""
-        for directory, read in self.each():
+        for directory, read in (*self.each(), *self.each("x86_64")):
             for line in (read["config_common"] + read["config_fragment"]).splitlines():
                 if line and not self.kc.SETTING.fullmatch(line):
                     with self.subTest(series=directory.name, line=line):
@@ -213,11 +233,14 @@ class CheckedInConfiguration(unittest.TestCase):
                         self.assertNotIn("CONFIG_", line)
 
     def test_the_base_is_the_named_debian_file(self):
-        """The common fragment's header names the base's SHA-256: the unchanged Debian file."""
-        for directory, read in self.each():
-            named = re.findall(r"^# ([0-9a-f]{64})\.?$", read["config_common"], re.M)
-            with self.subTest(series=directory.name):
-                self.assertEqual(named, [hashlib.sha256(read["config_base"].encode()).hexdigest()])
+        """A fragment's header names the base's SHA-256, the unchanged Debian file: the common one
+        i686's, x86_64.fragment the other."""
+        for arch, header in (("i686", "config_common"), ("x86_64", "config_fragment")):
+            for directory, read in self.each(arch):
+                named = re.findall(r"^# ([0-9a-f]{64})\.?$", read[header], re.M)
+                base = hashlib.sha256(read["config_base"].encode()).hexdigest()
+                with self.subTest(series=directory.name, arch=arch):
+                    self.assertEqual(named, [base])
 
 
 if __name__ == "__main__":

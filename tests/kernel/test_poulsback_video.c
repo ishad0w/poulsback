@@ -85,6 +85,12 @@ static void watch_kfree(const void *p)
 #define kvmalloc_array(n, size, gfp) (alloc_fails() ? NULL : kvmalloc_array(n, size, gfp))
 #define alloc_page(gfp) (alloc_fails() ? NULL : alloc_page(gfp))
 
+/* Logged error sites (both macros are the bare errno outside the kernel). */
+static unsigned errsite_hits;
+#include "../../kernel/debug/poulsback_errsite.h"
+#undef POULSBACK_ERRSITE
+#define POULSBACK_ERRSITE(err) (errsite_hits++, (err))
+
 #include "../../kernel/video/poulsback_msvdx_hw.c"
 #include "../../kernel/video/poulsback_video.c"
 #include "msvdx_cmd.h"
@@ -125,8 +131,18 @@ static void mock_order(u32 event)
 static unsigned unclocked_reads;
 static bool dmac_stuck; /* channel 0's enable reads back set: a failed writer stop */
 static bool mmu_stuck;  /* the MMU's request bits stay set: a failed invalidate */
+/* The GONE_IN-th read from now on (0: none), and every later one, gives all ones: nothing answers.
+ * What still touches the unit then, and whether its interrupt was masked after that. */
+static unsigned gone_in, gone_touches;
+static bool unit_gone, gone_masked;
 static u32 mock_mmio_read(u32 offset)
 {
+    if (unit_gone)
+        gone_touches++;
+    if (gone_in && !--gone_in)
+        unit_gone = true;
+    if (unit_gone)
+        return U32_MAX;
     if (offset == MSVDX_MMU_MEM_REQ)
         return 0;
     if (dmac_stuck && offset == MSVDX_DMAC_COUNT_CH0)
@@ -143,6 +159,8 @@ static u32 mock_mmio_read(u32 offset)
 static bool fault_before_mtx_clear; /* an MMU fault rises just before the next MTX clear */
 static void mock_mmio_write(u32 offset, u32 value)
 {
+    gone_touches += unit_gone;
+    gone_masked |= unit_gone && offset == MSVDX_HOST_INTERRUPT_ENABLE;
     if (writes < MAX_LOG) {
         log_[writes].offset = offset;
         log_[writes].value = value;
@@ -285,6 +303,14 @@ int poulsback_bo_read(struct drm_gem_object *obj, u64 offset, void *dst, size_t 
     memcpy(dst, obj->bytes + offset, len);
     return 0;
 }
+/* The device's core; a case gives another. */
+static const struct poulsback_gpu sgx535_gpu = {.layout = &poulsback_vm_sgx535, .twod = true};
+static const struct poulsback_gpu *mock_gpu = &sgx535_gpu;
+const struct poulsback_gpu *poulsback_sgx_gpu(struct drm_device *dev)
+{
+    (void)dev;
+    return mock_gpu;
+}
 /* A file's address space (none unless a case sets one) and its video state. */
 static struct poulsback_vm *file_vm;
 struct poulsback_vm *poulsback_file_vm(struct drm_file *file)
@@ -312,6 +338,8 @@ static struct poulsback_video *bring_up(void)
     memset(regs, 0, sizeof(regs));
     REG(MSVDX_CORE_ID) = 0x0303807fU;
     REG(MSVDX_CORE_REV) = 0x00010009U;
+    if (mock_dev_priv.ops->msvdx->ram_banks)
+        REG(MSVDX_MTX_RAM_BANK) = 0x0A0C0504U;
     v = video_ensure_init(&drm, false, false);
     CHECK(!IS_ERR(v) && v->state == VIDEO_READY && v->hw.fw_ready && mock_route_open);
     CHECK(mock_sched_bound(&v->sched) == 1);
@@ -614,6 +642,46 @@ static u32 info_caps(u32 *gen)
     return info.caps;
 }
 
+/* A chip without a decoder record: refused before the unit or its power is touched. */
+static void test_no_decoder(void)
+{
+    static const struct psb_ops none;
+    struct poulsback_video_info info = {.abi = POULSBACK_VIDEO_ABI};
+
+    mock_dev_priv.ops = &none;
+    CHECK(poulsback_video_info_ioctl(&drm, &info, NULL) == -ENODEV);
+    CHECK(!video && !mock_power_ons);
+    mock_dev_priv.ops = &mock_poulsbo_ops;
+}
+
+static const struct psb_ops mock_cedarview_ops = {.msvdx = &poulsback_msvdx_cedarview};
+
+/* A chip whose msvdx_power refuses, as Cedarview's behind an open port: each request gets the
+ * error before the unit is touched and logs no error site of ours, nothing stays, and a unit that
+ * has power then starts. */
+static void test_decoder_without_power(void)
+{
+    const unsigned w = writes, ons = mock_power_ons, offs = mock_power_offs, logged = errsite_hits;
+    struct poulsback_video_info info;
+
+    mock_dev_priv.ops = &mock_cedarview_ops;
+    mock_dev_priv.vdc_reg = &mock_dev_priv;
+    mock_power_on_ret = -ENODEV;
+    gone_in = 1; /* any read of the unit shows */
+    for (unsigned i = 1; i <= 2; i++) {
+        info = (struct poulsback_video_info){.abi = POULSBACK_VIDEO_ABI};
+        CHECK(poulsback_video_info_ioctl(&drm, &info, NULL) == -ENODEV);
+        CHECK(!video && !mock_route_open && mock_power_ons == ons + i);
+        CHECK(writes == w && gone_in == 1 && mock_power_offs == offs && errsite_hits == logged);
+    }
+    gone_in = 0;
+    mock_power_on_ret = 0;
+    bring_up();
+    CHECK(unit_unload());
+    mock_dev_priv.vdc_reg = NULL;
+    mock_dev_priv.ops = &mock_poulsbo_ops;
+}
+
 /* CAP_RETAINED from the CMD_FAILED until the release; reset_gen moves
  * exactly when a reload or a suspend releases, and never in HOLD. Input
  * reset_gen must be zero (the field was reserved). */
@@ -624,6 +692,7 @@ static void test_info_reset_gen(void)
     struct test_job a, b, c;
     u32 g0, g, caps;
 
+    CHECK(!(info_caps(&g0) & POULSBACK_VIDEO_CAP_STRIDE_1280));
     CHECK(poulsback_video_info_ioctl(&drm, &bad, NULL) == -EINVAL);
     caps = info_caps(&g0);
     CHECK((caps & POULSBACK_VIDEO_CAP_FW_READY) && !(caps & POULSBACK_VIDEO_CAP_RETAINED));
@@ -1302,6 +1371,23 @@ static void test_retry_bit26_succeeds(bool together)
     CHECK(unit_unload());
 }
 
+/* A picture of N envelopes as the command decoder writes them: only the last asks for a reply. */
+static void make_long_job(struct test_job *t, u32 n)
+{
+    make_job(t, 1);
+    kvfree(t->job->msgs);
+    t->job->msgs = kvmalloc((size_t)n * MSVDX_RENDER_BYTES, GFP_KERNEL);
+    memset(t->job->msgs, 0, (size_t)n * MSVDX_RENDER_BYTES);
+    for (u32 i = 0; i < n; i++) {
+        u8 *m = t->job->msgs + (size_t)i * MSVDX_RENDER_BYTES;
+
+        put_unaligned_le32(MSVDX_RENDER_BYTES | MSVDX_RENDER_ID << 8 | 20U << 16, m);
+        put_unaligned_le32(i + 1U < n ? MSVDX_RENDER_FLAG_NO_RESPONSE : MSVDX_RENDER_FLAG_HOST_INT,
+                           m + 28U);
+    }
+    t->job->msg_count = n;
+}
+
 /* A 20-envelope picture: 16 envelopes stay queued, so the next burst is in the
  * ring before the firmware ends the current one. Every 8th envelope but the last
  * asks for an interim reply (HOST_INT, NO_RESPONSE clear); the interim
@@ -1313,21 +1399,14 @@ static void test_feed_window(void)
     const u32 n = 20, window = 16U;
     u32 i;
 
-    make_job(&a, 1);
-    kvfree(a.job->msgs);
-    a.job->msgs = kvmalloc((size_t)n * MSVDX_RENDER_BYTES, GFP_KERNEL);
-    memset(a.job->msgs, 0, (size_t)n * MSVDX_RENDER_BYTES);
-    for (i = 0; i < n; i++) {
-        u8 *m = a.job->msgs + (size_t)i * MSVDX_RENDER_BYTES;
-        put_unaligned_le32(MSVDX_RENDER_BYTES | MSVDX_RENDER_ID << 8 | 20U << 16, m);
-        put_unaligned_le32(i + 1U < n ? MSVDX_RENDER_FLAG_NO_RESPONSE : 0U, m + 28U);
-    }
-    a.job->msg_count = n;
+    make_long_job(&a, n);
     run(&a);
     CHECK(a.job->msg_cursor == window && a.job->irq_pending == window / 8U);
-    /* The envelopes as fed are the job's own, the flags aside. */
-    CHECK(get_unaligned_le32(a.job->msgs + 7U * MSVDX_RENDER_BYTES + 28U) ==
-          MSVDX_RENDER_FLAG_NO_RESPONSE);
+    /* The 8th and the 16th ask for an interim reply. */
+    for (i = 0; i < n; i++)
+        CHECK(get_unaligned_le32(a.job->msgs + (size_t)i * MSVDX_RENDER_BYTES + 28U) ==
+              (i == 7U || i == 15U || i + 1U == n ? MSVDX_RENDER_FLAG_HOST_INT
+                                                  : MSVDX_RENDER_FLAG_NO_RESPONSE));
     /* The eighth one in the ring asks for the interim reply. */
     CHECK(REG(MSVDX_TO_MTX_RING + 4U * (7U * 8U + 7U)) == MSVDX_RENDER_FLAG_HOST_INT);
     mtx_took_all(v);
@@ -1342,6 +1421,57 @@ static void test_feed_window(void)
     complete(v, &a);
     CHECK(!v->active_job && a.job->done->signaled && !a.job->done->error);
     CHECK(v->completed_count == 1 && v->state == VIDEO_READY);
+    drop_job(&a);
+    CHECK(job_resources_released(&a));
+    CHECK(unit_unload());
+}
+
+/* The flags of the envelopes FROM to END of a picture that begins the ring, as the unit reads
+ * them: every 8th and the last of the 20 ask for a reply. */
+static void check_ring_flags(u32 from, u32 end)
+{
+    for (u32 i = from; i < end; i++)
+        CHECK(REG(MSVDX_TO_MTX_RING +
+                  4U * ((i * MSVDX_RENDER_BYTES / 4U + 7U) % MSVDX_TO_MTX_WORDS)) ==
+              (i == 7U || i == 15U || i == 19U ? MSVDX_RENDER_FLAG_HOST_INT
+                                               : MSVDX_RENDER_FLAG_NO_RESPONSE));
+}
+
+/* The 20-envelope picture fails by bit 26 after its first interim reply. Its resubmit starts from
+ * nothing: the same flags, both interim replies to come, none of them counted yet. */
+static void test_retry_feed_window(void)
+{
+    struct poulsback_video *v = bring_up();
+    struct test_job a;
+    u32 old_fence;
+
+    make_long_job(&a, 20);
+    run(&a);
+    old_fence = a.job->fence_val;
+    mtx_took_all(v);
+    reply(v, MSVDX_COMPLETED_ID, old_fence, 0, true);
+    CHECK(a.job->acked == 8U && a.job->irq_pending == 1U && a.job->msg_cursor == 20U);
+    mtx_took_all(v);
+    bit26_pair(v, &a, MSVDX_PANIC_REASON_DECODE, bit26, true);
+    CHECK(v->retry_job == a.job && !a.job->done->signaled);
+
+    memset(&REG(MSVDX_TO_MTX_RING), 0, MSVDX_TO_MTX_WORDS * 4U);
+    CHECK(flush_work(&v->retry_work));
+    CHECK(v->active_job == a.job && a.job->fence_val != old_fence);
+    CHECK(a.job->msg_cursor == 16U && a.job->irq_pending == 2U && a.job->acked == 0U);
+    check_ring_flags(0, 16);
+    mtx_took_all(v);
+    reply(v, MSVDX_COMPLETED_ID, a.job->fence_val, 0, true);
+    CHECK(v->active_job == a.job && !a.job->done->signaled);
+    CHECK(a.job->msg_cursor == 20U && a.job->irq_pending == 1U && a.job->acked == 8U);
+    check_ring_flags(16, 20);
+    mtx_took_all(v);
+    reply(v, MSVDX_COMPLETED_ID, a.job->fence_val, 0, true);
+    CHECK(v->active_job == a.job && !a.job->done->signaled && !v->completed_count);
+    complete(v, &a);
+    CHECK(!v->active_job && a.job->done->signaled && !a.job->done->error);
+    CHECK(!a.s_fence.finished.error && v->completed_count == 1 && v->failed_count == 0);
+    CHECK(v->resubmit.count == 1 && v->resubmit.ok == 1 && v->state == VIDEO_READY);
     drop_job(&a);
     CHECK(job_resources_released(&a));
     CHECK(unit_unload());
@@ -2457,13 +2587,16 @@ static bool rendec_words(struct msvdx_cmd_writer *w, u32 reg, const u32 *words, 
     return ok && msvdx_cmd_rendec_chunk_end(w);
 }
 
+/* The picture's rows: 512 bytes, or 1280, which only some chips decode. */
+static bool rows_1280;
+
 static void build_picture(u8 *cmd)
 {
     const struct msvdx_cmd_layout layout = {cmd, JOB_VA, PAGE_SIZE, PAGE_SIZE, 8, 2 * PAGE_SIZE, 1};
     const u32 entropy = 0x0bU, size = 63U << 12 | 63U, luma = SURFACE_VA;
-    const u32 chroma = SURFACE_VA + 512U * 64U;
-    /* OPERATING_MODE: 512-byte rows, MPEG-2 */
-    const u32 mode = 4U << 24 | 1U << 20 | 3U << 16 | 1U << 13 | 1U << 12;
+    const u32 chroma = SURFACE_VA + (rows_1280 ? 1280U : 512U) * 64U;
+    /* OPERATING_MODE: the rows, MPEG-2 */
+    const u32 mode = (rows_1280 ? 2U : 4U) << 24 | 1U << 20 | 3U << 16 | 1U << 13 | 1U << 12;
     const u32 frame[] = {size, size, mode, luma, chroma, luma, luma}, range_map[] = {luma, chroma};
     const u32 geometry[] = {3, 3, 0, 0, 0x13, 1};
     struct msvdx_cmd_writer w;
@@ -2494,7 +2627,7 @@ static void client_open(struct client *c)
     } bos[] = {
         {JOB_VA, 3 * PAGE_SIZE, 0},
         {BITSTREAM_VA, PAGE_SIZE, 0},
-        {SURFACE_VA, 512 * 96, POULSBACK_VIDEO_BO_WRITE},
+        {SURFACE_VA, 1280 * 96, POULSBACK_VIDEO_BO_WRITE},
         {SPARE_VA, PAGE_SIZE, 0},
     };
     unsigned i;
@@ -2621,8 +2754,7 @@ static void test_submit_accepted(void)
         const struct drm_gem_object *obj = &c.bo[i].obj;
 
         CHECK(obj->refs == 1 && obj->resv->fence == out && !obj->resv->locked);
-        CHECK(obj->waits_for_reads == (i == 2) &&
-              obj->resv->usage == (i == 2 ? DMA_RESV_USAGE_WRITE : DMA_RESV_USAGE_READ));
+        CHECK(obj->resv->usage == (i == 2 ? DMA_RESV_USAGE_WRITE : DMA_RESV_USAGE_READ));
     }
     CHECK(poulsback_file_video(&c.file)->queued == t.job->charge && t.job->charge);
 
@@ -2718,12 +2850,98 @@ static void test_submit_refused(void)
     CHECK(unit_unload());
 }
 
+/* The one fence in one BO's reservation that a picture waits for: a reader's on the picture's
+ * target, a writer's on every BO, neither once signalled or of the file's own entity. */
+static void test_submit_waits(void)
+{
+    static struct client c;
+    unsigned i;
+
+    bring_up();
+    client_open(&c);
+    for (i = 0; i < 8 * ARRAY_SIZE(c.bo); i++) {
+        const bool own = i & 1U, signaled = i & 2U, reads = i & 4U;
+        struct dma_fence held = {.refs = 1, .signaled = signaled};
+        struct dma_resv *resv = c.bo[i / 8].obj.resv;
+        struct test_job t;
+
+        if (own) /* the first submit made the file's state */
+            held.context = poulsback_file_video(&c.file)->entity.fence_context + 1U;
+        resv->held = &held;
+        resv->held_usage = reads ? DMA_RESV_USAGE_READ : DMA_RESV_USAGE_WRITE;
+        CHECK(submit(&c) == 0);
+        t = queued_job();
+        CHECK(t.job->base.dependencies.dep ==
+              (own || signaled || (reads && i / 8 != 2) ? NULL : &held));
+        drop_job(&t);
+        CHECK(held.refs == 1);
+        resv->held = NULL;
+    }
+    poulsback_video_file_close(&c.file);
+    file_vm = NULL;
+    CHECK(unit_unload());
+}
+
+/* Where a listed BO may lie, by core: the images' range only without a 2D core, up to its last page
+ * and not over the guard. A picture decoded there is mapped in the unit's directory. */
+static void test_submit_ranges(void)
+{
+    static const struct poulsback_gpu sgx545_gpu = {.layout = &poulsback_vm_sgx545};
+    static const struct {
+        u64 va, size;
+        bool sgx535, sgx545;
+    } rows[] = {
+        {SPARE_VA, PAGE_SIZE, true, true},
+        {0xcfffe000U, PAGE_SIZE, true, true},
+        {0xcfffe000U, 2 * PAGE_SIZE, false, false}, /* the general class's guard */
+        {0xd0000000U, PAGE_SIZE, false, false},     /* the 2D scratch page */
+        {0xd0001000U, PAGE_SIZE, false, false},     /* SGX535's images */
+        {0x50000000U, PAGE_SIZE, false, false},     /* its depth buffers */
+        {0xeffff000U, 2 * PAGE_SIZE, false, false},
+        {0xf0000000U, PAGE_SIZE, false, true},
+        {0xffffe000U, PAGE_SIZE, false, true},
+        {0xffffe000U, 2 * PAGE_SIZE, false, false}, /* the last page stays unmapped */
+        {0xfffff000U, PAGE_SIZE, false, false},
+        {0xf0000000U, 0xffffffffU, false, false},
+        {0x1f0000000U, PAGE_SIZE, false, false},
+    };
+    struct poulsback_video *v = bring_up();
+    static struct client c;
+    struct test_job t;
+    unsigned i, core;
+
+    for (core = 0; core < 2; core++) {
+        mock_gpu = core ? &sgx545_gpu : &sgx535_gpu;
+        for (i = 0; i < ARRAY_SIZE(rows); i++) {
+            client_open(&c);
+            /* The file has its video state and its context's page already. */
+            CHECK(submit(&c) == 0);
+            t = queued_job();
+            drop_job(&t);
+            c.bo[3].va = rows[i].va;
+            c.bo[3].size = rows[i].size;
+            if (core ? rows[i].sgx545 : rows[i].sgx535) {
+                CHECK(submit(&c) == 0);
+                t = queued_job();
+                drop_job(&t);
+            } else {
+                refused(&c, -EINVAL, "range");
+            }
+            poulsback_video_file_close(&c.file);
+        }
+    }
+    mock_gpu = &sgx535_gpu;
+    CHECK(v->state == VIDEO_READY);
+    file_vm = NULL;
+    CHECK(unit_unload());
+}
+
 /* Each allocation of a file's first submit, then each call from the scheduler's job to the last
  * BO's dependencies, fails once: the errno, no charge, and nothing left at the file's close. */
 static void submit_fault_case(unsigned *fail_in, int err)
 {
     static struct client c;
-    struct dma_fence in = {.refs = 1};
+    struct dma_fence in = {.refs = 1}, held = {.refs = 1};
     unsigned n;
 
     bring_up();
@@ -2736,6 +2954,7 @@ static void submit_fault_case(unsigned *fail_in, int err)
         int ret;
 
         client_open(&c);
+        c.bo[3].obj.resv->held = &held; /* a writer's */
         c.args.in_syncobj = 1;
         c.args.out_syncobj = 2;
         before = ledger(&c);
@@ -2753,7 +2972,7 @@ static void submit_fault_case(unsigned *fail_in, int err)
         vf = poulsback_file_video(&c.file);
         CHECK(!vf || !vf->queued);
         poulsback_video_file_close(&c.file);
-        CHECK(same(before, ledger(&c)));
+        CHECK(same(before, ledger(&c)) && held.refs == 1);
         if (done || ret != err)
             break;
     }
@@ -2781,6 +3000,52 @@ static void test_first_load_fails(void)
     CHECK(video_ensure_init(&drm, false, false) == v && v->state == VIDEO_WEDGED);
     CHECK(writes == w && boots == booted && poulsback_video_held(&drm));
     CHECK(!unit_unload());
+}
+
+/* A unit that is gone from the Nth read of its first load (0), a resume (1) or a suspend (2) on: HOLD,
+ * which does not even mask its interrupt, and nothing touches it afterwards: no interrupt, sleep,
+ * resume, use or unload. */
+static void test_unit_gone(int which)
+{
+    unsigned n;
+
+    for (n = 1; n < 200; n++) {
+        struct poulsback_video *v;
+        bool reached;
+        int ret = 0;
+
+        reboot();
+        memset(regs, 0, sizeof(regs));
+        REG(MSVDX_CORE_ID) = 0x0303807fU;
+        v = which ? bring_up() : NULL;
+        if (which == 1)
+            CHECK(!poulsback_video_sleep_prepare(&drm) && !poulsback_video_sleep_suspend(&drm));
+        gone_masked = false;
+        gone_in = which ? n : n + 2U; /* the probe's two reads refuse without a HOLD */
+        if (which == 0)
+            v = video_ensure_init(&drm, false, false);
+        else if (which == 1)
+            ret = poulsback_video_sleep_resume(&drm, 0);
+        else
+            ret = poulsback_video_sleep_prepare(&drm);
+        reached = unit_gone;
+        gone_in = 0;
+        if (reached && v->hw.gone) {
+            CHECK(v->state == VIDEO_WEDGED && !v->hw.fw_ready && (!which || ret) && !gone_masked);
+            gone_touches = 0;
+            poulsback_video_irq(&drm);
+            CHECK(poulsback_video_sleep_prepare(&drm) && poulsback_video_sleep_suspend(&drm));
+            (void)poulsback_video_sleep_resume(&drm, 0);
+            poulsback_video_sleep_complete(&drm);
+            CHECK(video_ensure_init(&drm, false, false) == v && !unit_unload());
+            CHECK(!gone_touches);
+        }
+        unit_gone = false;
+        if (!reached)
+            break;
+    }
+    CHECK(n > 20 && n < 200);
+    reboot();
 }
 
 /* What a legal submit is refused for: a removed device, a unit that does not answer
@@ -2898,20 +3163,28 @@ static u8 run_submit(struct poulsback_video *v, struct client *c, u64 *id)
 }
 
 /* Two open files decode with the same context ID. A file's next job goes on with the unit's state;
- * the other file's first job gets zeroed RENDEC pages, programmed once, and a new tag. */
-static void test_change_of_file(void)
+ * the other file's first job gets zeroed RENDEC pages and a new tag. The RENDEC's registers are
+ * programmed once more, on a chip with rendec_at_load only by a load. */
+static void change_of_file_case(const struct psb_ops *ops)
 {
-    struct poulsback_video *v = bring_up();
+    const unsigned programmed = ops->msvdx->rendec_at_load ? 0 : 1;
+    struct poulsback_video *v;
     static struct client a, b;
-    u8 *first = page_address(v->hw.rendec_pages[0]);
-    u8 *last = page_address(v->hw.rendec_pages[MSVDX_RENDEC_TOTAL_PAGES - 1]);
+    u8 *first, *last;
     u64 id_a, id;
     unsigned w;
     u8 tag;
 
+    mock_dev_priv.ops = ops;
+    mock_dev_priv.vdc_reg = &mock_dev_priv;
+    w = writes;
+    v = bring_up();
+    first = page_address(v->hw.rendec_pages[0]);
+    last = page_address(v->hw.rendec_pages[MSVDX_RENDEC_TOTAL_PAGES - 1]);
     client_open(&a);
     client_open(&b);
     tag = run_submit(v, &a, &id_a);
+    CHECK(writes_of(w, MSVDX_RENDEC_CONTROL0, false, 1U) == 1U + programmed);
     *first = *last = 0xa5;
     w = writes;
     CHECK(run_submit(v, &a, &id) == tag && id == id_a);
@@ -2921,11 +3194,14 @@ static void test_change_of_file(void)
     CHECK(run_submit(v, &b, &id) != tag);
     CHECK(id != id_a);
     CHECK(!*first && !*last);
-    CHECK(writes_of(w, MSVDX_RENDEC_CONTROL0, false, 1U) == 1U);
+    CHECK(writes_of(w, MSVDX_RENDEC_BASE_ADDR0, true, 0) == programmed);
+    CHECK(writes_of(w, MSVDX_RENDEC_CONTROL0, false, 1U) == programmed);
     poulsback_video_file_close(&a.file);
     poulsback_video_file_close(&b.file);
     file_vm = NULL;
     CHECK(unit_unload());
+    mock_dev_priv.vdc_reg = NULL;
+    mock_dev_priv.ops = &mock_poulsbo_ops;
 }
 
 /* An unmap in the space of the job that runs invalidates the unit's translations, in another space
@@ -3008,11 +3284,12 @@ static void test_sleep_cycle(void)
 
 /* CASE 0: the platform's restore failed: HOLD, the unit left off and untouched. 1: the resume's
  * boot fails: its error and HOLD. 2: a fault between the thaw and the power-off: HOLD, and the
- * suspend refuses with the unit on. Complete then unparks the scheduler and retries no boot. */
+ * suspend refuses with the unit on. 3: the resume gets no power, as behind Cedarview's open port:
+ * its error and HOLD, the unit untouched. Complete then unparks the scheduler and retries no boot. */
 static void sleep_failure_case(int which)
 {
     struct poulsback_video *v = bring_up();
-    unsigned w, offs, booted;
+    unsigned w, offs, booted, logged;
 
     CHECK(poulsback_video_sleep_prepare(&drm) == 0 && poulsback_video_sleep_suspend(&drm) == 0);
     offs = mock_power_offs;
@@ -3024,6 +3301,14 @@ static void sleep_failure_case(int which)
         boot_error = -ETIMEDOUT;
         CHECK(poulsback_video_sleep_resume(&drm, 0) == -ETIMEDOUT);
         boot_error = 0;
+    } else if (which == 3) {
+        mock_power_on_ret = -ENODEV;
+        gone_in = 1; /* any read of the unit shows */
+        logged = errsite_hits;
+        CHECK(poulsback_video_sleep_resume(&drm, 0) == -ENODEV && errsite_hits == logged);
+        CHECK(!mmio_writes_since(w) && gone_in == 1 && !v->hw.power_on && !mock_route_open);
+        gone_in = 0;
+        mock_power_on_ret = 0;
     } else {
         CHECK(poulsback_video_sleep_resume(&drm, 0) == 0);
         msvdx_event(MSVDX_IRQ_MMU_FAULT);
@@ -3059,6 +3344,165 @@ static void test_watchdog_line(void)
     }
     CHECK(strstr(mock_drm_line, "/00001234/") && strstr(mock_drm_line, "fe=820 "));
     CHECK(unit_unload());
+}
+
+/* A failed picture's line has the unit's own words. Nothing is read behind the first all ones,
+ * and the MTX's word only with every clock on. */
+static void test_failed_line(void)
+{
+    struct poulsback_video *v = bring_up();
+    struct test_job t;
+    char want[96];
+    u32 words[4];
+    unsigned i;
+
+    make_job(&t, 1);
+    run(&t);
+    REG(MSVDX_MMU_STATUS) = 0x5678;
+    REG(MSVDX_MTX_ENABLE) = 0x5;
+    fail_job(v, &t);
+    snprintf(want, sizeof(want), " clk=0x%08x mmu=0x00005678 mreq=0x00000000 en=0x00000005",
+             MSVDX_CLK_ALL);
+    CHECK(strstr(mock_drm_line, "MSVDX CMD_FAILED fence=0x") && strstr(mock_drm_line, want));
+    drop_job(&t);
+
+    REG(MSVDX_MAN_CLK_ENABLE) = MSVDX_CLK_MINIMAL;
+    video_read_unit_words(&v->hw, words);
+    CHECK(words[0] == MSVDX_CLK_MINIMAL && words[1] == 0x5678 && !words[2] && words[3] == U32_MAX);
+    REG(MSVDX_MAN_CLK_ENABLE) = MSVDX_CLK_ALL;
+    /* The unit is gone at the first word, at the second, at the third, at the last. */
+    for (i = 1; i <= 4; i++) {
+        gone_in = i;
+        gone_touches = 0;
+        video_read_unit_words(&v->hw, words);
+        CHECK(unit_gone && !gone_touches && words[i - 1U] == U32_MAX && words[3] == U32_MAX);
+        CHECK(i == 1 || words[0] == MSVDX_CLK_ALL);
+        unit_gone = false;
+    }
+    gone_in = 0;
+    CHECK(unit_unload());
+}
+
+/* Every message of a picture fails: the first has the full line, those behind it are said once for
+ * each interrupt, with their number and the bits of all their statuses. A fence that failed no
+ * picture has a line of its own, behind the number. While a picture is on the unit, the failure of
+ * another one is HOLD. */
+static void test_further_failures_line(void)
+{
+    static const u32 stray = 0x4711;
+    struct poulsback_video *v = bring_up();
+    struct test_job t, b;
+    char want[96];
+    unsigned i, lines;
+
+    /* None failed yet: fence 0 is no picture's. */
+    reply(v, MSVDX_FAILED_ID, 0, 0, true);
+    CHECK(strstr(mock_drm_line, "MSVDX CMD_FAILED fence=0x00000000 irq=0x00000000\n"));
+
+    make_long_job(&t, 9);
+    run(&t);
+    lines = mock_warn_lines;
+    for (i = 0; i < 9; i++)
+        reply(v, MSVDX_FAILED_ID, t.job->fence_val, i == 3 ? 0x4000 : i == 5 ? 0x20 : 0, i == 8);
+    snprintf(want, sizeof(want), "MSVDX CMD_FAILED fence=0x%08x irq=0x00004020, 8 more of this",
+             t.job->fence_val);
+    CHECK(mock_warn_lines == lines + 2 && strstr(mock_drm_line, want));
+    CHECK(v->failed_count == 1 && t.job->done->error == -EIO && v->state == VIDEO_READY);
+
+    /* In a later interrupt the count starts anew; without one there is no line. */
+    reply(v, MSVDX_FAILED_ID, t.job->fence_val, 0x1, true);
+    CHECK(mock_warn_lines == lines + 3 && strstr(mock_drm_line, "irq=0x00000001, 1 more of this"));
+    reply(v, MSVDX_COMPLETED_ID, t.job->fence_val, 0, true);
+    CHECK(mock_warn_lines == lines + 3);
+
+    reply(v, MSVDX_FAILED_ID, t.job->fence_val, 0x2, false);
+    reply(v, MSVDX_FAILED_ID, stray, 0, false);
+    reply(v, MSVDX_FAILED_ID, t.job->fence_val, 0x4, true);
+    CHECK(mock_warn_lines == lines + 6 && strstr(mock_drm_line, "irq=0x00000004, 1 more of this"));
+    /* The HW_PANIC behind them asks for a reset; a second one is HOLD, which keeps the number. */
+    for (i = 0; i < 2; i++) {
+        reply(v, MSVDX_FAILED_ID, t.job->fence_val, 0, false);
+        reply(v, MSVDX_PANIC_ID, MSVDX_PANIC_REASON_DECODE, 0, true);
+        CHECK(mock_warn_lines == lines + 7 + i && strstr(mock_drm_line, ", 1 more of this"));
+        CHECK(v->state == (i ? VIDEO_WEDGED : VIDEO_READY));
+    }
+    drop_job(&t);
+    CHECK(!unit_unload());
+    reboot();
+
+    v = bring_up();
+    make_job(&t, 1);
+    run(&t);
+    fail_job(v, &t);
+    make_job(&b, 1);
+    run(&b);
+    lines = mock_warn_lines;
+    reply(v, MSVDX_FAILED_ID, t.job->fence_val, 0, true);
+    CHECK(v->state == VIDEO_WEDGED && mock_warn_lines == lines + 1);
+    CHECK(!strstr(mock_drm_line, "more of this"));
+    drop_job(&t);
+    drop_job(&b);
+    CHECK(!unit_unload());
+    reboot();
+
+    /* A broken ring behind them is HOLD, and keeps the number, too. */
+    v = bring_up();
+    make_job(&t, 1);
+    run(&t);
+    fail_job(v, &t);
+    lines = mock_warn_lines;
+    reply(v, MSVDX_FAILED_ID, t.job->fence_val, 0, false);
+    reply(v, 0, 0, 0, true);
+    CHECK(v->state == VIDEO_WEDGED && mock_warn_lines == lines + 1);
+    CHECK(strstr(mock_drm_line, ", 1 more of this"));
+    drop_job(&t);
+    CHECK(!unit_unload());
+    reboot();
+}
+
+/* The lines of a timeout, an MMU fault and a HOLD name the picture; a HOLD without one says so.
+ * FAULT: an MMU fault, not a timeout. WAITING: the picture is between its CMD_FAILED and the
+ * HW_PANIC, no job is active, and the timeout finds a fault no interrupt told. */
+static void test_lines_name_the_picture(void)
+{
+    struct poulsback_video *v;
+    struct test_job t;
+    char want[48];
+    unsigned i;
+
+    for (i = 0; i < 4; i++) {
+        const bool fault = i & 1, waiting = i & 2;
+
+        v = bring_up();
+        make_job(&t, 1);
+        t.job->codec = MSVDX_VALIDATE_CODEC_MPEG2;
+        run(&t);
+        snprintf(want, sizeof(want), "fence=0x%08x codec=mpeg2", t.job->fence_val);
+        if (waiting) {
+            reply(v, MSVDX_FAILED_ID, t.job->fence_val, bit26, true);
+            CHECK(!v->active_job && v->retry_job == t.job && !t.job->retry_queued);
+        }
+        mock_drm_errors = 0;
+        if (fault || waiting) {
+            REG(MSVDX_MMU_STATUS) = fault_unmapped;
+            REG(MSVDX_INTERRUPT_STATUS) |= MSVDX_IRQ_MMU_FAULT;
+        }
+        if (fault)
+            poulsback_video_irq(&drm);
+        else
+            time_out(v, t.job);
+        CHECK(strstr(mock_drm_first_error, fault ? "MSVDX MMU fault" : "MSVDX job timeout: irq=") &&
+              strstr(mock_drm_first_error, want));
+        CHECK(strstr(mock_drm_last_error, "entered HOLD") && strstr(mock_drm_last_error, want));
+        drop_job(&t);
+        CHECK(!unit_unload());
+        reboot();
+    }
+    v = bring_up();
+    video_wedge(v, -EIO);
+    CHECK(strstr(mock_drm_last_error, "(fence=0x00000000 codec=none)"));
+    CHECK(!unit_unload());
+    reboot();
 }
 
 static const char *metrics_text(void)
@@ -3147,8 +3591,8 @@ static void test_counts_text(void)
 }
 
 /* VIDEO_INFO's boot of an Oak Trail decoder, with the debug mask's dmesg category, notes the
- * clock-gating register, or that it cannot be read: the gate shut, the display's island off, or
- * all ones. The model aborts on a read without the display's power. */
+ * clock-gating register, or that it cannot be read: the gate shut, the display's island off, all
+ * ones, or a board whose PUnit ports were refused at load. The model aborts on a read without the display's power. */
 static void oaktrail_note_case(int which)
 {
     char want[64] = "unavailable";
@@ -3156,15 +3600,16 @@ static void oaktrail_note_case(int which)
 
     memset(regs, 0, sizeof(regs));
     REG(MSVDX_CORE_ID) = 0x0303807fU;
-    mock_lincroft = true;
+    mock_dev_priv.ops = &mock_oaktrail_ops;
     mock_debug_mask = SGX535_DEBUG_DMESG;
     mock_dev_priv.vdc_reg = &mock_dev_priv;
-    mock_dev_priv.ospm_base = 0x1000;
-    mock_dev_priv.apm_base = 0x2000;
+    mock_dev_priv.ospm_base = which == 4 ? 0 : 0x1000;
+    mock_dev_priv.apm_base = which == 4 ? 0 : 0x2000;
     mock_vdc_clockgating = which == 3 ? U32_MAX : 0x00f00000U;
     mock_display_off = which == 1;
     mock_pm_sss = which == 2 ? PSB_PWRGT_DISPLAY_MASK : 0;
-    CHECK(info_caps(&gen) & POULSBACK_VIDEO_CAP_FW_READY);
+    CHECK((info_caps(&gen) & (POULSBACK_VIDEO_CAP_FW_READY | POULSBACK_VIDEO_CAP_STRIDE_1280)) ==
+          (POULSBACK_VIDEO_CAP_FW_READY | POULSBACK_VIDEO_CAP_STRIDE_1280));
     if (which == 0)
         snprintf(want, sizeof(want), "0x%08x", 0x00f00000U | MSVDX_VDC_CLOCKGATING_DISABLE);
     CHECK(strstr(mock_drm_line, "MSVDX Oak Trail VDC clock gating") && strstr(mock_drm_line, want));
@@ -3176,11 +3621,11 @@ static void oaktrail_note_case(int which)
     mock_dev_priv.ospm_base = 0;
     mock_dev_priv.apm_base = 0;
     mock_debug_mask = 0;
-    mock_lincroft = false;
+    mock_dev_priv.ops = &mock_poulsbo_ops;
 }
 
 /* HW-TNC-011: Tunnel Creek without power ports: the decoder boots, INFO offers no 1280 stride and a
- * job's timeout still reports the display controller's words. */
+ * job's timeout still reports the display controller's words. Oak Trail's note stays Oak Trail's. */
 static void test_tunnel_creek(void)
 {
     struct poulsback_video_info info = {.abi = POULSBACK_VIDEO_ABI};
@@ -3188,7 +3633,8 @@ static void test_tunnel_creek(void)
 
     memset(regs, 0, sizeof(regs));
     REG(MSVDX_CORE_ID) = 0x0303807fU;
-    mock_lincroft = mock_tnc = true;
+    mock_dev_priv.ops = &mock_tunnel_creek_ops;
+    mock_debug_mask = SGX535_DEBUG_DMESG;
     mock_dev_priv.vdc_reg = &mock_dev_priv;
     CHECK(!mock_dev_priv.ospm_base && !mock_dev_priv.apm_base);
     mock_vdc_clockgating = 0;
@@ -3198,12 +3644,14 @@ static void test_tunnel_creek(void)
     CHECK(info.stride_mask == (POULSBACK_VIDEO_STRIDE_512 | POULSBACK_VIDEO_STRIDE_1024 |
                                POULSBACK_VIDEO_STRIDE_2048 | POULSBACK_VIDEO_STRIDE_4096));
     CHECK(video_vdc_readable(rcu_dereference(video)));
-    CHECK(video_read_oaktrail_vdc(rcu_dereference(video), &cg, &lp));
+    CHECK(video_read_vdc_clocks(rcu_dereference(video), &cg, &lp));
     CHECK(cg == MSVDX_VDC_CLOCKGATING_DISABLE);
+    CHECK(!strstr(mock_drm_line, "Oak Trail"));
+    mock_debug_mask = 0;
     CHECK(!mock_display_users && !mock_power_users);
     CHECK(unit_unload());
     mock_dev_priv.vdc_reg = NULL;
-    mock_lincroft = mock_tnc = false;
+    mock_dev_priv.ops = &mock_poulsbo_ops;
 }
 
 /* The debugfs file shows the scratch word the last reply took and touches no register: an idle unit
@@ -3299,10 +3747,76 @@ static void test_idle_fault_clocks(void)
     CHECK(!unit_unload() && poulsback_video_held(&drm));
 }
 
+/* What a chip's record says, seen from outside: the registers' place in BAR0, VIDEO_INFO's strides
+ * and what a submit takes, and the display's power held around a firmware boot only
+ * where the display controller gates the decoder's clocks, and around a reload only where the gate
+ * depends on power islands. */
+static void chip_record_case(const struct psb_ops *ops, u64 mmio_phys, size_t mmio_size,
+                             u32 strides, bool gated)
+{
+    struct poulsback_video_info info = {.abi = POULSBACK_VIDEO_ABI};
+    static struct client c;
+    struct test_job a, b;
+    unsigned gets = mock_display_gets;
+
+    memset(regs, 0, sizeof(regs));
+    REG(MSVDX_CORE_ID) = 0x0303807fU;
+    mock_dev_priv.ops = ops;
+    mock_dev_priv.vdc_phys_start = 0xfd600000U;
+    mock_dev_priv.vdc_reg = &mock_dev_priv;
+    mock_dev_priv.ospm_base = ops == &mock_oaktrail_ops ? 0x1000 : 0;
+    mock_dev_priv.apm_base = ops == &mock_oaktrail_ops ? 0x2000 : 0;
+    CHECK(poulsback_video_info_ioctl(&drm, &info, NULL) == 0);
+    CHECK(mock_ioremap_phys == mmio_phys && mock_ioremap_size == mmio_size);
+    CHECK(info.stride_mask == strides);
+    CHECK(!(info.caps & POULSBACK_VIDEO_CAP_STRIDE_1280) ==
+          !(strides & POULSBACK_VIDEO_STRIDE_1280));
+    CHECK(mock_display_gets == gets + gated);
+
+    make_job(&a, 1);
+    run(&a);
+    fail_job(video, &a);
+    drop_job(&a);
+    gets = mock_display_gets;
+    make_job(&b, 1);
+    run(&b);
+    CHECK(video->reset_count == 1 && mock_display_gets == gets + (ops == &mock_oaktrail_ops));
+    complete(video, &b);
+    drop_job(&b);
+
+    client_open(&c);
+    CHECK(submit(&c) == 0);
+    a = queued_job();
+    drop_job(&a);
+    rows_1280 = true;
+    build_picture(c.cmd);
+    rows_1280 = false;
+    if (strides & POULSBACK_VIDEO_STRIDE_1280) {
+        CHECK(submit(&c) == 0);
+        a = queued_job();
+        drop_job(&a);
+    } else {
+        refused(&c, -EINVAL, "1280-byte rows");
+    }
+    poulsback_video_file_close(&c.file);
+    file_vm = NULL;
+    CHECK(!mock_display_users && !mock_power_users && unit_unload());
+    mock_dev_priv.vdc_phys_start = 0;
+    mock_dev_priv.vdc_reg = NULL;
+    mock_dev_priv.ospm_base = 0;
+    mock_dev_priv.apm_base = 0;
+    mock_dev_priv.ops = &mock_poulsbo_ops;
+}
+
 int main(void)
 {
     /* Each held unit stays registered (as until reboot): start each case on a
      * fresh device pointer by forgetting the held one. */
+    test_no_decoder();
+    test_decoder_without_power();
+    chip_record_case(&mock_poulsbo_ops, 0xfd650000U, 0x8000U, 0xfU, false);
+    chip_record_case(&mock_oaktrail_ops, 0xfd690000U, 0x10000U, 0x1fU, true);
+    chip_record_case(&mock_tunnel_creek_ops, 0xfd690000U, 0x10000U, 0xfU, true);
     test_failed_job_owned_until_reload();
     test_failed_job_released_by_suspend_and_unload();
     test_hold_keeps_failed_job();
@@ -3343,6 +3857,8 @@ int main(void)
     }
     reboot();
     test_feed_window();
+    reboot();
+    test_retry_feed_window();
     reboot();
     test_submit_limits();
     reboot();
@@ -3409,27 +3925,36 @@ int main(void)
     test_unload_keeps_closed_state();
     reboot();
     test_submit_accepted();
+    test_submit_waits();
     test_submit_refused();
+    test_submit_ranges();
     submit_fault_case(&alloc_fail_in, -ENOMEM);
     submit_fault_case(&mock_step_fail_in, -EINTR);
     test_first_load_fails();
+    test_unit_gone(0);
+    test_unit_gone(1);
+    test_unit_gone(2);
     reboot();
     test_submit_unavailable();
     reboot();
     test_submit_state_page();
-    test_change_of_file();
+    change_of_file_case(&mock_poulsbo_ops);
+    change_of_file_case(&mock_cedarview_ops);
     test_vm_unmapped();
     reboot();
     test_route_opened_after_resume();
     test_sleep_cycle();
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         sleep_failure_case(i);
         reboot();
     }
     test_watchdog_line();
+    test_failed_line();
+    test_further_failures_line();
+    test_lines_name_the_picture();
     test_counts_text();
     reboot();
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < 5; i++)
         oaktrail_note_case(i);
     test_tunnel_creek();
     printf("video: %u checks, %u failures\n", checks, failures);

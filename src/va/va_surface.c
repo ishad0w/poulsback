@@ -252,12 +252,16 @@ static uint32_t nv12_layout(const struct pb_va_driver *drv, uint32_t width, uint
     return stride;
 }
 
+/* The 3D core samples a surface, so without a 2D core it lies among the images. With one it is of
+ * the general class, where MSVDX may write, and the 2D core gets a view. */
 static struct pb_va_shared_bo *surface_bo_alloc(struct pb_va_driver *drv, uint32_t bytes)
 {
+    const struct pb_va_ops *ops = &drv->ops;
     struct pb_va_shared_bo *sb = (struct pb_va_shared_bo *)calloc(1u, sizeof(*sb));
     if (!sb)
         return NULL;
-    if (!drv->ops.bo_alloc(drv->ops.user, drv->drm_fd, bytes, true, &sb->bo)) {
+    if (!(drv->info.no_2d_core ? ops->bo_alloc_image(ops->user, drv->drm_fd, bytes, &sb->bo)
+                               : ops->bo_alloc(ops->user, drv->drm_fd, bytes, true, &sb->bo))) {
         free(sb);
         return NULL;
     }

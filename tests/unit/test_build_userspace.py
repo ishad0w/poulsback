@@ -294,6 +294,9 @@ class BuildGraphTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "linux", "Linux subreaper required for fixture cleanup")
     def test_timeout_bounds_detached_descendant_inherited_pipes(self):
+        # The runner's own limits grow with the scale; the child outlives the bound below, so
+        # that a runner that waits for the pipes' end misses it at every scale.
+        scale = int(os.environ.get("POULSBACK_CPU_TIME_SCALE", "1"))
         source, binary = self.root / "detached.c", self.root / "detached"
         pid_file = self.root / "detached.pid"
         source.write_text(
@@ -305,7 +308,7 @@ class BuildGraphTests(unittest.TestCase):
             'FILE *f=fopen("detached.pid","w");if(!f)return 3;'
             'fprintf(f,"%ld\\n",(long)getpid());fclose(f);'
             'puts("DETACHED");fflush(stdout);fputs("DETACHED-ERROR\\n",stderr);'
-            "sleep(3);return 0;}sleep(4);return 0;}\n"
+            f"sleep({3 * scale});return 0;}}sleep({4 * scale});return 0;}}\n"
         )
         subprocess.run([CC, "-std=c11", str(source), "-o", str(binary)], check=True)
         directory = self.output / "runs/000001"
@@ -323,7 +326,7 @@ class BuildGraphTests(unittest.TestCase):
             begin = time.monotonic()
             with self.assertRaisesRegex(RuntimeError, "timed out"):
                 runner.run([str(binary)], "detached", "test")
-            self.assertLess(time.monotonic() - begin, 2.0)
+            self.assertLess(time.monotonic() - begin, 2.0 * scale)
             child = report["commands"][-1]
             self.assertTrue(child["timed_out"])
             self.assertTrue(child["reaped"])

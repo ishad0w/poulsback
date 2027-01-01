@@ -13,13 +13,13 @@ struct drm_device;
 struct msvdx_reply;
 struct msvdx_validate_bo;
 struct page;
+struct poulsback_msvdx_platform;
 struct poulsback_vm;
 
 struct poulsback_msvdx_hw {
 	void __iomem *regs;
-	enum msvdx_fw_chip chip;
-	u32 mmio_base, mmio_size;
-	u32 chip_id, core_id, core_rev, stride_mask;
+	const struct poulsback_msvdx_platform *platform;
+	u32 chip_id, core_id, core_rev;
 	u32 ram_bank_bytes;
 	u8 pci_rev;
 	/* The bound directory set and the one the next job is prepared in: each a private
@@ -34,6 +34,8 @@ struct poulsback_msvdx_hw {
 	struct page **rendec_pages;
 	u32 rendec_pde_index, msvdx_pd_phys;
 	bool mapped, power_on, fw_ready;
+	/* A read of the load or reset path gave all ones: nothing answers. No access after it. */
+	bool gone;
 	/* The S3 re-read recoveries since the bind. */
 	struct msvdx_s3_history s3;
 	/* The register an MSVDX_S3_UNREAD left to the next reset (0: none), and those resets'

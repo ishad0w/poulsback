@@ -4,22 +4,23 @@
 
 # Run in the native Debian build image with apt-utils. Sign Release separately.
 set -eu
-test "$#" -eq 3
+test "$#" -eq 4
 suite=$1
 packages=$2
 repo=$3
+arch=$4
 test ! -e "$repo"
-mkdir -p "$repo/pool/main" "$repo/dists/$suite/main/binary-i386"
+mkdir -p "$repo/pool/main" "$repo/dists/$suite/main/binary-$arch"
 cp "$packages"/*.deb "$repo/pool/main/"
 cd "$repo"
-index="dists/$suite/main/binary-i386"
+index="dists/$suite/main/binary-$arch"
 apt-ftparchive packages pool > "$index/Packages"
 gzip -n -c "$index/Packages" > "$index/Packages.gz"
 apt-ftparchive \
     -o "APT::FTPArchive::Release::Origin=Poulsback" \
     -o "APT::FTPArchive::Release::Suite=$suite" \
     -o "APT::FTPArchive::Release::Codename=$suite" \
-    -o "APT::FTPArchive::Release::Architectures=i386" \
+    -o "APT::FTPArchive::Release::Architectures=$arch" \
     -o "APT::FTPArchive::Release::Components=main" \
     -o "APT::FTPArchive::Release::Acquire-By-Hash=yes" \
     release "dists/$suite" > Release

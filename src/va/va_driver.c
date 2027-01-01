@@ -1965,7 +1965,9 @@ VAStatus pb_va_init_with_ops(VADriverContextP ctx, int drm_fd, const struct pb_v
     drv->trace = poulsback_env_on("POULSBACK_TRACE", &trace);
     drv->ops = *ops;
     drv->info = info;
-    drv->read_2d = pb_va_read_2d_default(secure_getenv("POULSBACK_VA_READBACK"));
+    drv->read_2d =
+        !info.no_2d_core && pb_va_read_2d_default(secure_getenv("POULSBACK_VA_READBACK"));
+    drv->skip_2d_off = info.no_2d_core;
     ctx->pDriverData = drv;
     ctx->version_major = VA_MAJOR_VERSION;
     ctx->version_minor = VA_MINOR_VERSION;

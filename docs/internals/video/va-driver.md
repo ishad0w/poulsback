@@ -76,7 +76,8 @@ class establishes.
 
 - `msvdx_proto` encodes or decodes one envelope, classifies one reply, and plans one
   host-ring insertion, including any wrap padding. Its stamping helper walks the
-  already validated render envelopes and updates their page-directory, context and fence fields.
+  already validated render envelopes and updates their page-directory, context, fence and
+  interim reply fields.
   Whole-picture validation and bounds belong to `msvdx_validate`.
   The [envelope and descriptor contract](protocol.md) and
   [reference vectors](../../../tests/vectors/msvdx-video/README.md) cover the CPU helpers.
@@ -106,6 +107,13 @@ as decoders inside other PCI GPUs take command streams through their DRM drivers
 A decoded surface is a buffer object of the client's DRM file, with the same reservation fences
 that the 3D core, the 2D core and the display planes use, so a picture reaches the screen or a GL
 texture without a copy; players reach it through VA-API.
+
+<a id="surfaces"></a>A surface is of the general class on a GPU with a 2D core, where the decoder may
+write only there, and that core reads it through a view. Without one a surface is of the class of
+images, where the 3D core's textures belong ([layout](../kernel/memory.md#fixed-layout)), and the CPU
+does the 2D core's copies. The driver asks the kernel (`GPU_INFO`'s `CAP_2D`) when it starts, and does
+not start where the answer is an error other than `EINVAL`, that of a kernel from before the question.
+Command, bitstream, table and co-located buffers are of the general class on every GPU.
 
 A V4L2 driver would build the firmware's messages in the kernel from parsed codec controls and
 share its pictures with the GPU through dma-buf.
@@ -299,13 +307,48 @@ The presentation paths use the decoded surface as follows.
     A VA call waiting for the X socket can deadlock against a thread holding the display lock
     and waiting for VA. gstreamer-vaapi holds the display lock around each VA call.
 
+### Decoder record
+
+The chips share the decoder core, its registers and the firmware; how a chip wires the core up is
+one `struct poulsback_msvdx_platform`
+([poulsback_msvdx_platform.h](../../../kernel/video/poulsback_msvdx_platform.h)), which the chip's
+`psb_ops` name. The video code reads its fields and never asks which chip it runs on. A chip without
+a record has no decoder here: the video ioctls are refused before anything touches the unit.
+
+| Field | Poulsbo | Oak Trail | Tunnel Creek | Cedarview | Read by |
+| --- | --- | --- | --- | --- | --- |
+| `mmio_base`, `mmio_size` | `0x50000`, 32 KiB | `0x90000`, 64 KiB | As Oak Trail | As Oak Trail | The register mapping |
+| `stride_mask` | 512, 1024, 2048, 4096 | The same and 1280 | As Poulsbo | As Poulsbo | The validator and `VIDEO_INFO` ([row strides](#row-strides)) |
+| `vdc_clock_gate` | 0 | `0x101FF` | `0x101FF` | `0x1FF`: bit 16 reads back 0; that these bits open the gate here is inferred from the older chips | Each firmware load, which sets these bits to open the gate and therefore pins the display's power if it is on; the timeout report |
+| `power_islands` | No | Yes | No | No | Whether the gate's register answers only with the display and decoder islands on; without them the gate opens before the unit's first register access too ([HW-TNC-011](../../re/register.md#hw-tnc-011)) |
+| `idle_clocks` | Yes | No | No | No | Whether the clocks drop to the minimum while the firmware idles |
+| `kick_drain` | No | Yes | Yes | Yes | Whether a read follows the write that starts the firmware on a message |
+| `reset_pulse` | No | No | No | Yes | Each soft reset: the units' bits as a pulse, then the core's, and reads left in flight are HOLD ([reset order](../../hardware/video-firmware.md#failures-and-safety)) |
+| `rendec_at_load` | No | No | No | Yes | A change of file: whether the RENDEC registers stay as the load programmed them, so that only its pages are cleared ([the change of file](#command-and-codec-state-storage)) |
+| `ram_banks` | No | No | No | Yes | Each firmware load: whether the MTX's RAM is measured with the number of banks and the last one's size ([loading](../../hardware/video-firmware.md#loading)) |
+| `fuses` | No | No | No | PCI configuration `0xB4` | The first use, before the unit gets power or an access: bit 0 set means a part without a decoder, bit 1 one for standard definition only. Both are refused by name; a limit on the size would need an answer that VA can read |
+
+The switch of the decoder's power island is not in the record: it is the chip's `msvdx_power` call,
+which a chip without one leaves out. The validator in `src/video/` gets only the stride mask. A
+further chip adds its record and names it.
+
+On Cedarview the call switches nothing. The chip has a power port for the decoder, APM at PUnit
+offset `0x7a`. It is closed on the two boards seen: no request can reach the island, so it is on, as
+at reset. But the record serves every ID from `0x0be0` to `0x0bef`, and where the port is open, a
+read of a unit that is off can hang the bus. So the call reads the port over the message bus before
+the first access, and an open one refuses video, with one line in the log; the display and the engine
+go on. A port that is open only after a system sleep is a decoder that does not come back: HOLD, and
+the wake fails.
+
 ### Submission and validation
 
 The kernel and the VA backend must agree on the video ABI (2), so upgrade them together.
 `DRM_IOCTL_PB_VIDEO_SUBMIT` carries render messages, their command BO
-and every BO the picture touches. Each listed BO belongs to the submitting file's GENERAL
-class. The private MSVDX directory copies the 4 MiB windows for those BOs, and GENERAL
-windows contain no device mappings.
+and every BO the picture touches. The private MSVDX directory copies the whole 4 MiB windows of those
+BOs, so each must lie where a window holds nothing but BOs of the submitting file: in the GENERAL
+class, or, on a core without a 2D core, in the
+[range of images and depth buffers](../kernel/memory.md#fixed-layout). With a 2D core the images'
+first window also holds the file's 2D scratch page, and a BO there is refused.
 
 The kernel validates a copy using [the open validator](../../../src/video/msvdx_validate.c) before
 queueing. It checks render envelopes, flags, macroblock ranges, conditional-skip targets, LLDMA
@@ -316,8 +359,9 @@ and their individual bounds. Each written address must fit a listed BO with the 
 bound-setting register keeps one value per picture, and RENDEC writes stay outside conditional
 skips.
 
-A submission that finds no working decoder fails before that: `ENODEV` when the device is removed,
-`EIO` for a unit without a core ID or in HOLD, which a failed firmware load enters too.
+A submission that finds no working decoder fails before that: `ENODEV` when the device is removed or
+its decoder is refused, `EIO` for a unit without a core ID or in HOLD, which a failed firmware load
+enters too.
 
 Each slice's `SR_SETUP` byte count must equal the total bytes of its bitstream LLDMA chain
 exactly and be below 2^24, and its bit offset must lie inside those bytes and below 2^17, which
@@ -498,6 +542,13 @@ always queues one job.
 A job of another DRM file than the job before it, or the first job after load, reload or resume,
 clears the shared RENDEC pages. Each page is admitted while READY. A page whose clear has been
 admitted may finish after a loss decision.
+
+Then the RENDEC's registers are programmed again, which starts the ring over. On a chip whose record
+has `rendec_at_load` they stay as the load left them, and the ring goes on where the last job ended.
+On Cedarview only the reset starts both ends of the ring over (inferred: programmed a second time, it
+returned no token to the back end, and the picture never ended). Files that take turns decode there
+with the ring left running, for more data than the RENDEC's two buffers hold together (2 MiB and
+512 KiB), estimated from the size of the streams; how far each was filled is not measured.
 
 A separate READY check under the IRQ lock gates the clock and RENDEC register writes. The old
 directory stays bound if HOLD wins before the new bind. The old address-space reference can drop
@@ -701,7 +752,7 @@ the job that took the reset runs on the new image.
 An admitted reset pauses the MSVDX MMU and waits up to 1 ms for its outstanding reads, then
 checks that the MTX and DMA writers stopped, pauses again and waits up to 1 ms more before the
 soft reset ([reset order](../../hardware/video-firmware.md#failures-and-safety)). Each wait logs
-any remainder and the reset continues. That read-drain warning is distinct from failure to stop a
+any remainder and the reset continues, but on a chip whose record has `reset_pulse`, where it is HOLD. That read-drain warning is distinct from failure to stop a
 writer, which enters HOLD.
 
 Suspend also checks for HOLD after draining the route and before stopping writers or powering
@@ -815,6 +866,7 @@ map (read-only and direct).
 
 - **Why.** The 2D core reads the surface several times faster than the CPU does, its writes into
   snooped memory need no flush, and the CPU then reads cached memory. Surfaces stay GENERAL BOs.
+  Without a 2D core there are no views and no stages, and [surfaces are images](#surfaces).
   The view shares the surface's reservation, so the copy orders after the decode that writes it.
 - **Outcomes.**
 
@@ -823,6 +875,7 @@ map (read-only and direct).
     | Capacity or an interruption before submission (`ENOSPC`, `ENOMEM`, `EINTR`, `EAGAIN`), or another file's view of the surface (`EBUSY`) | This read takes the CPU route; staging stays on |
     | A retained surface (MSVDX may still write it) | The CPU route |
     | Any other refusal before submission, no view feature, no 2D context | The CPU route; staging off for the driver |
+    | A GPU [without a 2D core](../../architecture/gpu-cores.md#without-a-2d-core), which `GPU_INFO` tells when the display is opened | The CPU route, and nothing of the 2D core is asked for |
     | A failure after submission (the wait's error or time-out, or `EFAULT`) | The CPU route; staging off; that stage is never read or reused again, and stays mapped for an earlier map of its buffer until the buffer ends |
 
     For a map, the CPU route is the snapshot on GMA 500 and the surface's own pages on GMA 600.
@@ -1528,9 +1581,10 @@ It waits for the source's prior GPU writers and the destination's prior readers 
 then copies out of write-combined memory with `memcpy` ([reading GPU
 memory](../kernel/memory.md#reading-gpu-memory-on-atom)).
 
-A 2D route is missing when there is no 2D context, a view cannot be made, or the 2D core cannot
-take the stride or size; once the transport shows it has no views, 2D contexts or 2D
-submission, later skipped pictures go straight to the CPU route.
+A 2D route is missing when the GPU has no 2D core (asked once, when the display is opened), when
+there is no 2D context, a view cannot be made, or the 2D core cannot take the stride or size; once
+the transport shows it has no views, 2D contexts or 2D submission, later skipped pictures go
+straight to the CPU route.
 
 The `POULSBACK_TRACE` line counts both routes. Clients finish external use of exported
 surfaces before resubmitting them to VA-API. Host test `test_vc1_end_picture_e2e`.

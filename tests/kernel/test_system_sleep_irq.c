@@ -1,9 +1,8 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-/* tools/check-display-gtt.py extracts the IRQ, lid and ASLE bodies after
- * applying a series' gma500.patch to its locked Linux source.
- * Execute those bodies with explicit device stand-ins. */
+/* tools/check-display-gtt.py extracts the IRQ, lid and ASLE bodies of
+ * kernel/gma500. Execute those bodies with explicit device stand-ins. */
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
@@ -17,8 +16,6 @@ typedef uint16_t u16;
 #define U32_MAX UINT32_MAX
 #define PCI_COMMAND 4
 #define PCI_COMMAND_INTX_DISABLE 0x400U
-#define IS_PSB(dev) (true)
-#define IS_MRST(dev) ((void)(dev), false)
 typedef int irqreturn_t;
 #define BIT(n) (1U << (n))
 #define IRQ_NONE 0
@@ -32,7 +29,7 @@ typedef int irqreturn_t;
 #define WARN_ON(cond) (assert(!(cond)), false)
 #define POULSBACK_ERRSITE(error) (error)
 
-#include "psb_reg.h"
+#include "poulsback_sgx_regs.h"
 #include "sleep-irq-registers.current.inc"
 
 struct work_struct {
@@ -66,6 +63,7 @@ struct drm_device {
     } vblank[2];
 };
 struct psb_ops {
+    u32 vblank_irq[2];
     int (*hotplug)(struct drm_device *);
     void (*hotplug_enable)(struct drm_device *, bool);
     int (*sgx_power)(struct drm_device *, bool);
@@ -91,7 +89,7 @@ struct drm_psb_private {
 static struct drm_psb_private owner;
 static struct pci_dev device;
 static const struct drm_driver driver = {"irq-model"};
-static const struct psb_ops ops;
+static const struct psb_ops ops = {.vblank_irq = {1U << 7, 1U << 5}};
 static struct opregion_asle model_asle;
 static irqreturn_t (*handler)(int, void *);
 static u32 mask, enables, identity, panel_control, lid_state, sgx[1024], pipe_status[2];
@@ -239,8 +237,6 @@ static void sgx_write(u32 value, u32 register_offset)
 }
 #define PSB_RVDC32(reg) irq_read(reg)
 #define PSB_WVDC32(word, reg) irq_write((word), (reg))
-#define PSB_RSGX32(reg) ((void)dev_priv, sgx_read(reg))
-#define PSB_WSGX32(word, reg) ((void)dev_priv, sgx_write((word), (reg)))
 
 /* Invoke the shared handler even while hardware masks prevent our own IRQ. */
 static void inject_shared_irq(irqreturn_t (*fn)(int, void *))
@@ -309,60 +305,50 @@ static void gma_disable_pipestat(struct drm_psb_private *p, int i, u32 which)
 {
     assert(p == &owner && i < 2 && which == PIPE_VBLANK_INTERRUPT_ENABLE);
 }
-static void psb_sgx_bif_reset(struct drm_psb_private *p)
+/* poulsback_sgx.c's reset, request bases and host events (test_poulsback_sgx.c runs them). */
+static void poulsback_sgx_reset(struct drm_device *dev)
 {
-    assert(p == &owner && !(enables & _PSB_IRQ_SGX_FLAG));
+    assert(dev == &owner.dev && !(enables & _PSB_IRQ_SGX_FLAG));
     resets++;
 }
-static void psb_sgx_bases(struct drm_device *dev)
+static void poulsback_sgx_bases(struct drm_device *dev)
 {
     assert(dev == &owner.dev);
     bases++;
+}
+static void poulsback_sgx_events(struct drm_device *dev, bool on)
+{
+    assert(dev == &owner.dev && owner.irqmask_lock);
+    sgx_write(on ? EV_TWOD_COMPLETE : 0, REG_HOST_ENABLE);
 }
 static void gma_vdc_interrupt(struct drm_device *dev, u32 status)
 {
     assert(dev == &owner.dev && !owner.poulsback_sleeping && status);
 }
-static unsigned long sgx535_engine_irq_lock(void)
-{
-    assert(!owner.poulsback_sleeping && (enables & _PSB_IRQ_SGX_FLAG));
-    return 0;
-}
-static void sgx535_engine_irq_unlock(unsigned long flags)
-{
-    assert(!flags);
-}
 /* The SGX output: an event the host enables and has not acknowledged. */
 static bool sgx_asserted(void)
 {
-    return sgx[PSB_CR_EVENT_STATUS / 4] & sgx[PSB_CR_EVENT_HOST_ENABLE / 4];
+    return sgx[REG_EVENT_STATUS / 4] & sgx[REG_HOST_ENABLE / 4];
 }
 /* An SGX event: INT_IDENTITY_R sees only a rising output, and under a full
  * INT_MASK_R only when sgx_latch_masked. */
 static void sgx_raise(u32 event)
 {
     bool was = sgx_asserted();
-    sgx[PSB_CR_EVENT_STATUS / 4] |= event;
+    sgx[REG_EVENT_STATUS / 4] |= event;
     if (!was && sgx_asserted() && (sgx_latch_masked || !(mask & _PSB_IRQ_SGX_FLAG)))
         identity |= _PSB_IRQ_SGX_FLAG;
 }
-/* The engine's route acknowledges the host events it read (HOST_CLEAR). */
-static bool sgx535_engine_irq_route_locked(struct drm_device *dev, u32 first, u32 second)
+/* The engine acknowledges the host events it reads (HOST_CLEAR). */
+static void poulsback_sgx_service(struct drm_device *dev)
 {
-    assert(dev == &owner.dev && !second);
-    sgx[PSB_CR_EVENT_STATUS / 4] &= ~first;
+    u32 first = sgx_read(REG_EVENT_STATUS);
+
+    assert(dev == &owner.dev && !owner.poulsback_sleeping && (enables & _PSB_IRQ_SGX_FLAG));
+    sgx[REG_EVENT_STATUS / 4] &= ~first;
     delivered_events |= first;
     delivered++;
-    return true;
 }
-static void sgx535_engine_irq_capture_locked(struct drm_device *dev, u32 first, u32 second)
-{
-    (void)dev;
-    (void)first;
-    (void)second;
-    assert(false);
-}
-#define gma_sgx_interrupt(dev, first, second) sgx535_engine_irq_capture_locked(dev, first, second)
 
 static u32 reg_read(u32 reg)
 {
@@ -464,6 +450,7 @@ static void poulsback_video_route_opened(struct drm_device *dev)
     poulsback_video_irq(dev);
 }
 void psb_lid_resume(struct drm_psb_private *p);
+void gma_irq_route(struct drm_psb_private *dev_priv);
 #include "sleep-irq.current.inc"
 
 static void test_irq_routes(void)
@@ -645,7 +632,7 @@ static void test_masked_resume_event(bool latch_masked)
     assert(!gma_irq_install_masked(&owner.dev));
     identity = 0; /* the shared delivery request_irq models */
     /* engine_program's HOST_ENABLE, then the MK init's event. */
-    sgx[PSB_CR_EVENT_HOST_ENABLE / 4] = init_event | job_event;
+    sgx[REG_HOST_ENABLE / 4] = init_event | job_event;
     sgx_raise(init_event);
     assert(sgx_asserted() && identity == (latch_masked ? _PSB_IRQ_SGX_FLAG : 0U));
     before = delivered;
@@ -662,7 +649,7 @@ static void test_masked_resume_event(bool latch_masked)
     assert(handler(device.irq, &owner.dev) == IRQ_HANDLED && delivered_events == job_event);
     assert(!sgx_asserted() && !identity);
     gma_irq_uninstall(&owner.dev);
-    sgx[PSB_CR_EVENT_HOST_ENABLE / 4] = 0;
+    sgx[REG_HOST_ENABLE / 4] = 0;
     sgx_latch_masked = false;
     handler = held;
     owner.irq_enabled = held != NULL;
@@ -720,7 +707,7 @@ static void test_msvdx_late_event(void)
     owner.vdc_irq_mask |= _PSB_IRQ_MSVDX_FLAG;
     mask &= ~_PSB_IRQ_MSVDX_FLAG;
     enables |= _PSB_IRQ_MSVDX_FLAG;
-    sgx[PSB_CR_EVENT_HOST_ENABLE / 4] = job_event;
+    sgx[REG_HOST_ENABLE / 4] = job_event;
     identity = _PSB_IRQ_ASLE;
     sgx_raise(job_event);
     msvdx_raise();
@@ -741,7 +728,7 @@ static void test_msvdx_late_event(void)
     assert(identity == _PSB_IRQ_MSVDX_FLAG);
     identity = 0;
     gma_irq_uninstall(&owner.dev);
-    sgx[PSB_CR_EVENT_HOST_ENABLE / 4] = 0;
+    sgx[REG_HOST_ENABLE / 4] = 0;
     handler = held;
     owner.irq_enabled = held != NULL;
     owner.poulsback_sleeping = sleeping;

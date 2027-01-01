@@ -52,7 +52,7 @@ static struct {
     bool code;
 } fake_bo[FAKE_BOS];
 static uint32_t next_handle = 1;
-static int job_status = 1; /* a sync-file's status: 0 running, 1 signalled */
+static int job_status = 1; /* a job's status: 0 running, 1 signalled */
 static uint64_t next_offset;
 static unsigned code_refused, contexts;
 static int context_errno; /* CONTEXT_CREATE's refusal */
@@ -141,8 +141,14 @@ int __wrap_drmIoctl(int fd, unsigned long request, void *arg)
         ((struct poulsback_context_create *)arg)->handle = ++contexts;
         return 0;
     }
-    if (request == DRM_IOCTL_SYNCOBJ_WAIT)
-        return 0; /* every job has signalled */
+    if (request == DRM_IOCTL_SYNCOBJ_WAIT) {
+        errno = ETIME;
+        return job_status ? 0 : -1;
+    }
+    if (request == DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD) {
+        ((struct drm_syncobj_handle *)arg)->fd = dup(fd);
+        return 0;
+    }
     if (request == DRM_IOCTL_PB_BO_INFO) {
         infos++;
         if (info_errno) {
@@ -311,10 +317,8 @@ static void test_running(int fd)
     CHECK(!heavy_frame(a, 90000u));
     const uint32_t to = next_handle;
     /* A's frame was submitted: its slot's job runs */
-    int sync_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
-    CHECK(sync_fd >= 0);
     CHECK(!poulsback_fence_prepare_native(&a->slots[0].completion));
-    CHECK(!poulsback_fence_bind_native(a->slots[0].completion, sync_fd));
+    poulsback_fence_bind_job(a->slots[0].completion, &a->jobs, false, a->slots[0].syncobj);
     a->slots[0].used = OWNER_IN_FLIGHT;
     job_status = 0;
     const unsigned reclaims = code_reclaims;

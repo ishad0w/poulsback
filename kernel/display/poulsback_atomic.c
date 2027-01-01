@@ -12,6 +12,7 @@
  * (docs/internals/kernel/display.md). */
 #include "poulsback_atomic.h"
 
+#include <linux/delay.h>
 #include <linux/dma-resv.h>
 #include <linux/highmem.h>
 #include <linux/slab.h>
@@ -376,6 +377,8 @@ static bool psb_intel_crtc_set_mode(struct drm_crtc *crtc, const struct drm_crtc
 	to_gma_crtc(crtc)->programmed = !ret;
 	to_gma_crtc(crtc)->panel_dpms = ret ? DRM_MODE_DPMS_OFF : DRM_MODE_DPMS_ON;
 	if (ret) {
+		drm_err(crtc->dev, "[CRTC:%d] mode set failed (%d): the pipe stays off\n",
+			crtc->base.id, ret);
 		to_gma_crtc(crtc)->cursor_lost = true;
 		return false;
 	}
@@ -952,8 +955,15 @@ void psb_intel_disable_unused(struct drm_device *dev)
  * a count and its timestamp name the same vblank; i915 shifts by
  * htotal - hsync_start for its own counter. Without this query DRM stamps each
  * vblank at interrupt time, and the interrupt's latency is the stamp's jitter
- * (IGT kms_flip calibrate_ts). A disabled pipe has only
- * PIPECONF read (HW-DISP-001), as gma_crtc_get_vblank_counter does. */
+ * (IGT kms_flip calibrate_ts). Where the pixel counter stands still
+ * (scan_lines), the line counter below PIPECONF gives the start of the line:
+ * that is exact to a line. The vblank count steps somewhere in line
+ * vblank_start - 1 there, which is still shown, so that line is waited out:
+ * DRM reads the count again after this query, so no count gets the time of its
+ * neighbour, and none that it takes is seen before the vblank has begun. A
+ * disabled pipe has only PIPECONF read (HW-DISP-001), as
+ * gma_crtc_get_vblank_counter does. */
+#define PSB_LAST_LINE_READS 100 /* a microsecond apart; a line takes less than 50 */
 bool psb_intel_crtc_get_scanout_position(struct drm_crtc *crtc, bool in_vblank_irq, int *vpos,
 					 int *hpos, ktime_t *stime, ktime_t *etime,
 					 const struct drm_display_mode *mode)
@@ -967,22 +977,35 @@ bool psb_intel_crtc_get_scanout_position(struct drm_crtc *crtc, bool in_vblank_i
 	struct drm_psb_private *p = to_drm_psb_private(dev);
 	const struct psb_offset *map = &p->regmap[pipe];
 	bool enabled = false;
-	int width = 0, past = 0;
+	int width = 0, past = 0, tries = 0;
+	u32 conf_reg = pipe ? PIPEBCONF : PIPEACONF;
 
 	if (!htotal || !gma_power_begin(dev, false))
 		return false;
 	spin_lock_irqsave(&p->irqmask_lock, flags);
 	if (p->poulsback_sleeping)
 		goto unlock;
-	enabled = REG_READ(pipe ? PIPEBCONF : PIPEACONF) & PIPEACONF_ENABLE;
+	enabled = REG_READ(conf_reg) & PIPEACONF_ENABLE;
 	if (enabled) {
-		if (stime)
-			*stime = ktime_get();
-		position = REG_READ(pipe ? PIPEBFRAMEPIXEL : PIPEAFRAMEPIXEL) & PIPE_PIXEL_MASK;
-		if (etime)
-			*etime = ktime_get();
+		for (;;) {
+			if (stime)
+				*stime = ktime_get();
+			if (p->ops->scan_lines)
+				position = REG_READ(conf_reg - 8) & 0x1fff;
+			else
+				position = REG_READ(pipe ? PIPEBFRAMEPIXEL : PIPEAFRAMEPIXEL) &
+					   PIPE_PIXEL_MASK;
+			if (etime)
+				*etime = ktime_get();
+			if (!p->ops->scan_lines || position != mode->crtc_vblank_start - 1 ||
+			    ++tries == PSB_LAST_LINE_READS)
+				break;
+			udelay(1);
+		}
 		width = ((REG_READ(map->htotal) >> 16) & 0x1fff) + 1;
-		if (IS_TNC(dev) && pipe) /* HW-TNC-012 */
+		if (p->ops->scan_lines)
+			position *= width;
+		if (p->ops->vblank_late & BIT(pipe))
 			past = (REG_READ(map->hsync) & 0x1fff) + 1;
 	}
 unlock:
@@ -1269,7 +1292,8 @@ static struct drm_plane *psb_intel_plane_create(struct drm_device *dev, enum drm
 int psb_intel_planes_create(struct drm_device *dev, int pipe, struct drm_plane **primary_out,
 			    struct drm_plane **cursor_out)
 {
-	const unsigned int skip = IS_TNC(dev) ? 1 : 0;
+	/* The first format is XRGB1555. */
+	const unsigned int skip = to_drm_psb_private(dev)->ops->no_xrgb1555 ? 1 : 0;
 	struct drm_plane *primary, *cursor;
 
 	primary = psb_intel_plane_create(dev, DRM_PLANE_TYPE_PRIMARY, &psb_intel_plane_funcs,

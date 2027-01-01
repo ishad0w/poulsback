@@ -32,6 +32,7 @@
 #include "util/os_time.h"
 #include "poulsback_refuse.h"
 #include "sgx535_draw_mask.h"
+#include "sgx_frame_core.h"
 #include "sgx535_loop_budget.h"
 #include <errno.h>
 #include <limits.h>
@@ -211,7 +212,7 @@ struct poulsback_texture_capture {
 /* Whether B is an NPOT one-level 2D BGRA8 or BGRX8 stride image under REPEAT and LINEAR, or two
  * filters of which the LOD clamps leave LINEAR, which a draw that stays inside the texel-centre box
  * reads without its apron copy or USE (docs/internals/mesa/resources.md#npot-repeat-inside-the-box);
- * its size into *WIDTH and *HEIGHT. */
+ * its size into *WIDTH and *HEIGHT. False where the unit wraps B's shadow at its own size. */
 bool poulsback_context_box_texture(const struct poulsback_sampler_binding *b, uint32_t *width,
                                    uint32_t *height);
 /* That image, or a texture in the stride layout of an 8-bit format of
@@ -258,27 +259,34 @@ int poulsback_context_texture_capture_release(struct poulsback_texture_capture *
 int poulsback_context_texture_capture_share(struct poulsback_texture_capture *,
                                             const struct poulsback_texture_capture *held);
 struct poulsback_rect_object {
-    poulsback_frame_shape shape;
+    struct poulsback_frame_shape shape;
     struct sgx535_rect rect;
     float z;
     uint32_t colour[4], isp[3], isp_groups;
-    /* a draw-mask object (sgx535_draw_mask.h): it sets the ISP's per-pixel mask alone and adds
-     * nothing to the frame's use */
-    bool mask;
+    /* a draw-mask object (sgx535_draw_mask.h) or a polygon offset's: it sets the ISP's per-pixel
+     * mask or its offset alone and adds nothing to the frame's use */
+    bool mask, offset;
 };
+/* What a draw wants of the objects before it, beside its mask. */
+enum { POULSBACK_WANTS_STENCIL = 1, POULSBACK_WANTS_OFFSET = 2 };
+#define POULSBACK_PLAN_OFFSET 0x80u
 struct poulsback_object_plan {
-    /* a mask change, or the four of a stencil set-up under a cut: the mask set, the stencil, a cut */
-    struct poulsback_rect_object object[SGX535_MASK_OBJECTS];
+    /* a mask change, or the four of a stencil set-up under a cut: the mask set, the stencil, a cut;
+     * and an offset */
+    struct poulsback_rect_object object[SGX535_MASK_OBJECTS + 1u];
     uint32_t count;
     bool mask_cut, stencil_ready, stencil_dirty;
     uint8_t stencil_value;
-    uint8_t mask_changes;              /* object_plan_mask's changes, counted when emitted */
-    struct sgx535_rect mask, mask_box; /* the box only with MASK_CHANGES */
+    /* object_plan_mask's changes, counted when emitted, and POULSBACK_PLAN_OFFSET */
+    uint8_t changes;
+    struct sgx535_rect mask, mask_box;        /* the box only with a change of the mask */
+    uint32_t offset[SGX545_ISP_OFFSET_WORDS]; /* only with POULSBACK_PLAN_OFFSET */
     /* the draw's pixel mask, the whole target included: its cover in the frame's use
      * (poulsback_frame_gpu_draw) */
     struct sgx535_rect cover;
 };
-int poulsback_context_objects_draw_prepare(struct poulsback_context *, bool stencil, bool scissor,
+/* WANTS: POULSBACK_WANTS_ bits. */
+int poulsback_context_objects_draw_prepare(struct poulsback_context *, uint8_t wants, bool scissor,
                                            bool loaded, struct poulsback_object_plan *);
 /* Whether a draw's pixel mask (the viewport, and the scissor when SCISSOR) is smaller than the
  * target. */
@@ -311,7 +319,7 @@ struct poulsback_attachment_plan {
  * draw's, unset without one. */
 struct poulsback_load_plan {
     bool needed, sampled, no_color_load, covered;
-    poulsback_frame_shape shape;
+    struct poulsback_frame_shape shape;
     struct poulsback_frame_gpu_draw gpu;
     float vertices[6][6];
 };
@@ -860,12 +868,16 @@ enum {
 #define POULSBACK_KEPT_DRAWS 4u
 struct poulsback_context {
     struct pipe_context base;
+    enum sgx_use_core core; /* the screen's: its programs and words are for it */
     /* POULSBACK_TRACE figures; the clock (ns) is read only while tracing, as on HPET a read is a
      * syscall. */
     uint64_t t_frame_begin;
     unsigned t_draws, t_vertices;
     const char *refusal; /* the last refusal, named by the skip */
     const char *blit_refusal;
+    /* While util_blitter draws a blit, where the reason goes for which that draw is skipped: the
+     * CPU may still make the copy, so blit_other counts and names it. NULL: told at once. */
+    const char **blitter_refusal;
     struct blitter_context *blitter; /* made at the first blit it takes */
     void *mipmap_tail_fs[4];         /* the k = 2, 4, 8 and 16 box filters' CSOs, owned by states */
     struct poulsback_ws_render *render;
@@ -1068,6 +1080,10 @@ struct poulsback_context {
      * outside it. */
     bool mask_cut;
     struct sgx535_rect mask, mask_box;
+    /* The SGX545's polygon offset for the open frame's next object, once a draw of it had one, and
+     * the one that the frame began with. */
+    bool offset_set;
+    uint32_t offset[SGX545_ISP_OFFSET_WORDS], offset_first[SGX545_ISP_OFFSET_WORDS];
     /* The open frame's job cut the mask at some point: its partial renders keep it only through the
      * engine's mask scratch (docs/internals/mesa/frames.md#draw-mask-across-partial-renders). */
     bool job_mask_cut;
@@ -1133,7 +1149,7 @@ struct poulsback_context {
             uint32_t clear;
             int status;
             const char *refusal;
-            poulsback_frame_shape shape;
+            struct poulsback_frame_shape shape;
         } shape;
     } packed[2];
     uint32_t packed_at; /* the last draw's */
@@ -1371,22 +1387,22 @@ void poulsback_context_pending_release(struct poulsback_context *);
 /* Submits the open frame as one part of it: the next job goes on from its colour and scratch
  * depth. */
 int poulsback_context_split_frame(struct poulsback_context *);
-/* OBJECT: a frame object's shape, from the window and not the bound state. UNIFORMS are
- * borrowed. */
-int poulsback_context_frame_shape(struct poulsback_context *c, bool solid, bool flat,
-                                  const uint32_t *uniforms, uint32_t uniform_count, bool object,
-                                  poulsback_frame_shape *shape);
+/* OBJECT: a frame object's shape, from the window and not the bound state. COLOUR: four words, for
+ * a solid SHADE. */
+int poulsback_context_frame_shape(struct poulsback_context *c, enum poulsback_frame_shade shade,
+                                  const uint32_t *colour, bool object,
+                                  struct poulsback_frame_shape *shape);
 /* The object shape of a raw render into FB, from no other state. */
 int poulsback_context_raw_shape(struct poulsback_context *c,
-                                const struct pipe_framebuffer_state *fb, const uint32_t *uniforms,
-                                uint32_t uniform_count, poulsback_frame_shape *shape);
+                                const struct pipe_framebuffer_state *fb,
+                                struct poulsback_frame_shape *shape);
 /* The solid template's colour. */
 extern const uint32_t poulsback_template_uniforms[4];
 const struct poulsback_fragment_state *poulsback_context_fragment_state(struct poulsback_context *,
                                                                         bool flat);
 /* FACES: triangles; points and lines are culled by no face. */
 int poulsback_context_draw_shape(struct poulsback_context *, bool solid, bool flat, bool faces,
-                                 const poulsback_frame_shape **);
+                                 const struct poulsback_frame_shape **);
 int poulsback_context_load(struct poulsback_context *c);
 int poulsback_context_clear_object(struct poulsback_context *c, unsigned buffers, uint32_t colors,
                                    uint8_t stencil_mask, const struct pipe_scissor_state *s,

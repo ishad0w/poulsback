@@ -4,7 +4,8 @@
 /* The display overlay's register image (docs/internals/kernel/overlay.md, HW-OVL-001..005): the
  * 0x700 bytes one update loads at the bound pipe's vblank. Poulsbo takes EMGD's PLB overlay values,
  * Oak Trail psb_video's, Tunnel Creek Poulsbo's with its own picture addresses, fetch counts,
- * key mask, vertical tables and colour defaults (HW-TNC-016). No device access. */
+ * key mask, vertical tables and colour defaults (HW-TNC-016), Cedarview Oak Trail's but for OCONFIG.
+ * No device access. */
 #ifndef POULSBACK_OVERLAY_REGS_H
 #define POULSBACK_OVERLAY_REGS_H
 
@@ -15,9 +16,9 @@
 #include <stdint.h>
 typedef uint16_t u16;
 typedef uint32_t u32;
-typedef uint64_t u64;
+typedef unsigned long long u64;
 typedef int32_t s32;
-typedef int64_t s64;
+typedef long long s64;
 #endif
 
 /* The plane's largest source (HW-OVL-003, -006). POULSBACK_OVERLAY_MAX_* and POULSBACK_PBS1_MAX_*
@@ -72,9 +73,11 @@ typedef int64_t s64;
 #define POULSBACK_OVL_PHASES 17u
 
 enum poulsback_overlay_chip {
+	POULSBACK_OVERLAY_NONE, /* no overlay plane */
 	POULSBACK_OVERLAY_POULSBO,
 	POULSBACK_OVERLAY_OAKTRAIL,
 	POULSBACK_OVERLAY_TUNNEL_CREEK,
+	POULSBACK_OVERLAY_CEDARVIEW,
 };
 
 /* Memory layouts: NV12's plane 1 interleaves CbCr; YUV420's planes 1 and 2 are Cb and Cr, YVU420's
@@ -89,6 +92,10 @@ enum poulsback_overlay_format {
 	 * admission list is YUV only (HW-OVL-006). */
 	POULSBACK_OVERLAY_XRGB8888,
 };
+
+/* Cedarview: the display clock's code, in bits 7:4, and the highest dot clock in kHz that it allows. */
+#define POULSBACK_OVL_DISPLAY_CLOCK 0x20c8
+u32 poulsback_overlay_max_clock(u32 display_clock);
 
 static inline bool poulsback_overlay_rgb(enum poulsback_overlay_format format)
 {
@@ -116,7 +123,7 @@ enum poulsback_overlay_refusal {
 	POULSBACK_OVERLAY_SOURCE_ALIGN, /* odd origin, unaligned plane or bad pitch */
 	POULSBACK_OVERLAY_DEST,		/* odd, below 2x2 or outside the mode */
 	POULSBACK_OVERLAY_DOWNSCALE,	/* 4x or more on an axis */
-	POULSBACK_OVERLAY_CLOCK,	/* a dot clock of 340 MHz or more */
+	POULSBACK_OVERLAY_CLOCK, /* a dot clock of 340 MHz or more, or above the chip's own limit */
 };
 
 /* The colour controls (HW-OVL-005): brightness is a signed offset, contrast 0x40 and saturation

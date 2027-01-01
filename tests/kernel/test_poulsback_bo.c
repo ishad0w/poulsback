@@ -69,7 +69,7 @@ static unsigned long mock_totalram = 1011756UL * 1024 / PAGE_SIZE;
 /* The display wait: the hook may unpin (the condition then holds), signal
  * (gem_signal: -ERESTARTSYS) or move the clock; else it times out. Here, not
  * in gem_kernel_mocks.h: the engine suite has its own clock. */
-typedef int64_t s64;
+typedef long long s64;
 static bool gem_signal;
 static long gem_wait_timeout;
 #define ERESTARTSYS 512
@@ -145,6 +145,16 @@ struct poulsback_code_page *poulsback_file_code_page(struct drm_file *file)
 }
 
 static struct drm_device dev, other_dev;
+/* The device's core: the code check takes its instruction set from here. */
+static struct poulsback_gpu gem_gpu = {.code = &poulsback_code_sgx535,
+                                       .code_banks = {.windows = 6},
+                                       .layout = &poulsback_vm_sgx535,
+                                       .twod = true};
+const struct poulsback_gpu *poulsback_sgx_gpu(struct drm_device *drm)
+{
+    CHECK(drm == &dev);
+    return &gem_gpu;
+}
 #define FILES 3
 static struct drm_file files[FILES];
 static struct drm_master masters[FILES];
@@ -182,7 +192,7 @@ static struct poulsback_bo *handle_bo(struct drm_file *f, u32 h)
     return h && h < GEM_HANDLES ? to_bo(f->object_idr.slot[h]) : NULL;
 }
 
-/* gma500's stolen-backed objects: gma500.patch's psb_gem_export refuses them,
+/* gma500's stolen-backed objects: kernel/gma500's psb_gem_export refuses them,
  * so DRM's handle_to_fd stops before any fd. */
 static struct dma_buf *gma500_stolen_export(struct drm_gem_object *obj, int flags)
 {
@@ -335,7 +345,7 @@ static void file_close(struct drm_file *f)
     f->master = NULL;
     f->is_master = false;
     poulsback_vm_put(f->vm);
-    f->vm = poulsback_vm_create();
+    f->vm = poulsback_vm_create(&gem_gpu);
     if (!f->vm)
         abort();
 }
@@ -1320,7 +1330,8 @@ static void test_display_wait(void)
     CHECK(poulsback_bo_info_ioctl(&dev, &out, &files[0]) == 0 &&
           out.features == (POULSBACK_BO_FEATURE_DISPLAY_WAIT | POULSBACK_BO_FEATURE_NOSTORE_SPLIT |
                            POULSBACK_BO_FEATURE_2D_VIEW | POULSBACK_BO_FEATURE_CODE_WRITE |
-                           POULSBACK_BO_FEATURE_2D_TURN | POULSBACK_BO_FEATURE_2D_OVER) &&
+                           POULSBACK_BO_FEATURE_2D_TURN | POULSBACK_BO_FEATURE_2D_OVER |
+                           POULSBACK_BO_FEATURE_CONTEXT_STATUS) &&
           out.reserved[0] == out.features);
     /* Never shown: at once, whatever the limit. */
     t = 50000000;
@@ -1465,21 +1476,16 @@ static void test_code_debug(void)
         CHECK(bo_code_calls == calls + count && bo_code_ns == ns + (count ? gem_clock_step : 0) &&
               bo_code_bytes == bytes + (count ? 2 * PAGE_SIZE : 0));
         for (u32 bad = 0; bad < 3; bad++) {
-            static const struct {
-                u32 word;
-                const char *why;
-            } refused[] = {{0xf8000001U, "special form not on the list"},
-                           {0xd0000000U, "no SGX535 instruction"},
-                           {0xf0000030U, "reserved load or store mode"}};
-            code_words[2 * (CODE_PAIRS + 3) + 1] = refused[bad].word;
+            static const u32 refused[] = {0xf8000001U, 0xd0000000U, 0xf0000030U};
+            code_words[2 * (CODE_PAIRS + 3) + 1] = refused[bad];
             CHECK(code_write(&files[0], h, 0, 2 * PAGE_SIZE, &out) == -EINVAL &&
                   out.refused_offset == PAGE_SIZE + 3 * 8);
             CHECK(gem_prints == (log ? bad + 1 : 0));
             if (log) {
-                char want[160];
+                char want[128];
                 snprintf(want, sizeof(want),
-                         "poulsback: BO %u: shader code at 0x1018 refused: 0x00001234 0x%08x, %s\n",
-                         h, refused[bad].word, refused[bad].why);
+                         "poulsback: BO %u: shader code at 0x1018 refused: 0x00001234 0x%08x\n", h,
+                         refused[bad]);
                 CHECK(!strcmp(gem_print, want));
             }
         }
@@ -1623,6 +1629,27 @@ static void test_code_write(void)
     CHECK(code_write(&files[0], general, 0, 8, NULL) == -EINVAL);
     CHECK(!memcmp(page_address(handle_bo(&files[0], general)->pages[0]), zero, PAGE_SIZE));
     CHECK(gem_copies == 0);
+    /* The device's core decides: only SGX545 has opcode 26, and it takes its instructions whole. */
+    code_words[1] = 0xd0000000U;
+    atomic64_sets = 0;
+    CHECK(code_write(&files[0], h, 0, 8, NULL) == -EINVAL);
+    code_words[1] = CODE_NOP;
+    CHECK(code_write(&files[0], h, 0, PAGE_SIZE, NULL) == 0 && !atomic64_sets);
+    gem_gpu.code = &poulsback_code_sgx545;
+    for (i = 0; i < CODE_PAIRS; i++)
+        code_words[2 * i] = i, code_words[2 * i + 1] = 0xd0000000U;
+    CHECK(code_write(&files[0], h, 0, PAGE_SIZE, NULL) == 0 && atomic64_sets == CODE_PAIRS);
+    CHECK(code_page_is(bo, 0, code_words));
+    /* A relative branch counts from its place in the BO, whose three pages it may not leave. */
+    code_words[0] = 0x40000U - PAGE_SIZE / 8, code_words[1] = 0xf8000040U;
+    CHECK(code_write(&files[0], h, 0, 8, &out) == -EINVAL && out.refused_word == 0xf8000040U);
+    CHECK(code_write(&files[0], h, PAGE_SIZE - 8, 8, NULL) == -EINVAL);
+    CHECK(code_write(&files[0], h, PAGE_SIZE, 8, NULL) == 0);
+    code_words[0] = PAGE_SIZE / 8;
+    CHECK(code_write(&files[0], h, 2 * PAGE_SIZE - 8, 8, NULL) == 0);
+    CHECK(code_write(&files[0], h, 2 * PAGE_SIZE, 8, NULL) == -EINVAL);
+    gem_gpu.code = &poulsback_code_sgx535;
+    code_words[1] = CODE_NOP;
     drm_gem_handle_delete(&files[0], general);
     drm_gem_handle_delete(&files[0], h);
     /* The file's page is made at its first write, and only once. */
@@ -1751,7 +1778,7 @@ static void test_hold(void)
          * no BO, every other file (an SGX client) still does, and the VM layer
          * is not frozen (seen on the Dell: one MSVDX fault must not stop BO creation). */
         {
-            struct drm_file video_file = {.vm = poulsback_vm_create()};
+            struct drm_file video_file = {.vm = poulsback_vm_create(&gem_gpu)};
             struct poulsback_bo_code_write out;
             u32 hv = 0, ho = 0, code = 0;
             CHECK(create(&dev, &video_file, 0, PAGE_SIZE, 0, &hv) == 0);
@@ -1781,7 +1808,7 @@ static void test_hold(void)
     }
     CHECK(create(&dev, &files[0], 0, PAGE_SIZE, 0, &h) == -EIO);
     {
-        struct drm_file late = {.vm = poulsback_vm_create()};
+        struct drm_file late = {.vm = poulsback_vm_create(&gem_gpu)};
         struct drm_gem_object *obj;
         u64 va, size;
         CHECK(create(&dev, &late, 0, 2 * PAGE_SIZE, 0, &h) == 0);
@@ -2079,12 +2106,45 @@ static void test_view(void)
     CHECK_CLEAN();
 }
 
+/* Without a 2D core: created, imported and viewed, an image lies in SGX545's range, and a depth
+ * buffer beside it. */
+static void test_sgx545_range(void)
+{
+    const struct poulsback_gpu kept = gem_gpu;
+    const u64 size = 3 * PAGE_SIZE;
+    struct poulsback_bo_info at[4];
+    u32 image = 0, depth = 0, parent = 0, imported = 0, v = 0;
+    int fd;
+    gem_gpu.layout = &poulsback_vm_sgx545;
+    gem_gpu.code_banks.windows = 4;
+    gem_gpu.twod = false;
+    for (int f = 0; f < FILES; f++)
+        file_close(&files[f]);
+    CHECK(create(&dev, &files[0], POULSBACK_BO_CLASS_2D, size, 0, &image) == 0);
+    CHECK(create(&dev, &files[0], POULSBACK_BO_CLASS_DEPTH, size, 0, &depth) == 0);
+    CHECK(create(&dev, &files[0], POULSBACK_BO_CLASS_GENERAL, size, POULSBACK_BO_CPU_WC, &parent) ==
+          0);
+    CHECK(view(&files[0], parent, size, &v) == 0);
+    CHECK(drm_gem_prime_handle_to_fd(&dev, &files[0], image, 0, &fd) == 0);
+    CHECK(drm_gem_prime_fd_to_handle(&dev, &files[1], fd, &imported) == 0);
+    CHECK(info(&files[0], image, &at[0]) == 0 && info(&files[0], depth, &at[1]) == 0 &&
+          info(&files[0], v, &at[2]) == 0 && info(&files[1], imported, &at[3]) == 0);
+    for (unsigned i = 0; i < ARRAY_SIZE(at); i++)
+        CHECK(at[i].gpu_va >= 0xf0000000ULL && at[i].gpu_va + at[i].size <= 0xfffff000ULL);
+    CHECK(info(&files[0], parent, &at[0]) == 0 && at[0].gpu_va < 0xd0000000ULL);
+    close_fd(fd);
+    gem_gpu = kept;
+    for (int f = 0; f < FILES; f++)
+        file_close(&files[f]);
+    CHECK_CLEAN();
+}
+
 int main(void)
 {
     mutex_init(&dev.master_mutex);
     mutex_init(&code_page.lock);
     for (int f = 0; f < FILES; f++) {
-        files[f].vm = poulsback_vm_create();
+        files[f].vm = poulsback_vm_create(&gem_gpu);
         masters[f].dev = &dev;
     }
     base_pages = mock_pages_live;
@@ -2115,6 +2175,7 @@ int main(void)
     test_code_debug();
     test_rcu_free();
     test_view();
+    test_sgx545_range();
     fuzz(20000);
     CHECK(mock_warnings == 0);
     test_hold();

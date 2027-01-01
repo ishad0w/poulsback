@@ -37,17 +37,17 @@ flowchart TD
     F -->|Recovery outcome unknown| J[Keep decoder owners until reboot]
     D -->|Unknown MSVDX outcome| K[Keep decoder owners then fail active fence]
     K --> J
-    D -->|SGX job timeout, BIF fault or out of memory that cannot split| S[Hold the spaces of jobs that reached the GPU, fail every engine job, reset the SGX core]
+    D -->|SGX job timeout, BIF fault, out of memory that cannot split or follows the TA's end, or scene without end| S[Hold the spaces of jobs that reached the GPU, fail every engine job, reset the SGX core]
     S -->|Reset and program succeed| T[Engine ready: clients idle at the loss go on, held spaces kept until reboot]
     S -->|Recovery fails or repeats too often| L
     D -->|Other unknown SGX outcome| L[Retain SGX jobs and reachable mappings then fail lost fences]
     L --> M[Keep SGX owners until reboot]
 ```
 
-After a job timeout, a BIF fault or an out of memory the engine cannot split, the driver resets
-the SGX core ([SGX recovery](#sgx-recovery)). Any other unknown SGX outcome, and a recovery that
-fails, is a HOLD: the driver freezes address spaces the engine could still reach before
-signalling lost fences.
+After a job timeout, a BIF fault, an out of memory the engine cannot split or that follows the end of a
+split scene's TA, or a scene that never ends, the driver resets the SGX core
+([SGX recovery](#sgx-recovery)). Any other unknown SGX outcome, and a recovery that fails, is a HOLD:
+the driver freezes address spaces the engine could still reach before signalling lost fences.
 
 Host job-programming writes and page-table stores are admitted under their corresponding loss
 checks. A cache writeback can finish after the decision for a store made before it. The engine can
@@ -89,9 +89,10 @@ after the release could corrupt memory that another owner, or the kernel, now us
   reads and checks that the MTX and DMA writers stopped before the soft reset, the order of the
   open vendor drivers' decoder reset ([reset order](../hardware/video-firmware.md#failures-and-safety)).
   If the stop is not proved, the reset fails and the decoder's owners stay held.
-- **SGX** resets its core after a job timeout (a microkernel abort included), a bus (BIF) fault
-  or an out of memory the engine cannot split, with the sequence of the vendor drivers for this
-  core ([recovery](../internals/kernel/execution.md#recovery)):
+- **SGX** resets its core after a job timeout (a microkernel abort included), a bus (BIF) fault,
+  an out of memory the engine cannot split or that follows the end of a split scene's TA, or a scene
+  that never ends, with the sequence of the vendor drivers for this core
+  ([recovery](../internals/kernel/execution.md#recovery)):
     1. The BIF is paused and its fault cleared.
     2. Every unit is reset.
     3. Every requester is pointed at a directory with no valid entry, so that a request still in

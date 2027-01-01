@@ -6,7 +6,8 @@
  * with the coordinate, by the rasterizer's sprite_coord_mode as st/mesa hands it (UPPER_LEFT:
  * SPRITE01UV, LOWER_LEFT: SPRITE10UV); a point draw without GL_POINT_SPRITE (point quad
  * rasterization off) or whose program does not read gl_PointCoord keeps the plain point object,
- * lines and triangles theirs. GL_COORD_REPLACE units are read as the sprite coordinate by a
+ * lines and triangles theirs; on the SGX545 the program asks for the coordinate, too.
+ * GL_COORD_REPLACE units are read as the sprite coordinate by a
  * variant of the program (poulsback_nir_sprite_fragment): its NIR, the units a draw replaces
  * (sprite_mask), the variant the draw runs and when it is made again (sprite_prepare, draw_fragment,
  * a refusal), and that the variant's slots, the fragment's iterations and the vertex program's
@@ -19,6 +20,7 @@
 #include "nir_builder.h"
 #include "sgx535_fs_nir.h"
 #include "sgx535_texture_words.h"
+#include "sgx545_pixel_pds.h"
 #include <math.h>
 
 static unsigned checks;
@@ -48,7 +50,8 @@ uint64_t __wrap_poulsback_ws_render_open_frame(const struct poulsback_ws_render 
 }
 
 /* ---- fragment programs: gl_PointCoord (and a generic varying) passed through ---- */
-static struct poulsback_fragment *fragment(unsigned location, nir_shader **nir)
+static struct poulsback_fragment *fragment(enum sgx_use_core core, unsigned location,
+                                           nir_shader **nir)
 {
     static const nir_shader_compiler_options options = {0};
     nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "point-sprite");
@@ -63,7 +66,7 @@ static struct poulsback_fragment *fragment(unsigned location, nir_shader **nir)
     b.shader->info.io_lowered = true;
     nir_validate_shader(b.shader, "point sprite test program");
     const char *refusal = NULL;
-    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, &refusal);
+    struct poulsback_fragment *f = poulsback_fragment_create(core, b.shader, &refusal);
     CHECK(f && !refusal);
     *nir = b.shader;
     return f;
@@ -99,24 +102,31 @@ static unsigned object_of(struct poulsback_context *c, enum mesa_prim mode, bool
     struct poulsback_fragment_texture textures[SGX535_FS_MAX_SAMPLERS];
     const struct poulsback_frame_fragment *f;
     const char *refusal = NULL;
-    bool stencil, dirty;
+    uint8_t wants = 0;
+    bool dirty;
     memset(textures, 0, sizeof(textures));
     states[RASTER].u.raster = (struct pipe_rasterizer_state){.depth_clip_near = 1,
                                                              .depth_clip_far = 1,
                                                              .point_quad_rasterization = quad,
                                                              .sprite_coord_mode = origin};
     c->state_serial++;
-    f = gpu_fragment_bind(c, &info, textures, false, false, 0, 0, 0, &stencil, &dirty, &refusal);
+    f = gpu_fragment_bind(c, &info, textures, false, false, 0, 0, 0, &wants, &dirty, &refusal);
     CHECK(f && !refusal);
-    return f->isp[0] >> 15 & 15u;
+    const unsigned object = f->isp[0] >> 15 & 15u;
+    /* the SGX545's program asks for the pixel's place in the point, of a sprite alone */
+    if (c->core == SGX_USE_SGX545)
+        CHECK(!(f->iteration[0] & SGX545_PIXEL_PDS_POINT_PLACE) ==
+              (object != SGX535_ISP_SPRITE01UV && object != SGX535_ISP_SPRITE10UV));
+    return object;
 }
 
-static void objects(void)
+static void objects(enum sgx_use_core core)
 {
     nir_shader *sprite_nir, *plain_nir;
-    struct poulsback_fragment *sprite = fragment(VARYING_SLOT_PNTC, &sprite_nir),
-                              *plain = fragment(VARYING_SLOT_VAR0, &plain_nir);
+    struct poulsback_fragment *sprite = fragment(core, VARYING_SLOT_PNTC, &sprite_nir),
+                              *plain = fragment(core, VARYING_SLOT_VAR0, &plain_nir);
     struct poulsback_context *c = context(sprite);
+    c->core = core;
     states[FS].u.fs.nir = sprite_nir;
     const enum pipe_sprite_coord_mode upper = PIPE_SPRITE_COORD_UPPER_LEFT,
                                       lower = PIPE_SPRITE_COORD_LOWER_LEFT;
@@ -153,12 +163,13 @@ static uint32_t ispa_of(struct poulsback_context *c, enum mesa_prim mode, float 
     struct poulsback_fragment_texture textures[SGX535_FS_MAX_SAMPLERS];
     const struct poulsback_frame_fragment *f;
     const char *refusal = NULL;
-    bool stencil, dirty;
+    uint8_t wants = 0;
+    bool dirty;
     memset(textures, 0, sizeof(textures));
     states[RASTER].u.raster = (struct pipe_rasterizer_state){
         .depth_clip_near = 1, .depth_clip_far = 1, .line_width = line_width};
     c->state_serial++;
-    f = gpu_fragment_bind(c, &info, textures, false, false, 0, 0, 0, &stencil, &dirty, &refusal);
+    f = gpu_fragment_bind(c, &info, textures, false, false, 0, 0, 0, &wants, &dirty, &refusal);
     CHECK(f && !refusal);
     return f->isp[0];
 }
@@ -175,7 +186,7 @@ static void line_widths(void)
                  {5.49f, 4},  {5.5f, 5},  {16, 15},  {16.49f, 15}, {16.5f, 15}, {17, 15},
                  {1e30f, 15}, {0.4f, 0},  {0, 0},    {-3, 0},      {NAN, 0},    {INFINITY, 15}};
     nir_shader *nir;
-    struct poulsback_fragment *f = fragment(VARYING_SLOT_VAR0, &nir);
+    struct poulsback_fragment *f = fragment(SGX_USE_SGX535, VARYING_SLOT_VAR0, &nir);
     struct poulsback_context *c = context(f);
     states[FS].u.fs.nir = nir;
     CHECK(POULSBACK_LINE_WIDTH_MAX == 16);
@@ -274,7 +285,7 @@ static nir_shader *program(enum form form, unsigned units)
 static struct poulsback_fragment *backend_of(const nir_shader *nir)
 {
     const char *why = NULL;
-    struct poulsback_fragment *f = poulsback_fragment_create(nir, &why);
+    struct poulsback_fragment *f = poulsback_fragment_create(SGX_USE_SGX535, nir, &why);
     CHECK(f && !why);
     return f;
 }
@@ -457,11 +468,12 @@ static unsigned prepared_object(struct poulsback_context *c, enum pipe_sprite_co
     struct poulsback_fragment_texture textures[SGX535_FS_MAX_SAMPLERS];
     const struct poulsback_frame_fragment *f;
     const char *refusal = NULL;
-    bool stencil, dirty;
+    uint8_t wants = 0;
+    bool dirty;
     memset(textures, 0, sizeof(textures));
     raster(c, true, states[RASTER].u.raster.sprite_coord_enable, origin);
     CHECK(sprite_prepare(c, info.mode));
-    f = gpu_fragment_bind(c, &info, textures, false, false, 0, 0, 0, &stencil, &dirty, &refusal);
+    f = gpu_fragment_bind(c, &info, textures, false, false, 0, 0, 0, &wants, &dirty, &refusal);
     CHECK(f && !refusal);
     return f->isp[0] >> 15 & 15u;
 }
@@ -570,7 +582,7 @@ static void layout(void)
             .form = {.result = SGX535_FS_RESULT_U8X4}, .handle = 42 + u, .width = 4, .height = 4};
         /* each unit's words carry its own base address */
         CHECK(sgx535_texture_words(&texture_layout, &clamp, &view, 0x50000000u + 0x1000u * u,
-                                   texture[u].words) == SGX535_TEXTURE_OK);
+                                   &texture[u].words) == SGX535_TEXTURE_OK);
     }
     /* the vertex program: the position and each coordinate a copy of the one input */
     static const nir_shader_compiler_options options = {0};
@@ -585,7 +597,8 @@ static void layout(void)
         nir_store_var(&vb, out, v, 0xf);
     }
     const char *refusal = NULL;
-    struct poulsback_vertex_shader *vs = poulsback_vertex_shader_create(vb.shader, &refusal);
+    struct poulsback_vertex_shader *vs =
+        poulsback_vertex_shader_create(SGX_USE_SGX535, vb.shader, &refusal);
     CHECK(vs && !refusal);
     ralloc_free(vb.shader);
 
@@ -617,7 +630,7 @@ static void layout(void)
             if ((douti >> 12 & 15u) == 15u) { /* TEXISSUE: no USE issue */
                 tc = douti & 0xffu;
                 for (unsigned u = 0; u < 3; u++)
-                    if (!memcmp(bound->texture[i], texture[u].words, 12))
+                    if (!memcmp(&bound->texture[i], &texture[u].words, sizeof(texture[u].words)))
                         unit = u;
                 CHECK(unit < 3 && tc == tc_of_unit[unit]);
                 reads++;
@@ -800,7 +813,8 @@ static void smooth_alpha(void)
 int main(void)
 {
     smooth_alpha();
-    objects();
+    objects(SGX_USE_SGX535);
+    objects(SGX_USE_SGX545);
     line_widths();
     variant_nir();
     masks();

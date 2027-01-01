@@ -782,6 +782,36 @@ static void test_placement(void)
     poulsback_xv_overlay_close(&model_pb, ov);
 }
 
+/* Beside an SGX545 a frame shrunk to exactly half goes on the plane, one a little smaller to the
+ * textured port, each copied once: the textured one not into the ring first, and without a call to
+ * the kernel. An SGX535 shows them all. */
+static void test_downscale(void)
+{
+    static const struct {
+        short width, height;
+        int w, h;
+        Bool half; /* within the SGX545's */
+    } of[] = {{1280, 720, 640, 360, TRUE},
+              {1280, 720, 638, 360, FALSE},
+              {1920, 1080, 960, 540, TRUE},
+              {1920, 1080, 640, 360, FALSE}};
+    for (int limited = 0; limited < 2; limited++)
+        for (size_t i = 0; i < sizeof(of) / sizeof(of[0]); i++) {
+            const Bool shown = of[i].half || !limited;
+            model_pb.core = limited ? SGX_USE_SGX545 : SGX_USE_SGX535;
+            reset(TRUE);
+            CHECK(put(FOURCC_NV12, of[i].width, of[i].height, 100, 40, of[i].w, of[i].h) ==
+                  Success);
+            CHECK(plane.sets == shown && tex.calls == !shown && !ov->refused);
+            /* without a ring nothing was copied into it, and the port gets the client's image */
+            CHECK((bo_count != 0) == shown && ov->shown == (unsigned long)shown);
+            CHECK(shown || tex.buf == frame);
+            CHECK(ov->fallback[POULSBACK_OVERLAY_SCALE] == (unsigned long)!shown);
+            poulsback_xv_overlay_close(&model_pb, ov);
+        }
+    model_pb.core = SGX_USE_SGX535;
+}
+
 /* The panel's CRTC turned off by RandR with the external one at 0,0 (`xrandr --output LVDS-1 --off
  * --output HDMI-1 --auto`): a full-screen window shows on the external CRTC's plane, whatever mode
  * the disabled CRTC still holds. */
@@ -1868,6 +1898,7 @@ int main(void)
     test_ring();
     test_odd_window();
     test_placement();
+    test_downscale();
     test_reput();
     test_panel_off();
     test_stop_reput();

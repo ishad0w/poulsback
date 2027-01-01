@@ -57,6 +57,7 @@
 #include "poulsback_engine.h"
 #include "poulsback_errsite.h"
 #include "poulsback_hdmi.h"
+#include "poulsback_overlay.h"
 #include "poulsback_video.h"
 #include "psb_drv.h"
 #include "psb_intel_drv.h"
@@ -101,7 +102,7 @@ void gma_pm_notifier_unregister(void)
 }
 
 /* /dev/snapshot opened for writing sets the flag too, and S3 may follow it. */
-static bool gma_loading_image(void)
+bool gma_loading_image(void)
 {
 	return READ_ONCE(gma_restoring) && pm_suspend_target_state == PM_SUSPEND_ON;
 }
@@ -112,37 +113,33 @@ static bool gma_loading_image(void)
  * kernel then finds no scanout of pages it is about to own, and nothing on the
  * display is left for the sleep to refuse. The state is kept for a jump that
  * fails. Failing here is not fatal: the freeze stops a pipe that is still lit.
+ *
+ * A chip with sleep_pipes_off does the same before every sleep, and a full mode
+ * set brings its pipes back. A failure there refuses the sleep.
  */
-static void gma_quiesce_display(struct drm_device *dev)
+static int gma_quiesce_display(struct drm_device *dev)
 {
 	struct drm_psb_private *p = to_drm_psb_private(dev);
 	struct drm_atomic_state *state;
+	bool loading = gma_loading_image();
 
-	if (!gma_loading_image() || p->poulsback_quiesced)
-		return;
+	if (!(loading || p->ops->sleep_pipes_off) || p->poulsback_quiesced)
+		return 0;
 	state = drm_atomic_helper_suspend(dev);
-	if (IS_ERR(state))
-		drm_warn(dev, "Display not turned off before the restore (%ld)\n", PTR_ERR(state));
-	else
-		p->poulsback_quiesced = state;
+	if (IS_ERR(state)) {
+		drm_warn(dev, "Display not turned off before the %s (%ld)\n",
+			 loading ? "restore" : "sleep", PTR_ERR(state));
+		return loading ? 0 : -EBUSY;
+	}
+	p->poulsback_quiesced = state;
+	return 0;
 }
 
 /*
- * A hotplug may light pipe B again before the display gate closes, and Oak
- * Trail's save_regs refuses it lit.
- */
-static void gma_quiesce_pipe_b(struct drm_device *dev)
-{
-	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
-
-	if (gma_loading_image() && IS_MRST(dev) && (PSB_RVDC32(PIPEBCONF) & PIPEBCONF_ENABLE))
-		poulsback_hdmi_pipe_stop(dev);
-}
-
-/*
- * The boot goes on after all: the display as gma_quiesce_display found it. The
- * mode set runs also where the software state says that nothing changed, as a
- * pipe that was lit again has been stopped behind it.
+ * The sleep is over, or the boot goes on after all: the display as
+ * gma_quiesce_display found it. The mode set runs also where the software state
+ * says that nothing changed: a sleep loses the registers, and a pipe that was
+ * lit again has been stopped behind it.
  */
 static void gma_unquiesce_display(struct drm_device *dev)
 {
@@ -163,7 +160,7 @@ static void gma_unquiesce_display(struct drm_device *dev)
 	DRM_MODESET_LOCK_ALL_END(dev, ctx, ret);
 	drm_atomic_state_put(state);
 	if (ret)
-		drm_warn(dev, "Display not turned on again after a failed restore (%d)\n", ret);
+		drm_warn(dev, "Display not turned on again after the sleep (%d)\n", ret);
 }
 
 static void gma_display_reopen(struct drm_device *dev)
@@ -179,6 +176,16 @@ static void gma_display_reopen(struct drm_device *dev)
 	psb_lid_resume(p);
 	psb_intel_opregion_asle_resume(dev);
 	poulsback_hdmi_reprobe(dev);
+	if (p->ops->sleep_probe)
+		p->ops->sleep_probe(dev);
+}
+
+/* Whether the chip and this board have a system sleep. */
+bool gma_sleep_supported(struct drm_device *dev)
+{
+	const struct psb_ops *ops = to_drm_psb_private(dev)->ops;
+
+	return ops->sleep_blank && (!ops->sleep_supported || ops->sleep_supported(dev));
 }
 
 /* System sleep preserves a drained source; a failed one closes it permanently. */
@@ -186,7 +193,7 @@ static int poulsback_sleep_source(struct drm_device *dev)
 {
 	struct sgx535_epoch_snapshot source;
 
-	if (!IS_PSB(dev) && !oaktrail_sleep_admitted(dev))
+	if (!gma_sleep_supported(dev))
 		return -EOPNOTSUPP;
 	sgx535_epoch_snapshot(&source);
 	if (!source.bound || source.loss || psb_gem_retained(dev))
@@ -215,8 +222,8 @@ static int poulsback_sleep_refuse_source(struct drm_device *dev, int ret)
 	if (ret == -EOPNOTSUPP)
 		return poulsback_sleep_refuse(
 			dev, ret, "board",
-			"the driver does not support it on this board (on Oak "
-			"Trail the load's log says why)");
+			"the driver does not support it on this board (on Oak and "
+			"Cedar Trail the load's log says why)");
 	return poulsback_sleep_refuse(dev, ret, "held",
 				      "the GPU was lost or keeps resources after an earlier error; "
 				      "a reboot restores sleep");
@@ -269,6 +276,21 @@ static int poulsback_sleep_display_park(struct drm_device *dev)
 	return ret;
 }
 
+/* Whether the overlay keeps its display user: it shows a picture, or an error
+ * holds it. A picture that just went off has as long to leave as the users that
+ * the park waits for. */
+static bool poulsback_sleep_overlay_stays(struct drm_device *dev)
+{
+	unsigned long start = jiffies;
+
+	while (poulsback_overlay_retained(dev)) {
+		if (time_after(jiffies, start + msecs_to_jiffies(POULSBACK_SLEEP_USERS_MS)))
+			return true;
+		msleep(POULSBACK_SLEEP_USERS_POLL_MS);
+	}
+	return false;
+}
+
 int gma_system_prepare(struct device *device)
 {
 	struct drm_device *dev = pci_get_drvdata(to_pci_dev(device));
@@ -289,7 +311,14 @@ int gma_system_prepare(struct device *device)
 			"only deep sleep (S3, mem_sleep \"deep\") and hibernation are supported");
 	if (ret)
 		return poulsback_sleep_refuse_source(dev, ret);
-	gma_quiesce_display(dev);
+	/* The park below would refuse it, too, but behind dark pipes. */
+	if (p->ops->sleep_pipes_off && !gma_loading_image() && poulsback_sleep_overlay_stays(dev)) {
+		drm_info(dev, "System sleep refused (busy): the overlay is still in use\n");
+		return -EBUSY;
+	}
+	ret = gma_quiesce_display(dev);
+	if (ret)
+		return ret;
 	spin_lock_irqsave(&dev->event_lock, flags);
 	/* An island of unknown state is not saved, slept or resumed (its HDMI
 	 * sleep would reopen the line the cycle gated), as a held decoder. */
@@ -420,12 +449,6 @@ void gma_system_complete(struct device *device)
 	drm_dev_put(dev);
 	module_put(THIS_MODULE);
 }
-
-/* SCH datasheet sections 9.4.8–11, 9.4.16 and 9.4.18–19. */
-#define SCH_MSAC 0x62
-#define SCH_MSAC_APERTURE 0x3
-#define SCH_GC_GMS_SHIFT 4
-#define SCH_GC_GMS_MASK 0x7
 
 static int poulsback_sleep_check_dstate(struct pci_dev *pci, pci_power_t state)
 {
@@ -579,34 +602,37 @@ static int poulsback_sleep_irq_publish(struct drm_device *dev, const char *stage
 	return poulsback_sleep_hold_all(dev, ret, stage);
 }
 
-/* Graphics control as suspend saved it, apart from the enable; anything else (a
- * stolen-size field) is unknown. */
-static int poulsback_sleep_gmch_check(struct drm_device *dev, bool *unknown)
+/* The aperture's and the page table's BARs, and stolen memory with the table at the end of WINDOW. */
+static int poulsback_sleep_validate_gtt_bars(struct drm_device *dev, u32 aperture, u32 window,
+					     bool *unknown)
 {
-	u16 saved = to_drm_psb_private(dev)->poulsback_sleep_gmch, gc;
-	int ret = pci_read_config_word(to_pci_dev(dev->dev), PSB_GMCH_CTRL, &gc);
+	struct drm_psb_private *p = to_drm_psb_private(dev);
+	struct psb_gtt *gtt = &p->gtt;
+	struct pci_dev *pci = to_pci_dev(dev->dev);
+	u32 stolen = p->stolen_base, table_bytes = (aperture >> PAGE_SHIFT) * sizeof(u32), vram;
+	int ret;
 
-	if (ret)
-		return pcibios_err_to_errno(ret);
-	if (gc == U16_MAX || ((gc ^ saved) & ~_PSB_GMCH_ENABLED)) {
-		*unknown = true;
-		return -EIO;
-	}
-	return 0;
+	if (window <= table_bytes + PAGE_SIZE || !stolen || (stolen & (SZ_1M - 1)))
+		return POULSBACK_ERRSITE(-ENODEV);
+	vram = window - table_bytes - PAGE_SIZE;
+	if (gtt->gatt_pages != aperture >> PAGE_SHIFT ||
+	    gtt->gtt_pages != table_bytes >> PAGE_SHIFT ||
+	    gtt->gtt_phys_start != (u64)stolen + vram + PAGE_SIZE || gtt->stolen_size != vram ||
+	    p->vram_stolen_size != vram || p->gtt_mem != &pci->resource[PSB_GATT_RESOURCE])
+		return POULSBACK_ERRSITE(-ENODEV);
+	ret = poulsback_sleep_validate_bar(pci, PSB_GATT_RESOURCE, gtt->gatt_start, aperture,
+					   unknown);
+	return ret
+		       ?: poulsback_sleep_validate_bar(pci, PSB_GTT_RESOURCE, gtt->gtt_start,
+						       table_bytes, unknown);
 }
 
 static int poulsback_sleep_validate_pci(struct drm_device *dev, bool resume, bool *unknown,
 					bool *irq_mmio_safe)
 {
-	static const u32 allocations[] = {0, SZ_1M, SZ_4M, SZ_8M};
 	struct drm_psb_private *p = to_drm_psb_private(dev);
-	struct psb_gtt *gtt = &p->gtt;
 	struct pci_dev *pci = to_pci_dev(dev->dev);
-	bool oaktrail = IS_MRST(dev);
-	/* HW-GMA600-001 and -008: the Q550/C's fixed BARs and 8 MiB stolen window,
-	 * the only layout oaktrail_sleep_admitted lets through. */
-	u32 aperture = SZ_256M, window = SZ_8M;
-	u32 table_bytes, stolen, vram, asls;
+	u32 aperture, window, stolen, asls;
 	u16 cmd;
 	int ret;
 
@@ -634,78 +660,24 @@ static int poulsback_sleep_validate_pci(struct drm_device *dev, bool resume, boo
 	/* The IRQ mask and vblank registers live solely in BAR0. Prove that
 	 * mapping before layout checks so static refusals can cancel safely. */
 	ret = poulsback_sleep_validate_bar(pci, PSB_MMIO_RESOURCE, p->vdc_phys_start,
-					   oaktrail ? SZ_1M : PSB_VDC_SIZE, unknown);
+					   p->ops->mmio_size, unknown);
 	if (ret)
 		return ret;
 	*irq_mmio_safe = true;
 
-	if (!oaktrail) {
-		u32 gms;
-		u16 gc;
-		u8 msac;
-
-		ret = pci_read_config_byte(pci, SCH_MSAC, &msac);
-		if (!ret)
-			ret = pci_read_config_word(pci, PSB_GMCH_CTRL, &gc);
-		if (ret)
-			return POULSBACK_ERRSITE(pcibios_err_to_errno(ret));
-		switch (msac & SCH_MSAC_APERTURE) {
-		case 2:
-			aperture = SZ_256M;
-			break;
-		case 3:
-			aperture = SZ_128M;
-			break;
-		default:
-			return POULSBACK_ERRSITE(-ENODEV);
-		}
-		gms = (gc >> SCH_GC_GMS_SHIFT) & SCH_GC_GMS_MASK;
-		if (gms >= ARRAY_SIZE(allocations))
-			return POULSBACK_ERRSITE(-ENODEV);
-		window = allocations[gms];
-	} else if (!resume) {
-		u16 gc;
-
-		/* Compared and written back in poulsback_sleep_validate_gtt. It is valid
-		 * for this suspend only: a cancel and a finished resume clear it. */
-		ret = pci_read_config_word(pci, PSB_GMCH_CTRL, &gc);
-		if (ret || gc == U16_MAX) {
-			*unknown = true;
-			return POULSBACK_ERRSITE(ret ? pcibios_err_to_errno(ret) : -EIO);
-		}
-		p->poulsback_sleep_gmch = gc;
-	}
+	ret = p->ops->sleep_window(dev, resume, &aperture, &window, unknown);
+	if (ret)
+		return ret;
+	/* Another base than the load's is not ours to replace. */
 	ret = pci_read_config_dword(pci, PSB_BSM, &stolen);
-	/* As ASLS below: an Oak Trail stolen base reset to 0 is restored at resume
-	 * (its wake writes it back); on Poulsbo it stays unknown, and another
-	 * nonzero base is not ours to replace. */
-	if (!ret && oaktrail && resume && !stolen && p->stolen_base) {
-		ret = pci_write_config_dword(pci, PSB_BSM, p->stolen_base);
-		if (!ret)
-			ret = pci_read_config_dword(pci, PSB_BSM, &stolen);
-	}
 	if (ret || stolen == U32_MAX || stolen != p->stolen_base) {
 		*unknown = true;
 		return POULSBACK_ERRSITE(ret ? pcibios_err_to_errno(ret) : -ENODEV);
 	}
-	table_bytes = (aperture >> PAGE_SHIFT) * sizeof(u32);
-	if (window <= table_bytes + PAGE_SIZE || !stolen || (stolen & (SZ_1M - 1)))
-		return POULSBACK_ERRSITE(-ENODEV);
-	vram = window - table_bytes - PAGE_SIZE;
-	if (gtt->gatt_pages != aperture >> PAGE_SHIFT ||
-	    gtt->gtt_pages != table_bytes >> PAGE_SHIFT ||
-	    gtt->gtt_phys_start != (u64)stolen + vram + PAGE_SIZE || gtt->stolen_size != vram ||
-	    p->vram_stolen_size != vram || p->gtt_mem != &pci->resource[PSB_GATT_RESOURCE])
-		return POULSBACK_ERRSITE(-ENODEV);
-	ret = poulsback_sleep_validate_bar(pci, PSB_GATT_RESOURCE, gtt->gatt_start, aperture,
-					   unknown);
-	if (!ret)
-		ret = poulsback_sleep_validate_bar(pci, PSB_GTT_RESOURCE, gtt->gtt_start,
-						   table_bytes, unknown);
-	/* The PUnit's ports and islands (poulsback_chip_power.c); a video island on
-	 * refuses, and resume turns it off again. */
-	if (!ret && oaktrail)
-		ret = oaktrail_sleep_ports(dev, resume, unknown);
+	if (!p->ops->sleep_no_gtt_bars)
+		ret = poulsback_sleep_validate_gtt_bars(dev, aperture, window, unknown);
+	if (!ret && p->ops->sleep_ports)
+		ret = p->ops->sleep_ports(dev, resume, unknown);
 	if (ret)
 		return ret;
 
@@ -742,9 +714,7 @@ static int poulsback_sleep_validate_gtt(struct drm_device *dev, bool resume, boo
 	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
 	u32 expected = dev_priv->gtt.gtt_phys_start | _PSB_PGETBL_ENABLED;
 	u32 live = PSB_RVDC32(PSB_PGETBL_CTL);
-	bool oaktrail = IS_MRST(dev);
-	/* HW-GMA600-008: Oak Trail's enable bit reads 0 while the table is in use. */
-	u32 mask = (u32)PAGE_MASK | (oaktrail ? 0 : _PSB_PGETBL_ENABLED);
+	u32 mask = ((u32)PAGE_MASK | _PSB_PGETBL_ENABLED) & dev_priv->ops->pgetbl_mask;
 
 	if (live == U32_MAX) {
 		*unknown = true;
@@ -761,23 +731,11 @@ static int poulsback_sleep_validate_gtt(struct drm_device *dev, bool resume, boo
 		*unknown = true;
 		return POULSBACK_ERRSITE(-ENODEV);
 	}
-	if (resume && oaktrail) {
-		int gmch_before_write, gmch_write, gmch_after_write;
+	if (resume && dev_priv->ops->sleep_gtt_wake) {
+		int ret = dev_priv->ops->sleep_gtt_wake(dev, expected, unknown);
 
-		gmch_before_write = poulsback_sleep_gmch_check(dev, unknown);
-		if (gmch_before_write)
-			return POULSBACK_ERRSITE(gmch_before_write);
-		/* The Oak Trail wake order: the table enable, then the saved graphics
-		 * control word with its enable, before any display register restore. */
-		PSB_WVDC32(expected, PSB_PGETBL_CTL);
-		gmch_write =
-			pci_write_config_word(to_pci_dev(dev->dev), PSB_GMCH_CTRL,
-					      dev_priv->poulsback_sleep_gmch | _PSB_GMCH_ENABLED);
-		if (gmch_write)
-			return POULSBACK_ERRSITE(pcibios_err_to_errno(gmch_write));
-		gmch_after_write = poulsback_sleep_gmch_check(dev, unknown);
-		if (gmch_after_write)
-			return POULSBACK_ERRSITE(gmch_after_write);
+		if (ret)
+			return ret;
 		live = PSB_RVDC32(PSB_PGETBL_CTL);
 	} else if (resume && (live & mask) != expected) {
 		PSB_WVDC32(expected, PSB_PGETBL_CTL);
@@ -835,6 +793,16 @@ static int poulsback_restore_sleep_gtt(struct drm_device *dev)
 	return ret;
 }
 
+/* The display page table holds an entry for each page of the aperture; one without a BAR may be
+ * larger than that (psb_gtt_init_ranges). */
+static bool poulsback_sleep_table_fits(struct drm_psb_private *p)
+{
+	u64 table = (u64)p->gtt.gtt_pages * PAGE_SIZE;
+	u64 entries = (u64)p->gtt.gatt_pages * sizeof(u32);
+
+	return entries && (p->ops->sleep_no_gtt_bars ? entries <= table : entries == table);
+}
+
 /*
  * The one body of every transition into a sleep: drain, save, isolate and stop,
  * then PCI state (D3hot for suspend, D0 for hibernation).
@@ -854,8 +822,7 @@ static int poulsback_sleep_enter(struct device *device, pci_power_t state)
 	    p->poulsback_sleep_gtt)
 		return -EBUSY;
 	/* Reject an internally inconsistent cached table before touching IRQs. */
-	if (!p->gtt.gatt_pages ||
-	    (u64)p->gtt.gatt_pages * sizeof(u32) != (u64)p->gtt.gtt_pages * PAGE_SIZE)
+	if (!poulsback_sleep_table_fits(p))
 		return POULSBACK_ERRSITE(-ENODEV);
 	/* Prepare stopped the lid and connector polls; complete restarts them. */
 	ret = poulsback_sleep_intx_inhibit(dev, &intx_unchanged);
@@ -876,15 +843,14 @@ static int poulsback_sleep_enter(struct device *device, pci_power_t state)
 	}
 	if (!ret) {
 		WRITE_ONCE(p->poulsback_pm_i2c_owner, current);
-		gma_quiesce_pipe_b(dev);
 		ret = p->ops->save_regs(dev);
 		WRITE_ONCE(p->poulsback_pm_i2c_owner, NULL);
 		/* Oak Trail reports an unreadable live display register as -EIO. */
-		if (IS_MRST(dev) && ret == -EIO)
+		if (ret == -EIO)
 			return poulsback_sleep_hold_all(dev, ret, "save");
 		/* Oak Trail keeps a lit HDMI pipe B (save_regs restores pipe A
 		 * alone): the user is told, as for every other refusal. */
-		if (IS_MRST(dev) && ret == -EOPNOTSUPP)
+		if (ret == -EOPNOTSUPP)
 			poulsback_sleep_refuse(dev, ret, "hdmi",
 					       "the HDMI output is lit; turn it off first");
 	}
@@ -943,7 +909,7 @@ static int poulsback_sleep_enter(struct device *device, pci_power_t state)
 	 * CPU's return after the wake, and keeps the CPUs out of deep idle until
 	 * the resume completes. */
 	if (p->ops->sgx_power) {
-		bool away = IS_MRST(dev) && num_online_cpus() < num_present_cpus();
+		bool away = psb_sgx_has_island(dev) && num_online_cpus() < num_present_cpus();
 		bool keep = away && state == PCI_D0;
 
 		if (away && !keep && !cpu_latency_qos_request_active(&poulsback_sleep_qos))
@@ -954,15 +920,6 @@ static int poulsback_sleep_enter(struct device *device, pci_power_t state)
 		if (ret)
 			ret = POULSBACK_ERRSITE(ret);
 	}
-	/*
-	 * Oak Trail's power_down stops what is lit, Poulsbo's does nothing. A
-	 * pipe gma_quiesce_display could not turn off stops only here: its
-	 * registers may not be read once it is off (HW-DISP-001), and a jump
-	 * that fails restores them. The image's kernel tries again, so a
-	 * failure does not cost the session.
-	 */
-	if (!ret && gma_loading_image() && !IS_MRST(dev) && psb_sleep_blank(dev))
-		drm_warn(dev, "Display left lit before the restore\n");
 	if (!ret)
 		ret = p->ops->power_down(dev);
 	if (!ret && state != PCI_D0)
@@ -975,8 +932,6 @@ static int poulsback_sleep_enter(struct device *device, pci_power_t state)
 		poulsback_video_sleep_resume(dev, ret);
 		return poulsback_sleep_hold(dev, ret, "sleep");
 	}
-	if (IS_MRST(dev))
-		oaktrail_sleep_islands_note(dev);
 	drm_info(dev, "System sleep: GPU drained, %u GTT entries saved\n",
 		 p->poulsback_sleep_entries);
 	return 0;
@@ -1096,7 +1051,7 @@ static int poulsback_sleep_leave(struct device *device, bool image)
 	 * is replaced.
 	 */
 	if (!ret)
-		ret = IS_MRST(dev) ? oaktrail_sleep_blank(dev) : psb_sleep_blank(dev);
+		ret = p->ops->sleep_blank(dev);
 	if (!ret)
 		ret = poulsback_sleep_validate_gtt(dev, true, &unknown);
 	if (!ret)

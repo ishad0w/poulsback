@@ -52,7 +52,7 @@ _Static_assert(sizeof(struct poulsback_pbs1) == POULSBACK_PBS1_SIZE, "PBS1's pay
  *   when the window is clipped away or X is off its VT);
  * - NOT_NOW (BadAlloc): this frame cannot go on the plane now (the window straddles CRTCs or
  *   shows in clone, an unusable or DPMS-off CRTC, a destination under the plane's minimum or
- *   downscaled four times, a kernel refusal); draw it another way, try again later;
+ *   downscaled too far, a kernel refusal); draw it another way, try again later;
  * - NEVER (BadMatch): never for this surface or display (a bad payload, a pixmap that is not a
  *   CPU_WC import of a poulsback BO, a framebuffer the kernel refuses, the overlay held); the
  *   server also answers BadMatch, before the driver, for a window

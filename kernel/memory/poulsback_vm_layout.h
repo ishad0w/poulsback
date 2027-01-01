@@ -29,9 +29,9 @@ enum poulsback_vm_status {
 };
 
 #define POULSBACK_VM_PAGE 4096U
-/* Every directory spans [START, END); below and above stay unmapped. */
+/* Every directory spans [START, end of the core's struct poulsback_vm_layout); below and above stay
+ * unmapped. */
 #define POULSBACK_VM_START 0x20000000ULL
-#define POULSBACK_VM_END 0xE0000000ULL
 /* PDS_EXEC_BASE: PDS pointers are offsets from the PDS class's start. */
 #define POULSBACK_VM_PDS_EXEC_BASE 0x20000000U
 /* The 3D request base (BIF 3D_REQ_BASE). ISP addresses relative to it, such as
@@ -58,9 +58,12 @@ enum poulsback_vm_status {
 #define POULSBACK_VM_CODE_VA 0x40000000U
 #define POULSBACK_VM_CODE_WINDOWS 6U
 #define POULSBACK_VM_CODE_BANK 0x80000U
+/* An SGX545 instruction names a relative target with 18 bits, 1 MiB down from the first window. What
+ * the code check misses must find nothing there that a client can write. */
+#define POULSBACK_VM_CODE_BELOW (1U << 20)
 /* The 2D request base (BIF TWOD_REQ_BASE) reaches [base, base + 256 MiB): the 2D class above its
- * first page, which is the file's 2D scratch page in every address space. After a job's last
- * operation the 2D core touches the last page it wrote again when the next 2D job starts, under
+ * first page, which is the file's 2D scratch page in every address space of a core with a 2D core.
+ * After a job's last operation the 2D core touches the last page it wrote again when the next 2D job starts, under
  * that job's directory (HW-2D-004), so every job ends with a write here. */
 #define POULSBACK_VM_TWOD_REQ_BASE 0xD0000000U
 #define POULSBACK_VM_2D_SCRATCH_VA POULSBACK_VM_TWOD_REQ_BASE
@@ -68,7 +71,21 @@ enum poulsback_vm_status {
 #define POULSBACK_VM_PTE_READ_ONLY 4U
 #define POULSBACK_VM_PTE_SNOOPED 8U
 
-/* [start, end) of a class's range. */
+/* What a core sets of the layout: the ranges of DEPTH and of 2D, the class of images, and the end of
+ * the address space. The profile names it (struct poulsback_gpu). */
+struct poulsback_vm_layout {
+	struct poulsback_vm_range {
+		sgx535_u64 start, end;
+	} depth, images;
+	sgx535_u64 end;
+};
+extern const struct poulsback_vm_layout poulsback_vm_sgx535, poulsback_vm_sgx545;
+
+/* [start, end) of a class's range on this core. */
+enum poulsback_vm_status poulsback_vm_core_range(const struct poulsback_vm_layout *core,
+						 sgx535_u32 vm_class, sgx535_u64 *start,
+						 sgx535_u64 *end);
+/* The same with a 2D core. The other classes than DEPTH and 2D lie there on every core. */
 enum poulsback_vm_status poulsback_vm_class_range(sgx535_u32 vm_class, sgx535_u64 *start,
 						  sgx535_u64 *end);
 
@@ -90,8 +107,13 @@ int poulsback_vm_scanout_ok(sgx535_u32 vm_class, sgx535_u64 size);
 int poulsback_vm_scanout_view_ok(sgx535_u32 width, sgx535_u32 height, sgx535_u32 pitch,
 				 sgx535_u64 bo_size);
 
-/* Whether [va, va + size) lies in the class range (and, for code, one bank). */
+/* Whether [va, va + size) lies in the class range (and, for code, one bank). DEPTH and 2D are the
+ * ranges with a 2D core: only the check of a 2D job may ask for them. */
 int poulsback_vm_span_ok(sgx535_u32 vm_class, sgx535_u64 va, sgx535_u64 size);
+
+/* The flags of every page we allocate for SGX, MSVDX or a display plane to reach: page-table words
+ * and base registers hold 32 bits, and a 64-bit kernel keeps only this zone below 4 GiB. */
+#define POULSBACK_VM_GFP (GFP_KERNEL | __GFP_DMA32)
 
 /* PTE for a page at phys with BITS: SNOOPED for write-back CPU pages, READ_ONLY for shader code. */
 enum poulsback_vm_status poulsback_vm_pte(sgx535_u64 phys, sgx535_u32 bits, sgx535_u32 *word);

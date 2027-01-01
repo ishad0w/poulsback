@@ -26,7 +26,8 @@ class KernelSelection(unittest.TestCase):
         for path in (
             "kernel/source/poulsback_drv.c",
             "kernel/linux/6.1/config",
-            "kernel/linux/6.1/gma500.patch",
+            "kernel/gma500/gem.c",
+            "kernel/Kbuild",
             "include/uapi/poulsback/poulsback_bo_uapi.h",
             "src/raster/sgx535_engine121.c",
             "tools/build-kernel.py",

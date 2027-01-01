@@ -7,15 +7,18 @@
  * poulsback_sched_compat.h only: the sources use the newest series' interfaces, and these headers
  * give them to the older ones. A version compared with is the first series that has the interface
  * (docs/development/building.md#kernel-series). Only drm_atomic_state keeps its older name, as the
- * newer one is a function's too. gma500's own files do not call them: every series has its
- * own patch. */
+ * newer one is a function's too. Where a callback, the console's life or a behaviour differs, the
+ * file that has it holds the #if: kernel/gma500/. */
 
 #include <asm/msr.h>
 #include <asm/set_memory.h>
 #include <drm/drm_atomic.h>
 #include <drm/drm_blend.h>
+#include <drm/drm_fourcc.h>
+#include <drm/drm_modeset_helper.h>
 #include <linux/device.h>
 #include <linux/dma-fence-array.h>
+#include <linux/i2c.h>
 #include <linux/mm.h>
 #include <linux/shrinker.h>
 #include <linux/slab.h>
@@ -26,6 +29,13 @@
 #include <linux/unaligned.h>
 #else
 #include <asm/unaligned.h>
+#endif
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
+#define kmalloc_obj(object) kmalloc(sizeof(object), GFP_KERNEL)
+#define kmalloc_objs(object, count) kmalloc_array(count, sizeof(object), GFP_KERNEL)
+#define kzalloc_obj(object) kzalloc(sizeof(object), GFP_KERNEL)
+#define kzalloc_objs(object, count) kcalloc(count, sizeof(object), GFP_KERNEL)
 #endif
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)
@@ -88,16 +98,36 @@ static inline void shrinker_free(struct shrinker *s)
 }
 #endif
 
+/* A bus whose DDC devices the I2C core may offer to its legacy clients; 6.12's core has no class
+ * for them. */
+static inline void poulsback_i2c_class_ddc(struct i2c_adapter *adapter)
+{
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
+	adapter->class = I2C_CLASS_DDC;
+#endif
+}
+
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 18, 0)
+#include <linux/pfn_t.h>
+
+/* The mode a connector's mode_valid is asked about. */
+typedef struct drm_display_mode poulsback_checked_mode;
+
+/* The driver has no get_format_info hook: a format alone names its description. */
+#define drm_get_format_info(dev, format, modifier) drm_format_info(format)
+#define drm_helper_mode_fill_fb_struct(dev, fb, info, cmd)                                         \
+	drm_helper_mode_fill_fb_struct(dev, fb, cmd)
+#define vmf_insert_mixed(vma, address, pfn)                                                        \
+	vmf_insert_mixed(vma, address, __pfn_to_pfn_t(pfn, PFN_DEV))
 #define rdmsrq_safe rdmsrl_safe
 #define wrmsrq_safe wrmsrl_safe
 #define rdmsrq_safe_on_cpu rdmsrl_safe_on_cpu
-#define poulsback_fill_fb drm_helper_mode_fill_fb_struct
 #else
-/* gma500 has no get_format_info hook. */
+typedef const struct drm_display_mode poulsback_checked_mode;
+#endif
+
 #define poulsback_fill_fb(dev, fb, cmd)                                                            \
 	drm_helper_mode_fill_fb_struct(dev, fb, drm_format_info((cmd)->pixel_format), cmd)
-#endif
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(7, 3, 0)
 #define vma_is_cow_mapping(vma) is_cow_mapping((vma)->vm_flags)

@@ -10,9 +10,10 @@ We observed PCI and MMIO activity on our machines, examined register changes and
 results of graphics and video operations. We also studied vendor drivers to understand what the
 hardware accepted.
 
-Poulsback has one author, working with AI coding assistants, so the same person studied the
-hardware and other drivers and wrote the implementation. The project does not claim a clean
-room in the sense of two separated teams. As a rule it works in two steps instead:
+Most of Poulsback was written by its [project author](../../AUTHORS.md#project-contributors),
+who also studied the hardware and other drivers and works with AI coding assistants. Other parts were
+written by or together with contributors. The project does not claim a clean room in the sense of two separated teams. As a
+rule it works in two steps instead:
 
 1. **Contract.** We record the observable behaviour, its scope and the evidence behind it, under a
    claim ID in the [register](register.md) or on its owner page.
@@ -29,7 +30,8 @@ Our publication rules exclude vendor code, vendor instruction listings and memor
 (unit tests hold some short observed command and PDS words as expected values) and private vendor
 implementation layouts. Names of registers, fields and instructions are labels for hardware
 facts. Many of ours are those of open kernel headers: `psb_regs.h` and `msvdx.h` of
-Intel's EMGD, `psb_reg.h` of the PSB driver and the hardware headers of psb_video. Where a name was
+Intel's EMGD, `psb_reg.h` of the PSB driver, the hardware headers of psb_video and the SGX headers
+of Intel's GPL driver for Cedar Trail. Where a name was
 already in use elsewhere, we often keep it.
 
 Review compares the documentation with its evidence. Text checks look for known prohibited forms.

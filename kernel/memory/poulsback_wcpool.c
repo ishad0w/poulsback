@@ -362,10 +362,14 @@ static const void *kern_page_memcg(void *ctx, void *page)
 	return folio_memcg(page_folio((struct page *)page));
 }
 
-/* The memcg __GFP_ACCOUNT charges. */
+/* The memcg __GFP_ACCOUNT charges; without CONFIG_MEMCG none, as every page's. */
 static const void *kern_caller_memcg(void *ctx)
 {
+#ifdef CONFIG_MEMCG
 	return mem_cgroup_from_task(current);
+#else
+	return NULL;
+#endif
 }
 
 static u64 kern_now_ns(void *ctx)

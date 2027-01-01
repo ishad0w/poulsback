@@ -37,7 +37,7 @@ static int mock_fail(struct mock_fault *f)
 }
 
 static struct mock_fault mock_copy_fault, mock_kv_fault, mock_job_init_fault, mock_dep_fault,
-    mock_lock_fault, mock_reserve_fault, mock_implicit_fault;
+    mock_lock_fault, mock_reserve_fault;
 static unsigned long mock_copy_from_user(void *to, const void *from, unsigned long n)
 {
     if (!from || mock_fail(&mock_copy_fault))
@@ -95,6 +95,7 @@ static void drm_dev_exit(int idx)
 struct dma_fence {
     struct kref ref;
     u64 context, seqno;
+    bool signaled;
 };
 static unsigned mock_fences_live;
 static struct dma_fence *dma_fence_get(struct dma_fence *f)
@@ -124,8 +125,8 @@ static struct dma_fence *mock_fence(void)
 }
 
 /* Reservations: one fence slot reserved per BO and lock, then the job's.
- * `held` are fences another engine left on the BO (the test's, never put by
- * the mocks), which the implicit dependencies below wait for. */
+ * `held` are the fences left on the BO before (the test's, whose own
+ * references the mocks never put). */
 enum dma_resv_usage { DMA_RESV_USAGE_KERNEL, DMA_RESV_USAGE_WRITE, DMA_RESV_USAGE_READ };
 struct dma_resv {
     bool locked;
@@ -152,6 +153,31 @@ static void dma_resv_add_fence(struct dma_resv *resv, struct dma_fence *f, enum 
     resv->reserved--;
     resv->fences++;
     resv->last_usage = u;
+}
+/* 6.1's rule: a read waits for the WRITE fences, a write for every fence. */
+static enum dma_resv_usage dma_resv_usage_rw(bool write)
+{
+    return write ? DMA_RESV_USAGE_READ : DMA_RESV_USAGE_WRITE;
+}
+/* The held fences of the usage and the ones before it. */
+struct dma_resv_iter {
+    unsigned next;
+};
+static struct dma_fence *mock_resv_next(struct dma_resv_iter *cursor, const struct dma_resv *resv,
+                                        enum dma_resv_usage usage)
+{
+    if (!resv->locked)
+        abort();
+    while (cursor->next < resv->held_count)
+        if (resv->held_usage[cursor->next++] <= usage)
+            return resv->held[cursor->next - 1];
+    return NULL;
+}
+#define dma_resv_for_each_fence(cursor, resv, usage, fence)                                        \
+    for ((cursor)->next = 0; ((fence) = mock_resv_next(cursor, resv, usage)) != NULL;)
+static bool dma_fence_is_signaled(const struct dma_fence *f)
+{
+    return f->signaled;
 }
 
 struct drm_gem_object {
@@ -196,6 +222,7 @@ static void drm_gem_unlock_reservations(struct drm_gem_object **objs, int count,
 
 /* The scheduler: init/cleanup and arm/push pairs, the finished fence. */
 struct drm_sched_entity {
+    u64 fence_context; /* its jobs' scheduled fences; + 1: the finished ones */
     unsigned pushed;
 };
 /* `finished` first: its last put frees the whole scheduler fence. */
@@ -235,6 +262,9 @@ static void drm_sched_job_cleanup(struct drm_sched_job *job)
     job->s_fence = NULL;
     mock_jobs_inited--;
 }
+/* The fences the last calls made jobs wait for, in order; the test resets the count. */
+static const struct dma_fence *mock_waits[8];
+static unsigned mock_wait_count;
 static int drm_sched_job_add_dependency(struct drm_sched_job *job, struct dma_fence *f)
 {
     int ret = mock_fail(&mock_dep_fault);
@@ -242,26 +272,9 @@ static int drm_sched_job_add_dependency(struct drm_sched_job *job, struct dma_fe
     if (!ret) {
         job->dependencies++;
         job->dependency = f;
+        mock_waits[mock_wait_count++ % ARRAY_SIZE(mock_waits)] = f;
     }
     return ret;
-}
-/* The fences the last calls made jobs wait for, in order; the test resets it.
- * 6.1's rule (dma_resv_usage_rw): a read waits for the WRITE fences, a write
- * for every fence. */
-static struct dma_fence *mock_implicit_waits[8];
-static unsigned mock_implicit_count;
-static int drm_sched_job_add_implicit_dependencies(struct drm_sched_job *job,
-                                                   struct drm_gem_object *obj, bool write)
-{
-    int ret = mock_fail(&mock_implicit_fault);
-    (void)job;
-    if (ret)
-        return ret;
-    for (unsigned i = 0; i < obj->resv->held_count; i++)
-        if ((write || obj->resv->held_usage[i] == DMA_RESV_USAGE_WRITE) &&
-            mock_implicit_count < ARRAY_SIZE(mock_implicit_waits))
-            mock_implicit_waits[mock_implicit_count++] = obj->resv->held[i];
-    return 0;
 }
 static void drm_sched_job_arm(struct drm_sched_job *job)
 {

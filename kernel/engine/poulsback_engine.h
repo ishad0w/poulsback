@@ -77,6 +77,7 @@ int poulsback_engine_sleep_resume(struct drm_device *dev, int restore_error);
 
 struct poulsback_exec_file *poulsback_exec_file_create(void);
 void poulsback_exec_file_destroy(struct poulsback_exec_file *exec);
+int poulsback_context_status_ioctl(struct drm_device *dev, void *data, struct drm_file *file);
 /* Jobs in the file's entities, not yet at the scheduler. */
 void poulsback_exec_file_queued(struct poulsback_exec_file *exec, u32 *queued3d, u32 *queued2d);
 

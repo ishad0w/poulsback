@@ -30,6 +30,9 @@ import uuid
 
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parents[1] / "tools"))
+from build_targets import ARCHITECTURES  # noqa: E402
+
 LOCK = HERE.parent / "release.lock.json"
 FORMATS = HERE / "formats"
 # Lines that make an install log unclean, per format, besides the shared ones.
@@ -88,7 +91,7 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def lint(form, cell, image, output):
+def lint(form, cell, image, platform, output):
     if form == "deb":
         command = [
             sys.executable,
@@ -103,7 +106,7 @@ def lint(form, cell, image, output):
         "run",
         "--rm",
         "--platform",
-        "linux/386",
+        platform,
         "--user",
         "0:0",
         "-v",
@@ -130,7 +133,7 @@ def unclean_lines(form, log, allowed):
     ]
 
 
-def install(form, cell, image, manifest, suite, output):
+def install(form, cell, image, platform, manifest, suite, output):
     """Problems found by the install check; an empty list is a pass."""
     name = f"poulsback-check-{uuid.uuid4().hex[:8]}"
     docker(
@@ -139,7 +142,7 @@ def install(form, cell, image, manifest, suite, output):
         "--name",
         name,
         "--platform",
-        "linux/386",
+        platform,
         "--user",
         "0:0",
         "-v",
@@ -207,7 +210,7 @@ def install(form, cell, image, manifest, suite, output):
         docker("rm", "--force", name, check=False, stdout=subprocess.DEVNULL)
 
 
-def relations(form, cell, image, suite, output):
+def relations(form, cell, image, platform, suite, output):
     """Problems of the server and DDX relations; each case starts from a clean system."""
     problems = []
     for case in ("switch", "wayland"):
@@ -215,7 +218,7 @@ def relations(form, cell, image, suite, output):
             "run",
             "--rm",
             "--platform",
-            "linux/386",
+            platform,
             "--user",
             "0:0",
             "-v",
@@ -253,6 +256,7 @@ def main():
     manifest = json.loads((cell / "manifest.json").read_text())
     target = json.loads(LOCK.read_text())["targets"][manifest["target"]]
     form = target["format"]
+    platform = ARCHITECTURES[target["arch"]].platform
     if options.relations and not (FORMATS / f"{form}-relations.sh").is_file():
         parser.error(f"--relations has no check for {form}")
     output = options.output.resolve()
@@ -262,11 +266,11 @@ def main():
     verified = True
     if options.upstream_kernel:
         verified = candidate_check(form, cell, options.upstream_kernel.resolve(), output)
-    linted = lint(form, cell, lint_image, output)
+    linted = lint(form, cell, lint_image, platform, output)
     suite = target.get("suite", "")
-    problems = install(form, cell, options.test_image, manifest, suite, output)
+    problems = install(form, cell, options.test_image, platform, manifest, suite, output)
     if options.relations:
-        problems += relations(form, cell, options.test_image, suite, output)
+        problems += relations(form, cell, options.test_image, platform, suite, output)
     if not linted:
         problems.insert(0, f"{form} lint failed ({output})")
     if not verified:

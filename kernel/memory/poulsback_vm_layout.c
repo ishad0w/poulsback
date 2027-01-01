@@ -5,11 +5,13 @@
 
 /* An unmapped page follows every class, as every EMGD heap is its span less 0x1000, so a read or
  * write past a class's last BO faults in the BIF instead of reaching the next range: GENERAL, PDS,
- * DEPTH, PARAMETER and 2D give up their last page (GUARD). 2D ends the directory, but its addresses
- * are 28-bit offsets from TWOD_REQ_BASE, so an overrun could wrap onto the scratch page. CODE is
- * followed by unmapped space, and a guard there would keep a full-window code BO out of the last
- * window. */
+ * DEPTH and 2D give up their last page (GUARD), PARAMETER the megabyte below the code (CODE_BELOW).
+ * 2D ends the directory, but its addresses are 28-bit offsets from TWOD_REQ_BASE, so an overrun
+ * could wrap onto the scratch page. CODE is followed by unmapped space, and a guard there would
+ * keep a full-window code BO out of the last window. */
 #define GUARD POULSBACK_VM_PAGE
+#define DEPTH_RANGE 0x50000000ULL, 0x60000000ULL - GUARD
+#define IMAGE_RANGE POULSBACK_VM_2D_SCRATCH_VA + POULSBACK_VM_PAGE, 0xE0000000ULL - GUARD
 static const struct {
 	sgx535_u64 start, end, max_bytes;
 } classes[POULSBACK_VM_CLASSES] = {
@@ -20,10 +22,39 @@ static const struct {
 			       POULSBACK_VM_CODE_VA +
 				       POULSBACK_VM_CODE_WINDOWS * POULSBACK_VM_CODE_BANK,
 			       POULSBACK_VM_CODE_BANK},
-	[POULSBACK_VM_DEPTH] = {0x50000000ULL, 0x60000000ULL - GUARD, POULSBACK_VM_DEPTH_MAX_BYTES},
-	[POULSBACK_VM_2D] = {0xD0001000ULL, 0xE0000000ULL - GUARD, 64ULL << 20},
-	[POULSBACK_VM_PARAMETER] = {0x34000000ULL, 0x40000000ULL - GUARD, 1ULL << 20},
+	[POULSBACK_VM_DEPTH] = {DEPTH_RANGE, POULSBACK_VM_DEPTH_MAX_BYTES},
+	[POULSBACK_VM_2D] = {IMAGE_RANGE, 64ULL << 20},
+	[POULSBACK_VM_PARAMETER] = {0x34000000ULL, POULSBACK_VM_CODE_VA - POULSBACK_VM_CODE_BELOW,
+				    1ULL << 20},
 };
+
+/* The microkernel's own directory has its code from 0xE0000000 on. */
+const struct poulsback_vm_layout poulsback_vm_sgx535 = {
+	.depth = {DEPTH_RANGE},
+	.images = {IMAGE_RANGE},
+	.end = 0xE0000000ULL,
+};
+
+/* The texture unit may lose bits of an address: what it samples, depth buffers too, lies where the
+ * upper ones are set. */
+const struct poulsback_vm_layout poulsback_vm_sgx545 = {
+	.depth = {0xF0000000ULL, 0x100000000ULL - GUARD},
+	.images = {0xF0000000ULL, 0x100000000ULL - GUARD},
+	.end = 0x100000000ULL,
+};
+
+enum poulsback_vm_status poulsback_vm_core_range(const struct poulsback_vm_layout *core,
+						 sgx535_u32 vm_class, sgx535_u64 *start,
+						 sgx535_u64 *end)
+{
+	const struct poulsback_vm_range *range;
+	if (vm_class != POULSBACK_VM_DEPTH && vm_class != POULSBACK_VM_2D)
+		return poulsback_vm_class_range(vm_class, start, end);
+	range = vm_class == POULSBACK_VM_DEPTH ? &core->depth : &core->images;
+	*start = range->start;
+	*end = range->end;
+	return POULSBACK_VM_OK;
+}
 
 enum poulsback_vm_status poulsback_vm_class_range(sgx535_u32 vm_class, sgx535_u64 *start,
 						  sgx535_u64 *end)

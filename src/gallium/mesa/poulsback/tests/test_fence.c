@@ -10,18 +10,23 @@
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
 #include "util/u_debug_describe.h"
-#include "drm-uapi/drm.h"
+#include "poulsback_exec_uapi.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <linux/sync_file.h>
 #include <poll.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <sys/ioctl.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
+#include <xf86drm.h>
 
 /* Mesa's reference counting names it for its log, which is off. The optimiser drops the name; a build
  * without inlining (make coverage) links it. */
@@ -42,7 +47,10 @@ static unsigned dups, creates, handle_exports, destroys;
 static int dup_error, create_error, export_error, destroy_error, drm_eintr;
 int close(int fd)
 {
-    assert(fd == 17 || fd == 27);
+    if (fd != 17 && fd != 27) { /* the kept descriptor, a real one */
+        assert(!syscall(SYS_close, fd));
+        return 0;
+    }
     closes++;
     return 0;
 }
@@ -59,6 +67,77 @@ int fcntl(int fd, int cmd, ...)
         return -1;
     }
     return 27;
+}
+/* A job of context 3 (syncobj 7): how often its numbers, a wait, an export and a destroy were asked,
+ * and the numbers' answer. STATUS is its kernel fence's. */
+static unsigned asks, looks, job_exports, job_destroys;
+static uint64_t done_3d;
+static int context_error; /* the numbers' answer after a failed job */
+static int job_export_error;
+/* What a syncobj wait with a deadline sees the job end with; 0: the deadline passes. */
+static int job_ends;
+/* The other thread's look (looker), started by a client's wait and held in its first call for the job
+ * until that wait returns or 50 ms have passed. */
+static struct pipe_fence_handle *looked_at;
+static pthread_t looker;
+static atomic_bool look_held, look_inside, wait_returned, wait_was_early;
+static int look_status;
+static void *look(void *f)
+{
+    assert(!poulsback_fence_completion(f, &look_status));
+    return NULL;
+}
+static void look_hold(void)
+{
+    if (!atomic_exchange(&look_held, false))
+        return;
+    atomic_store(&look_inside, true);
+    for (unsigned i = 0; i < 50 && !atomic_load(&wait_returned); i++)
+        usleep(1000);
+    atomic_store(&wait_was_early, atomic_load(&wait_returned));
+}
+static int job_ioctl(unsigned long request, void *arg)
+{
+    look_hold();
+    if (request == DRM_IOCTL_PB_CONTEXT_STATUS) {
+        struct poulsback_context_status *s = arg;
+        assert(s->abi == POULSBACK_EXEC_ABI && s->context == 3);
+        asks++;
+        s->done_3d = done_3d, s->error = context_error;
+        return 0;
+    }
+    if (request == DRM_IOCTL_SYNCOBJ_WAIT) {
+        const struct drm_syncobj_wait *w = arg;
+        assert(w->count_handles == 1 && *(const uint32_t *)(uintptr_t)w->handles == 7);
+        if (w->timeout_nsec) { /* a client's wait without a descriptor for its sync-file */
+            assert(job_export_error);
+            now = w->timeout_nsec == INT64_MAX ? now : (uint64_t)w->timeout_nsec;
+            status = job_ends, done_3d = job_ends != 0;
+        } else {
+            looks++;
+        }
+        errno = ETIME;
+        return status ? 0 : -1;
+    }
+    if (request == DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD) {
+        struct drm_syncobj_handle *h = arg;
+        assert(h->flags == DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE);
+        job_exports++;
+        h->fd = 17;
+        errno = job_export_error;
+        return job_export_error ? -1 : 0;
+    }
+    assert(request == DRM_IOCTL_SYNCOBJ_DESTROY);
+    job_destroys++;
+    return 0;
+}
+static bool of_job(unsigned long request, const void *arg)
+{
+    return request == DRM_IOCTL_PB_CONTEXT_STATUS || request == DRM_IOCTL_SYNCOBJ_WAIT ||
+           (request == DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD &&
+            ((const struct drm_syncobj_handle *)arg)->handle == 7) ||
+           (request == DRM_IOCTL_SYNCOBJ_DESTROY &&
+            ((const struct drm_syncobj_destroy *)arg)->handle == 7);
 }
 /* The signalled-sync-file export's three syncobj ioctls on the DRM fd. */
 static int syncobj_ioctl(unsigned long request, void *arg)
@@ -99,7 +178,7 @@ int ioctl(int fd, unsigned long request, ...)
     if (fd == 9) {
         void *arg = va_arg(ap, void *);
         va_end(ap);
-        return syncobj_ioctl(request, arg);
+        return of_job(request, arg) ? job_ioctl(request, arg) : syncobj_ioctl(request, arg);
     }
     assert((fd == 17 || fd == 27) && request == SYNC_IOC_FILE_INFO);
     info = va_arg(ap, struct sync_file_info *);
@@ -128,17 +207,20 @@ int clock_gettime(clockid_t clock, struct timespec *t)
     t->tv_nsec = (long)(now % UINT64_C(1000000000));
     return 0;
 }
-/* libsync's wait polls one fence; poulsback_fence_poll, without a timeout, several at once,
- * which all read alike. */
+/* libsync's wait. */
 int poll(struct pollfd *fds, nfds_t count, int timeout)
 {
-    assert(count >= 1 && (count == 1 || !timeout) && timeout >= -1);
-    for (nfds_t i = 0; i < count; i++) {
-        assert(fds[i].fd == 17 && fds[i].events == POLLIN);
-        fds[i].revents = 0;
-    }
+    assert(count == 1 && timeout >= -1 && fds->fd == 17 && fds->events == POLLIN);
+    fds->revents = 0;
     polls++;
     last_timeout = timeout;
+    if (looked_at) {
+        atomic_store(&look_held, true);
+        assert(!pthread_create(&looker, NULL, look, looked_at));
+        looked_at = NULL;
+        while (!atomic_load(&look_inside))
+            usleep(100);
+    }
     if (poll_eintr) {
         poll_eintr--;
         now += 1000000;
@@ -150,9 +232,8 @@ int poll(struct pollfd *fds, nfds_t count, int timeout)
         return -1;
     }
     if (readable_pending || revents_override) {
-        for (nfds_t i = 0; i < count; i++)
-            fds[i].revents = revents_override ? (short)revents_override : POLLIN;
-        return (int)count;
+        fds->revents = revents_override ? (short)revents_override : POLLIN;
+        return 1;
     }
     if (timeout < 0) {
         status = 1;
@@ -277,46 +358,132 @@ static bool sticky(struct pipe_screen *screen, struct pipe_fence_handle *f)
     query_eintr = eintr;
     return !done;
 }
-/* One poll over several fences (a reap's): only those with a sync-file and no cached completion
- * are polled, and none is queried. A pending fence needs no query; a signalled one, an error event
- * and a failed or interrupted poll leave each polled fence to its query. Nothing to poll makes no
- * system call. */
-static void batched_poll(void)
+/* Job number DONE_3D + 1 of a context whose kernel counts its jobs, or does not. */
+static struct pipe_fence_handle *job(struct poulsback_jobs *jobs, bool counted)
 {
-    struct pipe_fence_handle *f[5] = {NULL, native(), native(), poulsback_fence_create_failed(-EIO),
-                                      native()};
-    const short events[] = {POLLIN, POLLERR, POLLNVAL};
-    bool ready[5];
-    int output = 0;
-    unsigned q, p = polls;
-    status = 1;
-    assert(f[3] && !poulsback_fence_completion(f[4], &output) && output == 1);
+    struct pipe_fence_handle *f = NULL;
+    *jobs = (struct poulsback_jobs){.drm = 9, .context = 3, .counted = counted};
+    asks = looks = job_exports = job_destroys = 0;
+    done_3d = 0;
     status = 0;
-    q = queries;
-    poulsback_fence_poll(f, 5, ready);
-    assert(polls == p + 1 && ready[0] && !ready[1] && !ready[2] && ready[3] && ready[4]);
-    for (unsigned i = 0; i < sizeof(events) / sizeof(events[0]); i++) {
-        revents_override = events[i];
-        poulsback_fence_poll(f, 5, ready);
-        assert(polls == p + 2 + i && ready[1] && ready[2]);
+    assert(!poulsback_fence_prepare_native(&f));
+    poulsback_fence_bind_job(f, jobs, false, 7);
+    return f;
+}
+static void *last_reference(void *f)
+{
+    poulsback_fence_reference((struct pipe_fence_handle **)f, NULL);
+    return NULL;
+}
+/* A client's calls on a job's fence. A look asks the context's numbers, or the job's own fence where
+ * the kernel has none; a wait and an export each take a sync-file of the job, which the wait closes.
+ * After success nothing is asked of the job's syncobj, which serves another job by then. A kept
+ * syncobj is destroyed once, by the last reference, in whichever thread and after the context. */
+static void job_fences(struct pipe_screen *screen)
+{
+    for (unsigned counted = 0; counted < 2; counted++) {
+        struct poulsback_jobs jobs;
+        struct pipe_fence_handle *f = job(&jobs, counted);
+        unsigned p = polls, c = closes;
+        assert(!screen->fence_finish(screen, NULL, f, 0) && polls == p && !job_exports);
+        assert(asks == counted && looks == !counted);
+        assert(!screen->fence_finish(screen, NULL, f, 1500000) && last_timeout == 2);
+        assert(!screen->fence_finish(screen, NULL, f, UINT64_MAX - 1) && last_timeout == INT_MAX);
+        assert(polls == p + 2 && job_exports == 2 && closes == c + 2 && !poulsback_fence_error(f));
+        assert(screen->fence_get_fd(screen, f) == 17 && job_exports == 3 && closes == c + 2);
+        assert(screen->fence_finish(screen, NULL, f, UINT64_MAX) && last_timeout == -1);
+        assert(job_exports == 4 && closes == c + 3 && !poulsback_fence_error(f));
+        const unsigned asked = asks, looked = looks;
+        assert(screen->fence_finish(screen, NULL, f, 0) &&
+               screen->fence_finish(screen, NULL, f, UINT64_MAX));
+        assert(screen->fence_get_fd(screen, f) == 37 && job_exports == 4 && asks == asked &&
+               looks == looked);
+        release(screen, &f);
+        assert(!job_destroys && closes == c + 3); /* the slot's */
+        /* ended before anyone looked */
+        f = job(&jobs, counted);
+        status = 1, done_3d = 1, c = closes, p = polls;
+        assert(screen->fence_finish(screen, NULL, f, 0) && polls == p);
+        assert(job_exports == !counted && closes == c + !counted);
+        release(screen, &f);
+        /* another thread's look is not over when the wait sees the end: the wait gives its success, after
+         * which the engine uses the job's syncobj again, only behind that look */
+        f = job(&jobs, counted);
+        looked_at = f;
+        atomic_store(&look_inside, false), atomic_store(&wait_returned, false);
+        assert(screen->fence_finish(screen, NULL, f, UINT64_MAX));
+        atomic_store(&wait_returned, true);
+        assert(!pthread_join(looker, NULL) && !atomic_load(&wait_was_early));
+        assert(look_status == 1 || (counted && !look_status)); /* its number had not come */
+        release(screen, &f);
+        p = polls;
+        /* a failed job is finished, and exported with its error */
+        f = job(&jobs, counted);
+        status = -EIO;
+        readable_pending = 1;
+        assert(screen->fence_finish(screen, NULL, f, UINT64_MAX) &&
+               poulsback_fence_error(f) == -EIO && polls == p + counted);
+        readable_pending = 0;
+        const unsigned made = job_exports;
+        assert(screen->fence_get_fd(screen, f) == 17 && job_exports == made + 1);
+        release(screen, &f);
+        /* no descriptor or memory for a wait's sync-file: the wait is the syncobj's, the numbers tell
+         * success, and what stays unread is no error of the fence */
+        const int limits[] = {EMFILE, ENFILE, ENOMEM};
+        for (unsigned i = 0; i < 3; i++) {
+            f = job(&jobs, counted);
+            job_export_error = limits[i];
+            const uint64_t start = now;
+            assert(!screen->fence_finish(screen, NULL, f, 1500000) && now == start + 1500000);
+            assert(!poulsback_fence_error(f) && screen->fence_get_fd(screen, f) == -1);
+            job_ends = 1;
+            assert(screen->fence_finish(screen, NULL, f, UINT64_MAX) == counted &&
+                   !poulsback_fence_error(f));
+            job_export_error = job_ends = 0;
+            assert(screen->fence_finish(screen, NULL, f, 0) && !poulsback_fence_error(f));
+            release(screen, &f);
+        }
+        assert(polls == p + counted);
+        /* a caller that needs the result: a failed job that stays unread is the loss its context tells,
+         * noted once; without the numbers nobody has told one */
+        struct poulsback_lost_view view;
+        poulsback_lost_view_init(&view);
+        f = job(&jobs, counted);
+        job_export_error = EMFILE, job_ends = context_error = -EIO;
+        assert(poulsback_fence_wait(screen, f) == (counted ? -EIO : -EMFILE));
+        assert(poulsback_lost(&view) == counted && !poulsback_fence_error(f));
+        poulsback_lost_view_init(&view);
+        job_export_error = job_ends = context_error = 0;
+        assert(poulsback_fence_wait(screen, f) == -EIO && poulsback_lost(&view) == !counted);
+        status = 0;
+        release(screen, &f);
+        /* any other failure leaves the outcome unknown for good */
+        f = job(&jobs, counted);
+        job_export_error = EINVAL;
+        assert(!screen->fence_finish(screen, NULL, f, UINT64_MAX) &&
+               poulsback_fence_error(f) == -EINVAL && screen->fence_get_fd(screen, f) == -1);
+        job_export_error = 0;
+        assert(sticky(screen, f));
+        release(screen, &f);
+        assert(!job_destroys);
+        /* kept: the context is gone, its handle another's */
+        pthread_t other;
+        struct pipe_fence_handle *alias = NULL;
+        f = job(&jobs, counted);
+        poulsback_fence_keep_syncobj(f);
+        jobs = (struct poulsback_jobs){.drm = -1, .context = UINT32_MAX, .counted = true};
+        done_3d = 1;
+        assert(!screen->fence_finish(screen, NULL, f, 0) && !asks && looks == 1);
+        screen->fence_reference(screen, &alias, f);
+        release(screen, &f);
+        status = 1;
+        assert(screen->fence_finish(screen, NULL, alias, 0) && !asks && !job_destroys);
+        assert(!pthread_create(&other, NULL, last_reference, &alias) && !pthread_join(other, NULL));
+        assert(!alias && job_destroys == 1);
+        status = 0;
     }
-    revents_override = 0;
-    poll_error = ENOMEM;
-    poulsback_fence_poll(f, 5, ready);
-    assert(ready[0] && ready[1] && ready[2] && ready[3] && ready[4]);
-    poll_error = 0;
-    poll_eintr = 1;
-    poulsback_fence_poll(f, 5, ready);
-    assert(!poll_eintr && ready[1] && ready[2]);
-    p = polls;
-    poulsback_fence_poll(f, 1, ready);
-    assert(ready[0]);
-    poulsback_fence_poll(f + 3, 2, ready);
-    assert(ready[0] && ready[1] && polls == p && queries == q);
-    for (unsigned i = 0; i < 5; i++)
-        poulsback_fence_reference(&f[i], NULL);
-    puts("Batched fence poll: one system call, no status query, pending only when polled pending "
-         "PASS");
+    puts("Job fences: numbers or the job's own fence, waits on a sync-file, syncobj free after "
+         "success, kept one destroyed once PASS");
 }
 static void failure_only_fences(struct pipe_screen *screen)
 {
@@ -366,12 +533,8 @@ static void signalled_fences(struct pipe_screen *screen)
     struct pipe_fence_handle *f = poulsback_fence_create_signalled(), *alias = NULL;
     unsigned q = queries, p = polls, c = closes;
     int output = 77;
-    bool ready = false;
     assert(f && !poulsback_fence_error(f));
     assert(!poulsback_fence_completion(f, &output) && output == 1);
-    /* a reap's batched poll finds it ready without a poll */
-    poulsback_fence_poll(&f, 1, &ready);
-    assert(ready);
     assert(screen->fence_finish(screen, NULL, f, 0));
     assert(screen->fence_finish(screen, NULL, f, UINT64_MAX));
     assert(screen->fence_get_fd(screen, f) == 37 && creates == 1 && handle_exports == 1 &&
@@ -625,7 +788,7 @@ int main(void)
         status = 0;
     }
     completion_validation();
-    batched_poll();
+    job_fences(&screen);
     export_fds(&screen);
     import_fds(&screen);
     immutable_completion(&screen);

@@ -8,7 +8,14 @@
 # LEDS_TRIGGER_GPIO, which this release marks as broken, falls away in
 # olddefconfig too.
 
+# --- CPU: Bonnell code generation ---
+# As in Linux 6.1's own fragment, which gives the reason.
+CONFIG_MATOM=y
+# CONFIG_X86_GENERIC is not set
+
 # --- CPU features Bonnell lacks, other vendors' CPU drivers ---
+# The crypto engine of AMD's Geode, a 32-bit CPU.
+# CONFIG_CRYPTO_DEV_GEODE is not set
 # This release's nForce2 driver does not compile: its exit callback still
 # returns int where struct cpufreq_driver has void.
 # CONFIG_X86_CPUFREQ_NFORCE2 is not set

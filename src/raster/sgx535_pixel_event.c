@@ -4,13 +4,12 @@
 
 #include "sgx535_pixel_event.h"
 
-/* The two pixel-event programs. A PDS program is a 16-word data area followed by its code; the link
- * and address fields are zero, the owner's relocations supply them.
+/* The pixel-event program. A PDS program is a 16-word data area followed by its code; the link and
+ * address words are zero, the frame writer puts them in.
  *
- * PBE_ONLY tests input register 1 against the event mask and halts without an event; else it issues
- * the state task and the PBE task, whose payload it builds from three shifted, masked input fields
- * (IR0 twice, IR1). PTOFF_PBE puts a 5-word part in front, which on a PTOFF event launches the
- * PTOFF end task and halts.
+ * A PTOFF event launches the PTOFF end task and halts. Else the program tests input register 1
+ * against the event mask and halts without an event, or issues the state task and the PBE task,
+ * whose payload it builds from three shifted, masked input fields (IR0 twice, IR1).
  *
  * The DOUTU2 field masks (IR0 TILEX 7:0 and TILEY 15:8 both move up by 11, IR1 bit 2 up by 25):
  * TILEX 18:11 0x0007f800, TILEY 26:19 0x07f80000 (all eight bits: without the lowest, an odd tile
@@ -23,25 +22,7 @@
  * final one's is 0x004: TILERELATIVE (bit 2) with SCALE (1:0), DITHER (bit 3) and SRCSEL (8:6)
  * zero; bit 9 is no field of this core. DITHER stays clear because every target and draw shares the
  * program. */
-static const struct sgx535_pixel_event_program pbe_only = {
-    .pds_words =
-        {/* data: state descriptor [1], PBE descriptor [2], event mask [8], payload base and field masks [9..12] */
-         0x00000000, 0x80000003, 0x00200000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
-         0x00000000, 0x00000002, 0x10000000, 0x0007f800, 0x07f80000, 0x08000000, 0x00000000,
-         0x00000000, 0x00000000,
-         /* code */
-         0xcf820030, 0x87600000, 0x9000000f, 0x07000363, 0x170082e0, 0xf7800b31, 0xcf620831,
-         0xc762c070, 0xf7800b32, 0xcf640c32, 0xc764c070, 0xf7811933, 0xcf661033, 0xc766c070,
-         0x07070365, 0xaf000000},
-    .use_words =
-        {/* the two PIXELBE messages: the first, then the final one that ends the task */
-         0xa4208182, 0xfb200004, 0xa1200082, 0xfb240004},
-    .pds_data_words = 16,
-    .pds_word_count = 32,
-    .use_word_count = 4,
-};
-
-static const struct sgx535_pixel_event_program ptoff_pbe = {
+const struct sgx535_pixel_event_program sgx535_pixel_event = {
     .pds_words =
         {/* data: state descriptor [3], PBE descriptor [4], PTOFF mask [8], event mask [10], payload base
          * and field masks [11..14] */
@@ -56,12 +37,4 @@ static const struct sgx535_pixel_event_program ptoff_pbe = {
         {/* the PTOFF end task, then the two PIXELBE messages */
          0x00000000, 0xf8348000, 0x00000000, 0x00000000, 0xa4208182, 0xfb200004, 0xa1200082,
          0xfb240004},
-    .pds_data_words = 16,
-    .pds_word_count = 37,
-    .use_word_count = 8,
 };
-
-const struct sgx535_pixel_event_program *sgx535_pixel_event(enum sgx535_pixel_event_variant variant)
-{
-    return variant == SGX535_PIXEL_EVENT_PTOFF_PBE ? &ptoff_pbe : &pbe_only;
-}

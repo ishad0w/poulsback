@@ -4,6 +4,7 @@
 #include "sgx535_use_encode.h"
 #include "sgx535_limm_fields.h"
 #include <stdbool.h>
+#include <string.h>
 
 /* Opcodes in word 1 bits 31:27. */
 enum {
@@ -16,7 +17,41 @@ enum {
     OP_FARITH16 = 6,
 };
 enum { OP_PCK = 8, OP_TEST = 9, OP_ANDOR = 10, OP_XOR = 11, OP_SOP2 = 16, OP_SOPWM = 18 };
-enum { OP_SMP = 28, OP_SPECIAL = 31 };
+enum { OP_IMAE = 21, OP_SMP = 28, OP_LD = 29, OP_ST = 30, OP_SPECIAL = 31 };
+const struct sgx_use_target sgx_use_target[SGX_USE_CORES] = {
+    [SGX_USE_SGX535] = {.pc_mask = 0xfffu,
+                        .drcs = 4,
+                        .sampler_words = 3,
+                        .pipes = 2,
+                        .cache_bypass = 19,
+                        .attributes = {128, 128},
+                        .temps_unit = 1,
+                        .temps_granule = SGX535_TEMPS_GRANULE,
+                        .temps_room = SGX535_TEMPS_ROOM},
+    [SGX_USE_SGX545] = {.pc_mask = 0x3ffffu,
+                        .drcs = 2,
+                        .sampler_words = 4,
+                        .pipes = 4,
+                        .cache_bypass = 1,
+                        .float_steps = true,
+                        .sample_zero = true,
+                        .phases = true,
+                        .attributes = {96, 80},
+                        .temps_unit = 4,
+                        .temps_granule = 16,
+                        .temps_room = 96,
+                        .sixteens_wait = true,
+                        .stores_bypass = true,
+                        .late_sources = true,
+                        .level_register = true,
+                        .verdict_with_depth = true,
+                        .point_reads_in_use = true,
+                        .flat_colours = true,
+                        .lines_feed_depth = true,
+                        .mask_holds_stencil = true,
+                        .distances_sized = true,
+                        .zabs_packed = true},
+};
 #define F(field, shift) ((uint32_t)in->field << (shift))
 #define W1_OP(op) ((uint32_t)(op) << 27)
 #define W1_RCNTSEL (UINT32_C(1) << 21)
@@ -136,10 +171,10 @@ static uint32_t repeat_count(const struct sgx535_use_instruction *in)
 }
 /* NOSCHED is bit 11 in the float and MOVC words and bit 22 in PCKUNPCK's, whose bit 11 is SRCF's
  * MSB. */
-static uint32_t common(const struct sgx535_use_instruction *in, unsigned nosched)
+static uint32_t flag_bits(const struct sgx535_use_instruction *in, unsigned nosched)
 {
     return F(pred, 24) | F(skipinv, 23) | F(syncs, 20) | F(end, 18) |
-           (uint32_t)in->nosched << nosched | repeat_count(in);
+           (uint32_t)in->nosched << nosched;
 }
 
 static const struct sgx535_use_operand none = {SGX535_USE_R, 0, 0};
@@ -147,11 +182,71 @@ static bool unused(const struct sgx535_use_operand *o)
 {
     return o->bank == none.bank && !o->number && !o->mod;
 }
+/* The sources of an instruction whose sources take no modifier. Without S0 it has no src0. */
+static bool plain_sources(const struct sgx535_use_instruction *in, struct field *s0,
+                          struct field *s1, struct field *s2)
+{
+    return !(in->src[0].mod | in->src[1].mod | in->src[2].mod) &&
+           (s0 ? source0(&in->src[0], s0, true) : unused(&in->src[0])) && source(&in->src[1], s1) &&
+           source(&in->src[2], s2);
+}
+
+static bool r_or_pa(const struct sgx535_use_operand *o)
+{
+    return o->bank == SGX535_USE_R || o->bank == SGX535_USE_PA;
+}
+static bool same(const struct sgx535_use_operand *a, const struct sgx535_use_operand *b)
+{
+    return a->bank == b->bank && a->number == b->number && a->mod == b->mod;
+}
+/* FMIN and FMAX of src1 and src2 on a core with float steps, whose opcode 3 is
+ * min(max(s0, s1), s2) and max(min(s0, s2), s1). The minimum takes s0 = s1. The maximum takes for
+ * s0 the register of s2, or its magnitude under a negation, so that s0 >= s2. A hardware constant
+ * against itself, as in a copy with a modifier, takes any s0; an SA word may hold a NaN, for which
+ * that s0 would be the result. */
+static bool clamp_sources(struct sgx535_use_instruction *in)
+{
+    const bool min = in->opcode == SGX535_USE_FMIN;
+    struct sgx535_use_operand *bounded = &in->src[min ? 1 : 2], *other = &in->src[min ? 2 : 1];
+    const uint8_t refused = min ? SGX535_USE_NEG : 0;
+    if (!r_or_pa(bounded) || bounded->mod & refused) {
+        const struct sgx535_use_operand swapped = *bounded;
+        *bounded = *other, *other = swapped;
+    }
+    if (r_or_pa(bounded) && !(bounded->mod & refused)) {
+        in->src[0] = *bounded;
+        if (in->src[0].mod & SGX535_USE_NEG)
+            in->src[0].mod = SGX535_USE_ABS;
+        return true;
+    }
+    return same(bounded, other) && bounded->bank == SGX535_USE_C;
+}
+/* The same operation as a core with float steps has it: bits 13:12 count and bit 21 steps every
+ * source, where FMAD16 has other fields and so takes one iteration. src0 has no NEG, which a
+ * product takes on src1 as well. */
+static enum sgx535_use_status float_steps(struct sgx535_use_instruction *in, uint32_t *w1)
+{
+    const bool half = in->opcode == SGX535_USE_FMAD16;
+    if (in->writemask || in->repeat > (half ? 1u : 4u) || (half && in->end) ||
+        (in->opcode == SGX535_USE_FDP && in->repeat < 3))
+        return SGX535_USE_ERR_UNSUPPORTED;
+    *w1 = half ? 0u : repeat_count(in);
+    if (in->opcode == SGX535_USE_FMIN || in->opcode == SGX535_USE_FMAX)
+        return clamp_sources(in) ? SGX535_USE_OK : SGX535_USE_ERR_UNSUPPORTED;
+    if (in->src[0].mod & SGX535_USE_NEG) {
+        in->src[0].mod ^= SGX535_USE_NEG;
+        in->src[1].mod ^= SGX535_USE_NEG;
+    }
+    return SGX535_USE_OK;
+}
 
 static enum sgx535_use_status farith(const struct sgx535_use_instruction *in, uint32_t w[2])
 {
+    const bool steps = sgx_use_target[in->core].float_steps;
+    struct sgx535_use_instruction stepped;
     struct field d, s0 = {0, 0, 0}, s1, s2 = {0, 0, 0};
     unsigned op, op2, sources;
+    uint32_t count = repeat_count(in);
     switch (in->opcode) {
     case SGX535_USE_FMAD:
         op = OP_FARITH, op2 = 0, sources = 3;
@@ -177,6 +272,18 @@ static enum sgx535_use_status farith(const struct sgx535_use_instruction *in, ui
         op = OP_FSCALAR, op2 = (unsigned)(in->opcode - SGX535_USE_FRCP), sources = 1;
         break;
     }
+    if (steps && op != OP_FSCALAR) {
+        enum sgx535_use_status status;
+        if (sources == 2 && !unused(&in->src[0]))
+            return SGX535_USE_ERR_UNSUPPORTED;
+        stepped = *in;
+        status = float_steps(&stepped, &count);
+        if (status != SGX535_USE_OK)
+            return status;
+        in = &stepped;
+        if (op == OP_FMINMAX)
+            op2 ^= 1u, sources = 3;
+    }
     if (!flags_ok(in, 6) || !destination(&in->dst, &d) || !source(&in->src[1], &s1))
         return SGX535_USE_ERR_RANGE;
     if (sources == 3) {
@@ -201,10 +308,10 @@ static enum sgx535_use_status farith(const struct sgx535_use_instruction *in, ui
     /* bits 14-17 hold src0 in other forms, the clip enable and the plane in FDP */
     if (in->clip_plane)
         w[0] |= UINT32_C(1) << 14 | (uint32_t)(in->clip_plane - 1u) << 15;
-    w[1] = W1_OP(op) | common(in, 11) | high(&d, &s1, &s2) | (uint32_t)op2 << 9 |
+    w[1] = W1_OP(op) | flag_bits(in, 11) | count | high(&d, &s1, &s2) | (uint32_t)op2 << 9 |
            (uint32_t)in->src[1].mod << 5 | (uint32_t)in->src[2].mod << 3;
-    if (sources == 3)
-        w[1] |= (uint32_t)in->src[0].mod << 7 | s0.bank << 2;
+    if (sources == 3) /* with steps bit 7 is ABS and bit 8 a step */
+        w[1] |= (uint32_t)in->src[0].mod >> steps << 7 | s0.bank << 2;
     return SGX535_USE_OK;
 }
 
@@ -229,8 +336,8 @@ static enum sgx535_use_status mov(const struct sgx535_use_instruction *in, uint3
                         !source0(&in->src[0], &s0, false) || !source(&in->src[2], &s2)))
         return SGX535_USE_ERR_RANGE;
     w[0] = low(&d, &s1, &s2) | s0.number << 14;
-    w[1] = W1_OP(OP_MOVC) | common(in, 11) | high(&d, &s1, &s2) | s0.bank << 2 |
-           (conditional ? UINT32_C(4) << 8 | cond[in->test] : 0u);
+    w[1] = W1_OP(OP_MOVC) | flag_bits(in, 11) | repeat_count(in) | high(&d, &s1, &s2) |
+           s0.bank << 2 | (conditional ? UINT32_C(4) << 8 | cond[in->test] : 0u);
     return SGX535_USE_OK;
 }
 
@@ -247,7 +354,8 @@ static enum sgx535_use_status limm(const struct sgx535_use_instruction *in, uint
     return SGX535_USE_OK;
 }
 
-/* With no writeback dst is the c0 sink. */
+/* With no writeback dst is the c0 sink. TEST has no NOSCHED: word 1 bit 22 is the saturation of its
+ * 8-bit integer operations. */
 static enum sgx535_use_status test(const struct sgx535_use_instruction *in, uint32_t w[2])
 {
     static const uint8_t alu[][2] = {
@@ -263,17 +371,16 @@ static enum sgx535_use_status test(const struct sgx535_use_instruction *in, uint
                                     [SGX535_USE_TEST_LE] = 1u << 10 | 1u << 8,
                                     [SGX535_USE_TEST_NE] = 0u << 10 | 2u << 8 | 1u << 7};
     struct field d = {0, 1, 1}, s1, s2;
-    if (!flags_ok(in, 6) || in->end || in->syncs || in->repeat > 1 || in->test > 5 ||
-        in->alu > SGX535_USE_ALU_XOR || in->pdst > 3 || in->writeback > 1 || in->src[1].mod ||
-        in->src[2].mod || !source(&in->src[1], &s1) || !source(&in->src[2], &s2) ||
-        !unused(&in->src[0]))
+    if (!flags_ok(in, 6) || in->end || in->syncs || in->nosched || in->repeat > 1 || in->test > 5 ||
+        in->alu > SGX535_USE_ALU_XOR || in->pdst > 3 || in->writeback > 1 ||
+        !plain_sources(in, NULL, &s1, &s2))
         return SGX535_USE_ERR_RANGE;
     if (in->writeback ? !destination(&in->dst, &d) : !unused(&in->dst))
         return SGX535_USE_ERR_RANGE;
     w[0] = low(&d, &s1, &s2) | F(writeback, 20) | (uint32_t)alu[in->alu][0] << 18 |
            (uint32_t)alu[in->alu][1] << 14;
-    w[1] = W1_OP(OP_TEST) | F(pred, 24) | F(skipinv, 23) | F(nosched, 22) | high(&d, &s1, &s2) |
-           UINT32_C(1) << 12 | cond[in->test] | F(pdst, 2);
+    w[1] = W1_OP(OP_TEST) | F(pred, 24) | F(skipinv, 23) | high(&d, &s1, &s2) | UINT32_C(1) << 12 |
+           cond[in->test] | F(pdst, 2);
     return SGX535_USE_OK;
 }
 
@@ -296,6 +403,10 @@ static enum sgx535_use_status pack(const struct sgx535_use_instruction *in, uint
         if (in->mask != 15u || in->lane1 > 3u || in->lane2 > 3u || !source(&in->src[2], &s2))
             return SGX535_USE_ERR_RANGE;
         srcf = 0u, dstf = 5u, lanes = (uint32_t)in->lane1 << 16 | (uint32_t)in->lane2 << 14;
+    } else if (in->opcode == SGX535_USE_PCKU16F32) {
+        if (in->mask != 3u || !unused(&in->src[2]))
+            return SGX535_USE_ERR_RANGE;
+        dstf = 3u;
     } else {
         /* Three-byte masks have no established meaning. */
         if (!in->mask || in->mask > 15 || in->mask == 7 || in->mask == 11 || in->mask == 13 ||
@@ -308,23 +419,26 @@ static enum sgx535_use_status pack(const struct sgx535_use_instruction *in, uint
         }
     }
     w[0] = low(&d, &s1, &s2) | F(scale, 18) | lanes;
-    w[1] = W1_OP(OP_PCK) | common(in, 22) | high(&d, &s1, &s2) | srcf << 9 | dstf << 6 | mask << 2;
+    w[1] = W1_OP(OP_PCK) | flag_bits(in, 22) | repeat_count(in) | high(&d, &s1, &s2) | srcf << 9 |
+           dstf << 6 | mask << 2;
     return SGX535_USE_OK;
 }
 
 /* Write mask 1 with RCNTSEL clear: one destination run. */
 static enum sgx535_use_status smp(const struct sgx535_use_instruction *in, uint32_t w[2])
 {
+    const struct sgx_use_target *const target = &sgx_use_target[in->core];
     struct field s0, s1, s2;
     if (!flags_ok(in, 6) || in->end || in->repeat > 1 || in->cdim > 2 || in->lodm > 3 ||
-        in->drc > 3 || in->src[1].mod || in->src[2].mod || in->dst.mod ||
+        in->drc >= target->drcs || in->dst.mod ||
         (in->dst.bank != SGX535_USE_R && in->dst.bank != SGX535_USE_PA) ||
         in->dst.number >= (in->dst.bank == SGX535_USE_R ? SGX535_USE_TEMPS : 128u) ||
-        in->src[0].mod || !source0(&in->src[0], &s0, true) || !source(&in->src[1], &s1) ||
-        (in->lodm ? !source(&in->src[2], &s2) : !unused(&in->src[2])))
+        !plain_sources(in, &s0, &s1, &s2) || (!in->lodm && !unused(&in->src[2])))
         return SGX535_USE_ERR_RANGE;
-    if (!in->lodm)
-        s2 = (struct field){0, 0, 0};
+    if (in->lodm && in->cdim == 2 && target->level_register && s2.ext)
+        return SGX535_USE_ERR_UNSUPPORTED;
+    if (!in->lodm && target->sample_zero)
+        s2 = (struct field){0, 2, 1};
     w[0] = s1.bank << 30 | s2.bank << 28 | (uint32_t)in->dst.number << 21 | s0.number << 14 |
            s1.number << 7 | s2.number;
     w[1] = W1_OP(OP_SMP) | F(pred, 24) | F(skipinv, 23) | F(syncs, 20) | s0.ext << 18 |
@@ -333,15 +447,54 @@ static enum sgx535_use_status smp(const struct sgx535_use_instruction *in, uint3
     return SGX535_USE_OK;
 }
 
-/* Flow control is category 0, idf and wdf are category 2; idf's path is ST. */
+/* The .u form with a u32 src2, whose 7-bit immediate would be signed. */
+static enum sgx535_use_status imae(const struct sgx535_use_instruction *in, uint32_t w[2])
+{
+    struct field d, s0, s1, s2;
+    if (!flags_ok(in, 0) || in->syncs || in->nosched || in->end || in->repeat > 1 ||
+        in->writemask || in->src[2].bank == SGX535_USE_IMM || !destination(&in->dst, &d) ||
+        !plain_sources(in, &s0, &s1, &s2) || s0.ext)
+        return SGX535_USE_ERR_RANGE;
+    w[0] = low(&d, &s1, &s2) | s0.number << 14;
+    w[1] = W1_OP(OP_IMAE) | F(skipinv, 23) | high(&d, &s1, &s2) | UINT32_C(2) << 6 | s0.bank << 2;
+    return SGX535_USE_OK;
+}
+
+/* Dwords, the address not written back. Without a range check a load's src2 is the immediate #0; a
+ * store's is its data. */
+static enum sgx535_use_status memory(const struct sgx535_use_instruction *in, uint32_t w[2])
+{
+    const bool load = in->opcode == SGX535_USE_LD;
+    struct field d = {0, 0, 0}, s0, s1, s2;
+    if (!flags_ok(in, 6) || in->syncs || in->nosched || in->end || in->writemask ||
+        (in->local | in->bpcache | in->drc) > 1 || in->fetch > load ||
+        !plain_sources(in, &s0, &s1, &s2))
+        return SGX535_USE_ERR_RANGE;
+    if (load ? in->dst.bank != SGX535_USE_R || !destination(&in->dst, &d) || !unused(&in->src[2])
+             : in->drc || !unused(&in->dst))
+        return SGX535_USE_ERR_RANGE;
+    if (load)
+        s2 = (struct field){0, 2, 1};
+    else if (sgx_use_target[in->core].stores_bypass && !in->bpcache)
+        return SGX535_USE_ERR_UNSUPPORTED;
+    w[0] = low(&d, &s1, &s2) | s0.number << 14;
+    w[1] = W1_OP(load ? OP_LD : OP_ST) | F(pred, 24) | F(skipinv, 23) |
+           F(bpcache, sgx_use_target[in->core].cache_bypass) | s0.ext << 18 | high(&d, &s1, &s2) |
+           F(local, 10) | s0.bank << 2 | in->drc;
+    w[1] |= in->fetch ? repeat_count(in) & ~W1_RCNTSEL : repeat_count(in);
+    return SGX535_USE_OK;
+}
+
+/* Flow control is category 0, idf, wdf and the emits are category 2; idf's path is ST. */
 static enum sgx535_use_status special(const struct sgx535_use_instruction *in, uint32_t w[2])
 {
+    const struct sgx_use_target *const target = &sgx_use_target[in->core];
     if (!unused(&in->dst) || !unused(&in->src[0]) || !unused(&in->src[1]) || !unused(&in->src[2]))
         return SGX535_USE_ERR_UNSUPPORTED;
     switch (in->opcode) {
     case SGX535_USE_IDF:
     case SGX535_USE_WDF:
-        if (in->drc > 3 || in->pred || in->end)
+        if (in->drc >= target->drcs || in->pred || in->end)
             return SGX535_USE_ERR_RANGE;
         w[0] = 0;
         w[1] = W1_OP(OP_SPECIAL) | (uint32_t)(in->opcode == SGX535_USE_WDF) << 24 |
@@ -353,13 +506,55 @@ static enum sgx535_use_status special(const struct sgx535_use_instruction *in, u
         w[0] = 0;
         w[1] = W1_OP(OP_SPECIAL) | F(pred, 24) | F(end, 18) | 5u << 6;
         return SGX535_USE_OK;
-    default: /* BR relative (-2048..2047), BA absolute (0..4095); syncs is SYNCEND */
-        if (in->pred > 6 || in->end || in->syncs > 1 || in->immediate > 0xfffu)
+    case SGX535_USE_EMITST:
+    case SGX535_USE_EMITVTX:
+    case SGX535_USE_EMITST_BUFFER:
+    case SGX535_USE_EMITVTX_BUFFER: {
+        /* sources r0, the dwords and #0; .freep is word 0 bit 21, the target in 15:14 (1 the MTE, 3
+         * the vertex buffer), and bit 10 a vertex that goes out in two parts */
+        const bool buffer = in->opcode >= SGX535_USE_EMITST_BUFFER,
+                   vertex =
+                       in->opcode == SGX535_USE_EMITVTX || in->opcode == SGX535_USE_EMITVTX_BUFFER;
+        if (buffer && !target->phases)
+            return SGX535_USE_ERR_UNSUPPORTED;
+        if (in->pred || in->end > 1 || in->immediate > (vertex || target->phases ? 0u : 127u))
+            return SGX535_USE_ERR_RANGE;
+        w[0] = 2u << 30 | 2u << 28 | (uint32_t)!buffer << 21 | in->immediate << 7;
+        w[1] = W1_OP(OP_SPECIAL) | 3u << 24 | 2u << 20 | F(end, 18) | 3u << 16 |
+               (buffer ? 3u : 1u) << 14 | (uint32_t)vertex << 12 |
+               (uint32_t)(vertex && target->phases) << 10;
+        return SGX535_USE_OK;
+    }
+    case SGX535_USE_NEXT_OUTPUTS:
+        if (!target->phases)
+            return SGX535_USE_ERR_UNSUPPORTED;
+        w[0] = 0;
+        w[1] = W1_OP(OP_SPECIAL) | 7u << 24 | 2u << 20;
+        return SGX535_USE_OK;
+    case SGX535_USE_PHASE: {
+        /* bit 18: the fields are in the word; the temporaries count in fours */
+        const bool last = in->wait == SGX535_USE_WAIT_LAST;
+        if (!target->phases)
+            return SGX535_USE_ERR_UNSUPPORTED;
+        if ((!last && in->wait > SGX535_USE_WAIT_VERTEX) || in->end > last ||
+            in->immediate > (last ? 0u : target->pc_mask) ||
+            in->temps > (last ? 0u : SGX535_USE_TEMPS))
+            return SGX535_USE_ERR_RANGE;
+        w[0] = in->immediate;
+        w[1] = W1_OP(OP_SPECIAL) | 2u << 24 | 1u << 22 | F(end, 19) | 1u << 18 | F(wait, 8) |
+               (in->temps + 3u) / 4u;
+        return SGX535_USE_OK;
+    }
+    case SGX535_USE_BR: /* relative, in two's complement; BA absolute; syncs is SYNCEND */
+    case SGX535_USE_BA:
+        if (in->pred > 6 || in->end || in->syncs > 1 || in->immediate > target->pc_mask)
             return SGX535_USE_ERR_RANGE;
         w[0] = in->immediate;
         w[1] = W1_OP(OP_SPECIAL) | F(pred, 24) | F(syncs, 23) |
                (uint32_t)(in->opcode == SGX535_USE_BR) << 6;
         return SGX535_USE_OK;
+    default:
+        return SGX535_USE_ERR_UNSUPPORTED;
     }
 }
 
@@ -410,8 +605,7 @@ static enum sgx535_use_status vistest(const struct sgx535_use_instruction *in, u
     unsigned op2 = in->opcode == SGX535_USE_PCOEFF ? 0u : in->opcode == SGX535_USE_ATST8 ? 1u : 3u;
     uint8_t flags = in->syncs | in->nosched | in->twosided | in->optdwd | in->nofeedback;
     if ((flags | in->end | in->pdsten | in->repeat) > 1 || (in->pred | in->pdst) > 3 ||
-        in->skipinv || (in->src[0].mod | in->src[1].mod | in->src[2].mod) ||
-        !source0(&in->src[0], &s0, true) || !source(&in->src[1], &s1) || !source(&in->src[2], &s2))
+        in->skipinv || !plain_sources(in, &s0, &s1, &s2))
         return SGX535_USE_ERR_RANGE;
     if (op2 == 1 ? !destination(&in->dst, &d) || d.ext : !unused(&in->dst))
         return SGX535_USE_ERR_RANGE;
@@ -431,8 +625,7 @@ static enum sgx535_use_status bitwise(const struct sgx535_use_instruction *in, u
 {
     struct field d, s1, s2;
     if (in->pred > 6 || (in->skipinv | in->end | in->invert) > 1 || in->repeat > 16 || in->syncs ||
-        in->nosched || in->src[1].mod || in->src[2].mod || !unused(&in->src[0]) ||
-        !destination(&in->dst, &d) || !source(&in->src[1], &s1) || !source(&in->src[2], &s2))
+        in->nosched || !destination(&in->dst, &d) || !plain_sources(in, NULL, &s1, &s2))
         return SGX535_USE_ERR_RANGE;
     w[0] = low(&d, &s1, &s2);
     w[1] = W1_OP(in->opcode == SGX535_USE_XOR ? OP_XOR : OP_ANDOR) | F(pred, 24) | F(skipinv, 23) |
@@ -441,16 +634,8 @@ static enum sgx535_use_status bitwise(const struct sgx535_use_instruction *in, u
     return SGX535_USE_OK;
 }
 
-enum sgx535_use_status sgx535_use_encode(const struct sgx535_use_instruction *in, uint32_t w[2])
+static enum sgx535_use_status encode(const struct sgx535_use_instruction *in, uint32_t w[2])
 {
-    uint32_t out[2];
-    enum sgx535_use_status status;
-    if (!in || !w)
-        return SGX535_USE_ERR_ARGUMENT;
-    if (in->clip_plane && in->opcode != SGX535_USE_FDP)
-        return SGX535_USE_ERR_UNSUPPORTED;
-    if (in->clip_plane > 8u || (in->clip_plane && in->repeat < 2u))
-        return SGX535_USE_ERR_RANGE;
     switch (in->opcode) {
     case SGX535_USE_FMAD:
     case SGX535_USE_FMAD16:
@@ -464,51 +649,55 @@ enum sgx535_use_status sgx535_use_encode(const struct sgx535_use_instruction *in
     case SGX535_USE_FDSX:
     case SGX535_USE_FDSY:
     case SGX535_USE_FDP:
-        status = farith(in, out);
-        break;
+        return farith(in, w);
     case SGX535_USE_MOV:
     case SGX535_USE_MOVC:
-        status = mov(in, out);
-        break;
+        return mov(in, w);
     case SGX535_USE_LIMM:
-        status = limm(in, out);
-        break;
+        return limm(in, w);
     case SGX535_USE_TEST:
-        status = test(in, out);
-        break;
+        return test(in, w);
     case SGX535_USE_PCKU8F32:
+    case SGX535_USE_PCKU16F32:
     case SGX535_USE_UNPCKF32U8:
     case SGX535_USE_PCKU8F16:
     case SGX535_USE_UNPCKF16U8:
-        status = pack(in, out);
-        break;
+        return pack(in, w);
     case SGX535_USE_SMP:
-        status = smp(in, out);
-        break;
-    case SGX535_USE_IDF:
-    case SGX535_USE_WDF:
-    case SGX535_USE_BR:
-    case SGX535_USE_BA:
-    case SGX535_USE_NOP:
-        status = special(in, out);
-        break;
+        return smp(in, w);
+    case SGX535_USE_LD:
+    case SGX535_USE_ST:
+        return memory(in, w);
     case SGX535_USE_SOP2:
     case SGX535_USE_SOPWM:
-        status = sop(in, out);
-        break;
+        return sop(in, w);
     case SGX535_USE_ATST8:
     case SGX535_USE_DEPTHF:
     case SGX535_USE_PCOEFF:
-        status = vistest(in, out);
-        break;
+        return vistest(in, w);
     case SGX535_USE_AND:
     case SGX535_USE_OR:
     case SGX535_USE_XOR:
-        status = bitwise(in, out);
-        break;
+        return bitwise(in, w);
+    case SGX535_USE_IMAE:
+        return imae(in, w);
     default:
-        return SGX535_USE_ERR_UNSUPPORTED;
+        return special(in, w);
     }
+}
+
+/* A refusal leaves W unchanged. */
+enum sgx535_use_status sgx535_use_encode(const struct sgx535_use_instruction *in, uint32_t w[2])
+{
+    uint32_t out[2];
+    enum sgx535_use_status status;
+    if (!in || !w || in->core >= SGX_USE_CORES)
+        return SGX535_USE_ERR_ARGUMENT;
+    if (in->clip_plane && in->opcode != SGX535_USE_FDP)
+        return SGX535_USE_ERR_UNSUPPORTED;
+    if (in->clip_plane > 8u || (in->clip_plane && in->repeat < 2u))
+        return SGX535_USE_ERR_RANGE;
+    status = encode(in, out);
     if (status == SGX535_USE_OK)
         w[0] = out[0], w[1] = out[1];
     return status;
@@ -527,40 +716,87 @@ enum sgx535_use_status sgx535_use_append(uint32_t *words, uint32_t *count, uint3
         (*count)++;
     return status;
 }
-
-/* imae.u rDST, rSRC0.low, #4.low or rSRC1.low, saSA, u32. */
-static void imae(uint32_t *w, uint32_t dst, uint32_t src0, bool src1_imm4, uint32_t src1,
-                 uint32_t sa, bool skipinv)
+unsigned sgx535_use_clamp(const struct sgx535_use_instruction *in, uint8_t temp, uint32_t words[6])
 {
-    w[0] = UINT32_C(0x30000000) | dst << 21 | src0 << 14 | sa |
-           (src1_imm4 ? UINT32_C(0x80000200) : src1 << 7);
-    w[1] = (src1_imm4 ? UINT32_C(0xa8020080) : UINT32_C(0xa8000080)) | (uint32_t)skipinv << 23;
+    if (!in || !words || in->core >= SGX_USE_CORES || !sgx_use_target[in->core].float_steps ||
+        (in->opcode != SGX535_USE_FMIN && in->opcode != SGX535_USE_FMAX))
+        return 0;
+    struct sgx535_use_instruction last = *in;
+    struct sgx535_use_operand *const a = &last.src[1], *const b = &last.src[2];
+    const bool equal = same(a, b), min = in->opcode == SGX535_USE_FMIN && !equal;
+    struct sgx535_use_operand *const moved = min && a->mod & SGX535_USE_NEG ? b : a;
+    uint32_t count = 0;
+    struct sgx535_use_instruction lead = {.core = in->core,
+                                          .skipinv = in->skipinv,
+                                          .opcode = SGX535_USE_MOV,
+                                          .dst = {SGX535_USE_R, temp, 0},
+                                          .src = {{0}, {moved->bank, moved->number, 0}}};
+    if (sgx535_use_append(words, &count, 3, &lead) != SGX535_USE_OK)
+        return 0;
+    *moved = (struct sgx535_use_operand){SGX535_USE_R, temp, moved->mod};
+    if (equal) {
+        last.opcode = SGX535_USE_FMAX;
+        *b = *a;
+    } else if (min && moved->mod & SGX535_USE_NEG) {
+        /* the minimum of two negations: s0 has none, so TEMP takes the negated value */
+        lead.opcode = SGX535_USE_FMAX;
+        lead.src[1] = lead.src[2] = *moved;
+        if (sgx535_use_append(words, &count, 3, &lead) != SGX535_USE_OK)
+            return 0;
+        moved->mod = 0;
+    }
+    return sgx535_use_append(words, &count, 3, &last) == SGX535_USE_OK ? count : 0;
 }
 
-/* and rDST, S1, S2. */
-static enum sgx535_use_status and_temp(uint32_t *words, uint32_t dst, struct sgx535_use_operand s1,
-                                       struct sgx535_use_operand s2, bool skipinv)
+enum sgx535_use_status sgx535_use_append_emit(uint32_t *words, uint8_t core, uint32_t *count,
+                                              uint32_t capacity)
 {
-    const struct sgx535_use_instruction in = {.opcode = SGX535_USE_AND,
-                                              .skipinv = skipinv,
-                                              .dst = {SGX535_USE_R, (uint8_t)dst, 0},
-                                              .src = {{0}, s1, s2}};
-    return sgx535_use_encode(&in, words);
+    const struct sgx535_use_instruction emit = {
+        .core = core, .opcode = SGX535_USE_EMITVTX, .end = 1};
+    if (core >= SGX_USE_CORES)
+        return SGX535_USE_ERR_ARGUMENT;
+    if (!sgx_use_target[core].phases)
+        return sgx535_use_append(words, count, capacity, &emit);
+    const struct sgx535_use_instruction buffer = {.core = core,
+                                                  .opcode = SGX535_USE_EMITVTX_BUFFER,
+                                                  .end = 1},
+                                        last = {.core = core,
+                                                .opcode = SGX535_USE_PHASE,
+                                                .wait = SGX535_USE_WAIT_LAST},
+                                        first = {.core = core,
+                                                 .opcode = SGX535_USE_PHASE,
+                                                 .immediate = *count + 1u,
+                                                 .wait = SGX535_USE_WAIT_VERTEX};
+    enum sgx535_use_status status = sgx535_use_append(words, count, capacity, &buffer);
+    if (status == SGX535_USE_OK)
+        status = sgx535_use_append(words, count, capacity, &last);
+    if (status == SGX535_USE_OK)
+        status = sgx535_use_append(words, count, capacity, &emit);
+    return status == SGX535_USE_OK ? sgx535_use_encode(&first, words) : status;
 }
 
-enum sgx535_use_status sgx535_use_index(uint32_t *words, uint32_t addr, uint32_t index_bank,
-                                        uint32_t index, uint32_t mask, bool skipinv)
+#define MAX_SEQUENCE 5u
+/* The COUNT instructions of IN for CORE at WORDS, which a refusal leaves unchanged. */
+static enum sgx535_use_status sequence(uint32_t *words, uint8_t core,
+                                       const struct sgx535_use_instruction *in, uint32_t count)
 {
-    const struct sgx535_use_operand place = {SGX535_USE_R, (uint8_t)addr, 0},
-                                    last = {SGX535_USE_SA, (uint8_t)mask, 0};
-    if (addr >= SGX535_USE_TEMPS || index_bank > SGX535_USE_SA ||
-        index >= (index_bank == SGX535_USE_R ? SGX535_USE_TEMPS : 128u) || mask >= 128u)
-        return SGX535_USE_ERR_RANGE;
-    /* PCK U16 into the low half, the only one IMAE uses. */
-    words[0] = UINT32_C(0x20000000) | addr << 21 | index << 7 | index_bank << 30;
-    words[1] = UINT32_C(0x40011ccc) | (uint32_t)skipinv << 23;
-    return and_temp(words + 2, addr, place, last, skipinv);
+    uint32_t out[2u * MAX_SEQUENCE];
+    for (uint32_t i = 0; i < count; i++) {
+        struct sgx535_use_instruction one = in[i];
+        one.core = core;
+        const enum sgx535_use_status status = sgx535_use_encode(&one, out + 2u * i);
+        if (status != SGX535_USE_OK)
+            return status;
+    }
+    memcpy(words, out, count * 2u * sizeof(*out));
+    return SGX535_USE_OK;
 }
+#define INSTRUCTION(op, skip, ...)                                                                 \
+    (struct sgx535_use_instruction)                                                                \
+    {                                                                                              \
+        .opcode = SGX535_USE_##op, .skipinv = (skip), __VA_ARGS__                                  \
+    }
+#define REG(b, n) {SGX535_USE_##b, (uint8_t)(n), 0}
 
 void sgx535_use_skip_tail(uint32_t *words, uint32_t count)
 {
@@ -573,70 +809,87 @@ void sgx535_use_skip_tail(uint32_t *words, uint32_t count)
     }
 }
 
-enum sgx535_use_status sgx535_use_fetch4(uint32_t *words, uint32_t dst, uint32_t addr,
+/* The first two of a read's instructions: the PCK writes the low half, the only one IMAE uses. */
+static bool index_pair(struct sgx535_use_instruction in[2], uint32_t addr, uint32_t index_bank,
+                       uint32_t index, uint32_t mask, bool skipinv)
+{
+    if (addr >= SGX535_USE_TEMPS || index_bank > SGX535_USE_SA || index >= 128u || mask >= 128u)
+        return false;
+    in[0] = INSTRUCTION(PCKU16F32, skipinv, .writemask = 1, .mask = 3, .dst = REG(R, addr),
+                        .src = {{0}, {(uint8_t)index_bank, (uint8_t)index, 0}});
+    in[1] =
+        INSTRUCTION(AND, skipinv, .dst = REG(R, addr), .src = {{0}, REG(R, addr), REG(SA, mask)});
+    return true;
+}
+
+enum sgx535_use_status sgx535_use_index(uint32_t *words, uint8_t core, uint32_t addr,
+                                        uint32_t index_bank, uint32_t index, uint32_t mask,
+                                        bool skipinv)
+{
+    struct sgx535_use_instruction in[2];
+    return index_pair(in, addr, index_bank, index, mask, skipinv) ? sequence(words, core, in, 2)
+                                                                  : SGX535_USE_ERR_RANGE;
+}
+
+enum sgx535_use_status sgx535_use_fetch4(uint32_t *words, uint8_t core, uint32_t dst, uint32_t addr,
                                          uint32_t index_bank, uint32_t index, uint32_t mask,
                                          bool skipinv)
 {
-    enum sgx535_use_status status = sgx535_use_index(words, addr, index_bank, index, mask, skipinv);
-    const struct sgx535_use_instruction wait = {.opcode = SGX535_USE_WDF};
-    imae(words + 4, addr, addr, true, 0, 0, skipinv);
-    words[6] = UINT32_C(0xa0000000) | dst << 21 | addr << 14,
-    words[7] = UINT32_C(0xe8033000) | (uint32_t)skipinv << 23;
-    return status != SGX535_USE_OK ? status : sgx535_use_encode(&wait, words + 8);
-}
-
-enum sgx535_use_status sgx535_use_local(uint32_t *words, const struct sgx535_use_local *x,
-                                        bool skipinv)
-{
-    struct field base;
-    if (x->reg >= SGX535_USE_TEMPS || x->offset >= SGX535_USE_TEMPS ||
-        x->index >= SGX535_USE_TEMPS || x->constant >= 128u || x->base.mod ||
-        (x->base.bank != SGX535_USE_R && x->base.bank != SGX535_USE_SA) ||
-        !source0(&x->base, &base, true))
+    struct sgx535_use_instruction in[5];
+    if (dst >= SGX535_USE_TEMPS || !index_pair(in, addr, index_bank, index, mask, skipinv))
         return SGX535_USE_ERR_RANGE;
-    imae(words, x->offset, x->index, true, 0, x->constant, skipinv);
-    /* LDLD and STLD: AMODE local, MOEEXPAND; BPCACHE on the load only. The load's S2 is
-     * the captured #0 range form, the store's its data. */
-    if (x->store) {
-        words[2] = base.number << 14 | (uint32_t)x->offset << 7 | x->reg;
-        words[3] = UINT32_C(0xf0200400);
-    } else {
-        words[2] = UINT32_C(0x20000000) | (uint32_t)x->reg << 21 | base.number << 14 |
-                   (uint32_t)x->offset << 7;
-        words[3] = UINT32_C(0xe8290400);
-    }
-    words[3] |= (uint32_t)skipinv << 23 | base.ext << 18 | base.bank << 2;
-    return SGX535_USE_OK;
+    in[2] = INSTRUCTION(IMAE, skipinv, .dst = REG(R, addr),
+                        .src = {REG(R, addr), REG(IMM, 4), REG(SA, 0)});
+    in[3] = INSTRUCTION(LD, skipinv, .repeat = 4, .fetch = 1, .dst = REG(R, dst),
+                        .src = {REG(R, addr), REG(IMM, 0)});
+    in[4] = (struct sgx535_use_instruction){.opcode = SGX535_USE_WDF};
+    return sequence(words, core, in, 5);
 }
 
-enum sgx535_use_status sgx535_use_store_word(uint32_t *words, uint32_t base, uint32_t data)
+enum sgx535_use_status sgx535_use_local(uint32_t *words, uint8_t core,
+                                        const struct sgx535_use_local *x, bool skipinv)
+{
+    const struct sgx535_use_operand offset = REG(R, x->offset), reg = REG(R, x->reg);
+    if (x->base.bank != SGX535_USE_R && x->base.bank != SGX535_USE_SA)
+        return SGX535_USE_ERR_RANGE;
+    if (core >= SGX_USE_CORES)
+        return SGX535_USE_ERR_ARGUMENT;
+    const struct sgx535_use_instruction in[2] = {
+        INSTRUCTION(IMAE, skipinv, .dst = offset,
+                    .src = {REG(R, x->index), REG(IMM, 4), REG(SA, x->constant)}),
+        x->store
+            ? INSTRUCTION(ST, skipinv, .local = 1, .bpcache = sgx_use_target[core].stores_bypass,
+                          .src = {x->base, offset, reg})
+            : INSTRUCTION(LD, skipinv, .local = 1, .bpcache = 1, .dst = reg,
+                          .src = {x->base, offset})};
+    return sequence(words, core, in, 2);
+}
+
+enum sgx535_use_status sgx535_use_store_word(uint32_t *words, uint8_t core, uint32_t base,
+                                             uint32_t data)
 {
     if (base >= 128u || data >= SGX535_USE_TEMPS)
         return SGX535_USE_ERR_RANGE;
-    /* S1 is the immediate #0 (bank 2 with S1BEXT), S0 the SA base, S2 the data; SKIPINV, MOEEXPAND,
-     * BPCACHE. */
-    words[0] = UINT32_C(0x80000000) | base << 14 | data;
-    words[1] = UINT32_C(0xf0ae0004);
-    return SGX535_USE_OK;
+    return sgx535_use_encode(&INSTRUCTION(ST, 1, .core = core, .bpcache = 1,
+                                          .src = {REG(SA, base), REG(IMM, 0), REG(R, data)}),
+                             words);
 }
 
-enum sgx535_use_status sgx535_use_pipe_base(uint32_t *words, uint32_t dst, uint32_t scale_temp,
-                                            uint32_t pipe_temp, uint32_t base, uint32_t scale,
-                                            bool skipinv)
+enum sgx535_use_status sgx535_use_pipe_base(uint32_t *words, uint8_t core, uint32_t dst,
+                                            uint32_t scale_temp, uint32_t pipe_temp, uint32_t base,
+                                            uint32_t scale, bool skipinv)
 {
-    const struct sgx535_use_instruction scale_in = {.opcode = SGX535_USE_LIMM,
-                                                    .skipinv = skipinv,
-                                                    .dst = {SGX535_USE_R, (uint8_t)scale_temp, 0},
-                                                    .immediate = scale};
-    const struct sgx535_use_operand pipe = {SGX535_USE_G, SGX535_USE_G_PIPE, 0},
-                                    one = {SGX535_USE_IMM, 1, 0};
-    enum sgx535_use_status status;
     if (dst >= SGX535_USE_TEMPS || scale_temp >= SGX535_USE_TEMPS ||
         pipe_temp >= SGX535_USE_TEMPS || base >= 128u || scale > 0xffffu)
         return SGX535_USE_ERR_RANGE;
-    status = sgx535_use_encode(&scale_in, words);
-    if (status == SGX535_USE_OK)
-        status = and_temp(words + 2, pipe_temp, pipe, one, skipinv);
-    imae(words + 4, dst, scale_temp, false, pipe_temp, base, skipinv);
-    return status;
+    if (core >= SGX_USE_CORES)
+        return SGX535_USE_ERR_ARGUMENT;
+    const struct sgx535_use_instruction in[3] = {
+        INSTRUCTION(LIMM, skipinv, .dst = REG(R, scale_temp), .immediate = scale),
+        INSTRUCTION(
+            AND, skipinv, .dst = REG(R, pipe_temp),
+            .src = {{0}, REG(G, SGX535_USE_G_PIPE), REG(IMM, sgx_use_target[core].pipes - 1u)}),
+        INSTRUCTION(IMAE, skipinv, .dst = REG(R, dst),
+                    .src = {REG(R, scale_temp), REG(R, pipe_temp), REG(SA, base)})};
+    return sequence(words, core, in, 3);
 }

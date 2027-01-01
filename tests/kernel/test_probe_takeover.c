@@ -5,8 +5,9 @@
  * from backlight.c: the firmware's framebuffer (efifb, vesafb, simpledrm) and
  * vgacon are removed only after the load's checks passed. A refusal before
  * the takeover (the SGX identity gate, a chip setup, GTT, stolen memory, MMU
- * or SGX init failure) unwinds and removes nothing, so the console stays; a
- * passed gate removes both once, before the CRTCs and the fbdev console. A
+ * or SGX init failure, a Cedarview whose firmware lights only DisplayPort)
+ * unwinds and removes nothing, so the console stays; a passed gate removes
+ * both once, before the CRTCs and the fbdev console. A
  * failed removal fails the load through the unwind. An LVDS panel whose
  * backlight init fails keeps the firmware's level: the load succeeds with a
  * warning and the backlight helpers never call ops->backlight_set. The fbdev
@@ -22,11 +23,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
 typedef unsigned long kernel_ulong_t;
 typedef uint64_t resource_size_t;
 #define __iomem
+#define POULSBACK_ERRSITE(err) (err)
 #define __maybe_unused __attribute__((unused))
 #define PCI_VENDOR_ID_INTEL 0x8086
 #define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
@@ -66,6 +69,7 @@ enum event {
     E_DEV_WARN,
     E_EPOCH_BOUND,
     E_PCIM_ENABLE,
+    E_DMA_MASK,
     E_DEV_ALLOC,
     E_SET_DRVDATA,
     E_SET_MASTER,
@@ -73,16 +77,16 @@ enum event {
     E_DOMAIN_SLOT,
     E_OPREGION_SETUP,
     E_CHIP_SETUP,
+    E_CDV_SETUP, /* cdv_chip_setup's steps */
     E_POWER_INIT,
     E_ALLOC_PAGE,
     E_PAGES_UC,
     E_GTT_INIT,
     E_GEM_INIT,
     E_SLEEP_NOTE,
-    E_MMU_INIT,
+    E_SGX_INIT,
     E_DO_INIT,
-    E_READ_CORE_ID,
-    E_READ_CORE_REVISION,
+    E_SGX_KNOWN,
     E_REMOVE_FB,
     E_REMOVE_PCI_FB,
     E_SGX_BASES,
@@ -104,7 +108,6 @@ enum event {
     E_ACPI_REGISTER_BL,
     E_ACPI_BL_INIT,
     E_WARN,
-    E_ERR,
     E_INFO,
     E_ASLE,
     E_DEVM_ACTION,
@@ -198,12 +201,14 @@ struct drm_device {
     int clientlist, clientlist_mutex;
 };
 struct drm_driver {
-    int unused;
+    const char *name;
+    u32 driver_features;
+    const struct drm_ioctl_desc *ioctls;
+    int num_ioctls;
 };
+#define DRIVER_RENDER 0x8U
+#define FX_FEATURES 0x1bU /* DRIVER_RENDER among others */
 struct page {
-    int unused;
-};
-struct psb_mmu_driver {
     int unused;
 };
 struct workqueue_struct {
@@ -221,11 +226,17 @@ struct backlight_properties {
 typedef struct {
     bool locked;
 } spinlock_t;
+struct poulsback_gpu {
+    const char *name;
+};
 struct psb_ops {
     const char *name;
+    const struct poulsback_gpu *gpu;
     int pipes;
+    u32 max_vblank_count;
     u32 sgx_offset;
     int (*chip_setup)(struct drm_device *dev);
+    void (*hotplug_flush)(struct drm_device *dev);
     int (*backlight_init)(struct drm_device *dev);
     void (*backlight_set)(struct drm_device *dev, int level);
     const char *backlight_name;
@@ -241,7 +252,6 @@ struct drm_psb_private {
     u16 lpc_gpio_base;
     bool chip_initialized, gtt_initialized, gem_initialized;
     struct page *scratch_page;
-    struct psb_mmu_driver *mmu;
     u32 vdc_irq_mask, pipestat[3];
     spinlock_t irqmask_lock;
     struct workqueue_struct *poulsback_display_wq;
@@ -250,15 +260,27 @@ struct drm_psb_private {
     int backlight_level;
     struct drm_fb_helper *fb_helper;
     struct page *tnc_gtt_table;
+    /* Cedarview's chip setup */
+    int hotplug_work;
+    bool use_msi;
+    const struct psb_offset *regmap;
+    struct {
+        u8 pol;
+    } *lvds_bl;
 };
 static struct drm_psb_private *to_drm_psb_private(struct drm_device *dev)
 {
     return container_of(dev, struct drm_psb_private, dev);
 }
 
-/* gma500's driver and device table: only their addresses matter here. */
-static const struct drm_driver driver;
+/* The driver and its device table: only their addresses and the name matter here. */
+#define U32_MAX UINT32_MAX
+static struct drm_driver driver;
 static const struct pci_device_id pciidlist[1];
+struct drm_ioctl_desc {
+    int unused;
+};
+#define ARRAY_SIZE(a) ((int)(sizeof(a) / sizeof((a)[0])))
 
 /* The PCI function: BAR 0 is the MMIO window, the VDC at its start and the
  * SGX at ops->sgx_offset. */
@@ -268,7 +290,7 @@ static struct pci_dev fx_pdev;
 static struct pci_device_id fx_entry;
 static bool fx_in_table, fx_epoch_bound;
 static uint8_t fx_vdc[PSB_VDC_SIZE], fx_sgx[PSB_SGX_SIZE];
-static u32 fx_core_id, fx_core_revision;
+static bool fx_core_known;
 
 static const struct pci_device_id *pci_match_id(const struct pci_device_id *ids,
                                                 struct pci_dev *pdev)
@@ -292,6 +314,12 @@ static int pcim_enable_device(struct pci_dev *pdev)
 {
     assert(pdev == &fx_pdev);
     return fx_hit(E_PCIM_ENABLE, 0) ? fx_fail_ret : 0;
+}
+#define DMA_BIT_MASK(n) ((1ULL << (n)) - 1)
+static int dma_set_mask_and_coherent(struct device *dev, unsigned long long mask)
+{
+    assert(dev == &fx_pdev.dev && mask == 0xffffffffULL);
+    return fx_hit(E_DMA_MASK, 0) ? fx_fail_ret : 0;
 }
 static struct drm_psb_private fx_priv;
 static void *fx_dev_alloc(struct device *parent, const struct drm_driver *drv)
@@ -372,22 +400,6 @@ static void *ioremap(unsigned long offset, unsigned long size)
     assert(nth == 2 && offset == FX_BAR0 + ops->sgx_offset && size == PSB_SGX_SIZE);
     return fx_sgx;
 }
-/* The SGX window answers its identity registers; the VDC takes writes only. */
-static u32 ioread32(const void __iomem *addr)
-{
-    uintptr_t at = (uintptr_t)addr, sgx = (uintptr_t)fx_sgx;
-
-    if (at == sgx + PSB_CR_CORE_ID) {
-        fx_hit(E_READ_CORE_ID, 0);
-        return fx_core_id;
-    }
-    if (at == sgx + PSB_CR_CORE_REVISION) {
-        fx_hit(E_READ_CORE_REVISION, 0);
-        return fx_core_revision;
-    }
-    fx_unexpected("ioread32");
-    return 0;
-}
 static void iowrite32(u32 value, void __iomem *addr)
 {
     uintptr_t at = (uintptr_t)addr, vdc = (uintptr_t)fx_vdc;
@@ -404,11 +416,47 @@ static int psb_intel_opregion_setup(struct drm_device *dev)
     fx_hit(E_OPREGION_SETUP, 0);
     return 0;
 }
+__attribute__((format(printf, 2, 3))) static void drm_err(struct drm_device *dev, const char *fmt,
+                                                          ...)
+{
+    assert(dev == &fx_priv.dev && fmt);
+}
+int oaktrail_aux_setup(struct drm_device *dev, struct pci_dev *aux);
+static int cdv_chip_setup(struct drm_device *dev);
 static int fx_chip_setup(struct drm_device *dev)
 {
     assert(dev == &fx_priv.dev);
-    return fx_hit(E_CHIP_SETUP, 0) ? fx_fail_ret : 0;
+    if (fx_hit(E_CHIP_SETUP, 0))
+        return fx_fail_ret;
+    if (fx_pdev.device == 0x0be1)
+        return cdv_chip_setup(dev);
+    return fx_pdev.device == 0x8108
+               ? 0
+               : oaktrail_aux_setup(dev, pci_get_domain_bus_and_slot(0, 0, PCI_DEVFN(3, 0)));
 }
+/* What Cedarview's chip setup calls once the outputs are known to be the driver's. */
+static u32 fx_reg_read(struct drm_device *dev, u32 where)
+{
+    u32 value;
+
+    assert(dev == &fx_priv.dev && where <= sizeof(fx_vdc) - sizeof(value));
+    memcpy(&value, fx_vdc + where, sizeof(value));
+    return value;
+}
+#define REG_READ(where) fx_reg_read(dev, (where))
+static const struct psb_offset {
+    u32 conf;
+} cdv_regmap[2];
+static int cdv_gfx_island_on(struct drm_device *dev)
+{
+    assert(dev == &fx_priv.dev);
+    return fx_hit(E_CDV_SETUP, 0) ? fx_fail_ret : 0;
+}
+#define cdv_hotplug_work_func 0
+#define INIT_WORK(work, function) (*(work) = (function), (void)fx_hit(E_CDV_SETUP, 1))
+#define psb_intel_opregion_init(dev) ((void)(dev), (void)fx_hit(E_CDV_SETUP, 2))
+#define psb_intel_init_bios(dev) ((void)(dev), (void)fx_hit(E_CDV_SETUP, 3))
+#define cdv_hotplug_enable(dev, on) ((void)(dev), (void)fx_hit(E_CDV_SETUP, 4 + (on)))
 static void gma_power_init(struct drm_device *dev)
 {
     assert(dev == &fx_priv.dev);
@@ -441,25 +489,26 @@ static void oaktrail_sleep_note(struct drm_device *dev)
     assert(dev == &fx_priv.dev && fx_priv.gem_initialized);
     fx_hit(E_SLEEP_NOTE, 0);
 }
-static struct psb_mmu_driver fx_mmu;
-static struct psb_mmu_driver *psb_mmu_driver_init(struct drm_device *dev)
+static int poulsback_sgx_init(struct drm_device *dev)
 {
     assert(dev == &fx_priv.dev);
-    return fx_hit(E_MMU_INIT, 0) ? NULL : &fx_mmu;
+    return fx_hit(E_SGX_INIT, 0) ? -ENOMEM : 0;
 }
 static int psb_do_init(struct drm_device *dev)
 {
-    assert(dev == &fx_priv.dev && fx_priv.mmu);
+    assert(dev == &fx_priv.dev && fx_count(E_SGX_INIT));
     return fx_hit(E_DO_INIT, 0) ? fx_fail_ret : 0;
 }
 #if LINUX_SERIES >= 606
-/* gma500's own takeover (psb_drv.c, unchanged), whole: both removals. */
-static int gma_remove_conflicting_framebuffers(struct pci_dev *pdev,
-                                               const struct drm_driver *req_driver)
+static int aperture_remove_conflicting_devices(resource_size_t base, resource_size_t size,
+                                               const char *name)
 {
-    assert(pdev == &fx_pdev && req_driver == &driver);
-    if (fx_hit(E_REMOVE_FB, 0))
-        return fx_fail_ret;
+    assert(!base && size == U32_MAX && name == driver.name);
+    return fx_hit(E_REMOVE_FB, 0) ? fx_fail_ret : 0;
+}
+static int __aperture_remove_legacy_vga_devices(struct pci_dev *pdev)
+{
+    assert(pdev == &fx_pdev);
     return fx_hit(E_REMOVE_PCI_FB, 0) ? fx_fail_ret : 0;
 }
 #else
@@ -475,7 +524,13 @@ static int drm_aperture_remove_conflicting_pci_framebuffers(struct pci_dev *pdev
     return fx_hit(E_REMOVE_PCI_FB, 0) ? fx_fail_ret : 0;
 }
 #endif
-static void psb_sgx_bases(struct drm_device *dev)
+static bool poulsback_sgx_known(struct drm_device *dev)
+{
+    assert(dev == &fx_priv.dev);
+    fx_hit(E_SGX_KNOWN, 0);
+    return fx_core_known;
+}
+static void poulsback_sgx_bases(struct drm_device *dev)
 {
     assert(dev == &fx_priv.dev);
     fx_hit(E_SGX_BASES, 0);
@@ -561,12 +616,6 @@ static inline void drm_framebuffer_put(struct drm_framebuffer *fb)
 {
     assert(fb == &fx_fb && fb->live && !fb->id);
     fb->live = false;
-}
-__attribute__((format(printf, 2, 3))) static void drm_err(struct drm_device *dev, const char *fmt,
-                                                          ...)
-{
-    assert(dev == &fx_priv.dev && fmt);
-    fx_hit(E_ERR, 0);
 }
 #if LINUX_SERIES >= 606
 /* The DRM client core and fb helper around fbdev.c's client: one client, listed from
@@ -760,7 +809,7 @@ static void drm_client_buffer_delete(struct drm_client_buffer *buffer)
 }
 #endif
 #else
-/* The DRM fb helper around framebuffer.c's fbdev bodies: one helper, one
+/* The DRM fb helper around fbdev_6_1.c's bodies: one helper, one
  * framebuffer device and one framebuffer, each live from its making to its
  * free, and no call may take a dead or absent one. */
 struct fb_info {
@@ -948,7 +997,7 @@ static int drm_dev_register(struct drm_device *dev, unsigned long flags)
     return fx_hit(E_DEV_REGISTER, 0) ? fx_fail_ret : 0;
 }
 /* The console's end where the load fails after it (psb_outputs_off). */
-static void poulsback_hdmi_hotplug_flush(struct drm_device *dev)
+static void fx_hotplug_flush(struct drm_device *dev)
 {
     assert(dev == &fx_priv.dev);
     fx_hit(E_HOTPLUG_FLUSH, 0);
@@ -1032,15 +1081,25 @@ static bool drm_firmware_drivers_only(void)
 #define pci_register_driver(driver) ((void)(driver), FX_START(E_PCI_REGISTER))
 #define pci_unregister_driver(driver) ((void)(driver), (void)fx_hit(E_PCI_UNREGISTER, 0))
 #define rcu_barrier() ((void)fx_hit(E_RCU_BARRIER, 0))
+/* No reference is left: the exit returns (test_sleep_unwind.c has the one that does not). */
+#define module_refcount(module) (-1)
+#define schedule_timeout_idle(timeout) assert(!"the exit waits")
+#ifndef pr_err
+#define pr_err(...) ((void)0)
+#endif
 #define poulsback_colour_fini() ((void)fx_hit(E_COLOUR_FINI, 0))
 static const int psb_pci_driver;
 #include "probe-takeover.current.inc"
 
+static struct poulsback_gpu fx_gpu;
 static const struct psb_ops fx_ops = {
     .name = "fixture",
+    .gpu = &fx_gpu,
     .pipes = 2,
+    .max_vblank_count = 0xffff,
     .sgx_offset = 0x40000,
     .chip_setup = fx_chip_setup,
+    .hotplug_flush = fx_hotplug_flush,
     .backlight_init = fx_backlight_init,
     .backlight_set = fx_backlight_set,
     .backlight_name = "fx-bl",
@@ -1052,6 +1111,8 @@ static struct drm_connector fx_lvds_connector = {&fx_lvds}, fx_sdvo_connector = 
 static void fx_reset(unsigned short device)
 {
     memset(&fx_priv, 0, sizeof(fx_priv));
+    driver =
+        (struct drm_driver){.name = "fixture", .driver_features = FX_FEATURES, .num_ioctls = 1};
     memset(fx_log, 0, sizeof(fx_log));
     fx_events = 0;
     fx_fail = E_MATCH;
@@ -1062,8 +1123,7 @@ static void fx_reset(unsigned short device)
     fx_entry.driver_data = (kernel_ulong_t)&fx_ops;
     fx_in_table = true;
     fx_epoch_bound = false;
-    fx_core_id = 0x01130000U;
-    fx_core_revision = 0x00010201U;
+    fx_core_known = true;
     fx_connectors[0] = &fx_sdvo_connector;
     fx_connectors[1] = &fx_lvds_connector;
     fx_nconnectors = 2;
@@ -1160,31 +1220,26 @@ static void refusals_before_the_device(void)
     fx_inject(E_PCIM_ENABLE, 1, -EIO);
     assert(fx_probe() == -EIO && fx_events == 3);
     fx_reset(0x8108);
+    fx_inject(E_DMA_MASK, 1, -EIO);
+    assert(fx_probe() == -EIO && fx_events == 4);
+    fx_reset(0x8108);
     fx_inject(E_DEV_ALLOC, 1, -ENOMEM);
-    assert(fx_probe() == -ENOMEM && fx_events == 4 && !fx_count(E_SET_DRVDATA));
+    assert(fx_probe() == -ENOMEM && fx_events == 5 && !fx_count(E_SET_DRVDATA));
 }
 
-/* The SGX identity gate: a wrong core ID (the revision is not read) or a
- * wrong revision refuses the device with its console kept. */
+/* The SGX identity gate: a core the engine does not know refuses the device with its console
+ * kept. */
 static void identity_gate_refusals(void)
 {
     fx_reset(0x8108);
-    fx_core_id = 0x01120000U;
+    fx_core_known = false;
     assert(fx_probe() == -EOPNOTSUPP);
-    assert(fx_count(E_READ_CORE_ID) == 1 && !fx_count(E_READ_CORE_REVISION));
-    assert(fx_first(E_DO_INIT) < fx_first(E_READ_CORE_ID));
-    fx_assert_kept_console();
-
-    fx_reset(0x8108);
-    fx_core_revision = 0x00010205U;
-    assert(fx_probe() == -EOPNOTSUPP);
-    assert(fx_count(E_READ_CORE_ID) == 1 && fx_count(E_READ_CORE_REVISION) == 1);
-    assert(!fx_count(E_ERR));
+    assert(fx_count(E_SGX_KNOWN) == 1 && fx_first(E_DO_INIT) < fx_first(E_SGX_KNOWN));
     fx_assert_kept_console();
 }
 
 /* Each earlier failure (MMIO maps, chip setup and its VBT, scratch page, GTT,
- * stolen memory, MMU, SGX init) returns its error before the gate is read. */
+ * stolen memory, SGX directory and reset) returns its error before the gate is read. */
 static void failures_before_the_gate(void)
 {
     static const struct {
@@ -1194,7 +1249,7 @@ static void failures_before_the_gate(void)
         {E_IOREMAP, 1, 0, -ENOMEM},          {E_IOREMAP, 2, 0, -ENOMEM},
         {E_CHIP_SETUP, 1, -ENODEV, -ENODEV}, {E_ALLOC_PAGE, 1, 0, -ENOMEM},
         {E_GTT_INIT, 1, -EIO, -EIO},         {E_GEM_INIT, 1, -EINVAL, -EINVAL},
-        {E_MMU_INIT, 1, 0, -ENOMEM},         {E_DO_INIT, 1, -EIO, -EIO},
+        {E_SGX_INIT, 1, 0, -ENOMEM},         {E_DO_INIT, 1, -EIO, -EIO},
     };
 
     for (size_t i = 0; i < sizeof(failures) / sizeof(failures[0]); i++) {
@@ -1202,9 +1257,51 @@ static void failures_before_the_gate(void)
         fx_inject(failures[i].event, failures[i].nth, failures[i].injected);
         assert(fx_probe() == failures[i].ret);
         assert(fx_count(failures[i].event) == failures[i].nth);
-        assert(!fx_count(E_READ_CORE_ID) && !fx_count(E_READ_CORE_REVISION));
+        assert(!fx_count(E_SGX_KNOWN));
         fx_assert_kept_console();
     }
+}
+
+/* Cedarview: a firmware that lights only DisplayPort or eDP keeps its console. */
+static void displayport_only(void)
+{
+    static const struct {
+        u32 dp, other, enable;
+        bool loads;
+    } lit[] = {
+        {DP_B, 0, 0, false},
+        {DP_C, 0, 0, false},
+        {0, 0, 0, true},
+        {0, ADPA, ADPA_DAC_ENABLE, true},
+        {DP_B, ADPA, ADPA_DAC_ENABLE, true},
+        {DP_B, SDVOC, HDMIB_PORT_EN, true},
+        {DP_C, SDVOB, HDMIB_PORT_EN, true},
+        {DP_C, LVDS, LVDS_PORT_EN, true},
+    };
+    const u32 port = DP_PORT_EN;
+
+    for (size_t i = 0; i < sizeof(lit) / sizeof(lit[0]); i++) {
+        fx_reset(0x0be1);
+        memset(fx_vdc, 0, sizeof(fx_vdc));
+        if (lit[i].dp)
+            memcpy(fx_vdc + lit[i].dp, &port, sizeof(port));
+        if (lit[i].other)
+            memcpy(fx_vdc + lit[i].other, &lit[i].enable, sizeof(lit[i].enable));
+        assert(fx_probe() == (lit[i].loads ? 0 : -ENODEV));
+        if (lit[i].loads) {
+            assert(fx_priv.taken_over && fx_priv.regmap == cdv_regmap);
+            assert(fx_count(E_CDV_SETUP) == 5);
+            continue;
+        }
+        fx_assert_kept_console();
+        assert(!fx_count(E_CDV_SETUP));
+    }
+    /* So does one whose graphics island stays off (test_cedarview.c). */
+    fx_reset(0x0be1);
+    fx_inject(E_CDV_SETUP, 1, -EIO);
+    assert(fx_probe() == -EIO && fx_count(E_CDV_SETUP) == 1);
+    fx_assert_kept_console();
+    memset(fx_vdc, 0, sizeof(fx_vdc));
 }
 
 /* A passed gate: both removals once, in that order, after every check and
@@ -1212,14 +1309,13 @@ static void failures_before_the_gate(void)
 static void takeover_after_the_checks(unsigned short device)
 {
     static const enum event order[] = {
-        E_PCIM_ENABLE,    E_DEV_ALLOC,          E_SET_MASTER,  E_IOREMAP,
-        E_OPREGION_SETUP, E_CHIP_SETUP,         E_ALLOC_PAGE,  E_GTT_INIT,
-        E_GEM_INIT,       E_SLEEP_NOTE,         E_MMU_INIT,    E_DO_INIT,
-        E_READ_CORE_ID,   E_READ_CORE_REVISION, E_REMOVE_FB,   E_REMOVE_PCI_FB,
-        E_SGX_BASES,      E_ACPI_VIDEO,         E_VBLANK_INIT, E_VDC_WRITE,
-        E_IRQ_INSTALL,    E_COLOUR_INIT,        E_ALLOC_WQ,    E_MODESET_INIT,
-        E_FBDEV_INIT,     E_POLL_INIT,          E_BL_HW_INIT,  E_ASLE,
-        E_DEVM_ACTION,    E_DEV_REGISTER,       E_INFO,
+        E_PCIM_ENABLE,    E_DMA_MASK,    E_DEV_ALLOC,  E_SET_MASTER,   E_IOREMAP,
+        E_OPREGION_SETUP, E_CHIP_SETUP,  E_ALLOC_PAGE, E_GTT_INIT,     E_GEM_INIT,
+        E_SLEEP_NOTE,     E_SGX_INIT,    E_DO_INIT,    E_SGX_KNOWN,    E_REMOVE_FB,
+        E_REMOVE_PCI_FB,  E_SGX_BASES,   E_ACPI_VIDEO, E_VBLANK_INIT,  E_VDC_WRITE,
+        E_IRQ_INSTALL,    E_COLOUR_INIT, E_ALLOC_WQ,   E_MODESET_INIT, E_FBDEV_INIT,
+        E_POLL_INIT,      E_BL_HW_INIT,  E_ASLE,       E_DEVM_ACTION,  E_DEV_REGISTER,
+        E_INFO,
     };
 
     fx_reset(device);
@@ -1237,7 +1333,7 @@ static void takeover_after_the_checks(unsigned short device)
     assert(fx_log[fx_first(E_VDC_WRITE) + 1].arg == PSB_INT_ENABLE_R);
     assert(fx_log[fx_first(E_VDC_WRITE) + 2].arg == PSB_INT_MASK_R);
     assert(fx_pdev.drvdata == &fx_priv.dev && fx_priv.ops == &fx_ops);
-    assert(fx_priv.num_pipe == fx_ops.pipes && fx_priv.dev.max_vblank_count == 0xffffff);
+    assert(fx_priv.num_pipe == fx_ops.pipes && fx_priv.dev.max_vblank_count == 0xffff);
     assert(fx_priv.chip_initialized && fx_priv.gtt_initialized && fx_priv.gem_initialized);
     if (device == 0x8108) {
         assert(!fx_count(E_DOMAIN_SLOT) && fx_priv.gmbus_reg == fx_priv.vdc_reg);
@@ -1522,6 +1618,7 @@ int main(void)
     refusals_before_the_device();
     identity_gate_refusals();
     failures_before_the_gate();
+    displayport_only();
     takeover_after_the_checks(0x8108);
     takeover_after_the_checks(0x4100);
     /* HW-TNC-013: Tunnel Creek with a console; drm_kms_helper_poll_init checks that the poll starts. */

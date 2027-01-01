@@ -1,0 +1,94 @@
+Description: Offer the drivers of the EG20T companion chip on x86_64, too.
+ Linux offers them on 32-bit x86 alone. The Atom E6xx beside that chip runs 64-bit
+ kernels as well, and its Ethernet, serial, SPI, I2C and GPIO ports are there. They
+ are chosen as in the i686 configuration.
+ COMPILE_TEST would offer them, too, with hundreds of unrelated drivers.
+Applied to x86_64 kernels only, in the top directory of Linux.
+--- a/drivers/dma/Kconfig
++++ b/drivers/dma/Kconfig
+@@ -507,7 +507,7 @@
+ 
+ config PCH_DMA
+ 	tristate "Intel EG20T PCH / LAPIS Semicon IOH(ML7213/ML7223/ML7831) DMA"
+-	depends on PCI && (X86_32 || COMPILE_TEST)
++	depends on PCI && (X86 || COMPILE_TEST)
+ 	select DMA_ENGINE
+ 	help
+ 	  Enable support for Intel EG20T PCH DMA engine.
+--- a/drivers/gpio/Kconfig
++++ b/drivers/gpio/Kconfig
+@@ -1909,7 +1909,7 @@
+ 
+ config GPIO_PCH
+ 	tristate "Intel EG20T PCH/LAPIS Semiconductor IOH (ML7223/ML7831) GPIO"
+-	depends on X86_32 || MIPS || COMPILE_TEST
++	depends on X86 || MIPS || COMPILE_TEST
+ 	select GENERIC_IRQ_CHIP
+ 	help
+ 	  This driver is for PCH (Platform Controller Hub) GPIO of Intel Topcliff,
+--- a/drivers/i2c/busses/Kconfig
++++ b/drivers/i2c/busses/Kconfig
+@@ -651,7 +651,7 @@
+ 
+ config I2C_EG20T
+ 	tristate "Intel EG20T PCH/LAPIS Semicon IOH(ML7213/ML7223/ML7831) I2C"
+-	depends on PCI && (X86_32 || MIPS || COMPILE_TEST)
++	depends on PCI && (X86 || MIPS || COMPILE_TEST)
+ 	help
+ 	  This driver is for PCH(Platform controller Hub) I2C of EG20T which
+ 	  is an IOH(Input/Output Hub) for x86 embedded processor.
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -362,7 +362,7 @@
+ config PCH_PHUB
+ 	tristate "Intel EG20T PCH/LAPIS Semicon IOH(ML7213/ML7223/ML7831) PHUB"
+ 	select GENERIC_NET_UTILS
+-	depends on PCI && (X86_32 || MIPS || COMPILE_TEST)
++	depends on PCI && (X86 || MIPS || COMPILE_TEST)
+ 	help
+ 	  This driver is for PCH(Platform controller Hub) PHUB(Packet Hub) of
+ 	  Intel Topcliff which is an IOH(Input/Output Hub) for x86 embedded
+--- a/drivers/net/ethernet/oki-semi/pch_gbe/Kconfig
++++ b/drivers/net/ethernet/oki-semi/pch_gbe/Kconfig
+@@ -5,7 +5,7 @@
+ 
+ config PCH_GBE
+ 	tristate "OKI SEMICONDUCTOR IOH(ML7223/ML7831) GbE"
+-	depends on PCI && (MIPS_GENERIC || X86_32 || COMPILE_TEST)
++	depends on PCI && (MIPS_GENERIC || X86 || COMPILE_TEST)
+ 	depends on PTP_1588_CLOCK
+ 	select MII
+ 	select PTP_1588_CLOCK_PCH
+--- a/drivers/ptp/Kconfig
++++ b/drivers/ptp/Kconfig
+@@ -103,7 +103,7 @@
+ 
+ config PTP_1588_CLOCK_PCH
+ 	tristate "Intel PCH EG20T as PTP clock"
+-	depends on MIPS_GENERIC || X86_32 || COMPILE_TEST
++	depends on MIPS_GENERIC || X86 || COMPILE_TEST
+ 	depends on HAS_IOMEM && PCI
+ 	depends on NET
+ 	depends on PTP_1588_CLOCK
+--- a/drivers/spi/Kconfig
++++ b/drivers/spi/Kconfig
+@@ -1246,7 +1246,7 @@
+ 
+ config SPI_TOPCLIFF_PCH
+ 	tristate "Intel EG20T PCH/LAPIS Semicon IOH(ML7213/ML7223/ML7831) SPI"
+-	depends on PCI && (X86_32 || MIPS || COMPILE_TEST)
++	depends on PCI && (X86 || MIPS || COMPILE_TEST)
+ 	help
+ 	  SPI driver for the Topcliff PCH (Platform Controller Hub) SPI bus
+ 	  used in some x86 embedded processors.
+--- a/drivers/tty/serial/Kconfig
++++ b/drivers/tty/serial/Kconfig
+@@ -1169,7 +1169,7 @@
+ 
+ config SERIAL_PCH_UART
+ 	tristate "Intel EG20T PCH/LAPIS Semicon IOH(ML7213/ML7223/ML7831) UART"
+-	depends on PCI && (X86_32 || MIPS ||  COMPILE_TEST)
++	depends on PCI && (X86 || MIPS ||  COMPILE_TEST)
+ 	select SERIAL_CORE
+ 	help
+ 	  This driver is for PCH(Platform controller Hub) UART of Intel EG20T

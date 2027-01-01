@@ -81,6 +81,8 @@ struct pb_va_info {
     uint32_t stride_mask;
     uint32_t codec_caps;
     uint32_t max_msgs, max_cmd_bytes; /* of one submission */
+    /* The GPU has no 2D core: surfaces are images, and there are no 2D copies. */
+    bool no_2d_core;
     /* VIDEO_INFO answered without a capability the driver needs. probe_info returns false and fills
      * nothing else. */
     bool old_kernel;
@@ -197,6 +199,9 @@ struct pb_va_ops {
     void (*context_2d_destroy)(void *user, int drm_fd, uint32_t context);
     int (*copy_2d)(void *user, int drm_fd, uint32_t context, uint32_t out_syncobj,
                    const struct pb_va_copy_2d *copy);
+    /* A surface without a 2D core (never NULL there): bo_alloc's write-combined BO, but of the
+     * class of images. */
+    bool (*bo_alloc_image)(void *user, int drm_fd, uint32_t size, struct pb_va_bo *out);
 };
 
 #define PB_VA_PRESENT_RING 3u
@@ -682,11 +687,12 @@ struct pb_va_driver {
     /* The largest CPU memory of a destroyed image or snapshot, kept for the next one. */
     uint8_t *spare_cpu;
     uint32_t spare_cpu_bytes;
-    /* Staged reads: on or off (POULSBACK_VA_READBACK, off after a failure), and the SGX context of
-     * their copies (0: none yet). */
+    /* Staged reads: on or off (POULSBACK_VA_READBACK, a GPU without a 2D core, off after a failure),
+     * and the SGX context of their copies (0: none yet). */
     bool read_2d;
     uint32_t ctx_2d;
-    /* Off once the 2D route for skipped VC-1 pictures proved missing (no views or contexts). */
+    /* Set where the 2D route for skipped VC-1 pictures is missing: from the start without a 2D core,
+     * else once it proved so (no views or contexts). */
     bool skip_2d_off;
     struct pb_va_stage spare_stage;
     /* NULL on a DRM display. */

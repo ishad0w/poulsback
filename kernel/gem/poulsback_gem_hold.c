@@ -28,21 +28,19 @@ void poulsback_gem_hold_locked(struct psb_gem_object *pobj, int error)
 	if (!pobj->poulsback_held) {
 		WRITE_ONCE(pobj->poulsback_held, true);
 		/* A published nonstolen page array already owns a module reference: it is transferred, never
-		 * taken anew after a cache or PTE failure. The object of a refused stolen admission takes its
-		 * own; without one the module text is not pinned for the object, and the message says so. */
+		 * taken anew after a cache or PTE failure. Any other object takes its own, also once the
+		 * module's exit has begun: psb_exit then does not return. */
 		if (pobj->poulsback_pages_module_ref || pobj->poulsback_put_after_free) {
 			pobj->poulsback_pages_module_ref = false;
 			pobj->poulsback_put_after_free = false;
-			pobj->poulsback_module_ref = true;
 		} else {
-			pobj->poulsback_module_ref = try_module_get(THIS_MODULE);
+			__module_get(THIS_MODULE);
 		}
 		drm_dev_get(dev);
 		live = kref_get_unless_zero(&pobj->base.refcount);
 		list_add_tail(&pobj->poulsback_hold_link, &poulsback_gem_holds);
-		dev_err(dev->dev,
-			"poulsback: legacy GEM retained, error=%d pins=%d module=%u live=%u\n",
-			error, READ_ONCE(pobj->in_gart), pobj->poulsback_module_ref, live);
+		dev_err(dev->dev, "poulsback: legacy GEM retained, error=%d pins=%d live=%u\n",
+			error, READ_ONCE(pobj->in_gart), live);
 	}
 	mutex_unlock(&poulsback_gem_holds_lock);
 	/* The loss refuses every later external finalize (gma500's GEM, GTT and plane writers), not the

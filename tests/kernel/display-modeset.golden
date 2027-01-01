@@ -13191,42 +13191,6 @@ mdelay 20
 W A.cntr 0x40000000
 sdvo pipe A clock 108000: multiplier 1, PLL dot 108000, DPLL_A 0xd4020000
 framebuffer identity: null, legacy, typed, foreign, no funcs
-MMU driver, directory or page allocation refused
-MMU driver, directory or page allocation refused
-MMU free 0
-MMU driver, directory or page allocation refused
-MMU free 1
-MMU free 0
-MMU without a context set
-MMU R 0c00 12340020
-MMU W 0c00 12340030
-MMU W 0c00 12340020
-MMU W 0c00 12340020
-MMU free 2
-MMU free 1
-MMU free 0
-MMU with a context set
-MMU R 0c00 12340020
-MMU W 0c00 12340030
-MMU W 0c00 12340020
-MMU W 0c84 34567000
-wmb
-MMU R 0c00 12340020
-MMU W 0c00 12340028
-wmb
-MMU W 0c00 12340020
-MMU R 0c00 12340020
-MMU W 0c00 12340020
-MMU W 0c84 00000000
-MMU R 0c00 12340020
-MMU W 0c00 12340028
-wmb
-MMU W 0c00 12340020
-MMU R 0c00 12340020
-MMU free 2
-MMU free 1
-MMU free 0
-MMU allocations released
 === scanout first pixel
 R B.conf = 0x80000000
 ktime_get, interrupts off
@@ -16111,6 +16075,9 @@ poulsbo scaling mode 3 Full aspect
 oak trail scaling mode 1 Full
 oak trail scaling mode 3 Full aspect
 oak trail scaling mode 2 Center
+tunnel creek scaling mode 1 Full
+tunnel creek scaling mode 3 Full aspect
+tunnel creek scaling mode 2 Center
 # dell full aspect: cold native
 pin 0x00000000
 timestamp-constants 1

@@ -64,6 +64,7 @@ struct sgx535_vertex_nir_output {
     uint8_t invariant;
 };
 struct sgx535_vertex_nir_program {
+    uint8_t core; /* enum sgx_use_core, set for a refused program too */
     uint32_t count;
     struct sgx535_vertex_source position[4];
     bool has_position;
@@ -114,7 +115,8 @@ enum sgx535_vertex_step {
     SGX535_VERTEX_STEPS
 };
 struct nir_shader;
-enum sgx535_vertex_status sgx535_nir_vertex_ir(const struct nir_shader *,
+/* The program of a shader for CORE. */
+enum sgx535_vertex_status sgx535_nir_vertex_ir(uint8_t core, const struct nir_shader *,
                                                struct sgx535_vertex_nir_program *out);
 /* The arrays a non-constant index reaches that lie in the instance's scratch area. */
 enum sgx535_vertex_scratch {
@@ -124,7 +126,7 @@ enum sgx535_vertex_scratch {
 };
 /* The program with those arrays in the scratch area; UNSUPPORTED when there is no array of the kind
  * that SCRATCH adds or the area is past SGX535_VERTEX_LOCAL_MAX_STRIDE. */
-enum sgx535_vertex_status sgx535_nir_vertex_ir_scratch(const struct nir_shader *,
+enum sgx535_vertex_status sgx535_nir_vertex_ir_scratch(uint8_t core, const struct nir_shader *,
                                                        enum sgx535_vertex_scratch scratch,
                                                        struct sgx535_vertex_nir_program *out);
 /* The program with selects only where FIRST, which sgx535_nir_vertex_ir made of the same shader,
@@ -137,7 +139,7 @@ sgx535_nir_vertex_ir_shorter(const struct nir_shader *,
                              enum sgx535_vertex_step step, struct sgx535_vertex_nir_program *out);
 /* The program of a shader that the others refuse: it may have SGX535_VERTEX_MAX_INSTRUCTIONS, not
  * the usual ones. */
-enum sgx535_vertex_status sgx535_nir_vertex_ir_last(const struct nir_shader *,
+enum sgx535_vertex_status sgx535_nir_vertex_ir_last(uint8_t core, const struct nir_shader *,
                                                     enum sgx535_vertex_scratch scratch,
                                                     struct sgx535_vertex_nir_program *out);
 /* COMPONENTS[i], input I's element: its component count (1..4), F32 dwords from PA 4I unless
@@ -198,7 +200,7 @@ enum sgx535_vertex_texel {
     SGX535_VERTEX_TEXEL_U8,    /* R in byte 0 */
     SGX535_VERTEX_TEXEL_U88,   /* R, G in bytes 0, 1 */
     SGX535_VERTEX_TEXEL_U16,   /* the low half, normalized: depth16 */
-    SGX535_VERTEX_TEXEL_F32,   /* one F32: depth24 stored as F32 */
+    SGX535_VERTEX_TEXEL_F32,   /* one F32: normalized depth, stored as F32 */
     SGX535_VERTEX_TEXEL_F16X4, /* two F1616 planes, R G then B A, low half first */
     SGX535_VERTEX_TEXEL_F32X4, /* four F32 planes */
     SGX535_VERTEX_TEXEL_D24S8, /* the depth in bytes 0-2 */
@@ -247,11 +249,17 @@ struct sgx535_vertex_sampler {
     uint8_t levels, mip, min_linear, mag_linear, volume, select;
     uint8_t cube, cube_levels, cube_first;
 };
+/* Whether the inputs, four PA each, fit beside P's constants on its core. */
+static inline bool sgx535_vertex_nir_attributes_fit(const struct sgx535_vertex_nir_program *p)
+{
+    return 4u * p->input_count <= sgx_use_target[p->core].attributes[p->constant_count > 64u];
+}
 /* CLIP_PLANES (bit p: plane p) are the enabled GL user clip planes. Plane p's distance is component
  * p % 4 of the output CLIP_DIST0 + p / 4; one the program does not write is INVALID. More than
- * SGX535_VERTEX_OUTPUTS dwords in all is UNSUPPORTED. SAMPLERS: the forms by unit; without them a
- * program that reads a texture is UNSUPPORTED. The forms are the driver's own, so only
- * POULSBACK_SELFCHECK finds one out of range. A failed link leaves OUT intact. */
+ * SGX535_VERTEX_OUTPUTS dwords in all is UNSUPPORTED, and so are more attributes than fit and more
+ * planes than the core has sizes for (sgx_use_target.distances_sized). SAMPLERS: the forms by unit;
+ * without them a program that reads a texture is UNSUPPORTED. The forms are the driver's own, so
+ * only POULSBACK_SELFCHECK finds one out of range. A failed link leaves OUT intact. */
 enum sgx535_vertex_status sgx535_vertex_nir_link_step(
     const struct sgx535_vertex_nir_program *, const uint8_t components[SGX535_VERTEX_INPUTS],
     const struct sgx535_vertex_tc *tc, uint32_t tc_count, uint8_t clip_planes,

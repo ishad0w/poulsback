@@ -20,7 +20,14 @@ CONFIG_X86_PAE=y
 # stays, so preempt=full at boot selects full preemption.
 CONFIG_PREEMPT_LAZY=y
 
+# --- CPU: Bonnell code generation ---
+# As in Linux 6.1's own fragment, which gives the reason.
+CONFIG_MATOM=y
+# CONFIG_X86_GENERIC is not set
+
 # --- CPU features Bonnell lacks, other vendors' CPU drivers ---
+# The crypto engine of AMD's Geode, a 32-bit CPU.
+# CONFIG_CRYPTO_DEV_GEODE is not set
 # SCHED_MC_PRIO, the scheduler's order of cores by their turbo limit (Intel's
 # Turbo Boost Max 3.0, AMD's preferred cores), selects the AMD P-state driver,
 # so it is off too.

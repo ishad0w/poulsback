@@ -9,8 +9,8 @@
 #                        that names it, so the desktop and `systemctl suspend` give the
 #                        reason instead of a silent failure.
 #   notice session       XDG autostart at desktop login, once per boot: a desktop notification
-#                        when a GMA 500/600 runs without the Poulsback driver (a stock kernel)
-#                        or the driver refused system sleep until reboot.
+#                        when a GMA 500, 600 or 3600/3650 runs without the Poulsback driver (a
+#                        stock kernel) or the driver refused system sleep until reboot.
 # Neither changes the boot entry or a setting; the session notice keeps a per-boot stamp in
 # the user's runtime directory.
 set -u
@@ -53,11 +53,11 @@ sleep_refused() {
     fi
 }
 
-# A GMA 500/600 (the driver's PCI IDs) bound to another driver or to none.
+# A GMA 500, 600 or 3600/3650 bound to another driver or to none.
 driver_missing() {
     for device in /sys/bus/pci/devices/*; do
         case "$(cat "$device/vendor" "$device/device" 2> /dev/null | tr '\n' ' ')" in
-            "0x8086 0x8108 " | "0x8086 0x8109 " | "0x8086 0x410"[0-8]" ")
+            "0x8086 0x8108 " | "0x8086 0x8109 " | "0x8086 0x410"[0-8]" " | "0x8086 0x0be"[0-9a-f]" ")
                 driver=$(readlink "$device/driver" 2> /dev/null) || return 0
                 test "${driver##*/}" = poulsback || return 0
                 ;;

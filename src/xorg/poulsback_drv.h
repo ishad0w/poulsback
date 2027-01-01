@@ -9,6 +9,7 @@
 #include "mipointer.h"
 #include "poulsback_bo_cache.h"
 #include "poulsback_handles.h"
+#include "sgx535_use_encode.h"
 #include <errno.h>
 #include <stdint.h>
 #include <sys/types.h>
@@ -167,7 +168,11 @@ struct poulsback {
      * (poulsback_exa_jobs_failed). */
     uint32_t context, context_syncobj;
     Bool accel;
-    /* SUBMIT_2D takes turned copies and Overs (POULSBACK_BO_FEATURE_2D_TURN, _2D_OVER). */
+    enum sgx_use_core core; /* the GPU's: Render's programs are for it */
+    /* The GPU has a 2D core. Without one the 3D core copies and fills (poulsback_exa_flush). */
+    Bool twod;
+    /* SUBMIT_2D takes turned copies and Overs (POULSBACK_BO_FEATURE_2D_TURN, _2D_OVER);
+     * never without a 2D core. */
     Bool twod_turn, twod_over;
     /* The GPU's loss (lost) outlives a generation: 2D stays off, and a regeneration keeps the
      * fronts for the next one (keep_front), since the lost device refuses a new BO_CREATE. */
@@ -348,8 +353,8 @@ void poulsback_exa_idle(struct poulsback_pixmap *priv);
 Bool poulsback_exa_jobs_failed(struct poulsback *pb);
 /* Through PRIV or another pixmap of the same GEM handle. */
 Bool poulsback_exa_queued(const struct poulsback_pixmap *priv);
-/* Whether the 2D core copies to and from PIXMAP, and one such copy, submitted at once outside EXA's
- * operations. FALSE, nothing done, where the 2D core cannot. */
+/* Whether X's 2D jobs copy to and from PIXMAP, and one such copy, submitted at once outside EXA's
+ * operations. FALSE, nothing done, where they cannot. */
 Bool poulsback_exa_copies(PixmapPtr pixmap);
 Bool poulsback_exa_copy(struct poulsback *pb, PixmapPtr src, PixmapPtr dst, int sx, int sy, int dx,
                         int dy, int w, int h);

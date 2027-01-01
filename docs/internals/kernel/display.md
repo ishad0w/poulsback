@@ -141,6 +141,174 @@ drivers' DPMS off stops the pipe with the output.
   and polls them with sleeps.
 - The hotplug on the display IIR's bit 17 is only acknowledged until the connector exists.
 
+## Cedarview
+
+Cedarview is the display controller of Cedar Trail (GMA 3600/3650). The registers and their order
+come from Linux's gma500 (its `cdv_*.c` files). Everything not described here is the shared code of
+this page.
+
+[Cedar Trail](../../using/limits.md#cedar-trail) says what works and what was not tested. All of it
+ran on pipe B; nothing on pipe A has been tested.
+
+### Outputs and limits
+
+| Pipe | Output | Limits |
+| --- | --- | --- |
+| A | One of: the VGA DAC, an HDMI port on `SDVOB` or `SDVOC` | 20–355 MHz (DAC), 20–165 MHz (HDMI, and at most 90 % of the display clock); no interlaced or doublescan mode |
+| B | The LVDS panel, single channel | The panel's own mode |
+
+- The load reads the display clock's code from `0x20c8` bits 7:4 (`poulsback_overlay_max_clock`; a
+  code that is not known counts as the slowest, 160 MHz). From 200 MHz on, HDMI keeps its 165 MHz. At
+  160 MHz the limit is 144 MHz: 1920x1080 at 60 Hz is then refused with its usual 148.5 MHz and
+  accepted with reduced blanking (138.5 MHz). VGA is not checked against the display clock.
+- DisplayPort and eDP have no code path. When the firmware lights only such ports (`DP_PORT_EN` in
+  `DP_B` or `DP_C`, and no VGA, HDMI or LVDS port enabled), `cdv_only_dp_lit` fails the load with
+  `-ENODEV` before it changes anything, and the firmware's console stays. With VGA, HDMI or LVDS lit
+  as well the driver loads, and the DisplayPort monitor or the eDP panel goes dark.
+- `SDVOB` and `SDVOC` report a port, not its kind (`SDVO_DETECTED`), and Linux lists such a port as
+  HDMI and, when `DP_DETECTED` is set too, as DisplayPort. A DisplayPort socket can therefore be a
+  `DVI-D` connector here. It carries the HDMI signal alone, never a DisplayPort one.
+- Linux also lets HDMI use pipe B, on pipe A's PLL. No source says when pipe A may then stop that
+  PLL, so pipe A alone has it. A monitor on VGA and another on HDMI therefore do not work together;
+  either works beside the panel.
+- An HDMI monitor gets null packets in the vertical sync, with sound or without, as HDMI needs them;
+  a DVI monitor gets none. The EDID of the last detect says which it is. One that names sound but not
+  HDMI counts as DVI and gets no sound.
+- An HDMI monitor also gets two InfoFrames in every vertical blank: AVI, which names the mode and
+  the range of colours that the port sends, and the source's name. The unit that sends them
+  (`0x61170`, data at `0x61178`) is there once for both ports; it starts after the port is on and
+  stops before the port goes off. A buffer that stays busy for 50 ms is left out, and the picture
+  stays; without the AVI one the colours may be wrong, as the monitor then takes a television mode
+  for the limited range while the port may send the full one. The unit is also stopped when the
+  firmware started it. A monitor that is changed for one of the other kind gets the right signal at
+  the next mode set.
+- The port sends the full range of colours, 0-255, to a DVI monitor, to an HDMI one whose EDID lets
+  the source choose the range, and in every mode whose default is the full range (640x480 and all
+  that are no television modes). Another HDMI monitor takes a television mode for the limited range,
+  16-235, whatever we say, so it gets that. One function decides it for the port's word (bit 8) and
+  the InfoFrame. On `SDVOC` the bit may do nothing.
+- The panel uses Poulsbo's LVDS code, with its scaling in the fitter's mode field
+  ([panel scaling](#panel-scaling)). Its mode comes from its EDID or the VBT. A panel that neither
+  describes keeps the timings that the firmware left on its pipe, at 60 Hz (`cdv_lit_panel_mode`);
+  if they make no sense there is no panel. The connector exists when the firmware has the port lit,
+  whatever the VBT says, or when the VBT enables LVDS and names a panel or no device at all. The
+  load logs which of these it found (`panel: LVDS ...`) and, for a lit panel, the firmware's timings
+  and PLL words (`firmware's panel: ...`). Without a VBT the reference clock is taken as 27 MHz;
+  those words tell whether it is. For an 18-bit panel the port dithers (`LVDS` bit 25), not the
+  fitter.
+- A tablet has taken the words of all three scaling modes for modes from 640x400 to 1280x799. In
+  `Full aspect` the fitter's ratios then named a picture 1066 pixels wide or 719 lines high, as its
+  bars need. In every mode the frame count stepped in the last line before the vertical blank, which
+  in `Center` lies after the lower border. **Not tested:** how the pictures look on the panel.
+- The overlay plane has limits of its own ([overlay](overlay.md#cedarview)). There is no 180-degree
+  plane.
+
+### Mode set
+
+Before the first one the load opens the clock gates of both pipes, the PLLs and the ports
+(`cdv_clock_gates_open`, six bits of `DSPCLK_GATE_D`) and leaves the register's other bits. The
+firmware of the two tablets we read leaves all six clear.
+
+A commit's check refuses a clock outside the PLL's limits (`cdv_intel_crtc_mode_fixup`) and two
+outputs on one pipe. The mode set then runs in this order (`cdv_intel_crtc_mode_set`):
+
+1. The PLL's dividers go over the display sideband (`SB_PCKT`), with the PLL's clock input on and
+   the PLL off. Each wait for the sideband is limited to 1 s. An HDMI port's lanes also get their
+   reference from its alternate path: with the other one they may stay dead on a cold machine.
+2. `DPLL_LOCK` must come within about 2 ms after the PLL is on. The lock takes about 0.1 ms.
+3. The timings and the pipe. `PIPECONF`'s state bit must come within 60 ms, a whole frame even at 24 Hz.
+4. When step 2 or 3 fails, the pipe and the PLL go off and both steps run once more. A second
+   missing lock leaves the pipe off ([commit failures](#commit-failures)). A second missing state
+   bit with the PLL locked is a warning (`pipe left on without its state bit`), and the pipe stays
+   on: we have not shown that the bit is reliable on every board.
+5. The plane.
+
+A pipe's DPMS off forgets its mode, so every DPMS on is this mode set with its two checks.
+
+### Watermarks, vblank and power
+
+- `cdv_update_wm` writes the FIFO's split (`DSPARB` `0x3f3e`), then one set of FIFO words for a
+  single running pipe and another for none or two. `DSPFW4` to `DSPFW6` lie at `0x70070`, `0x70074` and
+  `0x70078` (`CDV_DSPFW4`), not at Oak Trail's addresses, where Cedarview has pipe A's DisplayPort clock
+  ratio. Self-refresh stays off. The firmware's is switched off before the first mode set
+  (`cdv_firmware_off`): `FW_BLC_SELF`, then a vblank. No write goes to the overlay there: one of 0 to
+  its address would make it load its registers from there, and at address 0 of the GTT lies the
+  firmware's picture, whose pixels could turn the overlay on. Its first write is that of its first
+  picture ([overlay](overlay.md#cedarview)). Whether the FIFO needs a write to leave its self-refresh
+  state is not known. After a restart the firmware of both Q552 has self-refresh off (`FW_BLC_SELF`
+  reads 0), so the driver has nothing to switch off there.
+- The frame counter is `PIPExFRAMEHIGH` alone, 16 bits: the frame byte in `PIPExFRAMEPIXEL` stays 0.
+  It steps on the last visible line, so it is DRM's count as it is, without the correction from the
+  pixel count that the other chips need. Measured on pipe B of two Fujitsu Q552 at 1280x800: the line
+  counter at `PIPExCONF` - 8 runs from 0 to 821, and the frame counter steps while it reads 799,
+  the last of the 800 lines shown. Pipe A's line counter is at the same place in the layout; nobody
+  has measured it.
+- The pixel count in `PIPExFRAMEPIXEL` stands still, so a vblank's timestamp comes from the line
+  counter (`scan_lines`), exact to a line. On line 799 nothing tells whether the count has stepped,
+  and the plane still reads the old buffer. So the timestamp query waits for the next line, one
+  line's time at most (21 µs on that panel) and with interrupts off, and DRM then reads the count
+  again. A count thus never gets its neighbour's time, and no event goes out while line 799 is read
+  ([the flip event](#page-flips)).
+- The graphics island must report power before anything reads the SGX. The driver waits up to
+  100 ms, a limit of its own. A timeout fails the load with `-EIO`, and the firmware's console stays.
+  A firmware may leave the islands' I/O range off (`APMBA`, bit 31), as on the Fujitsu Q552. Then
+  nothing can cut an island and all are on, as at reset: the driver sends no request.
+  The core behind it is an SGX545 ([GPU cores](../../architecture/gpu-cores.md)). The load resets the core and checks its identity as on the
+  other chips.
+- `PGETBL_CTL` reads back without its enable bit (`0x7ffc0000` on both tablets, with the table in
+  use), as on Oak Trail. The check of the table's root before a client's buffer goes on a plane
+  therefore compares the address alone (`pgetbl_mask`).
+- The backlight is the display's own PWM, active high whatever the VBT says. In the combination
+  mode PCI configuration byte `0xF4` scales its duty. A PWM without a period stays the firmware's
+  (`no backlight device`).
+- Hotplug on the VGA and HDMI pins queues a work that reads the outputs again. The removal waits
+  for it.
+
+### Sleep and wake
+
+The driver refuses [system sleep](execution.md#system-sleep) on Cedarview (`cdv_sleep_supported`), and
+the load logs `System sleep off: not supported on Cedar Trail yet`: no board has slept with the code
+below. On one board the driver's own freeze and resume have run with the machine awake: the picture
+came back, and the 3D engine and the decoder worked on after it. Cedarview's part of the common order:
+
+- Every pipe goes off before the sleep and comes back with a full mode set after it
+  (`sleep_pipes_off`), so no pipe register is saved. A display that a failed step left dark after the
+  wake says so in the log (`Display not turned on again after the sleep`).
+- Saved are the words that no mode set writes whole (`cdv_sleep_regs`): the clock gates, the FIFO's
+  split and words, the VGA port, the panel's port, scaler, light and delays; then `PP_CONTROL` with
+  the panel's power target off, and PCI configuration byte `0xF4`.
+- The wake runs in this order:
+    1. It waits for the graphics island and opens the clock gates.
+    2. The firmware's self-refresh goes off, with a line in the log when it was on, and then its
+       VGA plane.
+    3. A pipe the firmware lit stops, and the page table returns with the graphics control word, as
+       on Oak Trail.
+    4. A panel that is still on goes off, as it ignores a write of its delays until then. One whose
+       power stays on for 5000 polls (5 to 10 s) ends the wake in a HOLD (`panel power off:
+       PP_STATUS ...`, `System resume failed`). The delay between two power cycles may still run
+       when the power is gone: the log has the status word (`Panel power status ...`). Both PLLs
+       then get their sync lock bit, and the saved words return with `PP_CONTROL` last.
+    5. The memory controller gets its setting against flicker (`cdv_errata`) again.
+- With a panel its three delays must read back as saved, or the wake ends in a HOLD (`Panel delay ...
+  reads ... after the sleep`): the panel's power is not switched with wrong ones.
+- A monitor plugged or unplugged during the sleep raises no interrupt, so the outputs are read again
+  once the picture is back (`sleep_probe`). Another monitor in its place is noticed on HDMI by its
+  EDID, on VGA only at the next probe that user space asks for.
+- After a HOLD ([unknown results](execution.md#unknown-results)) the screen stays dark until a reboot, also
+  when the sleep failed before any power was cut: the pipes went off first, and a held device takes no
+  mode set. A wake that fails before the firmware's own pipes are stopped can leave their picture on.
+  The machine itself runs on and can be reached over the network. The log says `resources retained
+  until reboot`.
+- No island is cut: the firmware leaves their I/O range off on both Q552 tablets. The SGX545
+  gets its clocks and is reset as at load.
+
+To check a change without a board, run the [mode-set fixture](../../development/tests.md); its
+[Cedarview log](../../../tests/kernel/display-modeset-cedarview.golden) holds the register sequence
+that this code writes, not one recorded on a tablet. The [display GTT
+fixture](../../development/tests.md#display-fixtures) runs the chip's setup, outputs, backlight and
+hotplug on models of the registers and the message bus
+([test_cedarview.c](../../../tests/kernel/test_cedarview.c)).
+
 ## Off pipes, DPMS and backlight
 
 This section covers stores on a pipe that is off, how DPMS and the lid switch the panel, and what
@@ -195,8 +363,8 @@ On Oak Trail's other outputs and Tunnel Creek's pipe A a clock that the PLL's di
 (`Failed to find proper PLL settings`) and shown with the nearest ones; without any divisors the mode
 set fails and the pipe stays off.
 
-The commit completes and `ACTIVE` reads 1, but the pipe and its panel stay off. Until a mode set
-succeeds:
+The commit completes and `ACTIVE` reads 1, but the pipe and its panel stay off, and the kernel log
+names the CRTC and the error (`mode set failed`). Until a mode set succeeds:
 
 - a commit with the primary plane is a full mode set, so one without `ALLOW_MODESET` (a legacy flip)
   gets `-EINVAL`;
@@ -259,7 +427,7 @@ driver-owned GTT there is no stolen memory, so no cursor memory either, and ever
 refused (`ENOMEM`; clients draw the cursor themselves) ([HW-TNC-005](../../hardware/platforms.md#hw-tnc-005)).
 
 - The console's stolen backing follows them (at 32 KiB with two CRTCs, on Oak Trail as on
-  Poulsbo). A console that fits stolen memory but not beside them gets no buffer; from Linux 7.3
+  Poulsbo). A console that fits stolen memory but not beside them gets no buffer; from Linux 6.6
   on it is made at 16 bpp instead.
 - A failed allocation is a load-time error (`no cursor memory`), after which that pipe refuses
   every cursor image (`ENOMEM`).
@@ -491,16 +659,16 @@ gma_connector_state`): `atomic_get_property` reads the state's value, else the s
 
 ### Panel scaling
 
-The panel's pipe (B on Poulsbo, A on Oak Trail) runs the panel's own timings. A smaller mode is the
-pipe's source (`PIPESRC`), and the panel fitter scales it to the active area.
+The panel's pipe (B on Poulsbo and Cedarview, A on Oak Trail) runs the panel's own timings. A
+smaller mode is the pipe's source (`PIPESRC`), and the panel fitter scales it to the active area.
 
 The connector's `scaling mode` property selects how:
 
-| Value | Poulsbo | Oak Trail |
-| --- | --- | --- |
-| `Full` (default) | `PFIT_CONTROL` auto-scaling (`0x80000660`, bit 3 with a dithered panel): the picture fills the panel | `PFIT_CONTROL 0x80000000` |
-| `Full aspect` | A mode narrower than the panel's aspect (pillarbox) or wider (letterbox): centred active area, `LVDS` border bit, the same `PFIT_CONTROL` word. A mode of the panel's aspect: as `Full` | `PFIT_CONTROL` pillarbox (`0x88000000`) or letterbox (`0x8c000000`). A mode of the panel's aspect: as `Full` |
-| `Center` | Not listed | `PFIT_CONTROL 0`: the fitter is off, and the mode set centres the picture |
+| Value | Poulsbo | Oak Trail | Cedarview |
+| --- | --- | --- | --- |
+| `Full` (default) | `PFIT_CONTROL` auto-scaling (`0x80000660`, bit 3 with a dithered panel): the picture fills the panel | `PFIT_CONTROL 0x80000000` | As Oak Trail with the pipe's number: `0xa0000000` |
+| `Full aspect` | A mode narrower than the panel's aspect (pillarbox) or wider (letterbox): centred active area, `LVDS` border bit, the same `PFIT_CONTROL` word. A mode of the panel's aspect: as `Full` | `PFIT_CONTROL` pillarbox (`0x88000000`) or letterbox (`0x8c000000`). A mode of the panel's aspect: as `Full` | As Oak Trail: `0xa8000000` or `0xac000000` |
+| `Center` | Not listed | `PFIT_CONTROL 0`: the fitter is off, and the mode set centres the picture | `0x20000000`: the fitter is off, and the commit's check centres the picture in the timings, with the `LVDS` border bit |
 
 The enum lists only what the chip's panel has a path for (`psb_create_scaling_property`), so the
 core refuses any other value with `-EINVAL`, and `psb_intel_lvds_atomic_set_property` takes every
@@ -536,9 +704,14 @@ gen3 `centre_vertically` do it (Poulsbo's fitter has no aspect bits; bits 27:26 
   the programmed timings (`psb_intel_crtc_get_scanout_position`).
 - A picture less than two lines shorter than the panel keeps `Full`.
 
-The `scaling mode` value comes from the commit's connector state; Oak Trail (not `IS_PSB`) keeps
-`Full`'s timings here and applies the value in its own mode set, and the `mode_fixup` hook, which
-passes no state, keeps `Full`'s timings too.
+The `scaling mode` value comes from the commit's connector state. A chip whose `PFIT_CONTROL` has a
+scaling mode field (`pfit_mode` in its `psb_ops`) keeps `Full`'s timings here and gives the value to
+the fitter in its mode set (`gma_lvds_fitter`). Only Cedarview's `Center` changes the timings of
+such a chip (`center_timings`, `psb_intel_lvds_center`): the active area shrinks to the mode itself,
+with the borders, blank and sync as described above, in both directions. A side one pixel or line
+short of the panel's keeps the panel's length, and the fitter scales the picture to the active area
+with `Full`'s word. The `LVDS` border bit stays set after `Center`: without a border it has nothing
+to send. The `mode_fixup` hook, which passes no state, keeps `Full`'s timings too.
 
 A changed value on a panel whose enabled CRTC shows a mode other than the panel's makes the
 commit a mode set of that pipe (`psb_intel_lvds_connector_atomic_check`). A native mode and the
@@ -869,8 +1042,7 @@ The rules:
     console pinned under its typed fronts.
 
 - **The late owner.** It has no console: no legacy framebuffer, words or scanout pin, and it takes
-  any mode. Its regmap is checked as a console owner's is. The commit creates it before the swap,
-  after the pipe's last flip settled.
+  any mode. The commit creates it before the swap, after the pipe's last flip settled.
 
     A commit refused after that (a failed writer on either pipe, after `prepare_fb` mapped the
     image) unmaps what it mapped and finishes the owner, also on a running pipe whose primary plane
@@ -1025,10 +1197,12 @@ The final DRM put of a mapped framebuffer queues its retirement on the display's
 (unbound, high priority), which PCI remove drains.
 
 - A buffer never shown is unmapped at once; one a show reclaimed is already unmapped.
-- A replaced one is unmapped once the pipe's frame counter (24 bits, as gma500's vblank counter),
-  with the pipe enabled, is at least two past the count read right after the `DSPBASE` store that
-  replaced it. The store latches at the next vblank and that frame is the last one read from the
-  old buffer ([HW-DISP-004/-005](../../re/register.md#display-pipes-and-scanout)).
+- A replaced one is unmapped once the pipe's frame counter (24 bits, 16 on
+  [Cedarview](#cedarview)), with the pipe enabled, is at least two past the count read right after
+  the `DSPBASE` store that replaced it. The store latches at the next vblank and that frame is the
+  last one read from the old buffer
+  ([HW-DISP-004/-005](../../re/register.md#display-pipes-and-scanout)). Cedarview's count steps on the
+  last visible line, just before the latch, so there, too, one step is too few and two are enough.
 - Retirement is polled every 5 ms for up to 200 ms.
 
 On a pipe that stops (DPMS off or a mode set's prepare), the window's lock is held across
@@ -1274,7 +1448,10 @@ Creek's pipe B the count goes on only past the pixel at which that counter waits
 after the tail (`drm_crtc_arm_vblank_event`).
 
 - It comes at the first vblank whose count passes that count, which is never before the store has
-  latched and at most one frame after (`tests/kernel/test_display_vblank.c`).
+  latched and at most one frame after (`tests/kernel/test_display_vblank.c`). Cedarview's count
+  steps on the last visible line, before the latch; there the wait in DRM's timestamp query
+  ([Cedarview](#watermarks-vblank-and-power)) keeps the event until that line has ended
+  (`tests/kernel/test_sleep_vblank.c`).
 - When that vblank already came while the tail ran on (another pipe's mode set, an overlay load's
   wait in the same commit), the event goes out at the arm with the count reached, and the release
   is queued.
@@ -1326,8 +1503,8 @@ such a pipe for every caller.
 they are:
 
 - `DSPARB`, `DSPFW1`-`DSPFW6` and `DSPCHICKENBIT` (gma500's `psb_intel_reg.h`, saved and restored
-  on Poulsbo and Oak Trail). At the end of `gma_crtc_dpms` (Poulsbo), `poulsback_display_psb_fifo` writes
-  EMGD's `DSPARB` `0x1D9C` ([HW-OVL-007](../../re/register.md#display-overlay)). On Oak Trail
+  on Poulsbo and Oak Trail; Cedarview's last three at their own addresses). At the end of
+  `gma_crtc_dpms`, Poulsbo's `update_wm` (`poulsback_display_psb_fifo`) writes `0x1D9C` to `DSPARB` ([HW-OVL-007](../../re/register.md#display-overlay)). On Oak Trail
   `oaktrail_crtc_dpms` writes the split and watermarks. Tunnel Creek gets words of its own
   ([HW-TNC-007](../../hardware/platforms.md#hw-tnc-007)).
 - Then Poulsbo's 945-class arbitration words:

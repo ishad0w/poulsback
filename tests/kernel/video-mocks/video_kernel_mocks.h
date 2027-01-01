@@ -16,6 +16,7 @@
  * this suite builds the real one. */
 #define MOCK_VIDEO_SUITE 1
 #include "../vm-mocks/vm_kernel_mocks.h"
+#include "poulsback_msvdx_platform.h"
 
 #include <limits.h>
 #include <stdarg.h>
@@ -85,9 +86,12 @@ static inline void writel(u32 value, volatile void *addr)
 {
     mock_mmio_write(mock_mmio_offset(addr), value);
 }
+static u64 mock_ioremap_phys; /* the last mapping */
+static size_t mock_ioremap_size;
 static inline void *ioremap(u64 phys, size_t size)
 {
-    (void)phys;
+    mock_ioremap_phys = phys;
+    mock_ioremap_size = size;
     return size <= sizeof(mock_mmio_window) ? mock_mmio_window : NULL;
 }
 static inline void iounmap(volatile void *addr)
@@ -413,7 +417,7 @@ struct drm_file {
 /* The errors since a test set mock_drm_errors to 0: the count, the first and the
  * last line. */
 static unsigned mock_drm_errors;
-static char mock_drm_first_error[256], mock_drm_last_error[256];
+static char mock_drm_first_error[512], mock_drm_last_error[512];
 static char mock_drm_line[256];
 #define drm_info(dev, ...)                                                                         \
     ((void)(dev), (void)snprintf(mock_drm_line, sizeof(mock_drm_line), __VA_ARGS__))
@@ -424,6 +428,7 @@ static char mock_drm_line[256];
                               : snprintf(mock_drm_first_error, sizeof(mock_drm_first_error), "%s", \
                                          mock_drm_last_error)))
 #define drm_err_once(dev, ...) drm_err(dev, __VA_ARGS__)
+#define drm_info_once(dev, ...) drm_info(dev, __VA_ARGS__)
 /* <linux/ratelimit.h> within one interval: each call site (or state) prints its
  * first mock_ratelimit_burst lines, then none. A test sets the burst and moves to
  * a new interval with mock_ratelimit_reset(); by default nothing is limited. */
@@ -463,7 +468,9 @@ static inline bool mock_ratelimit(struct ratelimit_state *rs)
     } while (0)
 #define drm_err_ratelimited(dev, ...) MOCK_RATELIMITED(drm_err(dev, __VA_ARGS__))
 #define dev_warn(dev, ...) drm_info(dev, __VA_ARGS__)
-#define dev_warn_ratelimited(dev, ...) MOCK_RATELIMITED(drm_info(dev, __VA_ARGS__))
+static unsigned mock_warn_lines;
+#define dev_warn_ratelimited(dev, ...)                                                             \
+    MOCK_RATELIMITED((mock_warn_lines++, drm_info(dev, __VA_ARGS__)))
 #define dev_info_ratelimited(dev, ...) MOCK_RATELIMITED(drm_info(dev, __VA_ARGS__))
 #define dev_info(dev, ...) drm_info(dev, __VA_ARGS__)
 static bool mock_unplugged;
@@ -493,6 +500,13 @@ static inline struct pci_dev *to_pci_dev(struct device *dev)
     (void)dev;
     return &mock_pdev;
 }
+static inline int pci_read_config_dword(const struct pci_dev *pdev, int where, u32 *value)
+{
+    (void)pdev;
+    (void)where;
+    *value = 0;
+    return 0;
+}
 static inline int pci_read_config_byte(const struct pci_dev *pdev, int where, u8 *value)
 {
     (void)pdev;
@@ -501,17 +515,25 @@ static inline int pci_read_config_byte(const struct pci_dev *pdev, int where, u8
     return 0;
 }
 
-/* psb_drv.h: a Poulsbo device; with mock_lincroft an Oak Trail one. The MSVDX
+/* psb_drv.h: a Poulsbo device; with mock_oaktrail_ops an Oak Trail one. The MSVDX
  * route (psb_msvdx_irq) and the IRQ drain are logged in the suite's order log
  * beside the register writes. */
+struct psb_ops {
+    const struct poulsback_msvdx_platform *msvdx;
+};
+static const struct psb_ops mock_poulsbo_ops = {&poulsback_msvdx_poulsbo};
+static const struct psb_ops mock_oaktrail_ops = {&poulsback_msvdx_oaktrail};
+static const struct psb_ops mock_tunnel_creek_ops = {&poulsback_msvdx_tunnel_creek};
 struct drm_psb_private {
+    const struct psb_ops *ops;
     u64 vdc_phys_start;
     void *vdc_reg;
     unsigned long ospm_base, apm_base;
     bool irq_enabled;
 };
-static struct drm_psb_private mock_dev_priv = {.irq_enabled = true};
+static struct drm_psb_private mock_dev_priv = {.ops = &mock_poulsbo_ops, .irq_enabled = true};
 static unsigned mock_power_ons, mock_power_offs;
+static int mock_power_on_ret;             /* what the power-on request returns */
 static int mock_power_off_ret;            /* what the power-off request returns */
 static void (*mock_power_off_hook)(void); /* runs in the power-off request */
 static bool mock_route_open;
@@ -524,10 +546,6 @@ static inline struct drm_psb_private *to_drm_psb_private(struct drm_device *dev)
     (void)dev;
     return &mock_dev_priv;
 }
-static bool mock_lincroft, mock_tnc;
-#define IS_PSB(dev) ((void)(dev), !mock_lincroft)
-#define IS_MRST(dev) ((void)(dev), mock_lincroft)
-#define IS_TNC(dev) ((void)(dev), mock_tnc)
 static inline int psb_msvdx_power(struct drm_device *dev, bool on)
 {
     (void)dev;
@@ -538,7 +556,7 @@ static inline int psb_msvdx_power(struct drm_device *dev, bool on)
         if (mock_power_off_hook)
             mock_power_off_hook();
     }
-    return on ? 0 : mock_power_off_ret;
+    return on ? mock_power_on_ret : mock_power_off_ret;
 }
 /* An MSVDX event raised after the unit's interrupt enable and before the
  * route opens (the suite's hook): no edge latches, so no handler runs. */
@@ -566,12 +584,14 @@ static inline void synchronize_irq(int irq)
  * it: who holds them. */
 static bool mock_display_off;
 static int mock_display_users, mock_power_users;
+static unsigned mock_display_gets;
 static inline int gma_display_get(struct drm_device *dev)
 {
     (void)dev;
     if (mock_display_off)
         return -EBUSY;
     mock_display_users++;
+    mock_display_gets++;
     return 0;
 }
 static inline void gma_display_put(struct drm_device *dev)
@@ -591,11 +611,6 @@ static inline void gma_power_end(struct drm_device *dev)
     (void)dev;
     mock_power_users--;
 }
-static inline bool oaktrail_sleep_supported(struct drm_device *dev)
-{
-    (void)dev;
-    return mock_lincroft && !mock_tnc;
-}
 /* gma500's psb_reg.h and psb_drv.h values. The PUnit's display island word (a
  * bit set: off) and the display controller's clock-gating register, which
  * answers only a holder of the display's power; the others read 0. */
@@ -614,7 +629,8 @@ static inline u32 *mock_vdc_reg(u32 reg)
 {
     static u32 other;
 
-    if (mock_lincroft && !mock_tnc && (!mock_power_users || (mock_pm_sss & PSB_PWRGT_DISPLAY_MASK)))
+    if (mock_dev_priv.ops == &mock_oaktrail_ops &&
+        (!mock_power_users || (mock_pm_sss & PSB_PWRGT_DISPLAY_MASK)))
         abort(); /* the read would hang the bus */
     other = 0;
     return reg == PSB_MSVDX_CLOCKGATING ? &mock_vdc_clockgating : &other;
@@ -826,6 +842,7 @@ static int mock_sched_job_init(struct drm_sched_job *job, struct drm_sched_entit
     if (ret)
         return ret;
     job->sched = e->sched;
+    job->entity = e;
     job->s_fence = calloc(1, sizeof(*job->s_fence));
     if (!job->s_fence)
         abort();
@@ -841,7 +858,8 @@ static inline void drm_sched_job_cleanup(struct drm_sched_job *job)
     struct dma_fence *finished = &job->s_fence->finished;
 
     dma_fence_put(job->dependencies.dep);
-    job->dependencies.dep = NULL;
+    dma_fence_put(job->dependencies.second);
+    job->dependencies = (struct xarray){0};
     if (finished->refs)
         dma_fence_put(finished);
     else
@@ -854,6 +872,7 @@ static inline int drm_sched_entity_init(struct drm_sched_entity *e, enum drm_sch
 {
     (void)p, (void)n, (void)guilty;
     e->sched = list[0];
+    e->fence_context = dma_fence_context_alloc(2);
     return 0;
 }
 static inline void drm_sched_entity_destroy(struct drm_sched_entity *e)
@@ -869,36 +888,38 @@ static inline void drm_sched_entity_push_job(struct drm_sched_job *job)
 /* Takes the fence's reference, on failure too. */
 static inline int drm_sched_job_add_dependency(struct drm_sched_job *job, struct dma_fence *f)
 {
+    struct xarray *deps = &job->dependencies;
     int ret = mock_step();
 
     if (ret) {
         dma_fence_put(f);
         return ret;
     }
-    if (job->dependencies.dep)
-        abort(); /* room for one */
-    job->dependencies.dep = f;
+    if (deps->second)
+        abort(); /* room for two */
+    *(deps->dep ? &deps->second : &deps->dep) = f;
     return 0;
 }
 
 /* Reservations: whose lock is held (the slots and the dependencies are taken
- * under it), the slots reserved, and the last fence added (its job's
- * reference) with its usage. */
+ * under it), the slots reserved, the last fence added (its job's
+ * reference) with its usage, and one held before. */
 enum dma_resv_usage { DMA_RESV_USAGE_WRITE, DMA_RESV_USAGE_READ };
 struct dma_resv {
     bool locked;
     unsigned slots;
     const struct dma_fence *fence;
     enum dma_resv_usage usage;
+    struct dma_fence *held; /* the suite's: one left before the job's */
+    enum dma_resv_usage held_usage;
 };
 struct ww_acquire_ctx {
     int unused;
 };
 struct drm_gem_object {
     struct dma_resv *resv, _resv;
-    int refs;             /* the suite's: one per job holding it */
-    const u8 *bytes;      /* the suite's: what a read returns (NULL: it fails) */
-    bool waits_for_reads; /* the last job's implicit dependencies: as a write */
+    int refs;        /* the suite's: one per job holding it */
+    const u8 *bytes; /* the suite's: what a read returns (NULL: it fails) */
 };
 static unsigned mock_resv_locked;
 static inline int drm_gem_lock_reservations(struct drm_gem_object **objs, int count,
@@ -945,15 +966,22 @@ static inline void dma_resv_add_fence(struct dma_resv *r, struct dma_fence *f,
     r->fence = f;
     r->usage = u;
 }
-static inline int drm_sched_job_add_implicit_dependencies(struct drm_sched_job *job,
-                                                          struct drm_gem_object *obj, bool write)
+/* 6.1's rule: a read waits for the WRITE fences, a write for every fence. */
+static inline enum dma_resv_usage dma_resv_usage_rw(bool write)
 {
-    (void)job;
-    if (!obj->resv->locked)
-        abort();
-    obj->waits_for_reads = write;
-    return mock_step();
+    return write ? DMA_RESV_USAGE_READ : DMA_RESV_USAGE_WRITE;
 }
+struct dma_resv_iter {
+    int unused;
+};
+static inline struct dma_fence *mock_resv_held(const struct dma_resv *r, enum dma_resv_usage usage)
+{
+    if (!r->locked)
+        abort();
+    return r->held && r->held_usage <= usage ? r->held : NULL;
+}
+#define dma_resv_for_each_fence(cursor, resv, usage, fence)                                        \
+    for ((void)(cursor), (fence) = mock_resv_held(resv, usage); (fence) != NULL; (fence) = NULL)
 
 /* Syncobjs 1 and 2. */
 struct drm_syncobj {

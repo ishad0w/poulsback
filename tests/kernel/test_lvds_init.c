@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
-/* Executes psb_intel_lvds_init from a series' gma500.patch:
+/* Executes psb_intel_lvds_init from kernel/gma500/psb_intel_lvds.c:
  * when no LVDS mode is found, the error path deletes the LVDSBLC_B
  * backlight bus and leaves no pointer to it, so the unload's delete of
  * dev_priv->lvds_i2c_bus deletes nothing twice; with a mode the bus stays
- * published for the unload.
+ * published for the unload. The mode the firmware left on a lit panel is read back on Poulsbo alone.
  * And oaktrail_lvds_init with psb_intel_lvds_destroy (the connector's destroy,
  * Oak Trail adapter 1): the adapter i2c_get_adapter finds by
  * number is another owner's (or this module's GMBUS pin), so its reference is
@@ -89,9 +89,6 @@ static void mutex_unlock(struct mutex *m)
 struct i2c_adapter {
     int unused;
 };
-#if LINUX_SERIES < 612
-#define target_addr slave_addr
-#endif
 struct gma_i2c_chan {
     struct i2c_adapter base;
     u32 target_addr;
@@ -134,25 +131,27 @@ struct drm_device {
         struct mutex mutex;
     } mode_config;
 };
-struct psb_ops {
-    int i2c_bus;
-};
 struct psb_intel_mode_device {
     struct mutex backlight_lock;
     struct drm_display_mode *panel_fixed_mode;
     bool panel_wants_dither;
 };
 struct vbt_header;
+struct drm_crtc;
+struct drm_device;
+struct psb_ops {
+    struct drm_display_mode *(*lit_panel_mode)(struct drm_device *, struct drm_crtc *);
+};
 struct drm_psb_private {
     struct {
         struct vbt_header *vbt;
     } opregion;
+    const struct psb_ops *ops;
     struct psb_intel_mode_device mode_dev;
     struct drm_property *backlight_property;
     struct gma_i2c_chan *lvds_i2c_bus;
     struct drm_display_mode *lfp_lvds_vbt_mode, *sdvo_lvds_vbt_mode;
-    void *lvds_bl;
-    const struct psb_ops *ops;
+    void *lvds_bl, *child_dev;
     bool is_lvds_on, has_gct, lvds_dither;
     struct {
         u32 Panel_Port_Control;
@@ -388,23 +387,25 @@ static void drm_mode_destroy(struct drm_device *dev, struct drm_display_mode *m)
     (void)dev;
     kfree(m);
 }
+/* The firmware left the panel lit, with a mode that the chip can take or not. */
+static bool lvds_on, mode_fits = true;
 static u32 REG_READ(u32 reg)
 {
     (void)reg;
-    return 0; /* the LVDS port is off */
+    return lvds_on ? LVDS_PORT_EN : 0;
 }
 static struct drm_crtc *psb_intel_get_crtc_from_pipe(struct drm_device *dev, int pipe)
 {
+    static struct drm_crtc crtc;
     (void)dev;
     (void)pipe;
-    return NULL;
+    return &crtc;
 }
-static struct drm_display_mode *psb_intel_crtc_mode_get(struct drm_device *dev,
-                                                        struct drm_crtc *crtc)
+static struct drm_display_mode *lit_panel_mode(struct drm_device *dev, struct drm_crtc *crtc)
 {
     (void)dev;
     (void)crtc;
-    return NULL;
+    return mode_fits ? kzalloc(sizeof(struct drm_display_mode), GFP_KERNEL) : NULL;
 }
 static void drm_encoder_cleanup(struct drm_encoder *e)
 {
@@ -458,6 +459,9 @@ static void pci_unmap_rom(struct pci_dev *pdev, void *bios)
 PARSE(parse_lfp_panel_data)
 PARSE(parse_sdvo_panel_data)
 PARSE(parse_sdvo_device_mapping)
+PARSE(parse_general_features)
+PARSE(parse_driver_features)
+PARSE(parse_device_mapping)
 PARSE(parse_backlight_data)
 /* gma500's psb_intel_init_bios names a second vbt and counts in an int. */
 #pragma GCC diagnostic push
@@ -479,13 +483,14 @@ static void firmware_tables(struct drm_device *dev)
     model_tnc = false;
     memcpy(rom + 8, &vbt, sizeof(vbt));
     said_vbt = 0;
-    assert(!psb_intel_init_bios(dev) && !rom_maps && parses == 4 && !said_vbt);
+    assert(!psb_intel_init_bios(dev) && !rom_maps && parses == 7 && !said_vbt);
 }
 
 /* The unload, then drm_mode_config_cleanup at the device's release: the
  * encoders' destroy before the connectors'. */
 static void teardown(struct drm_device *dev, bool panel)
 {
+    psb.child_dev = kzalloc(1, GFP_KERNEL);
     psb_intel_destroy_bios(dev);
     kfree(managed);
     managed = NULL;
@@ -500,12 +505,19 @@ int main(void)
 {
     struct psb_intel_mode_device *mode_dev = &psb.mode_dev;
     struct drm_device dev = {0};
-    for (int with_mode = 0; with_mode < 2; with_mode++) {
+    static const struct psb_ops ops = {.lit_panel_mode = lit_panel_mode};
+    enum { NO_MODE, VBT_MODE, LIT, LIT_UNFIT, MODES };
+    psb.ops = &ops;
+    for (int from = 0; from < MODES; from++) {
+        bool with_mode = from == VBT_MODE || from == LIT;
+        lvds_on = from == LIT || from == LIT_UNFIT;
+        mode_fits = from != LIT_UNFIT;
         memset(chans, 0, sizeof(chans));
         chan_count = live_chans = 0;
         psb.lvds_i2c_bus = NULL;
+        mode_dev->panel_fixed_mode = NULL;
         psb.lfp_lvds_vbt_mode =
-            with_mode ? kzalloc(sizeof(struct drm_display_mode), GFP_KERNEL) : NULL;
+            from == VBT_MODE ? kzalloc(sizeof(struct drm_display_mode), GFP_KERNEL) : NULL;
         psb_intel_lvds_init(&dev, mode_dev);
         assert(chan_count == 2 && !dev.mode_config.mutex.locked);
         if (with_mode) {
@@ -524,7 +536,6 @@ int main(void)
     psb.lfp_lvds_vbt_mode = NULL;
     /* Oak Trail: adapter 1 present or not, the EDID on it, on the GPIO bus
      * (created or refused) or nowhere, a configuration mode or none. */
-    static const struct psb_ops oaktrail_ops = {.i2c_bus = 1};
     static const struct {
         bool present, on_foreign, gpio, on_gpio, gpio_fails, config, ddc_gpio, panel;
     } cases[] = {
@@ -541,7 +552,6 @@ int main(void)
         mode_dev->panel_fixed_mode = NULL;
         last_connector = NULL;
         clocked_mode = NULL;
-        psb.ops = &oaktrail_ops;
         psb.lpc_gpio_base = cases[i].gpio ? 0x1000 : 0;
         foreign_present = cases[i].present;
         edid_on_foreign = cases[i].on_foreign;

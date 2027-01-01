@@ -41,6 +41,12 @@ static void list_del_init(struct list_head *p)
     for (pos = container_of((head)->next, __typeof__(*pos), member); &pos->member != (head);       \
          pos = container_of(pos->member.next, __typeof__(*pos), member))
 
+#define DMA_FENCE_FLAG_SIGNALED_BIT 0
+#define smp_rmb() __atomic_thread_fence(__ATOMIC_ACQUIRE)
+static bool test_bit(unsigned bit, const unsigned long *flags)
+{
+    return *flags >> bit & 1u;
+}
 struct dma_fence;
 struct dma_fence_cb {
     void (*fn)(struct dma_fence *, struct dma_fence_cb *);
@@ -48,7 +54,8 @@ struct dma_fence_cb {
 struct dma_fence {
     unsigned refs;
     int error;
-    bool signaled, array, enabled;
+    unsigned long flags; /* the signalled bit */
+    bool array, enabled;
     struct dma_fence_cb *cb;
     spinlock_t lock_storage, *lock;
 };
@@ -80,7 +87,7 @@ static void dma_fence_put(struct dma_fence *f)
 static int dma_fence_add_callback(struct dma_fence *f, struct dma_fence_cb *cb,
                                   void (*fn)(struct dma_fence *, struct dma_fence_cb *))
 {
-    if (f->signaled)
+    if (test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &f->flags))
         return -ENOENT;
     cb->fn = fn;
     f->cb = cb;
@@ -97,10 +104,15 @@ static void dma_fence_set_error(struct dma_fence *f, int error)
 {
     f->error = error;
 }
+/* The signal's two steps, between which another CPU may look. */
+static void mock_fence_mark(struct dma_fence *f)
+{
+    f->flags |= 1UL << DMA_FENCE_FLAG_SIGNALED_BIT;
+}
 static int dma_fence_signal(struct dma_fence *f)
 {
     struct dma_fence_cb *cb = f->cb;
-    f->signaled = true;
+    mock_fence_mark(f);
     f->cb = NULL;
     if (cb)
         cb->fn(f, cb);
@@ -112,7 +124,7 @@ static struct dma_fence *dma_fence_get_stub(void)
     if (!f)
         abort();
     f->refs = 1;
-    f->signaled = true;
+    mock_fence_mark(f);
     return f;
 }
 static u64 dma_fence_context_alloc(unsigned n)
@@ -147,7 +159,7 @@ static int mock_fence_status(struct dma_fence *f)
     int error = 0, status;
     unsigned i;
     if (!f->array)
-        return f->signaled ? (f->error ? f->error : 1) : 0;
+        return test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &f->flags) ? (f->error ? f->error : 1) : 0;
     struct dma_fence_array *a = container_of(f, struct dma_fence_array, base);
     for (i = 0; i < a->count; i++) {
         status = mock_fence_status(a->fences[i]);

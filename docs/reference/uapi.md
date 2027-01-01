@@ -8,7 +8,8 @@ The [BO header](../../include/uapi/poulsback/poulsback_bo_uapi.h) and
 [video header](../../include/uapi/poulsback/poulsback_video_uapi.h) defines version 2.
 
 Use the header declarations for the complete field layout. Initialize reserved fields to zero. All
-requests listed here are available on DRM render nodes.
+requests listed here are available on DRM render nodes; a [device without `CAP_ENGINE`](#gpu_info)
+has none and answers `GPU_INFO` alone, on its primary node. No device has that with this driver.
 
 ## Versions and feature bits
 
@@ -18,7 +19,7 @@ refuses any `abi` value other than its own with `EINVAL`. The packages keep olde
 kernel; newer userspace on the kernel kept from before reads the feature bits below ([different
 releases](../development/building.md#kernel-and-userspace-of-different-releases)).
 
-The ioctls use driver slots 46 to 58. The slots below 46 are unassigned: a request on one gets
+The ioctls use driver slots 46 to 60. The slots below 46 are unassigned: a request on one gets
 `EINVAL`. Ioctl macros carry the
 `DRM_IOCTL_PB_` prefix, structures and flags `poulsback_` and `POULSBACK_`.
 
@@ -26,16 +27,20 @@ No package installs the headers: Mesa, the X driver and the VA driver include th
 repository at build time. Each header wraps its declarations in `extern "C"` for C++, as the DRM
 headers do.
 
-Within one ABI version a client learns what the kernel offers from these bits:
+[`GPU_INFO`](#gpu_info) needs no buffer or context: it names the core and says which requests the device
+serves. Within one ABI version these bits say what the kernel offers:
 
 | Bit | Reported in | Meaning |
 | --- | --- | --- |
+| `POULSBACK_GPU_CAP_ENGINE` | `GPU_INFO` `caps` | The driver runs this core: a render node, buffer objects, contexts and `SUBMIT`. |
+| `POULSBACK_GPU_CAP_2D` | `GPU_INFO` `caps` | The device has a 2D core: `SUBMIT_2D`. |
 | `POULSBACK_BO_FEATURE_DISPLAY_WAIT` | `BO_INFO` `features` | `BO_DISPLAY_WAIT` exists. |
 | `POULSBACK_BO_FEATURE_NOSTORE_SPLIT` | `BO_INFO` `features` | `SUBMIT` also splits a job whose raster `ZLSCTL` has no store bit; without it only a job with its store bits splits. |
 | `POULSBACK_BO_FEATURE_2D_VIEW` | `BO_INFO` `features` | `BO_CREATE` takes `POULSBACK_BO_VIEW_2D`. |
 | `POULSBACK_BO_FEATURE_CODE_WRITE` | `BO_INFO` `features` | `BO_CODE_WRITE` exists, and the CPU writes a CODE buffer only through it. |
 | `POULSBACK_BO_FEATURE_2D_TURN` | `BO_INFO` `features` | `SUBMIT_2D` takes `POULSBACK_2D_TURN_180`. |
 | `POULSBACK_BO_FEATURE_2D_OVER` | `BO_INFO` `features` | `SUBMIT_2D` takes `POULSBACK_2D_OVER`. |
+| `POULSBACK_BO_FEATURE_CONTEXT_STATUS` | `BO_INFO` `features` | `CONTEXT_STATUS` exists. |
 | `POULSBACK_VIDEO_CAP_PRESENT` | `VIDEO_INFO` `caps` | The decoder is bound. |
 | `POULSBACK_VIDEO_CAP_FW_READY` | `VIDEO_INFO` `caps` | Its firmware is loaded and ready for pictures. |
 | `POULSBACK_VIDEO_CAP_WEDGED` | `VIDEO_INFO` `caps` | The decoder is in HOLD until reboot. |
@@ -48,11 +53,35 @@ Within one ABI version a client learns what the kernel offers from these bits:
 
 `BO_BUDGET` has no bit: a kernel without it answers `EINVAL`.
 
-`BO_INFO` needs the handle of a buffer the client made; the current kernel sets all six of its
+`BO_INFO` needs the handle of a buffer the client made; the current kernel sets all seven of its
 bits. `VIDEO_INFO` always sets `RESET_GEN` and `SUBMIT_LIMITS`, and `CODECS` with `FW_READY`.
 
 `VIDEO_SUBMIT` accepts the 1280-byte stride for every codec, but an H.264 MBAFF picture decodes wrongly at
 it ([HW-MSVDX-009](../re/register.md#hw-msvdx-009)): a client gives such a picture another stride.
+
+## GPU_INFO
+
+`GPU_INFO` tells a client which [GPU core](../architecture/gpu-cores.md) it has, before the client
+creates anything. Set `abi` to `POULSBACK_GPU_INFO_ABI` and every other field to zero. This version is
+the query's own and never changes; a later answer goes into the reserved words.
+
+| Field | Answer |
+| --- | --- |
+| `core_id` | The core's identity register: `POULSBACK_GPU_CORE_SGX535` or `POULSBACK_GPU_CORE_SGX545` |
+| `core_revision` | Its revision register: `0x00010201` is 1.2.1 |
+| `caps` | The two `POULSBACK_GPU_CAP_` bits above |
+
+| | SGX535 | SGX545 |
+| --- | --- | --- |
+| `caps` | `ENGINE`, `2D` | `ENGINE` |
+
+- The answer comes from what the probe read and from its profile. The query reads no register,
+  wakes nothing and cannot wait.
+- `-EINVAL` from a kernel that has no such request means SGX535 with both capabilities: no kernel
+  without the query drives another core. Any other error says nothing about the core.
+- A client refuses a core it has no code for. Mesa and the X driver drive an SGX535 and an
+  SGX545 with an engine; without `CAP_2D` X copies with the 3D core. The VA driver asks for `CAP_2D`
+  alone, and does not start after any error but `-EINVAL`.
 
 ## Buffer and display requests
 
@@ -130,6 +159,7 @@ reservation fences also order accesses by other users of the same storage.
 | `SUBMIT` | Supply the context, target dimensions, BO access list and raster registers; a TA job also supplies its TA registers. Raster-only submissions must have zero TA entries. Address fields refer to a listed BO and an offset. A CODE buffer listed `WRITE` is `-EINVAL`. The kernel supplies engine-owned state. |
 | `SUBMIT_2D` | Supply ordered fills, copies (turned by 180 degrees if asked) and Overs of a premultiplied ARGB source, linear surface views and the referenced BOs. The driver derives read and write access from each operation. |
 | `CONTEXT_FENCE` | Install a fence in a valid output sync object for work published on the context through the snapshot boundary. A previous job error remains visible on subsequent snapshots. |
+| `CONTEXT_STATUS` | Context handle; every other field zero | The last number up to which every 3D job, and every 2D job, of the context has ended, and the error of one of its failed jobs, or 0; once not 0 it stays so. Each kind's jobs are numbered from 1 in the order they were queued. With `error` 0 all jobs up to those numbers succeeded; with it set only a job's own fence tells whether that job did. The request does not wait. Available when BO_INFO reports `POULSBACK_BO_FEATURE_CONTEXT_STATUS` ([context status](../internals/kernel/execution.md#context-status)). |
 
 For graphics, 2D and video submission, input and output sync object handles are independently optional:
 zero omits the respective object. BO reservation fences still order shared storage. A successful

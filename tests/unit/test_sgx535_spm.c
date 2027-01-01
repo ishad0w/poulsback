@@ -353,6 +353,7 @@ static void end_and_ta_end(void)
 {
 #define END W(0x698, 2), W(0x658, 0), ACK(0x200), W(0x65c, 0)
     static const struct sgx535_engine121_action restart[] = {CLR(0xa74, 1), END, W(0x69c, 1)};
+    static const struct sgx535_engine121_action partial[] = {CLR(0xa74, 1), END};
     static const struct sgx535_engine121_action after_steps[] = {
         W(0x624, 7715), RELOAD, W(0x218, 0x00000003), CLR(0xa74, 1), END, W(0x69c, 1)};
     static const struct sgx535_engine121_action whole[] = {
@@ -362,6 +363,9 @@ static void end_and_ta_end(void)
     CHECK(sgx535_spm_end_build(SGX535_SPM_END_RESTART, 0, 7715, 3, &program) ==
           SGX535_ENGINE121_OK);
     SAME(&program, restart);
+    CHECK(sgx535_spm_end_build(SGX535_SPM_END_PARTIAL, 0, 7715, 3, &program) ==
+          SGX535_ENGINE121_OK);
+    SAME(&program, partial);
     CHECK(sgx535_spm_end_build(SGX535_SPM_END_RESTART, 2, 7715, 3, &program) ==
           SGX535_ENGINE121_OK);
     SAME(&program, after_steps);
@@ -458,6 +462,8 @@ static void refusals(void)
     REFUSED(sgx535_spm_render_build(&r, &program), SGX535_ENGINE121_INVALID);
     /* D, route E's start. */
     REFUSED(sgx535_spm_end_build(0, 0, 7715, 3, &program), SGX535_ENGINE121_INVALID);
+    REFUSED(sgx535_spm_end_build(SGX535_SPM_END_WHOLE + 1, 0, 7715, 3, &program),
+            SGX535_ENGINE121_INVALID);
     REFUSED(sgx535_spm_end_build(SGX535_SPM_END_WHOLE, 1, 7715, 3, &program),
             SGX535_ENGINE121_INVALID);
     REFUSED(sgx535_spm_end_build(SGX535_SPM_END_RESTART, 1, 0x10000, 3, &program),

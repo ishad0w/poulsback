@@ -15,6 +15,8 @@ struct captable_kernel {
     unsigned refused_waits; /* those of them asked without POULSBACK_BO_NO_WAIT */
     uint64_t refused_bytes; /* the last one's size */
     unsigned refused_submits;
+    unsigned counted; /* jobs with an occlusion query: a counter and the BO it goes to */
+    bool mask_cut;    /* the last job cut the draw mask */
 };
 extern struct captable_kernel captable_kernel;
 
@@ -42,5 +44,10 @@ unsigned captable_jobs_ended(void);
 void captable_jobs_lost(void);
 /* The PCI device id the screens made next read. */
 void captable_device_id(uint16_t id);
+/* The core and the abilities that the kernel names from now on, an SGX535 with both of its engines
+ * at first. */
+void captable_core(uint32_t core_id, uint32_t caps);
+/* The last job's value of a raster register, 0 for one it has not. */
+uint32_t captable_raster(uint32_t offset);
 
 #endif

@@ -12,6 +12,7 @@
  * reservation lock, scheduler job and syncobj reference. Faults injected into
  * each call the ioctls make unwind the same way. CPU evidence only: what the
  * engine later does with a queued job is not modelled. */
+#include "../../kernel/engine/poulsback_gpu.c"
 #include "../../kernel/engine/poulsback_submit.c"
 /* One translation unit with the stand-ins (the UAPI pulls them in). */
 #include "../../kernel/engine/poulsback_twod.c"
@@ -32,6 +33,13 @@ static unsigned checks, failures;
 
 static struct drm_device dev;
 static struct drm_file file;
+
+static struct poulsback_gpu gpu; /* the SGX535; a test takes its 2D core away */
+const struct poulsback_gpu *poulsback_sgx_gpu(struct drm_device *d)
+{
+    CHECK(d == &dev);
+    return &gpu;
+}
 
 /* The engine, the file's address space and its one context (handle 1). */
 static int engine_error;
@@ -114,6 +122,14 @@ struct poulsback_vm *poulsback_vm_get(struct poulsback_vm *vm)
     vm_refs++;
     return vm;
 }
+static int links_error;
+static unsigned links_asked;
+int poulsback_vm_links_alloc(struct poulsback_vm *vm)
+{
+    CHECK(vm == (struct poulsback_vm *)&vm_token);
+    links_asked++;
+    return links_error;
+}
 void poulsback_vm_put(struct poulsback_vm *vm)
 {
     if (vm)
@@ -144,11 +160,17 @@ struct poulsback_exec_ctx {
     struct drm_sched_entity entity, entity2d;
     bool pushing;
 };
-static struct poulsback_exec_ctx ctx;
-int poulsback_exec_context(struct drm_file *f, u32 handle, struct poulsback_exec_ctx **held,
-                           struct drm_sched_entity **entity, struct poulsback_scene **s)
+/* The first of each entity's two fence contexts. */
+#define ENTITY_3D 10U
+#define ENTITY_2D 20U
+static struct poulsback_exec_ctx ctx = {.entity.fence_context = ENTITY_3D,
+                                        .entity2d.fence_context = ENTITY_2D};
+int poulsback_exec_context(struct drm_device *d, struct drm_file *f, u32 handle,
+                           struct poulsback_exec_ctx **held, struct drm_sched_entity **entity,
+                           struct poulsback_scene **s)
 {
     (void)f;
+    CHECK(d == &dev);
     if (handle != 1)
         return -ENOENT;
     if (s && scene_error)
@@ -290,15 +312,18 @@ static bool same(struct ledger a, struct ledger b)
 {
     return !memcmp(&a, &b, sizeof(a));
 }
-static u32 pushed_planes;   /* the last queued job's planes */
+static u32 pushed_planes; /* the last queued job's planes */
+static bool pushed_splits;
 static bool pushed_nostore; /* and whether its own ZLSCTL stores nothing */
 /* the last queued job's DRAW_MASK_CUT and mask scratch */
 static bool pushed_mask_cut, pushed_mask;
 static u32 pushed_mask_depth, pushed_mask_stencil;
-/* the last queued job's raster-only fields: the flag, its TA actions and MK
- * quads, its raster's DPM_3D_DEALLOCATE (0x63c) */
+/* the last queued job's raster-only flag, its TA actions and MK quads, its client's raster writes
+ * and its raster program's actions after them (a raster-only job has none before its start), with
+ * their DPM_3D_DEALLOCATE and ISP_RGN_BASE (0x63c, 0x408); the region array its TA fills (0x21c) */
 static bool pushed_ro, pushed_samples;
-static u32 pushed_ta, pushed_quads, pushed_dealloc;
+static u32 pushed_ta, pushed_quads, pushed_client, pushed_tail, pushed_dealloc, pushed_rgn,
+    pushed_te_rgn;
 /* its explicit dependencies, and the last one's fence */
 static unsigned pushed_dependencies;
 static const struct dma_fence *pushed_dependency;
@@ -306,6 +331,7 @@ static void free_pushed(void)
 {
     struct poulsback_job *job = container_of(mock_last_pushed, struct poulsback_job, base);
     pushed_planes = job->planes;
+    pushed_splits = job->splits;
     pushed_nostore = job->nostore;
     pushed_mask_cut = job->mask_cut, pushed_mask = job->mask;
     pushed_mask_depth = job->mask_depth, pushed_mask_stencil = job->mask_stencil;
@@ -315,10 +341,19 @@ static void free_pushed(void)
     pushed_samples = job->ta_samples;
     pushed_ta = job->ta_count;
     pushed_quads = job->mk_ta_quads + job->mk_r3d_quads;
-    pushed_dealloc = ~0u;
-    for (u32 i = job->raster_client; i < job->raster_count; i++)
+    pushed_client = job->raster_client;
+    pushed_tail = job->raster_count ? job->raster_count - job->raster_client : 0;
+    pushed_dealloc = pushed_rgn = ~0u;
+    for (u32 i = job->raster_client; i < job->raster_count; i++) {
         if (job->raster[i].offset == 0x63c)
             pushed_dealloc = job->raster[i].value;
+        if (job->raster[i].offset == 0x408)
+            pushed_rgn = job->raster[i].value;
+    }
+    pushed_te_rgn = ~0u;
+    for (u32 i = 0; i < job->ta_count; i++)
+        if (job->ta[i].offset == 0x21c)
+            pushed_te_rgn = job->ta[i].value;
     drm_sched_job_cleanup(&job->base);
     {
         /* a retention marks every BO and the scene, and drops nothing */
@@ -787,10 +822,9 @@ static const struct trow {
  * kind fails; a request that makes fewer succeeds. */
 static void faults(void)
 {
-    struct mock_fault *f[] = {&mock_copy_fault,    &mock_kv_fault,   &mock_job_init_fault,
-                              &mock_dep_fault,     &mock_lock_fault, &mock_reserve_fault,
-                              &mock_implicit_fault};
-    const int error[] = {-EFAULT, -ENOMEM, -ENOMEM, -EINTR, -EDEADLK, -ENOMEM, -EINTR};
+    struct mock_fault *f[] = {&mock_copy_fault, &mock_kv_fault,   &mock_job_init_fault,
+                              &mock_dep_fault,  &mock_lock_fault, &mock_reserve_fault};
+    const int error[] = {-EFAULT, -ENOMEM, -ENOMEM, -EINTR, -EDEADLK, -ENOMEM};
     struct sub s;
     struct twod t;
     for (unsigned k = 0; k < ARRAY_SIZE(f); k++)
@@ -831,6 +865,184 @@ static void faults(void)
     twod_base(&t);
     t.a.ops = 0;
     CHECK(call(poulsback_submit_2d_ioctl, &t.a, t.a.out_syncobj) == -EFAULT);
+    /* a GPU without the core refuses every request alike and queues none */
+    gpu.twod = false;
+    CHECK(call(poulsback_submit_2d_ioctl, &t.a, t.a.out_syncobj) == -EOPNOTSUPP);
+    twod_base(&t);
+    CHECK(twod_call(&t) == -EOPNOTSUPP);
+    gpu.twod = true;
+}
+
+/* A request with SGX545's registers: a TA and its raster, or ALONE a raster. */
+static void sgx545_base(struct sub *s, bool alone)
+{
+    static const struct poulsback_submit_reg ta[] = {{.offset = 0x218, .value = 0x01400000},
+                                                     {.offset = 0x23c, .value = 0xa2},
+                                                     {.offset = 0x240, .value = 0x358637bd},
+                                                     {.offset = 0x244, .value = 0x358637bd},
+                                                     {.offset = 0x238, .bo = 1}},
+                                             raster[] = {{.offset = 0x4bc},
+                                                         {.offset = 0x414, .value = 0xf0100},
+                                                         {.offset = 0x400, .value = 0x80},
+                                                         {.offset = 0xa5c, .bo = 1},
+                                                         {.offset = 0xa60, .value = 4},
+                                                         {.offset = 0xa64, .value = 1},
+                                                         {.offset = 0x41c},
+                                                         {.offset = 0x420},
+                                                         {.offset = 0x424},
+                                                         {.offset = 0x480},
+                                                         {.offset = 0xcb0},
+                                                         {.offset = 0x484},
+                                                         {.offset = 0x488},
+                                                         {.offset = 0x48c},
+                                                         {.offset = 0x490},
+                                                         {.offset = 0x4b8},
+                                                         {.offset = 0x4c4},
+                                                         {.offset = 0x4dc}};
+    sub_base(s);
+    memcpy(s->ta, ta, sizeof(ta));
+    memcpy(s->raster, raster, sizeof(raster));
+    s->a.flags = alone ? POULSBACK_SUBMIT_RASTER_ONLY : 0;
+    s->a.ta_reg_count = alone ? 0 : ARRAY_SIZE(ta);
+    s->a.raster_reg_count = ARRAY_SIZE(raster);
+    s->raster[0].value = alone ? 0x200 : 0x300;
+}
+
+/* The word that starts the raster (0x4bc) tells whether a TA ran, and the job's flag decides which of
+ * the two passes. A job without a depth word can be split when it names a continuation, but not one
+ * that cuts its draw mask, which such a job has no plane to keep in; and no job names a scratch for
+ * the mask. */
+static void sgx545_registers(void)
+{
+    static struct sub s;
+    gpu = poulsback_sgx545;
+    for (u32 i = 0; i < 4; i++) {
+        const bool alone = i & 1, start = i & 2;
+        sgx545_base(&s, alone);
+        s.raster[0].value = start ? 0x300 : 0x200;
+        CHECK(sub_call(&s) == (alone != start ? 0 : -EINVAL) && (alone == start || !pushed_splits));
+    }
+    sgx545_base(&s, false);
+    s_query_ok(&s);
+    CHECK(sub_call(&s) == 0);
+    sgx545_base(&s, false);
+    s_cont_ok(&s);
+    s.a.continuation = 2 | 1U << 25; /* the object's one coordinate set */
+    CHECK(!sub_call(&s) && pushed_splits && !pushed_planes);
+    s_mask_cut(&s);
+    CHECK(sub_call(&s) == -ENOSPC);
+    s.a.mask_bo = 1;
+    s.a.mask_stencil = 4096;
+    CHECK(sub_call(&s) == -EINVAL);
+    s.a.continuation = s.a.mask_bo = s.a.mask_stencil = 0;
+    CHECK(!sub_call(&s) && !pushed_splits);
+    gpu = poulsback_sgx535;
+}
+
+/* The SGX545's depth word with its planes: 64x64 pixels want 16 KiB of depth and 4 KiB of stencil.
+ * The planes lie in BO 1, or the last bound one in SMALL, a page of it from the offset AT. Each job
+ * names a continuation: it can be split with a plane that has both its bases, or without any depth
+ * word, and may cut its draw mask when the depth plane is there to keep it. */
+static void sgx545_planes(void)
+{
+    enum { ROWS = 8, LOADS = 0x106002, STORES = 0x160004, GIVEN = 0x100000 };
+    static const struct {
+        const char *name;
+        u32 word, bound, small, at; /* bound: 0x484-0x490 as bits 0-3 */
+        int ret;
+        u32 planes;
+        bool nostore, read_only;
+    } rows[] = {
+        {"no word, no plane", 0, 0, 0, 0, 0, 0, true, false},
+        {"loads and stores", LOADS | STORES | ROWS, 0xf, 0, 0, 0, 3, false, false},
+        {"depth alone", 0x144006 | ROWS, 0x3, 0, 0, 0, 1, false, false},
+        {"nothing loaded or stored", GIVEN | ROWS, 0xf, 0, 0, 0, 3, true, false},
+        {"the draw mask with the depth", 0x1cc006 | ROWS, 0x3, 0, 0, 0, 1, false, false},
+        {"tiled planes", LOADS | STORES | 0x11000 | ROWS, 0xf, 0, 0, 0, 3, false, false},
+        {"no word, every base", 0, 0xf, 0, 0, 0, 0, true, false},
+        {"a word that gives no planes", 0x66006 | ROWS, 0xf, 0, 0, 0, 0, false, false},
+        {"rows shorter than the frame", LOADS | STORES, 0xf, 0, 0, 0, 0, false, false},
+        {"a word without a base", GIVEN | ROWS, 0, 0, 0, 0, 0, true, false},
+        {"stores, no base to load", STORES | ROWS, 0xa, 0, 0, 0, 0, false, false},
+        {"loads, no base to store", LOADS | ROWS, 0x5, 0, 0, 0, 0, true, false},
+        {"a stencil load, no base to store it", 0x146006 | ROWS, 0x7, 0, 0, 0, 0, false, false},
+        {"a depth load without its base", 0x104002 | ROWS, 0x2, 0, 0, -EINVAL, 0, false, false},
+        {"a depth store without its base", 0x140004 | ROWS, 0x1, 0, 0, -EINVAL, 0, false, false},
+        {"a stencil load without its base", 0x102000 | ROWS, 0xb, 0, 0, -EINVAL, 0, false, false},
+        {"a stencil store without its base", 0x120000 | ROWS, 0x7, 0, 0, -EINVAL, 0, false, false},
+        {"a mask store without its base", 0x180000 | ROWS, 0x1, 0, 0, -EINVAL, 0, false, false},
+        {"a stencil of exactly its size", STORES | ROWS, 0xf, 6, 0, 0, 3, false, false},
+        {"a stencil 16 bytes too small", STORES | ROWS, 0xf, 6, 16, -EINVAL, 0, false, false},
+        {"a depth of a stencil's size", 0x140004 | ROWS, 0x3, 6, 0, -EINVAL, 0, false, false},
+        {"a stencil in another window", STORES | ROWS, 0xf, 7, PAGE_SIZE, -EINVAL, 0, false, false},
+        {"longer rows than the plane", STORES | 0xff8, 0xf, 6, 0, -EINVAL, 0, false, false},
+        {"another format", STORES | ROWS | 0x200000, 0xf, 0, 0, -EINVAL, 0, false, false},
+        {"a store into a BO that is read", STORES | ROWS, 0xf, 6, 0, -EINVAL, 0, false, true},
+        {"the SGX535's word", 0x004500d0, 0xf, 0, 0, -EINVAL, 0, false, false},
+    };
+    gpu = poulsback_sgx545;
+    for (unsigned i = 0; i < ARRAY_SIZE(rows); i++) {
+        static struct sub s;
+        const bool splits = rows[i].planes || (!rows[i].word && !rows[i].bound);
+        unsigned b, last = 0;
+        int ret;
+        sgx545_base(&s, false);
+        s.a.bo_count = 3;
+        s.bos[1] = (struct poulsback_submit_bo){rows[i].small ? rows[i].small : 6,
+                                                rows[i].read_only ? 0 : POULSBACK_SUBMIT_BO_WRITE};
+        s.bos[2] = (struct poulsback_submit_bo){3, 0};
+        s.a.continuation = 3 | 1U << 25;
+        s.raster[9].value = rows[i].word;
+        s.raster[10].bo = rows[i].bound ? 1 : 0;
+        for (b = 0; b < 4; b++) {
+            if (!(rows[i].bound >> b & 1))
+                continue;
+            s.raster[11 + b].bo = 1;
+            s.raster[11 + b].bo_offset = (b + 1) << 16;
+            s.raster[11 + b].value = b < 2 ? 0 : 0x80000000U;
+            last = 11 + b;
+        }
+        if (rows[i].small) {
+            s.raster[last].bo = 2;
+            s.raster[last].bo_offset = rows[i].at;
+        }
+        pushed_planes = ~0U;
+        pushed_nostore = !rows[i].nostore;
+        ret = sub_call(&s);
+        if (ret != rows[i].ret || (!ret && pushed_planes != rows[i].planes))
+            fprintf(stderr, "SGX545 planes, %s: %d (%d), planes %u (%u)\n", rows[i].name, ret,
+                    rows[i].ret, pushed_planes, rows[i].planes);
+        CHECK(ret == rows[i].ret);
+        CHECK(ret || (pushed_planes == rows[i].planes && pushed_nostore == rows[i].nostore &&
+                      pushed_splits == splits));
+        if (ret)
+            continue;
+        s_mask_cut(&s);
+        CHECK(sub_call(&s) == (splits && !(rows[i].planes & 1) ? -ENOSPC : 0));
+        if (!rows[i].planes || rows[i].small)
+            continue;
+        s.a.width = 96; /* wider than its rows, which are as long as the frame is high */
+        CHECK(!sub_call(&s) && !pushed_planes && !pushed_splits);
+    }
+    gpu = poulsback_sgx535;
+}
+
+/* Only a job with a TA gives its space the free list's links; without the memory for them it is
+ * refused with nothing queued. */
+static void space_links(void)
+{
+    static struct sub s;
+    unsigned asked = links_asked;
+    sub_base(&s);
+    s.a.flags = POULSBACK_SUBMIT_RASTER_ONLY;
+    s.a.ta_reg_count = 0;
+    s.raster[4].value = 0x100;
+    CHECK(!sub_call(&s) && links_asked == asked);
+    sub_base(&s);
+    CHECK(!sub_call(&s) && links_asked == asked + 1U);
+    links_error = -ENOMEM;
+    CHECK(sub_call(&s) == -ENOMEM && links_asked == asked + 2U);
+    links_error = 0;
 }
 
 /* ENOSPC only for a SUBMIT cut job without a scratch that names a continuation. */
@@ -950,6 +1162,35 @@ static void code_window_writes(void)
     bo_va[CODE_BO - 91] = kept;
 }
 
+/* The depth and stencil bases in the last 256 MiB, where SGX545 has its depth buffers: a plane may
+ * end with the space, but not reach past it, where the sum's upper bits are 0 again. */
+static void depth_at_the_top(void)
+{
+    const struct {
+        u64 va;
+        u32 height;
+        int want;
+    } rows[] = {{0xf0000000ULL, 64, 0},
+                {0xffffe000ULL, 64, 0},
+                {0xfffff000ULL, 32, 0},
+                {0xfffff000ULL, 64, -EINVAL},
+                {0x100000000ULL, 32, -EINVAL}};
+    const u64 kept = bo_va[7];
+    for (unsigned i = 0; i < ARRAY_SIZE(rows); i++) {
+        struct sub s;
+        int ret;
+        sub_base(&s);
+        s_zls_extent(&s);
+        s.a.height = rows[i].height;
+        bo_va[7] = rows[i].va;
+        ret = sub_call(&s);
+        if (ret != rows[i].want)
+            fprintf(stderr, "SUBMIT depth row %u: %d, want %d\n", i, ret, rows[i].want);
+        CHECK(ret == rows[i].want);
+    }
+    bo_va[7] = kept;
+}
+
 /* Write flags on BOs >= 64 still mark DMA_RESV_USAGE_WRITE (bitmap, not u64 shift). */
 static void many_bos_writes(void)
 {
@@ -973,25 +1214,26 @@ static void many_bos_writes(void)
  * writing it waits for any fence; a read does not wait for a read; a job not
  * listing it waits for nothing. */
 static unsigned zsync_waits(struct dma_fence *held, enum dma_resv_usage usage, bool list, u32 flags,
-                            struct dma_fence **first)
+                            const struct dma_fence **first)
 {
     struct sub s;
     objs[6]._resv.held[0] = held;
     objs[6]._resv.held_usage[0] = usage;
     objs[6]._resv.held_count = 1;
-    mock_implicit_count = 0;
-    mock_implicit_waits[0] = NULL;
+    mock_wait_count = 0;
+    mock_waits[0] = NULL;
     sub_base(&s);
     if (list)
         s.a.bo_count = 2, s.bos[1] = (struct poulsback_submit_bo){6, flags};
     CHECK(!sub_call(&s));
     objs[6]._resv.held_count = 0;
-    *first = mock_implicit_waits[0];
-    return mock_implicit_count;
+    *first = mock_waits[0];
+    return mock_wait_count;
 }
 static void zsync(void)
 {
-    struct dma_fence *decode = mock_fence(), *sample = mock_fence(), *first;
+    struct dma_fence *decode = mock_fence(), *sample = mock_fence();
+    const struct dma_fence *first;
     CHECK(zsync_waits(decode, DMA_RESV_USAGE_WRITE, true, 0, &first) == 1 && first == decode);
     CHECK(objs[6]._resv.last_usage == DMA_RESV_USAGE_READ);
     CHECK(zsync_waits(sample, DMA_RESV_USAGE_READ, true, POULSBACK_SUBMIT_BO_WRITE, &first) == 1 &&
@@ -1001,6 +1243,56 @@ static void zsync(void)
     CHECK(zsync_waits(decode, DMA_RESV_USAGE_WRITE, false, 0, &first) == 0);
     dma_fence_put(decode);
     dma_fence_put(sample);
+}
+
+/* Which fences a job's list takes, for a 3D job with BO 1 and for a 2D job with its target, BO 4:
+ * not a signalled one and none of the job's own entity, by both of its contexts, but one of any
+ * other entity, the context's other one included. A skipped fence does not end the walk, the list
+ * takes a reference of its own, and a failed add queues nothing. */
+static void resv_waits(void)
+{
+    static const struct {
+        u64 context;
+        bool signaled, waits3d, waits2d;
+    } rows[] = {
+        {ENTITY_3D, false, false, true},      {ENTITY_3D + 1U, false, false, true},
+        {ENTITY_3D + 2U, false, true, true},  {ENTITY_3D - 1U, false, true, true},
+        {ENTITY_2D, false, true, false},      {ENTITY_2D + 1U, false, true, false},
+        {ENTITY_2D + 2U, false, true, true},  {ENTITY_2D - 1U, false, true, true},
+        {ENTITY_3D + 2U, true, false, false}, {ENTITY_3D + 1U, true, false, false},
+    };
+    struct dma_fence *fence = mock_fence(), *other = mock_fence();
+    other->context = 30;
+    /* alone, then before and behind a fence that every job waits for */
+    for (unsigned i = 0; i < 3 * ARRAY_SIZE(rows); i++)
+        for (unsigned twod = 0; twod < 2; twod++) {
+            struct dma_resv *resv = &objs[twod ? 4 : 1]._resv;
+            unsigned row = i / 3, place = i % 3;
+            bool waits = twod ? rows[row].waits2d : rows[row].waits3d;
+            struct sub s;
+            struct twod t;
+            fence->context = rows[row].context;
+            fence->signaled = rows[row].signaled;
+            resv->held[place == 2] = fence;
+            resv->held[place != 2] = other;
+            resv->held_usage[0] = resv->held_usage[1] = DMA_RESV_USAGE_WRITE;
+            resv->held_count = place ? 2 : 1;
+            mock_wait_count = 0;
+            sub_base(&s);
+            twod_base(&t);
+            CHECK(!(twod ? twod_call(&t) : sub_call(&s)));
+            CHECK(mock_wait_count == (unsigned)waits + (place != 0));
+            CHECK(!waits || mock_waits[place == 2] == fence);
+            CHECK(!place || mock_waits[place == 1 && waits] == other);
+            CHECK(fence->ref.refcount == 1 && other->ref.refcount == 1);
+            mock_dep_fault = (struct mock_fault){1, -EINTR};
+            CHECK((twod ? twod_call(&t) : sub_call(&s)) == (waits || place ? -EINTR : 0));
+            mock_dep_fault = (struct mock_fault){0, 0};
+            CHECK(fence->ref.refcount == 1 && other->ref.refcount == 1);
+            resv->held_count = 0;
+        }
+    dma_fence_put(fence);
+    dma_fence_put(other);
 }
 
 /* The job's packet list as the microkernel reads it: AT is the word where the next quad half starts. */
@@ -1028,10 +1320,12 @@ static void quad_actions(struct quad_reader *r, const struct sgx535_engine121_ac
 {
     for (u32 i = 0; i < count; i++) {
         if (a[i].kind == SGX535_ENGINE121_WRITE && a[i].offset == REG_USE_CACHE) {
-            CHECK(i + 1U < count && a[i + 1U].kind == SGX535_ENGINE121_READBACK &&
-                  a[i + 1U].offset == REG_USE_CACHE);
+            /* never a bare write; the SGX545's list names no readback */
             quad_ext(r, POULSBACK_MK_PKT_OP_USE_INV, REG_USE_CACHE, 1U, 0U);
-            i++;
+            if (gpu.twod)
+                CHECK(i + 1U < count && a[i + 1U].kind == SGX535_ENGINE121_READBACK &&
+                      a[i + 1U].offset == REG_USE_CACHE);
+            i += gpu.twod;
         } else if (a[i].kind == SGX535_ENGINE121_WRITE) {
             quad_write(r, a[i].offset, a[i].value);
         } else if (a[i].kind == SGX535_ENGINE121_READBACK) {
@@ -1053,17 +1347,21 @@ static void quad_end(struct quad_reader *r)
 
 /* SUBMIT packs the whole TA and raster program for the microkernel, or nothing without it. */
 static bool mk_pack_wanted, mk_pack_checked;
+static struct {
+    u32 ta_regs, raster_regs; /* that the request sets */
+    u32 ta3d, base, host;     /* EVENT_PDS_ENABLE for a TA and after it, HOST_ENABLE */
+} mk_pack_want;
 static bool mk_pack_hook(struct drm_sched_job *base)
 {
     const struct poulsback_job *j = container_of(base, struct poulsback_job, base);
     if (mk_pack_wanted) {
         struct quad_reader r = {.words = &j->mk_quads->w0, .end = j->mk_ta_quads * 4U};
-        CHECK(j->mk_quads != NULL && j->ta_count > ARRAY_SIZE(ta_offsets) &&
-              j->raster_count > ARRAY_SIZE(raster_offsets));
+        CHECK(j->mk_quads != NULL && j->ta_count > mk_pack_want.ta_regs &&
+              j->raster_count > j->raster_client && j->raster_client == mk_pack_want.raster_regs);
         /* Phase 1: the TA program, with the invalidate and the TA_FINISHED arm before its kick. */
         quad_actions(&r, j->ta, j->ta_count - 1U);
         quad_ext(&r, POULSBACK_MK_PKT_OP_USE_INV, REG_USE_CACHE, 1U, 0U);
-        quad_write(&r, POULSBACK_MK_REG_EVENT_PDS_ENABLE, POULSBACK_MK_PDS_ENABLE_TA3D);
+        quad_write(&r, POULSBACK_MK_REG_EVENT_PDS_ENABLE, mk_pack_want.ta3d);
         quad_actions(&r, &j->ta[j->ta_count - 1U], 1U);
         quad_end(&r);
         /* Phase 2: the TA's end, the raster program, the steady event routing. */
@@ -1073,13 +1371,15 @@ static bool mk_pack_hook(struct drm_sched_job *base)
         quad_ext(&r, POULSBACK_MK_PKT_OP_WAIT_EQ, REG_EVENT_STATUS, EV_TPC_FLUSH, EV_TPC_FLUSH);
         quad_write(&r, REG_HOST_CLEAR, EV_TPC_FLUSH);
         CHECK(quad_write(&r, REG_DPM_CONTEXT_ID, 0U) == j->mk_dpm_word_idx);
-        quad_write(&r, REG_SOFT_RESET, SOFT_RESET_ISP_TSP);
-        quad_write(&r, REG_SOFT_RESET, 0U);
+        if (gpu.twod) {
+            quad_write(&r, REG_SOFT_RESET, SOFT_RESET_ISP_TSP);
+            quad_write(&r, REG_SOFT_RESET, 0U);
+        }
         if (j->query)
             quad_write(&r, REG_ISP_VISTEST_CTRL, 0xffU);
         quad_actions(&r, j->raster, j->raster_count);
-        quad_write(&r, POULSBACK_MK_REG_EVENT_PDS_ENABLE, POULSBACK_MK_PDS_ENABLE_BASE);
-        quad_write(&r, REG_HOST_ENABLE, ENGINE_HOST_ENABLE_MK);
+        quad_write(&r, POULSBACK_MK_REG_EVENT_PDS_ENABLE, mk_pack_want.base);
+        quad_write(&r, REG_HOST_ENABLE, mk_pack_want.host);
         quad_end(&r);
     } else {
         CHECK(j->mk_quads == NULL && j->mk_ta_quads == 0U && j->mk_r3d_quads == 0U);
@@ -1090,9 +1390,15 @@ static bool mk_pack_hook(struct drm_sched_job *base)
 
 static void mk_pack(void)
 {
-    struct sub s;
+    const struct poulsback_mk_image sgx545_image = {.events = 0x00040001U, .host = 0x0200700eU};
+    static struct sub s;
 
     mock_push_ready = mk_pack_hook;
+    mk_pack_want.ta_regs = ARRAY_SIZE(ta_offsets);
+    mk_pack_want.raster_regs = ARRAY_SIZE(raster_offsets);
+    mk_pack_want.ta3d = POULSBACK_MK_PDS_ENABLE_TA3D;
+    mk_pack_want.base = POULSBACK_MK_PDS_ENABLE_BASE;
+    mk_pack_want.host = ENGINE_HOST_ENABLE_MK;
     /* with the microkernel, without a query and with one; then without the microkernel */
     for (unsigned i = 0; i < 3; i++) {
         mock_mk_enabled = mk_pack_wanted = i < 2;
@@ -1102,6 +1408,24 @@ static void mk_pack(void)
             s_query_ok(&s);
         CHECK(!sub_call(&s) && mk_pack_checked);
     }
+    /* the SGX545's largest job, then with a query, then without the microkernel */
+    gpu = poulsback_sgx545;
+    gpu.microkernel = &sgx545_image;
+    mk_pack_want.ta_regs = 5;
+    mk_pack_want.raster_regs = 18;
+    mk_pack_want.ta3d = 0x00042001U;
+    mk_pack_want.base = 0x00040001U;
+    mk_pack_want.host = 0x0200700eU;
+    for (unsigned i = 0; i < 3; i++) {
+        static const u32 quads[] = {56, 57, 0};
+        mock_mk_enabled = mk_pack_wanted = i < 2;
+        mk_pack_checked = false;
+        sgx545_base(&s, false);
+        if (i == 1)
+            s_query_ok(&s);
+        CHECK(!sub_call(&s) && mk_pack_checked && pushed_quads == quads[i]);
+    }
+    gpu = poulsback_sgx535;
     mock_mk_enabled = true;
     mock_push_ready = job_holds_context;
 }
@@ -1135,17 +1459,19 @@ static void mask_scratch(void)
     CHECK(sub_call(&s) == -ENOSPC);
 }
 
-/* A raster-only job: no TA program, no MK quads, a raster that frees no DPM pages. A TA -> 3D job
- * has both and frees its pages; its TA samples textures unless SUBMIT says it does not. */
+/* A raster-only job: no TA program, no MK quads and no raster program, only the client's raster
+ * writes; a TA -> 3D job's raster frees its pages and reads the region array its TA fills. */
 static void raster_only(void)
 {
     struct sub s;
     sub_base(&s);
     s_ro_ok(&s);
     CHECK(!sub_call(&s) && pushed_ro && !pushed_samples && !pushed_ta && !pushed_quads &&
-          pushed_dealloc == 0);
+          pushed_client == s.a.raster_reg_count && !pushed_tail);
     sub_base(&s);
-    CHECK(!sub_call(&s) && !pushed_ro && pushed_ta && pushed_dealloc == 3 && pushed_samples);
+    CHECK(!sub_call(&s) && !pushed_ro && pushed_ta && pushed_samples &&
+          pushed_client == s.a.raster_reg_count && pushed_tail == SGX535_ENGINE121_RASTER_ACTIONS &&
+          pushed_dealloc == 3 && pushed_rgn == pushed_te_rgn);
     sub_base(&s);
     s_no_textures(&s);
     CHECK(!sub_call(&s) && !pushed_ro && !pushed_samples);
@@ -1219,16 +1545,22 @@ static void accounting(void)
 int main(void)
 {
     struct ledger start;
+    gpu = poulsback_sgx535;
     setup();
     start = ledger();
     many_bos_writes();
     code_window_writes();
+    depth_at_the_top();
     zsync();
+    resv_waits();
     explicit_dependency();
     twod_usage();
     mk_pack();
     accounting();
     twice_at_lock();
+    sgx545_registers();
+    sgx545_planes();
+    space_links();
     for (unsigned i = 0; i < ARRAY_SIZE(srows); i++) {
         struct sub s;
         int ret;

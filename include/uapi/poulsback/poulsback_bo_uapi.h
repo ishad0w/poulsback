@@ -32,12 +32,14 @@ extern "C" {
  * (docs/internals/kernel/memory.md, 2D views). */
 #define POULSBACK_BO_VIEW_2D 8U
 
-/* VA class: which fixed range of the file's address space the BO lives in. */
+/* VA class: which range of the file's address space the BO lives in. The kernel chooses the range by
+ * the GPU core and the address in it; a client takes gpu_va as it comes. */
 #define POULSBACK_BO_CLASS_GENERAL 0U
 #define POULSBACK_BO_CLASS_PDS 1U
 #define POULSBACK_BO_CLASS_CODE 2U
 #define POULSBACK_BO_CLASS_DEPTH 3U
 #define POULSBACK_BO_DEPTH_MAX_BYTES (20U << 20) /* a larger DEPTH BO fails with -E2BIG */
+/* Images: what the 2D core reaches or, on a core without one, what the texture unit may sample. */
 #define POULSBACK_BO_CLASS_2D 4U
 /* Background objects: addressed relative to the 3D request base 0x30000000. */
 #define POULSBACK_BO_CLASS_PARAMETER 5U
@@ -70,6 +72,8 @@ struct poulsback_bo_create {
 #define POULSBACK_BO_FEATURE_2D_TURN 16U
 /* SUBMIT_2D takes POULSBACK_2D_OVER. */
 #define POULSBACK_BO_FEATURE_2D_OVER 32U
+/* CONTEXT_STATUS exists (poulsback_exec_uapi.h). */
+#define POULSBACK_BO_FEATURE_CONTEXT_STATUS 64U
 struct poulsback_bo_info {
     __u32 abi, handle, flags, bo_class;
     __u64 size, gpu_va, mmap_offset;

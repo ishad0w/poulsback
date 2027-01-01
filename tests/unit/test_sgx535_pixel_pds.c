@@ -6,6 +6,7 @@
  * interpreter runs both, and the outputs must agree: DOUTU's first three
  * dwords, each DOUTI's iteration word (the other dwords of an iteration that
  * issues to the USE are not read). Then the refusals. CPU only. */
+#include "sgx535_fs.h"
 #include "sgx535_pixel_pds.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -100,7 +101,7 @@ int main(void)
                                              cases[c].iteration_count,
                                              {0},
                                              0,
-                                             {{0}},
+                                             {{{0}}},
                                              0};
         struct output ours[MAX_OUTPUTS], emgd[MAX_OUTPUTS];
         int n, m;
@@ -128,10 +129,11 @@ int main(void)
                                                 0,          0,          0,          0,
                                                 0x00000020, 0x0c00f900, 0x60345000, 0,
                                                 0x07000365, 0x070418a2, 0x07042364, 0xaf000000};
-        struct sgx535_pixel_pds_request r = {0x710, 2, 0, 1, {0x0c00f100}, 1u, {{0}}, 0};
+        struct sgx535_pixel_pds_request r = {0x710, 2, 0, 1, {0x0c00f100}, 1u, {{{0}}}, 0};
         struct output ours[MAX_OUTPUTS], emgd[MAX_OUTPUTS];
         int n, m;
-        r.texture[0][0] = 0x03fe0090u, r.texture[0][1] = 0x0c050005u, r.texture[0][2] = 0x60345000u;
+        r.texture[0].word[0] = 0x03fe0090u, r.texture[0].word[1] = 0x0c050005u,
+        r.texture[0].word[2] = 0x60345000u;
         CHECK(sgx535_pixel_pds_build(&r, &p));
         n = run(p.words, p.word_count, p.data_words, ours);
         m = run(emgd_words, 16, 12, emgd);
@@ -142,18 +144,48 @@ int main(void)
                 CHECK(ours[k].dword[d] == emgd[k].dword[d]);
         }
         CHECK(ours[1].kind == 2u && ours[1].dword[0] == 0x0c00f900u);
+        /* DOUTT has no place for a fourth texture word */
+        r.texture[0].word[3] = 1u;
+        CHECK(!sgx535_pixel_pds_build(&r, &p));
+        r.texture[0].word[3] = 0;
         /* a texture mask past the iterations is refused */
         r.texture_mask = 2u;
         CHECK(!sgx535_pixel_pds_build(&r, &p));
     }
     /* EMGD's own one-output program is twelve data words; ours the same */
     CHECK(sgx535_pixel_pds_build(
-              &(struct sgx535_pixel_pds_request){0x710, 1, 0, 0, {0}, 0, {{0}}, 0}, &p) &&
+              &(struct sgx535_pixel_pds_request){0x710, 1, 0, 0, {0}, 0, {{{0}}}, 0}, &p) &&
           p.data_words == 12 && p.word_count == 14);
     /* a temporary count past 31 continues in DOUTU2 3:0 */
     CHECK(sgx535_pixel_pds_build(
-              &(struct sgx535_pixel_pds_request){0x710, 40, 0, 0, {0}, 0, {{0}}, 0}, &p) &&
+              &(struct sgx535_pixel_pds_request){0x710, 40, 0, 0, {0}, 0, {{{0}}}, 0}, &p) &&
           p.words[1] == 8u << 27 && p.words[8] == 0x21u);
+    /* an iteration's DOUTI word: the V0 and texture forms, and each field */
+    {
+        static const struct {
+            struct sgx535_fs_iteration iteration;
+            bool color;
+            uint32_t word;
+        } douti[] = {
+            {{.source = SGX535_FS_FROM_TC, .components = 4}, false, 0x0dc0000fu},
+            {{.source = SGX535_FS_FROM_TC, .components = 4}, true, 0x0dd0000fu},
+            {{.source = SGX535_FS_FROM_TC + 9, .components = 1}, false, 0x0d00900fu},
+            {{.source = SGX535_FS_FROM_TC + 3, .components = 4, .interp = SGX535_FS_FLAT},
+             false,
+             0x09c0300fu},
+            {{.source = SGX535_FS_FROM_TC + 3, .components = 2, .interp = SGX535_FS_FLAT},
+             true,
+             0x0950300fu},
+            {{.source = SGX535_FS_FROM_PACKED_V0, .components = 4}, false, 0x0dc0a00fu},
+            {{.source = SGX535_FS_FROM_PACKED_V1, .components = 4}, false, 0x0dc0b00fu},
+            {{.source = SGX535_FS_FROM_POSITION, .components = 4}, false, 0x0dc0d00fu},
+            {{.source = SGX535_FS_FROM_ZABS, .components = 3}, false, 0x0d80e00fu},
+            {{.source = SGX535_FS_FROM_TC, .texture = 1}, false, 0x0c00f100u},
+            {{.source = SGX535_FS_FROM_TC + 9, .texture = 1, .sampler = 2}, true, 0x0c00f109u},
+        };
+        for (size_t c = 0; c < sizeof(douti) / sizeof(douti[0]); c++)
+            CHECK(sgx535_pixel_pds_douti(&douti[c].iteration, douti[c].color) == douti[c].word);
+    }
     /* twelve iterations fit */
     {
         struct sgx535_pixel_pds_request r = {.link = 0x710, .temps = 6, .per_instance = 1};
@@ -172,8 +204,8 @@ int main(void)
               p.words[1] == (0x35000000u | ((0x710u >> 8) + 2u) << 1 | 1u));
     }
     {
-        struct sgx535_pixel_pds_request r = {0x10, 2, 0,     SGX535_PIXEL_PDS_MAX_ITERATIONS,
-                                             {0},  0, {{0}}, 0};
+        struct sgx535_pixel_pds_request r = {0x10, 2, 0,       SGX535_PIXEL_PDS_MAX_ITERATIONS,
+                                             {0},  0, {{{0}}}, 0};
         struct output out[MAX_OUTPUTS];
         for (unsigned i = 0; i < SGX535_PIXEL_PDS_MAX_ITERATIONS; i++)
             r.iteration[i] = 0x0d00000fu | i << 12;
@@ -198,9 +230,9 @@ int main(void)
         unsigned k = 1;
         for (unsigned i = 0; i < SGX535_PIXEL_PDS_MAX_ITERATIONS; i++) {
             r.iteration[i] = i < 11u ? 0x0c00f100u | i : 0x0d00000fu | i << 12;
-            r.texture[i][0] = 0x03fe0090u + i;
-            r.texture[i][1] = 0x0c050005u + i;
-            r.texture[i][2] = 0x60345000u + i;
+            r.texture[i].word[0] = 0x03fe0090u + i;
+            r.texture[i].word[1] = 0x0c050005u + i;
+            r.texture[i].word[2] = 0x60345000u + i;
         }
         CHECK(sgx535_pixel_pds_build(&r, &p));
         CHECK(p.data_words == 96 && p.word_count == 121 &&
@@ -215,7 +247,7 @@ int main(void)
             if (i < 11u) {
                 CHECK(out[k].kind == 4u);
                 for (unsigned d = 0; d < 3; d++)
-                    CHECK(out[k].dword[d] == r.texture[i][d]);
+                    CHECK(out[k].dword[d] == r.texture[i].word[d]);
                 k++;
             }
         }
@@ -256,18 +288,19 @@ int main(void)
             }
     }
     /* a texture-only iteration (USEISSUE none) does not wait for the iterators */
-    CHECK(sgx535_pixel_pds_build(
-              &(struct sgx535_pixel_pds_request){0x310, 1, 0, 1, {0x0c00f900}, 0, {{0}}, 0}, &p) &&
-          p.words[0] == 0x310u);
+    CHECK(
+        sgx535_pixel_pds_build(
+            &(struct sgx535_pixel_pds_request){0x310, 1, 0, 1, {0x0c00f900}, 0, {{{0}}}, 0}, &p) &&
+        p.words[0] == 0x310u);
     CHECK(!sgx535_pixel_pds_build(
-        &(struct sgx535_pixel_pds_request){0x710, 128, 0, 0, {0}, 0, {{0}}, 0}, &p));
+        &(struct sgx535_pixel_pds_request){0x710, 128, 0, 0, {0}, 0, {{{0}}}, 0}, &p));
     CHECK(!sgx535_pixel_pds_build(
-        &(struct sgx535_pixel_pds_request){0x710, 1, 3, 0, {0}, 0, {{0}}, 0}, &p));
+        &(struct sgx535_pixel_pds_request){0x710, 1, 3, 0, {0}, 0, {{{0}}}, 0}, &p));
     CHECK(!sgx535_pixel_pds_build(
-        &(struct sgx535_pixel_pds_request){0x7ff00, 1, 4, 0, {0}, 0, {{0}}, 0}, &p));
+        &(struct sgx535_pixel_pds_request){0x7ff00, 1, 4, 0, {0}, 0, {{{0}}}, 0}, &p));
     CHECK(!sgx535_pixel_pds_build(
         &(struct sgx535_pixel_pds_request){
-            0x710, 1, 0, SGX535_PIXEL_PDS_MAX_ITERATIONS + 1u, {0}, 0, {{0}}, 0},
+            0x710, 1, 0, SGX535_PIXEL_PDS_MAX_ITERATIONS + 1u, {0}, 0, {{{0}}}, 0},
         &p));
     CHECK(!sgx535_pixel_pds_build(NULL, &p));
     /* DMS info: EMGD's constant-colour draws (sa0-6, one temporary), the

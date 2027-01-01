@@ -7,7 +7,9 @@
 Random and mutated special instructions, random words of every other opcode and the encoder's case
 table go through both. An accepted word must decode to an allowed form with no unexplained bit in
 its high word, an allowed form must be accepted, and "unknown" among the special instructions counts
-as refused.
+as refused. That is SGX535's instruction set. SGX545's rules are narrower than its decoder, so there
+an accepted word must be one the decoder reads in full, and of a form on a list written here; the
+rules themselves have their rows in tests/kernel/test_poulsback_code_check.c.
 """
 
 import collections
@@ -25,7 +27,8 @@ TOOLS = ROOT / "tools"
 if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
-import usse535_decode  # noqa: E402
+import usse_decode  # noqa: E402
+from sgx_isa import SGX535, SGX545  # noqa: E402
 
 CHECK = ROOT / "kernel/memory/poulsback_code_check.c"
 CASES = ROOT / "tests/unit/sgx535_use_encode_cases.inc"
@@ -40,11 +43,17 @@ FORMS += (0xFB200000, 0xFB204000, 0xFB205000, 0xF8300000, 0xF8308000, 0xF9300000
 # atst8's predicate number, which the word ignores without its predicate bit 6.
 ATST8_UNUSED = 0x180
 RANDOM_WORDS = 60000
+# One word pair of each special form that SGX545 allows, and the decoder's names of these forms.
+FORMS_545 = [(0, high) for high in FORMS if high not in (0xFB204000, 0xFB205000)]
+FORMS_545 += [(0xA0000000, high) for high in (0xFB234000, 0xFB235000, 0xFB23C000, 0xFB23D000)]
+FORMS_545 += [(0, high) for high in (0xFF200000, 0xFA440000, 0xFA440200, 0xFA440700)]
+ALLOWED_545 = ALLOWED | {"wop", "phas", "emitvcbst", "emitvcbvtx"}
+VISIBILITY = {"pcoeff", "ptoff", "atst8", "depthf"}  # their low words are free
 
 
-def form(low, high):
+def form(low, high, core=SGX535):
     """The special instruction's mnemonic; "unknown", a link form or unexplained high bits differ."""
-    status, text, rest = usse535_decode.decode(low, high, 0)
+    status, text, rest = usse_decode.decode(core, low, high, 0)
     if status == "unknown":
         return "unknown"
     name = re.sub(r"^!?(p[0-9n]|pn?) ", "", text).split(" ")[0]
@@ -64,7 +73,7 @@ def form(low, high):
 
 def reserved_mode(low, high):
     """Whether the decoder rejects a load's or store's address mode, size or increment."""
-    text = usse535_decode.decode(low, high, 0)[1]
+    text = usse_decode.decode(SGX535, low, high, 0)[1]
     return "amode/size/imode reserved" in text
 
 
@@ -86,15 +95,20 @@ class CodeCheckTests(unittest.TestCase):
             ],
             check=True,
         )
-        cls.check = ctypes.CDLL(str(library)).poulsback_code_check
+        module = ctypes.CDLL(str(library))
+        cls.check = module.poulsback_code_check
         cls.check.restype = ctypes.c_uint32
+        cls.sgx535, cls.sgx545 = (
+            ctypes.byref(ctypes.c_uint32.in_dll(module, "poulsback_code_" + core))
+            for core in ("sgx535", "sgx545")
+        )
 
     @classmethod
     def tearDownClass(cls):
         cls.build.cleanup()
 
-    def accepts(self, low, high):
-        return self.check((ctypes.c_uint32 * 2)(low, high), 1) == 1
+    def accepts(self, low, high, rules=None):
+        return self.check(rules or self.sgx535, (ctypes.c_uint32 * 2)(low, high), 1, 0, 512) == 1
 
     def test_special_instructions(self):
         rng = random.Random(535)
@@ -130,6 +144,45 @@ class CodeCheckTests(unittest.TestCase):
                 low, high = rng.getrandbits(32), opcode << 27 | rng.getrandbits(27)
                 refused = opcode in (26, 27) or (opcode in LOAD_STORE and reserved_mode(low, high))
                 self.assertEqual(self.accepts(low, high), not refused, f"{high:08x}")
+
+    def test_sgx545_special_instructions(self):
+        rng = random.Random(545)
+        accepted = collections.Counter()
+        for low, high in FORMS_545:
+            self.assertTrue(self.accepts(low, high, self.sgx545), f"{low:08x} {high:08x}")
+        for _ in range(RANDOM_WORDS):
+            low, high = rng.choice(FORMS_545)
+            for _ in range(rng.randrange(4)):
+                low ^= 1 << rng.randrange(32)
+            for _ in range(rng.randrange(4)):
+                high ^= 1 << rng.randrange(27)
+            if not self.accepts(low, high, self.sgx545):
+                continue
+            name = form(low, high, SGX545)
+            text, rest = usse_decode.decode(SGX545, low, high, 0)[1:]
+            with self.subTest(word=f"{low:08x} {high:08x}", text=text):
+                self.assertIn(name, ALLOWED_545)
+                self.assertNotRegex(text, r"\.(monitor|trigger|entry)\b")
+                self.assertTrue(name in VISIBILITY or not rest or not rest[0])
+            accepted[name] += 1
+        self.assertEqual(set(accepted), ALLOWED_545)
+
+    def test_sgx545_opcodes(self):
+        """Of the other opcodes 26 is its own, 27 stays closed, and no word of 0 to 25 is refused
+        but for a special operand."""
+        rng = random.Random(546)
+        for opcode in range(SPECIAL):
+            for _ in range(200):
+                low, high = rng.getrandbits(32), opcode << 27 | rng.getrandbits(27)
+                took = self.accepts(low, high, self.sgx545)
+                if opcode < 26:
+                    no_special = low & 0xAFFFFFFF, high & ~0x80000
+                    self.assertTrue(self.accepts(*no_special, self.sgx545), f"{high:08x}")
+                elif took:
+                    self.assertNotEqual(opcode, 27)
+                    status = usse_decode.decode(SGX545, low, high, 0)[0]
+                    # a store's unused destination may hold anything
+                    self.assertTrue(status != "residue" or opcode == 30, f"{low:08x} {high:08x}")
 
     def test_load_store_modes(self):
         """Every address mode, size and increment of a load and a store."""

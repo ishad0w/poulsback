@@ -439,19 +439,9 @@ static int mock_submit(void *user, int drm_fd, const struct pb_va_submit *req)
         CHECK(found);
     }
     vin = (struct msvdx_validate_in){
-        hw->info.chip_id == 0x4102u ? MSVDX_FW_CHIP_LINCROFT : MSVDX_FW_CHIP_POULSBO,
-        hw->info.stride_mask,
-        hw->last_cmdbuf,
-        hw->last_cmd_va,
-        hw->last_cmd_size,
-        req->msg_offset,
-        req->msg_bytes,
-        req->msg_count,
-        vbos,
-        req->bo_count,
-        0x4a280000u,
-        sizeof(shadow),
-        0x4a2a0000u,
+        hw->info.stride_mask, hw->last_cmdbuf, hw->last_cmd_va, hw->last_cmd_size,
+        req->msg_offset,      req->msg_bytes,  req->msg_count,  vbos,
+        req->bo_count,        0x4a280000u,     sizeof(shadow),  0x4a2a0000u,
     };
     vout = (struct msvdx_validate_out){shadow, 0u, msgs_out, 0u, false};
     CHECK(msvdx_validate_submit(&vin, &vout) == MSVDX_OK && vout.shadow_used > 0u);
@@ -1522,6 +1512,8 @@ struct fake_drm_state {
     /* Staged reads: views and stages created, the 2D context and SUBMIT_2D. */
     uint32_t view_reply_size, views, stages, contexts, contexts_destroyed;
     int submit_2d_errno, context_errno;
+    int gpu_info_errno; /* GPU_INFO's refusal, else its caps */
+    uint32_t gpu_caps;
     struct poulsback_submit_2d last_2d;
     struct poulsback_submit_bo last_2d_bos[4];
     struct poulsback_2d_surface last_2d_surfaces[6];
@@ -1566,6 +1558,17 @@ static int fake_sys_ioctl(int fd, unsigned long req, void *arg)
         info->reset_gen = s->info_reset_gen;
         info->max_msgs = POULSBACK_VIDEO_SUBMIT_MAX_MSGS_LARGE;
         info->max_cmd_bytes = POULSBACK_VIDEO_SUBMIT_MAX_CMD_BYTES_LARGE;
+        return 0;
+    }
+    if (req == DRM_IOCTL_PB_GPU_INFO) {
+        struct poulsback_gpu_info *gpu = (struct poulsback_gpu_info *)arg;
+        const struct poulsback_gpu_info query = {.abi = POULSBACK_GPU_INFO_ABI};
+        CHECK(fd == 42 && !memcmp(gpu, &query, sizeof(query)));
+        if (s->gpu_info_errno) {
+            errno = s->gpu_info_errno;
+            return -1;
+        }
+        gpu->caps = s->gpu_caps;
         return 0;
     }
     if (req == DRM_IOCTL_PB_BO_CREATE) {
@@ -1810,6 +1813,7 @@ static void test_drm_transport(void)
 
     /* Probe info: EINTR retried, ready succeeds, missing FW or wedged refused. */
     st.info_caps = INFO_READY | INFO_ALL_CODECS;
+    st.gpu_caps = POULSBACK_GPU_CAP_ENGINE | POULSBACK_GPU_CAP_2D;
     st.eintr_left = 1;
     CHECK(ops.probe_info(ops.user, 42, &info) && info.present && info.fw_ready);
     CHECK(info.chip_id == 0x8108u && info.core_id == 0x04050002u &&
@@ -1820,6 +1824,17 @@ static void test_drm_transport(void)
     CHECK(ops.probe_info(ops.user, 42, &info) && info.chip_id == 0x4102u &&
           info.codec_caps == (PB_VA_CAP_MPEG2 | PB_VA_CAP_H264 | PB_VA_CAP_MPEG4 | PB_VA_CAP_VC1));
     st.info_chip = 0u;
+    /* The kernel says whether there is a 2D core; one from before the question (EINVAL) has it, and
+     * after any other error the driver does not start. */
+    CHECK(!info.no_2d_core);
+    st.gpu_caps = POULSBACK_GPU_CAP_ENGINE;
+    CHECK(ops.probe_info(ops.user, 42, &info) && info.no_2d_core);
+    st.gpu_info_errno = EINVAL;
+    CHECK(ops.probe_info(ops.user, 42, &info) && !info.no_2d_core);
+    st.gpu_info_errno = EIO;
+    CHECK(!ops.probe_info(ops.user, 42, &info));
+    st.gpu_info_errno = 0;
+    st.gpu_caps |= POULSBACK_GPU_CAP_2D;
     /* Only the codecs that the kernel names. */
     st.info_caps = INFO_READY | POULSBACK_VIDEO_CAP_CODEC_MPEG2;
     CHECK(ops.probe_info(ops.user, 42, &info) && info.codec_caps == PB_VA_CAP_MPEG2);
@@ -1908,6 +1923,11 @@ static void test_drm_transport(void)
     CHECK(st.munmap_calls == 1u && st.closed_handles == 2u && bo.handle == 0u);
     CHECK(ops.bo_alloc(ops.user, 42, 4096u, false, &bo));
     CHECK(st.last_create.bo_class == POULSBACK_BO_CLASS_GENERAL && !st.last_create.flags);
+    ops.bo_free(ops.user, 42, &bo);
+    /* A surface without a 2D core: the same in the class of images. */
+    CHECK(ops.bo_alloc_image(ops.user, 42, 4096u, &bo) && bo.cpu == (void *)st.fake_page);
+    CHECK(st.last_create.bo_class == POULSBACK_BO_CLASS_2D &&
+          st.last_create.flags == POULSBACK_BO_CPU_WC && st.last_create.size == 4096u);
     ops.bo_free(ops.user, 42, &bo);
     /* vaPutSurface targets: 2D class, unmapped, write-combining only for scan-out. */
     for (uint32_t scanout = 0; scanout < 2u; ++scanout) {
@@ -8314,6 +8334,85 @@ static int sm_copy(void *user, int drm_fd, uint32_t context, uint32_t out_syncob
     return 0;
 }
 
+static uint32_t g_images;
+static bool image_alloc(void *user, int drm_fd, uint32_t size, struct pb_va_bo *out)
+{
+    ++g_images;
+    return mock_bo_alloc(user, drm_fd, size, true, out);
+}
+
+/* Without a 2D core every surface is an image, and nothing else is. No view, context or 2D copy is
+ * asked for, whatever POULSBACK_VA_READBACK says: the CPU reads the surface. */
+static void test_without_2d_core(void)
+{
+    struct mock_hw hw;
+    struct pb_va_ops ops;
+    struct VADriverContext ctx;
+    struct VADriverVTable vt;
+    const struct pb_va_driver *drv;
+    VASurfaceID surfs[2] = {VA_INVALID_SURFACE, VA_INVALID_SURFACE};
+    VAImageFormat fmt = {.fourcc = VA_FOURCC_NV12};
+    VAImage img, der;
+    const struct pb_va_surface *s;
+    uint8_t *bo, *p = NULL;
+    uint32_t row, bad = 0u;
+
+    memset(&hw, 0, sizeof(hw));
+    memset(&g_sm, 0, sizeof(g_sm));
+    g_images = 0u;
+    hw.info.present = true;
+    hw.info.fw_ready = true;
+    hw.info.chip_id = 0x0be2u;
+    hw.info.stride_mask = POULSBO_STRIDES;
+    hw.info.codec_caps = PB_VA_CAP_VC1;
+    hw.info.no_2d_core = true;
+    ops = make_ops(&hw);
+    ops.bo_view_2d = sm_view;
+    ops.bo_alloc_stage = sm_stage;
+    ops.context_2d_create = sm_ctx;
+    ops.context_2d_destroy = sm_ctx_destroy;
+    ops.copy_2d = sm_copy;
+    ops.bo_alloc_image = image_alloc;
+    memset(&ctx, 0, sizeof(ctx));
+    memset(&vt, 0, sizeof(vt));
+    ctx.vtable = &vt;
+    CHECK(pb_va_init_with_ops(&ctx, 5, &ops) == VA_STATUS_SUCCESS);
+    drv = (const struct pb_va_driver *)ctx.pDriverData;
+    CHECK(!drv->read_2d && drv->skip_2d_off);
+    CHECK(vt.vaCreateSurfaces(&ctx, 100, 60, VA_RT_FORMAT_YUV420, 2, surfs) == VA_STATUS_SUCCESS);
+    CHECK(g_images == 2u && hw.live_bos == 2u);
+    CHECK(vt.vaCreateImage(&ctx, &fmt, 100, 60, &img) == VA_STATUS_SUCCESS);
+    s = pb_va_lookup_surface(ctx.pDriverData, surfs[0]);
+    bo = (uint8_t *)s->bo.cpu;
+    for (row = 0; row < s->bo.size; ++row)
+        bo[row] = (uint8_t)(row * 13u + (row >> 9));
+    CHECK(vt.vaGetImage(&ctx, surfs[0], 0, 0, 100u, 60u, img.image_id) == VA_STATUS_SUCCESS);
+    CHECK(vt.vaMapBuffer(&ctx, img.buf, (void **)&p) == VA_STATUS_SUCCESS && p);
+    for (row = 0; row < 60u; ++row)
+        bad += memcmp(p + (size_t)row * img.pitches[0], bo + (size_t)row * s->stride, 100u) != 0;
+    for (row = 0; row < 30u; ++row)
+        bad += memcmp(p + img.offsets[1] + (size_t)row * img.pitches[1],
+                      bo + s->chroma_offset + (size_t)row * s->stride, 100u) != 0;
+    CHECK(bad == 0u);
+    CHECK(vt.vaUnmapBuffer(&ctx, img.buf) == VA_STATUS_SUCCESS);
+    CHECK(vt.vaDeriveImage(&ctx, surfs[0], &der) == VA_STATUS_SUCCESS);
+    CHECK(vt.vaMapBuffer(&ctx, der.buf, (void **)&p) == VA_STATUS_SUCCESS && p == bo);
+    CHECK(vt.vaUnmapBuffer(&ctx, der.buf) == VA_STATUS_SUCCESS);
+#if VA_CHECK_VERSION(1, 21, 0)
+    CHECK(vt.vaMapBuffer2(&ctx, der.buf, (void **)&p, VA_MAPBUFFER_FLAG_READ) ==
+              VA_STATUS_SUCCESS &&
+          p == bo);
+    CHECK(vt.vaUnmapBuffer(&ctx, der.buf) == VA_STATUS_SUCCESS);
+#endif
+    CHECK(vt.vaDestroyImage(&ctx, der.image_id) == VA_STATUS_SUCCESS);
+    CHECK(vt.vaDestroyImage(&ctx, img.image_id) == VA_STATUS_SUCCESS);
+    CHECK(g_images == 2u && !g_sm.views && !g_sm.stages && !g_sm.ctx_creates && !g_sm.copies);
+    CHECK(!drv->counters.read_2d && !drv->counters.read_2d_refused);
+    CHECK(vt.vaDestroySurfaces(&ctx, surfs, 2) == VA_STATUS_SUCCESS);
+    CHECK(vt.vaTerminate(&ctx) == VA_STATUS_SUCCESS);
+    CHECK(hw.live_bos == 0);
+}
+
 static void test_staged_reads(void)
 {
     struct mock_hw hw;
@@ -9628,6 +9727,7 @@ int main(void)
     test_drm_transport();
     test_surface_entry_guards();
     test_staged_reads();
+    test_without_2d_core();
     test_va_writers_retained();
     test_va_writers_reset_wait();
     test_va_buffer_handle();

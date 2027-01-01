@@ -11,7 +11,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* NV12 comes from the overlay adaptor only. */
 enum poulsback_video_format {
     POULSBACK_VIDEO_YV12,
     POULSBACK_VIDEO_I420,
@@ -22,7 +21,7 @@ enum poulsback_video_format {
 
 /* The advertised encoding's size, and the texture limit. */
 #define POULSBACK_VIDEO_MAX_DIM 2048u
-/* The largest target the 3D core draws into, each way (sgx535_background_stride_load_pitch). */
+/* The largest target the 3D core draws into, each way (poulsback_frame_load_pitch). */
 #define POULSBACK_VIDEO_TARGET_MAX 2048
 #define POULSBACK_VIDEO_PLANES 3u
 

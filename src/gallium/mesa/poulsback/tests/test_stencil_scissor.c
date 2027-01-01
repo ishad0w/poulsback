@@ -15,9 +15,12 @@
  * gives one up for it, one with an if round its per-pixel loops draws by its form without that if,
  * and a link that does not fit is refused by name: no such draw keeps the plain link for want of
  * room. A draw under an occlusion query that writes no colour, and a point or line draw, take the
- * variant as a triangle does. The fragment backend is real; the winsys's open-frame call and the
- * backend's link are wrapped, and the draw call records the key it was given. No GPU, GL or
- * device.
+ * variant as a triangle does. A program that discards, tests alpha or writes depth, under faces
+ * that differ in function or operations alone, has the two-sided option on its visibility test and
+ * is otherwise the program of equal faces; one that does none of these has one variant for both. A
+ * point or line draw has the front face's stencil state alone, whichever program it has.
+ * The fragment backend is real; the winsys's open-frame call and the backend's link are wrapped,
+ * and the draw call records the key it was given. No GPU, GL or device.
  *
  * usage: poulsback-stencil-scissor */
 #include "poulsback_context.c"
@@ -105,7 +108,8 @@ static nir_def *read_unit(nir_builder *b, nir_def *uv, unsigned unit)
     nir_builder_instr_insert(b, &tex->instr);
     return &tex->def;
 }
-static struct poulsback_fragment *fragment(unsigned varyings, unsigned textures, bool discard)
+static struct poulsback_fragment *fragment_of(unsigned varyings, unsigned textures, bool discard,
+                                              bool depth)
 {
     static const nir_shader_compiler_options options = {0};
     const char *refusal = NULL;
@@ -121,12 +125,21 @@ static struct poulsback_fragment *fragment(unsigned varyings, unsigned textures,
         nir_discard_if(&b, nir_flt(&b, nir_channel(&b, uv, 0), nir_imm_float(&b, .5f)));
     nir_store_output(&b, colour, zero, .write_mask = 15, .src_type = nir_type_float32,
                      .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+    if (depth)
+        nir_store_output(&b, nir_channel(&b, uv, 0), zero, .write_mask = 1,
+                         .src_type = nir_type_float32,
+                         .io_semantics = {.location = FRAG_RESULT_DEPTH, .num_slots = 1});
     b.shader->info.io_lowered = true;
     nir_validate_shader(b.shader, "stencil scissor test program");
-    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, &refusal);
+    struct poulsback_fragment *f = poulsback_fragment_create(SGX_USE_SGX535, b.shader, &refusal);
     CHECK(f && !refusal);
     ralloc_free(b.shader);
     return f;
+}
+
+static struct poulsback_fragment *fragment(unsigned varyings, unsigned textures, bool discard)
+{
+    return fragment_of(varyings, textures, discard, false);
 }
 
 /* ---- the context: a 64x64 colour attachment with a depth and stencil buffer ---- */
@@ -216,7 +229,8 @@ static void blend_state(struct poulsback_context *c, unsigned mask, bool blend)
 
 /* What a draw handed the frame, kept: the result lives until the next draw. */
 struct bound {
-    uint32_t instructions, iterations, phase2, groups, ispa, bf_ispa, ispb, bf_ispb, words[512];
+    uint32_t instructions, iterations, phase2, groups, ispa, bf_ispa, ispb, bf_ispb, ispc;
+    uint32_t words[512];
     uint32_t constant_count, constants[SGX535_FS_MAX_CONSTANTS];
     uint8_t pt, two_face, keep_tag;
 };
@@ -229,14 +243,14 @@ static struct bound bind_prim(struct poulsback_context *c,
     struct poulsback_fragment_texture none[SGX535_FS_MAX_SAMPLERS];
     const struct poulsback_frame_fragment *f;
     const char *refusal = NULL;
-    bool stencil, dirty;
+    uint8_t wants = 0;
+    bool dirty;
     struct bound r = {0};
     memset(none, 0, sizeof(none));
     draw_calls = 0;
     draw_pt = draw_two_face = 0xff;
     f = gpu_fragment_bind(c, &info, textures ? textures : none, false, false,
-                          poulsback_context_query_counter_peek(c), 0, 0, &stencil, &dirty,
-                          &refusal);
+                          poulsback_context_query_counter_peek(c), 0, 0, &wants, &dirty, &refusal);
     CHECK(f && !refusal && draw_calls == 1);
     r.pt = draw_pt, r.two_face = draw_two_face, r.keep_tag = draw_keep_tag;
     r.constant_count = f->constant_count;
@@ -246,6 +260,7 @@ static struct bound bind_prim(struct poulsback_context *c,
     r.instructions = f->instruction_count, r.iterations = f->iteration_count;
     r.phase2 = f->phase2, r.groups = f->isp_groups;
     r.ispa = f->isp[0], r.ispb = f->isp[1], r.bf_ispa = f->isp[3], r.bf_ispb = f->isp[4];
+    r.ispc = f->isp[2];
     CHECK(f->instruction_count <= 256);
     if (f->instruction_count)
         memcpy(r.words, f->words, 2u * f->instruction_count * sizeof(uint32_t));
@@ -484,7 +499,8 @@ static void discard_body(void)
     struct poulsback_fragment_texture none[SGX535_FS_MAX_SAMPLERS];
     struct pipe_depth_stencil_alpha_state *z = &states[DEPTH].u.depth;
     const char *refusal = NULL;
-    bool stencil, dirty;
+    uint8_t wants = 0;
+    bool dirty;
     struct bound r, p;
     memset(none, 0, sizeof(none));
     stencil_state(c, true, PIPE_STENCIL_OP_REPLACE, 0xff);
@@ -496,10 +512,109 @@ static void discard_body(void)
     z->stencil[1] = face(PIPE_FUNC_ALWAYS, PIPE_STENCIL_OP_REPLACE, 0xff);
     c->stencil_ref.ref_value[1] = 0x33;
     c->state_serial++;
-    CHECK(!gpu_fragment_bind(c, &info, none, false, false, 0, 0, 0, &stencil, &dirty, &refusal) &&
+    CHECK(!gpu_fragment_bind(c, &info, none, false, false, 0, 0, 0, &wants, &dirty, &refusal) &&
           refusal && strstr(refusal, "two stencil references"));
     free(c);
     poulsback_fragment_destroy(f);
+}
+
+/* Whether A is B but for the two-sided option (bit 5 of the second word) of one instruction. */
+static bool option_added(const struct bound *a, const struct bound *b)
+{
+    unsigned added = 0;
+    CHECK(a->instructions == b->instructions && a->phase2 == b->phase2 &&
+          a->iterations == b->iterations);
+    for (uint32_t i = 0; i < 2u * a->instructions; i++) {
+        const uint32_t differ = a->words[i] ^ b->words[i];
+        CHECK(!differ || (i & 1u && a->words[i] - b->words[i] == 0x20u && i < 2u * a->phase2));
+        added += differ != 0;
+    }
+    CHECK(added < 2);
+    return added;
+}
+/* A point's or line's draw A under faces that differ: that of B, whose faces both are the front one,
+ * the words, the feedback and the ISP state. */
+static void front_alone(const struct bound *a, const struct bound *b)
+{
+    same_as_plain(a, b);
+    CHECK(a->pt == b->pt && !a->two_face && a->ispc == b->ispc && !(a->groups & 0x38u));
+    CHECK(a->constant_count == b->constant_count &&
+          !memcmp(a->constants, b->constants, a->constant_count * sizeof(uint32_t)));
+}
+/* Two faces of one reference and mask pair with a function or an operation of their own: a program
+ * that decides on its pixel says so to the ISP, whichever faces a triangle draw has and whatever its
+ * mask. Equal faces and a stencil test that is off keep its words, and a program without a visibility
+ * test, an alpha test that always passes too, is linked once for both. Points and lines have the
+ * front face's state at the first attempt, also beside a back face with a reference or masks of its
+ * own. Each winding is the front in a window and in a texture target, whose rows run upwards. */
+static void operations_of_two_faces(void)
+{
+    enum { PLAIN, PASSES, ALPHA, DISCARD, DEPTH_OUTPUT, KINDS };
+    static const enum mesa_prim modes[] = {MESA_PRIM_TRIANGLES, MESA_PRIM_LINES, MESA_PRIM_POINTS};
+    static const unsigned culls[] = {PIPE_FACE_NONE, PIPE_FACE_FRONT, PIPE_FACE_BACK};
+    for (unsigned k = 0; k < KINDS * 2u * 2u * 2u * ARRAY_SIZE(culls) * ARRAY_SIZE(modes); k++) {
+        const unsigned kind = k % KINDS, at = k / KINDS;
+        const enum mesa_prim mode = modes[at / 24u];
+        const bool cut = at & 1u, texture = at >> 2 & 1u, decides = kind >= ALPHA;
+        const bool area = mode == MESA_PRIM_TRIANGLES;
+        struct poulsback_fragment *f = fragment_of(1, 0, kind == DISCARD, kind == DEPTH_OUTPUT);
+        struct poulsback_context *c = context(f);
+        struct pipe_depth_stencil_alpha_state *z = &states[DEPTH].u.depth;
+        struct pipe_stencil_state *back = &z->stencil[1];
+        stencil_state(c, true, PIPE_STENCIL_OP_REPLACE, 0xff);
+        z->alpha_enabled = kind == PASSES || kind == ALPHA;
+        z->alpha_func = kind == ALPHA ? PIPE_FUNC_GREATER : PIPE_FUNC_ALWAYS;
+        z->alpha_ref_value = .5f;
+        states[RASTER].u.raster.front_ccw = at >> 1 & 1u;
+        states[RASTER].u.raster.cull_face = culls[at / 8u % 3u];
+        cut ? half_scissor(c) : whole(c);
+        if (texture)
+            c->viewport.scale[1] = -c->viewport.scale[1];
+        const struct bound equal = bind_prim(c, NULL, mode);
+        CHECK(!equal.phase2 == (!decides && !cut));
+        for (unsigned differ = 0; differ < (area ? 4u : 7u); differ++) {
+            *back = z->stencil[0];
+            c->stencil_ref.ref_value[1] = differ == 4 ? 0x33 : 0x55;
+            if (differ == 0)
+                back->func = PIPE_FUNC_LESS;
+            else if (differ == 1)
+                back->fail_op = PIPE_STENCIL_OP_INVERT;
+            else if (differ == 2)
+                back->zfail_op = PIPE_STENCIL_OP_INCR;
+            else if (differ == 3)
+                back->zpass_op = PIPE_STENCIL_OP_DECR_WRAP;
+            else if (differ == 5)
+                back->valuemask = 0x0f;
+            else if (differ == 6)
+                back->writemask = 0x3c;
+            c->state_serial++;
+            link_calls = 0;
+            const struct bound two = bind_prim(c, NULL, mode);
+            if (!area) {
+                front_alone(&two, &equal);
+                CHECK(!link_calls);
+                continue;
+            }
+            CHECK(two.groups == 0x3fu && !two.two_face);
+            CHECK(option_added(&two, &equal) == decides);
+            CHECK(link_calls == (decides && !differ));
+        }
+        /* equal faces again, by the first variant */
+        *back = z->stencil[0];
+        c->state_serial++;
+        link_calls = 0;
+        struct bound r = bind_prim(c, NULL, mode);
+        CHECK(!link_calls && !option_added(&r, &equal));
+        /* the same faces without the test */
+        back->zpass_op = PIPE_STENCIL_OP_DECR;
+        z->stencil[0].enabled = back->enabled = 0;
+        z->depth_enabled = z->depth_writemask = 1;
+        c->state_serial++;
+        r = bind_prim(c, NULL, mode);
+        CHECK(r.groups == 3u && (cut && !decides ? !r.phase2 : !option_added(&r, &equal)));
+        free(c);
+        poulsback_fragment_destroy(f);
+    }
 }
 
 /* The colour write of the draw changes the pass type and the program, not the decision. */
@@ -559,7 +674,7 @@ static void iteration_limit(void)
             .handle = 100 + unit,
             .width = 32,
             .height = 32};
-        CHECK(sgx535_texture_words(&layout, &repeat, &view0, 0x50000000, texture[unit].words) ==
+        CHECK(sgx535_texture_words(&layout, &repeat, &view0, 0x50000000, &texture[unit].words) ==
               SGX535_TEXTURE_OK);
     }
     for (unsigned textures = 1; textures < 3; textures++) {
@@ -632,8 +747,8 @@ static void query_tag(void)
 }
 
 /* Points and lines are not faces, but a stencil write of either under a cut mask is the same
- * decision, and two faces that differ set two_face (their face register is undefined in
- * hardware: not yet run on a device). */
+ * decision, with the front face's state alone: two faces that differ never set two_face, as the
+ * register of the face test is undefined for them. A back face alone that writes is no write. */
 static void primitives(void)
 {
     static const enum mesa_prim modes[] = {MESA_PRIM_POINTS, MESA_PRIM_LINES};
@@ -641,15 +756,15 @@ static void primitives(void)
     struct poulsback_context *c = context(f);
     struct pipe_depth_stencil_alpha_state *z = &states[DEPTH].u.depth;
     for (unsigned m = 0; m < 2; m++) {
-        struct bound r, whole_draw;
+        struct bound r, whole_draw, equal;
         stencil_state(c, true, PIPE_STENCIL_OP_REPLACE, 0xff);
         whole(c);
         whole_draw = bind_prim(c, NULL, modes[m]);
         CHECK(whole_draw.pt == 0 && !whole_draw.phase2);
         half_scissor(c);
-        r = bind_prim(c, NULL, modes[m]);
-        takes_variant(&r, &whole_draw, 4);
-        CHECK(r.two_face == 0);
+        equal = bind_prim(c, NULL, modes[m]);
+        takes_variant(&equal, &whole_draw, 4);
+        CHECK(equal.two_face == 0);
         /* two faces that differ */
         z->stencil[1] = face(PIPE_FUNC_ALWAYS, PIPE_STENCIL_OP_REPLACE, 0xff);
         c->stencil_ref.ref_value[1] = 0x33;
@@ -659,12 +774,15 @@ static void primitives(void)
         CHECK(whole_draw.pt == 0 && whole_draw.two_face == 0 && !whole_draw.phase2);
         half_scissor(c);
         r = bind_prim(c, NULL, modes[m]);
-        takes_variant(&r, &whole_draw, 4);
-        CHECK(r.two_face == 1);
-        /* a stencil that nothing writes keeps the plain program */
-        stencil_state(c, true, PIPE_STENCIL_OP_KEEP, 0xff);
-        r = bind_prim(c, NULL, modes[m]);
-        CHECK(r.pt == 0 && r.two_face == 0 && !r.phase2);
+        front_alone(&r, &equal);
+        /* a stencil that nothing writes keeps the plain program, whatever the back face does */
+        for (unsigned back = 0; back < 2; back++) {
+            stencil_state(c, true, PIPE_STENCIL_OP_KEEP, 0xff);
+            if (back)
+                z->stencil[1] = face(PIPE_FUNC_ALWAYS, PIPE_STENCIL_OP_REPLACE, 0xff);
+            r = bind_prim(c, NULL, modes[m]);
+            CHECK(r.pt == 0 && r.two_face == 0 && !r.phase2);
+        }
     }
     free(c);
     poulsback_fragment_destroy(f);
@@ -683,13 +801,14 @@ static void link_status(void)
         struct poulsback_fragment_texture none[SGX535_FS_MAX_SAMPLERS];
         const struct poulsback_frame_fragment *g;
         const char *refusal = NULL;
-        bool stencil, dirty;
+        uint8_t wants = 0;
+        bool dirty;
         memset(none, 0, sizeof(none));
         stencil_state(c, true, PIPE_STENCIL_OP_REPLACE, 0xff);
         half_scissor(c);
         forced_status = statuses[i];
         link_calls = 0;
-        g = gpu_fragment_bind(c, &info, none, false, false, 0, 0, 0, &stencil, &dirty, &refusal);
+        g = gpu_fragment_bind(c, &info, none, false, false, 0, 0, 0, &wants, &dirty, &refusal);
         forced_status = 0;
         CHECK(!g && refusal && link_calls >= 1);
         CHECK(!strcmp(refusal, i ? "the epilogue"
@@ -736,7 +855,7 @@ static void loop_guard(void)
     static const uint32_t rounds[4] = {3};
     const char *refusal = NULL;
     nir_shader *nir = guarded_loop();
-    struct poulsback_fragment *f = poulsback_fragment_create(nir, &refusal);
+    struct poulsback_fragment *f = poulsback_fragment_create(SGX_USE_SGX535, nir, &refusal);
     CHECK(f && !refusal && poulsback_fragment_guarded(f));
     struct poulsback_context *c = context(f);
     struct state *fs = &states[FS];
@@ -801,6 +920,7 @@ int main(void)
     mask_and_state();
     colour_write();
     discard_body();
+    operations_of_two_faces();
     iteration_limit();
     query_tag();
     primitives();

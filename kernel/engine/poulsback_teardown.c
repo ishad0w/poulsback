@@ -14,14 +14,6 @@ const struct poulsback_teardown_write
 		{0x0a48U, 0}, {REG_HOST_ENABLE, 0}, {REG_HOST_ENABLE2, 0}, {0x0000U, 0},
 };
 
-/* EMGD's display init clears CLKGATECTLOVR, and its SGX init writes
- * CLKGATECTL 0x00111111, every unit's clock on, before the SGX reset. */
-const struct poulsback_teardown_write
-	poulsback_teardown_clock_gating[POULSBACK_TEARDOWN_CLOCK_GATING_WRITES] = {
-		{0x0008U, 0},
-		{0x0000U, 0x00111111U},
-};
-
 enum poulsback_teardown_refusal
 poulsback_teardown_drained(const struct poulsback_teardown_engine *e)
 {
@@ -40,10 +32,9 @@ enum poulsback_teardown_refusal poulsback_teardown_idle(const struct poulsback_t
 		return POULSBACK_TEARDOWN_TWOD;
 	if (r->bif_int_stat)
 		return POULSBACK_TEARDOWN_FAULT;
-	return r->use_dm_slot0 != USE_DM_SLOTS_IDLE || r->use_dm_slot1 != USE_DM_SLOTS_IDLE ||
-			       r->mk_pending
-		       ? POULSBACK_TEARDOWN_USSE
-		       : POULSBACK_TEARDOWN_OK;
+	if (r->use_busy || r->mk_pending)
+		return POULSBACK_TEARDOWN_USSE;
+	return r->clocks ? POULSBACK_TEARDOWN_CLOCKS : POULSBACK_TEARDOWN_OK;
 }
 
 enum poulsback_teardown_refusal

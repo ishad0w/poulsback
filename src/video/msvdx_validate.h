@@ -36,7 +36,6 @@ struct msvdx_validate_bo {
 };
 
 struct msvdx_validate_in {
-    enum msvdx_fw_chip chip;
     uint32_t stride_mask;
     const uint8_t *cmd_data;
     uint32_t cmd_va;

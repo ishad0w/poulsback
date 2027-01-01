@@ -291,7 +291,8 @@ int main(void)
         unsigned word;
         nir_shader *nir = program(form, &word);
         const char *refusal = NULL;
-        struct poulsback_vertex_shader *vs = poulsback_vertex_shader_create(nir, &refusal);
+        struct poulsback_vertex_shader *vs =
+            poulsback_vertex_shader_create(SGX_USE_SGX535, nir, &refusal);
         CHECK(vs && !refusal);
         poulsback_vertex_shader_limit_outputs(vs, LIMIT);
         const uint32_t got = poulsback_vertex_shader_flat_inputs(vs);

@@ -49,8 +49,7 @@ struct poulsback_video {
     unsigned long refused, jobs, quads;
 };
 
-/* The server has matched the id against the adaptor's images; NV12 comes from the overlay adaptor
- * only. */
+/* The server has matched the id against the adaptor's images. */
 static enum poulsback_video_format format_of(int fourcc)
 {
     switch (fourcc) {
@@ -354,7 +353,8 @@ void poulsback_video_screen_init(ScreenPtr screen, struct poulsback *pb)
     static XF86VideoEncodingRec encoding = {
         0, "XV_IMAGE", POULSBACK_VIDEO_MAX_DIM, POULSBACK_VIDEO_MAX_DIM, {1, 1}};
     static XF86VideoFormatRec format = {24, TrueColor};
-    static XF86ImageRec images[] = {XVIMAGE_YV12, XVIMAGE_I420, XVIMAGE_YUY2, XVIMAGE_UYVY};
+    static XF86ImageRec images[] = {XVIMAGE_YV12, XVIMAGE_I420, XVIMAGE_YUY2, XVIMAGE_UYVY,
+                                    XVIMAGE_NV12};
     static XF86AttributeRec attribute = {XvSettable | XvGettable, 0, 1, "XV_ITURBT_709"};
     struct poulsback_video *video = calloc(1, sizeof(*video));
     DevUnion ports[VIDEO_PORTS];

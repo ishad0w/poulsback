@@ -4,7 +4,8 @@
 /* The overlay register image (poulsback_overlay_regs.c): golden words per chip
  * for the frames of docs/internals/kernel/overlay.md (EMGD's PLB
  * arithmetic on Poulsbo, psb_video's on Oak Trail, Poulsbo's rules with its own
- * addresses, counts and colour defaults on Tunnel Creek), the admission limits, the fetch counts,
+ * addresses, counts and colour defaults on Tunnel Creek, Oak Trail's but for OCONFIG on
+ * Cedarview), the admission limits, the fetch counts,
  * the pipe bit, and every filter table: each phase sums to 1.0 exactly, fits its
  * encoding and stays within its rounding budget of a double-precision
  * Hann-windowed sinc; the centred phase is symmetric. */
@@ -287,6 +288,66 @@ static void golden_tunnel_creek(void)
     poulsback_overlay_build_off(&im, POULSBACK_OVERLAY_TUNNEL_CREEK, 1);
     CHECK(WORD(im, OCONFIG) == POULSBACK_OVL_OCONFIG_PIPE_B && WORD(im, OCMD) == 0);
     CHECK(WORD(im, OSTART_0Y) == 0);
+}
+
+/* Cedarview: Oak Trail's words, tables and colours for every format, size and pipe, without the two
+ * bits of OCONFIG that it reserves. */
+static void golden_cedarview(void)
+{
+    static const struct {
+        uint32_t w, h, dw, dh;
+    } sizes[] = {{1280, 800, 1280, 800},
+                 {640, 360, 1280, 800},
+                 {1920, 1080, 1280, 800},
+                 {1920, 1080, 960, 540},
+                 {1024, 600, 1280, 800}};
+    static const enum poulsback_overlay_format formats[] = {
+        POULSBACK_OVERLAY_NV12, POULSBACK_OVERLAY_YUYV, POULSBACK_OVERLAY_UYVY,
+        POULSBACK_OVERLAY_YUV420, POULSBACK_OVERLAY_YVU420};
+    struct poulsback_overlay_image im, mrst;
+    struct poulsback_overlay_source s;
+    struct poulsback_overlay_dest d;
+    struct poulsback_overlay_colour c;
+
+    for (unsigned i = 0; i < 2 * 5 * 5; i++) {
+        s = nv12(sizes[i % 5].w, sizes[i % 5].h, 3840, 1088);
+        s.format = formats[i / 5 % 5];
+        s.base[2] = s.base[1] + 0x200000;
+        s.pitch[1] = 1920;
+        s.bt709 = i & 1;
+        d = dest(sizes[i % 5].dw, sizes[i % 5].dh, i / 25);
+        poulsback_overlay_build(&im, POULSBACK_OVERLAY_CEDARVIEW, &s, &d, i & 1);
+        poulsback_overlay_build(&mrst, POULSBACK_OVERLAY_OAKTRAIL, &s, &d, i & 1);
+        CHECK(poulsback_overlay_build_coefficients(&im, POULSBACK_OVERLAY_CEDARVIEW, &s, &d));
+        CHECK(poulsback_overlay_build_coefficients(&mrst, POULSBACK_OVERLAY_OAKTRAIL, &s, &d));
+        CHECK(WORD(im, OCONFIG) == (i / 25 << 18 | (i & 1) << 5));
+        mrst.word[POULSBACK_OVL_OCONFIG / 4] &= ~0x08000008u;
+        CHECK(!memcmp(&im, &mrst, sizeof(im)));
+    }
+
+    /* The panel on pipe B at 1:1. */
+    s = nv12(1280, 800, 1280, 800);
+    d = dest(1280, 800, 1);
+    poulsback_overlay_build(&im, POULSBACK_OVERLAY_CEDARVIEW, &s, &d, false);
+    CHECK(WORD(im, OBUF_0Y) == BASE && WORD(im, OBUF_0U) == BASE + 0xfa000);
+    CHECK(WORD(im, OCONFIG) == 0x00040000 && WORD(im, OCMD) == 0x2c01);
+    CHECK(WORD(im, YRGBSCALE) == 0x00010000 && WORD(im, UVSCALE) == 0x80004000);
+    CHECK(WORD(im, SWIDTH) == 0x02800500 && WORD(im, SWIDTHSW) == 0x004c009c);
+    CHECK(WORD(im, SHEIGHT) == 0x01900320 && WORD(im, DWINSZ) == 0x03200500);
+    CHECK(WORD(im, OCLRC0) == 0x01000000 && WORD(im, OCLRC1) == 0x80);
+    CHECK(WORD(im, DCLRKM) == 0x80ffffff);
+
+    /* 90 % of the display clock, in kHz; an unknown code is the slowest. */
+    static const uint32_t khz[] = {144000, 180000, 240300, 288000, 320400, 360000, 144000};
+    for (unsigned i = 0; i < 7; i++)
+        CHECK(poulsback_overlay_max_clock(0xffffff0f | i << 4) == khz[i]);
+    CHECK(poulsback_overlay_max_clock(0xff) == 144000);
+
+    /* Off: the pipe bit alone. */
+    poulsback_overlay_build_off(&im, POULSBACK_OVERLAY_CEDARVIEW, 1);
+    CHECK(WORD(im, OCONFIG) == POULSBACK_OVL_OCONFIG_PIPE_B && WORD(im, OCMD) == 0);
+    poulsback_overlay_default_colour(POULSBACK_OVERLAY_CEDARVIEW, &c);
+    CHECK(c.brightness == 0 && c.contrast == 0x40 && c.saturation == 0x80);
 }
 
 /* XRGB8888 (HW-OVL-006): one plane at four bytes a pixel, chroma fields at
@@ -593,6 +654,7 @@ int main(void)
     golden_poulsbo();
     golden_oaktrail();
     golden_tunnel_creek();
+    golden_cedarview();
     planar_and_crop();
     limits();
     off_image();

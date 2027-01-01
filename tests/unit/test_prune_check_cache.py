@@ -86,7 +86,7 @@ class PruneCheckCache(unittest.TestCase):
             env=dict(os.environ, GIT_DIR=str(repo / ".git"), GIT_PREFIX=""),
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=5 * int(os.environ.get("POULSBACK_CPU_TIME_SCALE", "1")),
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         variables = (cache / "check-env").read_text().splitlines()

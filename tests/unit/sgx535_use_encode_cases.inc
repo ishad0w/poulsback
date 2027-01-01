@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: MIT
  *
  * {instruction, word 0, word 1, text}: the text is what
- * tools/usse535_decode.py prints for the words. */
+ * tools/usse_decode.py prints for the words. */
 /* clang-format off */
 {OP(FMAD, .skipinv = 1, .dst = R(1), .src = {R(2), R(3), R(4)}), 0x00208184, 0x00a00000, "fmad.skipinv r1, r2, r3, r4"},
 {OP(FMAD, .skipinv = 1, .dst = R(1), .src = {PA(2), C(52), SA(4)}), 0x70209a04, 0x00a20004, "fmad.skipinv r1, pa2, c52, sa4"},
@@ -106,3 +106,9 @@
 {OP(OR, .pred = 4, .skipinv = 1, .dst = R(1), .src = {NONE, R(2), SA(3)}), 0x30200103, 0x54a00008, "p3 or.skipinv r1, r2, sa3"},
 {OP(XOR, .pred = 6, .skipinv = 1, .dst = R(1), .src = {NONE, R(2), R(3)}), 0x00200103, 0x5ea00000, "!p1 xor.skipinv r1, r2, r3"},
 {OP(AND, .skipinv = 1, .dst = R(12), .src = {NONE, G(17), IMM(1)}), 0x61802881, 0x50a30000, "and.skipinv r12, g17, #0x1"},
+{OP(MOV, .skipinv = 1, .repeat = 16, .dst = O(0), .src = {NONE, PA(0), NONE}), 0xa0000000, 0x28a1f001, "mov.skipinv.rpt16 o0, pa0"},
+{OP(MOV, .skipinv = 1, .repeat = 4, .dst = O(16), .src = {NONE, PA(16), NONE}), 0xa2000800, 0x28a13001, "mov.skipinv.rpt4 o16, pa16"},
+{OP(MOV, .skipinv = 1, .end = 1, .dst = O(0), .src = {NONE, PA(0), NONE}), 0xa0000000, 0x28a50001, "mov.skipinv.end o0, pa0"},
+{OP(EMITST, .end = 1, .immediate = 16), 0xa0200800, 0xfb274000, "emitmtest.end.freep incp=0, r0, #16, #0"},
+{OP(EMITST, .end = 1, .immediate = 2), 0xa0200100, 0xfb274000, "emitmtest.end.freep incp=0, r0, #2, #0"},
+{OP(EMITVTX, .end = 1), 0xa0200000, 0xfb275000, "emitmtevtx.end.freep incp=0, r0, #0, #0"},

@@ -17,6 +17,7 @@
 #include "poulsback_refuse.h"
 #include "poulsback_slab.h"
 #include "sgx535_zls_tiles.h"
+#include "poulsback_texture.h"
 #include "pipe/p_screen.h"
 #include "util/os_time.h"
 #include <errno.h>
@@ -921,7 +922,8 @@ struct poulsback_ws_depth {
     uint32_t *mapping;
     /* PINS: renders whose kept job or open chain names the tiled planes (render_pin), which no map
      * may make linear meanwhile. STAGING: the linear copy that such a map gets instead. */
-    bool tiled, staged_write;
+    bool tiled, floats, staged_write;
+    uint32_t stencil_at; /* where the stencil plane of FLOATS begins, 0: none */
     unsigned pins;
     uint32_t *staging;
     struct poulsback_ws_box staged_box; /* the pixels of the planes that the staged map covers */
@@ -1112,9 +1114,10 @@ static bool canonical_depth(struct poulsback_ws *ws, struct poulsback_ws_depth *
             return p->refs && p->refs < UINT_MAX && p->gpu_refs < UINT_MAX && p->handle && !p->held;
     return false;
 }
-int poulsback_ws_depth_create_tiled(struct poulsback_ws_render *r, uint32_t width, uint32_t height,
-                                    bool tiled, struct poulsback_ws_depth **out)
+int poulsback_ws_depth_create(struct poulsback_ws_render *r, uint32_t width, uint32_t height,
+                              enum poulsback_ws_depth_form form, struct poulsback_ws_depth **out)
 {
+    const uint64_t words = poulsback_frame_depth_bytes(width, height);
     struct poulsback_ws_depth *d;
     int ret;
     if (!r || !out || *out || !width || !height || width > 2048 || height > 2048)
@@ -1132,14 +1135,16 @@ int poulsback_ws_depth_create_tiled(struct poulsback_ws_render *r, uint32_t widt
     d->ws = r->ws;
     d->width = width;
     d->height = height;
-    d->tiled = tiled;
+    d->tiled = form == POULSBACK_WS_DEPTH_TILED;
+    d->floats = form >= POULSBACK_WS_DEPTH_FLOATS;
+    d->stencil_at = form == POULSBACK_WS_DEPTH_FLOATS_STENCIL ? (uint32_t)words : 0;
     d->refs = 1;
     d->next = r->ws->depths;
     r->ws->depths = d;
     /* Write-combined: the CPU touches depth rarely. */
     struct poulsback_frame_bo bo;
     ret = poulsback_bo_create(r->ws->fd, POULSBACK_BO_CLASS_DEPTH, POULSBACK_BO_CPU_WC,
-                              poulsback_frame_depth_bytes(width, height), PROT_NONE, &bo);
+                              words + (d->stencil_at ? words / 4u : 0), PROT_NONE, &bo);
     /* A refused BO_CREATE made no handle. After -EFAULT (DRM's copy-out) there may be one, and -EIO
      * is the loss. */
     if (ret && ret != -EFAULT && ret != -EIO) {
@@ -1249,6 +1254,30 @@ static uint32_t *depth_map_locked(struct poulsback_ws_depth *d, int *ret)
     }
     return mapping;
 }
+/* BOX of the planes of floats at MAPPING, as D24S8 words of its place in COPY, or with BACK the
+ * words into the planes. */
+static void floats_convert(const struct poulsback_ws_depth *d, void *mapping, uint32_t *copy,
+                           const struct poulsback_ws_box *box, bool back)
+{
+    const uint32_t pitch = (d->width + 31u) & ~31u;
+    for (uint32_t y = box->y; y < box->y + box->height; y++) {
+        float *depth = (float *)mapping + (size_t)y * pitch;
+        uint8_t *stencil =
+            d->stencil_at ? (uint8_t *)mapping + d->stencil_at + (size_t)y * pitch : NULL;
+        uint32_t *word = copy + (size_t)y * pitch;
+        for (uint32_t x = box->x; x < box->x + box->width; x++) {
+            const uint32_t z24 = z24_of_float(depth[x]);
+            if (!back) {
+                word[x] = z24 | (stencil ? (uint32_t)stencil[x] << 24 : 0);
+                continue;
+            }
+            if ((word[x] & Z24_MAX) != z24)
+                depth[x] = float_of_z24(word[x] & Z24_MAX);
+            if (stencil)
+                stencil[x] = (uint8_t)(word[x] >> 24);
+        }
+    }
+}
 int poulsback_ws_depth_cpu_access(struct poulsback_ws_depth *d, bool write,
                                   const struct poulsback_ws_box *box, void **address,
                                   uint32_t *stride)
@@ -1262,15 +1291,18 @@ int poulsback_ws_depth_cpu_access(struct poulsback_ws_depth *d, bool write,
     if (mapping) {
         const uint32_t pitch = (d->width + 31u) & ~31u, rows = (d->height + 31u) & ~31u;
         /* a pin needs the planes to stay tiled: the map gets a linear copy */
-        uint32_t *copy = d->tiled && d->pins ? malloc((size_t)pitch * rows * 4u) : NULL;
+        const bool copied = d->floats || (d->tiled && d->pins);
+        uint32_t *copy = copied ? malloc((size_t)pitch * rows * 4u) : NULL;
         if (copy) {
-            sgx535_zls_relayout(copy, mapping, pitch, rows, 0);
+            if (d->floats)
+                floats_convert(d, mapping, copy, box, false);
+            else
+                sgx535_zls_relayout(copy, mapping, pitch, rows, 0);
             d->staging = copy;
             d->staged_write = write;
             d->staged_box = *box;
         }
-        if ((d->tiled && d->pins && !copy) ||
-            (d->tiled && !d->pins && !detile(d, mapping, pitch, rows))) {
+        if ((copied && !copy) || (d->tiled && !d->pins && !detile(d, mapping, pitch, rows))) {
             if (munmap(mapping, (size_t)d->size))
                 (void)POULSBACK_REFUSED(-errno);
             ret = -ENOMEM;
@@ -1314,7 +1346,9 @@ int poulsback_ws_depth_cpu_end(struct poulsback_ws_depth *d)
     if (d->mapping && d->staging) {
         const uint32_t pitch = (d->width + 31u) & ~31u;
         const struct poulsback_ws_box b = d->staged_box;
-        for (uint32_t r = b.y; d->staged_write && r < b.y + b.height; r++)
+        if (d->floats && d->staged_write)
+            floats_convert(d, d->mapping, d->staging, &b, true);
+        for (uint32_t r = b.y; !d->floats && d->staged_write && r < b.y + b.height; r++)
             for (uint32_t x = b.x; x < b.x + b.width; x++)
                 d->mapping[sgx535_zls_tiled_index(pitch, x, r)] = d->staging[r * pitch + x];
         free(d->staging);
@@ -1344,28 +1378,20 @@ static int release_job_image(struct poulsback_ws_image **slot)
     *slot = NULL;
     return 0;
 }
-/* One poll finds which jobs still run, so a reap costs one system call while they do. COUNT: a
+/* The kernel is asked once for all jobs, so a reap costs one system call while they run. COUNT: a
  * job's -EIO is noted as a loss (job_lost_locked), for the reset status; the render's destroy does
- * not count, as the engine's waits there do not (syncobj_wait in poulsback_engine.c). */
+ * not count, as the engine's waits there do not (owner_wait in poulsback_engine.c). */
 static int reap_locked(struct poulsback_ws_render *r, bool count)
 {
-    struct pipe_fence_handle *fences[POULSBACK_FENCE_POLL_MAX];
-    bool ready[POULSBACK_FENCE_POLL_MAX];
     struct render_job **link, *job;
-    unsigned polled = 0, next = 0;
+    bool asked = false;
     int ret, first = 0;
     if (r->held)
         return r->error ? r->error : -EIO;
-    for (job = r->jobs; job && polled < POULSBACK_FENCE_POLL_MAX; job = job->next)
-        if (!job->retired)
-            fences[polled++] = job->fence;
-    poulsback_fence_poll(fences, polled, ready);
     for (link = &r->jobs; (job = *link);) {
         if (!job->retired) {
-            /* the unretired jobs come in the order they were polled */
-            const bool pending = next < polled && !ready[next++];
             int status = 0;
-            ret = pending ? 0 : poulsback_fence_completion(job->fence, &status);
+            ret = poulsback_fence_completion_of(job->fence, &asked, &status);
             if ((ret && ret != -EINTR) || status < 0) {
                 ret = ret ? ret : status;
                 return render_hold(r, count ? job_lost_locked(r, job, ret) : ret);
@@ -1414,14 +1440,16 @@ int poulsback_ws_render_reap(struct poulsback_ws_render *r)
 /* The per-draw calls take no lock, since only the render's own context makes them; ws->lock guards
  * the jobs, references and sequences that other contexts read. A held render refuses at the
  * submit. */
-int poulsback_ws_render_draw(struct poulsback_ws_render *r, const poulsback_frame_shape *shape,
+int poulsback_ws_render_draw(struct poulsback_ws_render *r,
+                             const struct poulsback_frame_shape *shape,
                              const struct poulsback_frame_vertices *vertices)
 {
     if (!r || !r->engine)
         return -EINVAL;
     return poulsback_engine_draw(r->engine, shape, vertices);
 }
-int poulsback_ws_render_draw_gpu(struct poulsback_ws_render *r, const poulsback_frame_shape *shape,
+int poulsback_ws_render_draw_gpu(struct poulsback_ws_render *r,
+                                 const struct poulsback_frame_shape *shape,
                                  const struct poulsback_frame_gpu_draw *draw)
 {
     if (!r || !r->engine)
@@ -1429,7 +1457,7 @@ int poulsback_ws_render_draw_gpu(struct poulsback_ws_render *r, const poulsback_
     return poulsback_engine_draw_gpu(r->engine, shape, draw);
 }
 int poulsback_ws_render_draw_gpu_pair(struct poulsback_ws_render *r,
-                                      const poulsback_frame_shape *const shape[2],
+                                      const struct poulsback_frame_shape *const shape[2],
                                       const struct poulsback_frame_gpu_draw draw[2])
 {
     if (!r || !r->engine)
@@ -1596,10 +1624,7 @@ int poulsback_ws_storage_fence(struct poulsback_ws *ws, struct poulsback_ws_imag
 }
 int poulsback_ws_fence_wait(struct pipe_screen *screen, struct pipe_fence_handle *fence)
 {
-    const bool finished = screen->fence_finish(screen, NULL, fence, OS_TIMEOUT_INFINITE);
-    int ret = poulsback_fence_error(fence);
-    if (ret || !finished)
-        ret = poulsback_fence_lost(fence, ret ? ret : -EIO);
+    const int ret = poulsback_fence_wait(screen, fence);
     poulsback_fence_reference(&fence, NULL);
     return ret;
 }
@@ -1685,6 +1710,11 @@ int poulsback_ws_render_load(struct poulsback_ws_render *r, bool sampled)
         return -EINVAL;
     return poulsback_engine_load(r->engine, sampled);
 }
+void poulsback_ws_render_offset(struct poulsback_ws_render *r, const uint32_t words[3])
+{
+    if (r && r->engine)
+        poulsback_engine_offset(r->engine, words);
+}
 int poulsback_ws_render_query(struct poulsback_ws_render *r, uint8_t mask, uint32_t slot)
 {
     return r && r->engine ? poulsback_engine_query(r->engine, mask, slot) : -EINVAL;
@@ -1708,6 +1738,10 @@ bool poulsback_ws_render_frame_kept(const struct poulsback_ws_render *r)
 bool poulsback_ws_render_nostore_split(const struct poulsback_ws_render *r)
 {
     return r && r->engine && poulsback_engine_nostore_split(r->engine);
+}
+bool poulsback_ws_render_has_2d(const struct poulsback_ws_render *r)
+{
+    return r && r->engine && poulsback_engine_has_2d(r->engine);
 }
 static bool image_ref_available(const struct poulsback_ws_image *image)
 {
@@ -1895,6 +1929,7 @@ int poulsback_ws_render_submit_engine(struct poulsback_ws_render *r,
                                              .no_depth_load = place->no_depth_load,
                                              .no_depth_store = place->no_depth_store,
                                              .tiled = depth->tiled,
+                                             .stencil_at = depth->stencil_at,
                                              .zfree = place->zfree};
     ret = split
               ? poulsback_engine_submit_split(r->engine, &t, depth ? &d : NULL, &job->fence,

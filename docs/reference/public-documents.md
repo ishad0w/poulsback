@@ -15,6 +15,7 @@ Open source the project reads, such as Linux gma500, Mesa and AOSP `psb_video`, 
 | Intel System Controller Hub (SCH) US15W/US15L/UL11L Datasheet, 319537-003US | Intel no longer hosts it | Poulsbo memory controller, bank bits and graphics aperture ([memory bus](../hardware/memory-bus.md), [kernel memory](../internals/kernel/memory.md)) |
 | Intel Atom Processor Z6xx Series Datasheet, 325310-001 | [intel.com](https://www.intel.com/content/dam/www/public/us/en/documents/datasheets/atom-z6xx-datasheet.pdf) | Oak Trail memory channel ([memory bus](../hardware/memory-bus.md)) and Z6xx thermal and voltage control ([CPU power](../hardware/cpu-power.md)) |
 | Intel Atom Processor Z5xx Series Datasheet, 319535 | Intel | Z5xx thermal and voltage control ([CPU power](../hardware/cpu-power.md)) |
+| Intel Atom Processor D2000 and N2000 Series Datasheet, volume 2, 326137-003 | Intel | Claims about Cedar Trail ([SGX545 and Cedarview](../re/register-sgx545.md)) |
 | Intel 64 and IA-32 Architectures Software Developer's Manual, volume 4 | Intel | Model-specific registers of the CPU power controls ([CPU power](../hardware/cpu-power.md)) |
 | Intel Embedded Media and Graphics Driver v1.18 User Guide for Windows 7, 472133-012 | Intel no longer hosts it | Vendor list of decode modes ([video decode](../internals/video/va-driver.md)) |
 

@@ -30,7 +30,7 @@ uint64_t __wrap_poulsback_ws_render_open_frame(const struct poulsback_ws_render 
     return 0;
 }
 
-static struct poulsback_fragment *fragment(void)
+static struct poulsback_fragment *fragment(enum sgx_use_core core)
 {
     static const nir_shader_compiler_options options = {0};
     const char *refusal = NULL;
@@ -39,7 +39,7 @@ static struct poulsback_fragment *fragment(void)
                      .src_type = nir_type_float32,
                      .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
     b.shader->info.io_lowered = true;
-    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, &refusal);
+    struct poulsback_fragment *f = poulsback_fragment_create(core, b.shader, &refusal);
     CHECK(f && !refusal);
     ralloc_free(b.shader);
     return f;
@@ -67,6 +67,8 @@ static struct sent {
     bool own;
     float t, s;
     int factor, units;
+    uint32_t ispb;
+    uint8_t wants;
 } d;
 static int field(uint32_t ispb, unsigned at)
 {
@@ -79,16 +81,20 @@ static void send(enum mesa_prim mode, unsigned face)
     const struct pipe_draw_info info = {.mode = mode};
     struct poulsback_fragment_texture none[SGX535_FS_MAX_SAMPLERS];
     const char *refusal = NULL;
-    bool stencil, dirty;
+    uint8_t wants = 0;
+    bool dirty;
     memset(none, 0, sizeof(none));
     c->state_serial++;
     const struct poulsback_frame_fragment *f =
-        gpu_fragment_bind(c, &info, none, false, false, 0, face, 0, &stencil, &dirty, &refusal);
+        gpu_fragment_bind(c, &info, none, false, false, 0, face, 0, &wants, &dirty, &refusal);
     CHECK(f && !refusal);
     /* blits and later draws read the context's viewport */
     CHECK(!memcmp(&before, &c->viewport, sizeof(before)));
-    d = (struct sent){
-        .own = f->has_viewport, .factor = field(f->isp[1], 20), .units = field(f->isp[1], 15)};
+    d = (struct sent){.own = f->has_viewport,
+                      .factor = field(f->isp[1], 20),
+                      .units = field(f->isp[1], 15),
+                      .ispb = f->isp[1],
+                      .wants = wants};
     if (!d.own)
         return;
     /* x and y are the bound viewport's */
@@ -280,6 +286,22 @@ static void kinds(void)
     r->fill_front = r->fill_back = PIPE_POLYGON_MODE_FILL, r->offset_line = 0;
 }
 
+/* The SGX545's draw only says that it has an offset, which an object before it brings. */
+static void sgx545(void)
+{
+    c->core = SGX_USE_SGX545;
+    states[FS].u.fs.backend = fragment(SGX_USE_SGX545);
+    offset(true, 1.5f, 50);
+    send(MESA_PRIM_TRIANGLES, 0);
+    CHECK(!d.own && d.ispb == (0xf0u | 1u << 23) && d.wants == POULSBACK_WANTS_OFFSET);
+    send(MESA_PRIM_LINES, 0);
+    CHECK(!d.own && !(d.ispb >> 16) && !d.wants);
+    offset(false, 1.5f, 50);
+    send(MESA_PRIM_TRIANGLES, 0);
+    CHECK(!d.own && d.ispb == 0xf0 && !d.wants);
+    poulsback_fragment_destroy(states[FS].u.fs.backend);
+}
+
 int main(void)
 {
     c = calloc(1, sizeof(*c));
@@ -293,7 +315,7 @@ int main(void)
     for (unsigned k = 0; k < STATE_KINDS; k++)
         c->bound[k] = &states[k];
     states[FS].kind = FS;
-    states[FS].u.fs.backend = fragment();
+    states[FS].u.fs.backend = fragment(SGX_USE_SGX535);
     states[DEPTH].u.depth.depth_enabled = states[DEPTH].u.depth.depth_writemask = 1;
     states[DEPTH].u.depth.depth_func = PIPE_FUNC_LESS;
     states[BLEND].u.blend.rt[0].colormask = PIPE_MASK_RGBA;
@@ -307,6 +329,7 @@ int main(void)
     next_draws();
     kinds();
     poulsback_fragment_destroy(states[FS].u.fs.backend);
+    sgx545();
     free(c);
     printf("poulsback-polygon-offset: %u checks\n", checks);
     return 0;

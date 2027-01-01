@@ -8,13 +8,16 @@
  * (create_elements): an empty list is a state, not a stopped context; so are the sizes a
  * constant buffer binds (constants). No GPU, GL or device. */
 #include "poulsback_bo_uapi.h"
-/* depth_copy_within's passes (depth_within_passes): util_blitter's draw, the render and the
- * frame submission are the fixture's */
+#include "poulsback_exec_uapi.h"
+/* the passes of a copy within one attachment (depth_within_passes): util_blitter's draw, the
+ * render and the frame submission are the fixture's */
+#define util_blitter_is_blit_supported fake_blitter_supported
 #define util_blitter_blit fake_blitter_blit
 #define poulsback_ws_render_utility fake_render_utility
 #define poulsback_ws_render_draws fake_render_draws
 #define poulsback_context_flush_frame fake_flush_frame
 #include "poulsback_context_state.c"
+#undef util_blitter_is_blit_supported
 #undef util_blitter_blit
 #undef poulsback_ws_render_utility
 #undef poulsback_ws_render_draws
@@ -44,7 +47,12 @@ void drmFreeVersion(drmVersionPtr version)
 }
 int drmIoctl(int fd, unsigned long request, void *arg)
 {
-    CHECK(fd >= 0 && request == DRM_IOCTL_PB_DISPLAY_INFO && arg);
+    CHECK(fd >= 0 && arg);
+    if (request == DRM_IOCTL_PB_GPU_INFO) {
+        errno = EINVAL; /* a kernel from before the query */
+        return -1;
+    }
+    CHECK(request == DRM_IOCTL_PB_DISPLAY_INFO);
     return 0;
 }
 
@@ -206,9 +214,8 @@ static void *no_map(struct pipe_context *p, struct pipe_resource *r, unsigned le
  * prepared (detiled for good), so it takes the packed copy's two passes through a private
  * attachment; never util_blitter's ordinary draw, which would sample its own bound depth and drop
  * the copy. A copy within one attachment the packed copy refuses is no draw either: the CPU copy
- * comes next, and for a Z24S8 depth-only copy it refuses, writing nothing (the destination's
- * stencil is kept, the skip named). A window-to-FBO blit is unchanged: the predicate refuses the
- * tiled source and util_blitter's draw (its sampler view) prepares it. */
+ * comes next, whose map fails here, so it writes nothing. A window-to-FBO blit is unchanged: the
+ * predicate refuses the tiled source and util_blitter's draw (its sampler view) prepares it. */
 static void depth_self_copy(struct pipe_screen *screen, struct pipe_resource *fbo)
 {
     struct poulsback_context c = {.base = {.screen = screen, .texture_map = no_map}};
@@ -234,8 +241,8 @@ static void depth_self_copy(struct pipe_screen *screen, struct pipe_resource *fb
     c.query_active = (struct poulsback_query *)(uintptr_t)1u; /* only tested for NULL here */
     CHECK(blitter_route(&c, &info) == ROUTE_NONE);
     c.query_active = NULL;
-    /* nor does the CPU copy take a depth-only Z24S8 copy: it writes nothing, stencil kept */
-    CHECK(!cpu_copy(&c.base, &info) && !maps);
+    /* the CPU copy takes it and maps the source first */
+    CHECK(!cpu_copy(&c.base, &info) && maps == 1);
     /* a stencil-only self-copy is no depth copy (blitter_reaches refuses it before this) */
     info.mask = PIPE_MASK_S;
     CHECK(blitter_route(&c, &info) == ROUTE_DRAW);
@@ -243,13 +250,19 @@ static void depth_self_copy(struct pipe_screen *screen, struct pipe_resource *fb
 }
 
 /* the fixture's passes: each blit's source and destination, a pass that skips (its outcome a
- * capacity skip), the submission that drops its frame (1 the first) and a frame open before */
+ * capacity skip), the submission that drops its frame (1 the first), a frame open before and
+ * whether its submission is refused, and what was counted as skipped */
 static struct {
-    unsigned blits, flushes, skip_at, drop_at;
-    bool open_before;
+    unsigned blits, flushes, skip_at, drop_at, skips[POULSBACK_METRICS_SKIPS];
+    bool open_before, refused_before;
     const struct pipe_resource *src[4], *dst[4];
     struct poulsback_context *c;
 } passes;
+bool fake_blitter_supported(struct blitter_context *b, const struct pipe_blit_info *info)
+{
+    (void)b, (void)info;
+    return true;
+}
 void fake_blitter_blit(struct blitter_context *b, const struct pipe_blit_info *info, void *scissor)
 {
     (void)b, (void)scissor;
@@ -273,13 +286,20 @@ int fake_flush_frame(struct poulsback_context *c)
         poulsback_context_frame_dropped(c, -ENOMEM);
     if (!passes.blits)
         passes.open_before = false;
-    return 0;
+    return passes.refused_before && !passes.blits ? -ENOMEM : 0;
+}
+void __wrap_poulsback_metrics_skipped(enum poulsback_metrics_skip what, const char *why);
+void __wrap_poulsback_metrics_skipped(enum poulsback_metrics_skip what, const char *why)
+{
+    (void)why;
+    passes.skips[what]++;
 }
 
 /* glBlitFramebuffer(GL_DEPTH_BUFFER_BIT) within one attachment: the source into a temporary, its
  * frame submitted, then the temporary into the destination. A first pass that was skipped or
  * whose frame was dropped wrote nothing, so the second never copies the temporary over the
- * destination. A frame open before the blit is submitted first: its drop is not the passes'. */
+ * destination; the reason goes to the caller, which asks the CPU or counts the blit. A frame open
+ * before the blit is submitted first: its drop or refusal is not the passes'. */
 static void depth_within_passes(struct pipe_screen *screen, struct pipe_resource *depth)
 {
     struct blitter_context blitter = {0};
@@ -293,18 +313,23 @@ static void depth_within_passes(struct pipe_screen *screen, struct pipe_resource
                 .box = {.x = 16, .y = 16, .width = 8, .height = 8, .depth = 1}},
         .mask = PIPE_MASK_Z,
         .filter = PIPE_TEX_FILTER_NEAREST};
-    for (unsigned k = 0; k < 4u; k++) {
+    for (unsigned k = 0; k < 5u; k++) {
         /* the first pass skipped, its frame dropped, both passes, and both passes after an earlier
-         * open frame dropped at its submission */
+         * open frame dropped or refused at its submission */
         passes = (__typeof__(passes)){.skip_at = k == 0u ? 1u : 0u,
                                       .drop_at = k == 1u || k == 3u ? 1u : 0u,
-                                      .open_before = k == 3u,
+                                      .open_before = k >= 3u,
+                                      .refused_before = k == 4u,
                                       .c = &c};
         c.skipped = 0, c.capacity[CAPACITY_DROP] = 0;
-        CHECK(depth_copy_within(&c, &info) && !c.error);
+        const char *why = NULL;
+        CHECK(blitter_blit(&c, &info, &why) == (k >= 2u) && !why == (k >= 2u));
+        CHECK(!c.error && !c.blitter_refusal && c.skipped == (k == 4u));
+        CHECK(!passes.skips[POULSBACK_METRICS_BLIT] &&
+              passes.skips[POULSBACK_METRICS_DRAW] == (k == 4u));
         CHECK(passes.src[0] == depth && passes.dst[0] != depth);
         if (k >= 2u)
-            CHECK(passes.blits == 2u && passes.flushes == k - 1u &&
+            CHECK(passes.blits == 2u && passes.flushes == (k == 2u ? 1u : 2u) &&
                   passes.src[1] == passes.dst[0] && passes.dst[1] == depth);
         else
             CHECK(passes.blits == 1u && passes.flushes == k);

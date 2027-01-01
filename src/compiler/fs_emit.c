@@ -79,6 +79,7 @@ struct emitter {
     bool constants_short; /* or for more SA words */
     uint32_t pending_drc; /* the first TEX whose result is not waited for, + 1 */
     uint32_t in_flight;   /* the reads issued on drc0 since the last wdf */
+    uint64_t late;        /* the temporaries they still read (late_sources) */
     uint32_t held;        /* the condition whose test p0 holds, + 1; 0: none */
     bool skipinv, gradients, output_top[5];
     bool witness; /* key witness in uniform flow: the body ends with witness() */
@@ -87,7 +88,7 @@ struct emitter {
     uint32_t branch_end; /* instruction after the last branch */
     uint8_t output_reg[5];
     uint32_t output_loop[5]; /* the outermost loop of an output's first write, or NONE_AT */
-    uint32_t kill_compare;   /* the compare of EMGD's discard form, + 1 */
+    uint32_t kill_compare;   /* the compare that is the discard itself, + 1 */
     uint8_t rounds;          /* the temporary counting every loop's rounds */
     /* the last ENDLOOP or STORE that reads it, which frees it (none with key witness); 0: none */
     uint32_t rounds_end;
@@ -155,7 +156,12 @@ static enum sgx535_fs_status exhausted(struct emitter *e, uint32_t at)
 #define ONE reg(SGX535_USE_C, SGX535_USE_C_ONE)
 #define TEMP(n) reg(SGX535_USE_R, (uint32_t)(n))
 
-static bool emit_words(struct emitter *e, const uint32_t *w, unsigned pairs)
+static const struct sgx_use_target *target(const struct emitter *e)
+{
+    return &sgx_use_target[e->key->core];
+}
+
+static bool put_words(struct emitter *e, const uint32_t *w, unsigned pairs)
 {
     if (e->out->instruction_count + pairs > SGX535_FS_MAX_WORDS / 2u)
         return false;
@@ -164,8 +170,48 @@ static bool emit_words(struct emitter *e, const uint32_t *w, unsigned pairs)
     return true;
 }
 
+static bool wait(struct emitter *e);
+/* A sequence of the encoder's, which may write what a read in flight still needs. */
+static bool emit_words(struct emitter *e, const uint32_t *w, unsigned pairs)
+{
+    return (!e->late || wait(e)) && put_words(e, w, pairs);
+}
+_Static_assert(SGX535_FS_TEMPS <= 64u, "a set of temporaries in 64 bits");
+static uint64_t temp_span(const struct sgx535_use_operand *o, unsigned n)
+{
+    return o->bank == SGX535_USE_R && o->number < 64u ? ((UINT64_C(1) << n) - 1u) << o->number : 0;
+}
+/* The temporaries that the read IN needs until its wdf. */
+static uint64_t late_sources(const struct emitter *e, const struct sgx535_use_instruction *in)
+{
+    return temp_span(&in->src[1], target(e)->sampler_words) |
+           (in->lodm == 3u               ? temp_span(&in->src[2], 4u)
+            : in->lodm && in->cdim >= 2u ? temp_span(&in->src[2], 1u)
+                                         : 0);
+}
+
+static int temp(struct emitter *e);
+static void release(struct emitter *e, uint32_t r);
+/* The FMIN or FMAX IN where the core needs a temporary for it. */
+static bool emit_clamp(struct emitter *e, const struct sgx535_use_instruction *in)
+{
+    uint32_t w[6];
+    const int t = temp(e);
+    const unsigned count = t < 0 ? 0 : sgx535_use_clamp(in, (uint8_t)t, w);
+    if (t >= 0)
+        release(e, (uint32_t)t);
+    return count && emit_words(e, w, count);
+}
+static void count_distances(uint16_t distance[16], const struct sgx535_use_instruction *in)
+{
+    for (unsigned r = 0; r < 3u; r++)
+        for (unsigned c = 0; c < 3u && in->src[r].bank == SGX535_USE_R; c++)
+            if (in->src[c].bank == SGX535_USE_SA)
+                distance[(in->src[c].number - in->src[r].number) & 15]++;
+}
 static bool emit(struct emitter *e, struct sgx535_use_instruction in)
 {
+    enum sgx535_use_status status;
     uint32_t w[2];
     /* .skipinv where nothing needs the quad's invalid pixels; never on gradients, samples or
      * branches. */
@@ -176,7 +222,21 @@ static bool emit(struct emitter *e, struct sgx535_use_instruction in)
     if (e->skipinv && in.opcode != SGX535_USE_SMP && in.opcode != SGX535_USE_FDSX &&
         in.opcode != SGX535_USE_FDSY && in.opcode <= SGX535_USE_UNPCKF16U8)
         in.skipinv = 1;
-    return sgx535_use_encode(&in, w) == SGX535_USE_OK && emit_words(e, w, 1);
+    in.core = e->key->core;
+    status = sgx535_use_encode(&in, w);
+    if (status == SGX535_USE_ERR_UNSUPPORTED &&
+        (in.opcode == SGX535_USE_FMIN || in.opcode == SGX535_USE_FMAX))
+        return emit_clamp(e, &in);
+    if (status != SGX535_USE_OK)
+        return false;
+    /* four words at most: of a repeated instruction, or a read's one or two */
+    if ((e->late & temp_span(&in.dst, 4u)) && !wait(e))
+        return false;
+    if (in.opcode == SGX535_USE_SMP && target(e)->late_sources)
+        e->late |= late_sources(e, &in);
+    if (in.opcode == SGX535_USE_FMAD)
+        count_distances(e->out->distance, &in);
+    return put_words(e, w, 1);
 }
 
 static int temps(struct emitter *e, unsigned n)
@@ -209,7 +269,7 @@ static int constant(struct emitter *e, uint32_t kind, uint32_t value)
     return sa;
 }
 
-/* A literal: the hardware constants seen in EMGD's words (c48 0.0, c52 1.0,
+/* A literal: a hardware constant (c48 0.0, c52 1.0,
  * c15 0.25), negated by a modifier; else an SA word. */
 static bool hardware_constant(uint32_t bits)
 {
@@ -286,7 +346,7 @@ static bool wait(struct emitter *e)
 {
     if (!e->pending_drc)
         return true;
-    e->pending_drc = 0, e->in_flight = 0;
+    e->pending_drc = 0, e->in_flight = 0, e->late = 0;
     return emit(e, (struct sgx535_use_instruction){.opcode = SGX535_USE_WDF});
 }
 /* Whether the pixels come to I, a read whose level or filter USE makes, each by a way of its own, so
@@ -521,7 +581,7 @@ static enum sgx535_fs_status analyse(struct emitter *e)
         e->var_first[k] = f, e->var_last[k] = l;
     }
     /* A sole KILL outside control flow of a compare used nowhere else is
-     * EMGD's discard: the compare tests the passing condition into p1, which
+     * that compare: it tests the passing condition into p1, which
      * predicates the epilogue's atst8. */
     {
         uint32_t kills = 0, at = 0, uses = 0;
@@ -901,11 +961,9 @@ static void assign_reads(struct emitter *e)
 
 /* The pixel PDS issues and the PA layout: varyings for the USE, position,
  * then the direct texture reads. Every issue follows the one before it
- * directly, odd or even, as EMGD counts them (a running sum): the texture
- * results a dword each and a gamma read's two (EMGD's two- and eight-unit
- * draws read theirs from pa0, pa1 and on), and the ZABS the epilogue adds:
- * EMGD's fixed-function alpha test runs `pcoeff pa0, pa2` after a one-dword
- * colour in pa0 (ZABS at pa1), and ours after a one-dword texel. Rounding
+ * directly, odd or even: the texture
+ * results a dword each and a gamma read's two, and the ZABS the epilogue adds:
+ * `pcoeff pa0, pa2` after a one-dword texel in pa0 (ZABS at pa1). Rounding
  * the varyings up to an even start would leave a gap the hardware does not,
  * and a texel read behind it would be read one register past its own. */
 static enum sgx535_fs_status iterations(struct emitter *e)
@@ -920,47 +978,44 @@ static enum sgx535_fs_status iterations(struct emitter *e)
             continue;
         if (var->interp > SGX535_FS_FLAT)
             return fail(e, 0, "varying", SGX535_FS_ERR_UNSUPPORTED);
-        /* TEXISSUE none, USEISSUE TCv, USEDIM, USEPERSPECTIVE
-         * (docs/re/findings/interpolation-pack-contract.md "Linux: compiled
-         * inputs reach the fragment PDS program"); FLATSHADE Gouraud (3) or
-         * vertex 2 (docs/re/findings/vertex-fetch-and-output.md#state-and-output-convention).
-         * A packed colour is USEISSUE V0 or V1, USECOLFLOAT clear and USEFORMAT 0: one dword
-         * (EMGD's 0x0dc0a00f; docs/internals/compiler/fragment.md#fragment-backend). */
+        /* a packed colour is one dword (docs/internals/compiler/fragment.md#fragment-backend) */
         const uint8_t dwords = var->packed ? 1u : var->components;
         e->varying_pa[v] = (uint8_t)pa;
         p->iteration[p->iteration_count++] = (struct sgx535_fs_iteration){
-            .douti = 0xfu | (var->packed ? var->packed : sgx535_fs_tc(e->key, v)) << 12 |
-                     (uint32_t)(var->components - 1u) << 22 | UINT32_C(1) << 24 |
-                     (var->interp == SGX535_FS_FLAT ? 2u : 3u) << 26,
+            .source = (uint8_t)(var->packed ? SGX535_FS_FROM_PACKED_V0 +
+                                                  (var->packed - (uint32_t)SGX535_FS_PACKED_V0)
+                                            : SGX535_FS_FROM_TC + sgx535_fs_tc(e->key, v)),
+            .varying = (uint8_t)v,
+            .components = var->components,
+            .interp = var->interp,
             .pa = (uint8_t)pa,
-            .dwords = dwords,
-            .varying = (uint8_t)v};
+            .dwords = dwords};
         pa += dwords;
     }
     if (position) {
-        /* USEISSUE POSITION (13), four FP components */
         e->pos_pa = (uint8_t)pa;
-        p->iteration[p->iteration_count++] = sgx535_fs_use_issue(13, 4, pa);
+        p->iteration[p->iteration_count++] = sgx535_fs_iterate(SGX535_FS_FROM_POSITION, pa);
         pa += 4u;
     }
     for (uint32_t i = 0; i < e->count; i++) {
         const struct sgx535_fs_instruction *in = &e->ir[i];
         if (!sgx535_fs_direct(e->ir, e->key, e->decoded, in))
             continue;
-        /* TEXISSUE TCv, TEXPROJ RHW, USEISSUE none: EMGD's 0x0c00f100 form;
-         * a gamma read's two dwords (EMGD's srgb8a8 tile reads pa0 and pa1) */
+        /* a gamma read brings two dwords, into pa and pa + 1 */
+        const unsigned v = e->ir[in->src[0]].index;
         const uint8_t dwords = (uint8_t)sample_words(&e->key->sampler[in->index]);
         e->texture_pa[i] = (uint8_t)pa;
         p->iteration[p->iteration_count++] = (struct sgx535_fs_iteration){
-            .douti = sgx535_fs_tc(e->key, e->ir[in->src[0]].index) | 1u << 8 | 15u << 12 | 3u << 26,
-            .sampler = in->index & 127u,
+            .source = (uint8_t)(SGX535_FS_FROM_TC + sgx535_fs_tc(e->key, v)),
+            .varying = (uint8_t)v,
             .texture = 1,
+            .sampler = (uint8_t)in->index,
             .pa = (uint8_t)pa,
-            .dwords = dwords,
-            .varying = SGX535_FS_NO_VARYING};
+            .dwords = dwords};
         pa += dwords;
     }
-    if (pa > 127) /* the DMS info word's PIXELSIZE field, bits 6:0 */
+    /* 127: the DMS info word's PIXELSIZE field, bits 6:0 */
+    if (pa > 127 || pa > target(e)->attributes[0])
         return fail(e, 0, "primary attributes", SGX535_FS_ERR_LIMIT);
     p->primary = pa;
     return SGX535_FS_OK;
@@ -976,7 +1031,7 @@ static bool label_here(struct emitter *e, struct label *l)
         const uint32_t at = l->head - 1u;
         uint32_t offset;
         l->head = e->out->words[2u * at];
-        if (!sgx535_fs_branch_displacement(at, l->pc, &offset))
+        if (!sgx535_use_branch_displacement(target(e)->pc_mask, at, l->pc, &offset))
             return false;
         e->out->words[2u * at] = offset;
     }
@@ -994,7 +1049,7 @@ static bool branch(struct emitter *e, struct label *l, uint8_t pred, bool backwa
         return false;
     at = e->out->instruction_count;
     e->branch_end = at + 1u;
-    if (backward && !sgx535_fs_branch_displacement(at, l->pc, &offset))
+    if (backward && !sgx535_use_branch_displacement(target(e)->pc_mask, at, l->pc, &offset))
         return false;
     if (!emit(e, (struct sgx535_use_instruction){
                      .opcode = SGX535_USE_BR, .pred = pred, .immediate = offset}))
@@ -1338,7 +1393,7 @@ static bool border_flag(struct emitter *e, const struct sgx535_fs_sampler *s, un
 
 /* An smp's coordinates that are consecutive components of one varying (any first one: the
  * linker packs two vec2 coordinates into one slot), without modifiers, a wrap or an apron map
- * in USE: read where the pixel PDS put them (EMGD's smp2dbias pa0), so an implicit or biased
+ * in USE: read where the pixel PDS put them, so an implicit or biased
  * LOD's gradient sees the whole quad's values with no copy into temporaries (the unit's LOD
  * from copied coordinates is GL's as well, container_unit_texture). */
 static bool iterated_coordinates(const struct emitter *e, const struct sgx535_fs_instruction *in)
@@ -1371,7 +1426,7 @@ static int dead_varying_primary(const struct emitter *e, uint32_t at)
     for (unsigned k = 0; k < e->out->iteration_count; k++) {
         const struct sgx535_fs_iteration *it = &e->out->iteration[k];
         const unsigned v = it->varying;
-        if (v == SGX535_FS_NO_VARYING)
+        if (it->texture || v == SGX535_FS_NO_VARYING)
             continue;
         const struct sgx535_fs_varying *var = &e->key->varying[v];
         bool live = false;
@@ -1394,13 +1449,14 @@ static void own_value(struct emitter *e, uint32_t i, uint32_t value, unsigned sp
 }
 
 /* ---- reads filtered in USE ---- */
-/* Three contiguous constants of KIND at values W, W | 1, W | 2: a texture's words. */
-static int word_triple(struct emitter *e, uint32_t kind, uint32_t w)
+/* Contiguous constants of KIND at values W, W | 1 and so on: a texture's words. */
+static int texture_words(struct emitter *e, uint32_t kind, uint32_t w)
 {
     const int sa = constant(e, kind, w);
-    return sa < 0 || constant(e, kind, w | 1u) != sa + 1 || constant(e, kind, w | 2u) != sa + 2
-               ? -1
-               : sa;
+    for (unsigned k = 1; k < target(e)->sampler_words; k++)
+        if (sa < 0 || constant(e, kind, w | k) != sa + (int)k)
+            return -1;
+    return sa;
 }
 
 /* The SA of the state words that the read IN takes from its unit, per plane. */
@@ -1750,7 +1806,8 @@ static enum sgx535_fs_status lod_select_texture(struct emitter *e, uint32_t i,
                                                 const struct sgx535_fs_instruction *in,
                                                 const struct sgx535_fs_sampler *s)
 {
-    const int level0 = word_triple(e, SGX535_FS_CONSTANT_TEXTURE_LEVEL0, (uint32_t)in->index << 4);
+    const int level0 =
+        texture_words(e, SGX535_FS_CONSTANT_TEXTURE_LEVEL0, (uint32_t)in->index << 4);
     struct lod_read r;
     if (level0 < 0)
         return fail(e, i, "constants", SGX535_FS_ERR_LIMIT);
@@ -2043,7 +2100,7 @@ static enum sgx535_fs_status color_lod_texture(struct emitter *e, uint32_t i,
                                                const struct sgx535_fs_sampler *s)
 {
     const bool biased = in->comp == SGX535_FS_TEX_BIAS || !(s->fractional_lod_clamp & 1u);
-    const int state = word_triple(e, SGX535_FS_CONSTANT_TEXTURE_LOD, (uint32_t)in->index << 4);
+    const int state = texture_words(e, SGX535_FS_CONSTANT_TEXTURE_LOD, (uint32_t)in->index << 4);
     int lod_sa[4] = {0};
     bool held = state >= 0;
     for (unsigned k = biased ? 0 : 1; held && k < (biased ? 4u : 3u); k++)
@@ -2105,6 +2162,7 @@ static bool lod_level_state(struct emitter *e, const int *words, int sizes[][2],
                             unsigned pass, bool nearest, struct sgx535_use_operand lambda,
                             int selected, int scale)
 {
+    const unsigned state = target(e)->sampler_words;
     struct sgx535_use_operand threshold, half = none, two = none;
     bool ok =
         scale < 0 ||
@@ -2116,9 +2174,10 @@ static bool lod_level_state(struct emitter *e, const int *words, int sizes[][2],
             ok = literal(e, depth_float_bits(edge), &threshold) &&
                  compare(e, nearest ? SGX535_USE_TEST_GT : SGX535_USE_TEST_GE, lambda, threshold);
         }
-        for (unsigned w = 0; ok && w < (sizes ? 5u : 3u); w++)
+        for (unsigned w = 0; ok && w < state + (sizes ? 2u : 0u); w++)
             ok = copy(e, k ? 1 : 0, TEMP((uint32_t)selected + w),
-                      reg(SGX535_USE_SA, (uint32_t)(w < 3 ? words[k] + (int)w : sizes[k][w - 3u])));
+                      reg(SGX535_USE_SA,
+                          (uint32_t)(w < state ? words[k] + (int)w : sizes[k][w - state])));
         for (unsigned j = 0; ok && k && scale >= 0 && j < 2; j++)
             ok = emit(e, (struct sgx535_use_instruction){
                              .opcode = SGX535_USE_FMAD,
@@ -2178,8 +2237,8 @@ static enum sgx535_fs_status held_level_texture(struct emitter *e, uint32_t i,
                                                 const struct sgx535_fs_sampler *s)
 {
     const uint32_t level = s->stride_held - 1u;
-    const int words = word_triple(e, SGX535_FS_CONSTANT_TEXTURE_STRIDE_LEVEL,
-                                  (uint32_t)in->index << 8 | level << 4);
+    const int words = texture_words(e, SGX535_FS_CONSTANT_TEXTURE_STRIDE_LEVEL,
+                                    (uint32_t)in->index << 8 | level << 4);
     struct sgx535_use_operand sizes[2];
     for (unsigned axis = 0; axis < 2; axis++) {
         const int size = constant(e, SGX535_FS_CONSTANT_LEVEL_SIZE,
@@ -2221,15 +2280,17 @@ static enum sgx535_fs_status chain_levels_texture(struct emitter *e, uint32_t i,
         return fail(e, i, "a stride chain read form", SGX535_FS_ERR_UNSUPPORTED);
     struct lod_read r;
     const bool held = lod_read_temps(e, in, &r);
-    const int selected = temps(e, color && !spatial ? 3 : 5), filter = color ? -1 : temp(e);
+    const unsigned dwords = target(e)->sampler_words,
+                   selection = dwords + (color && !spatial ? 0u : 2u);
+    const int selected = temps(e, selection), filter = color ? -1 : temp(e);
     const int flag = direct_border ? temps(e, 2) : -1;
     int values[2] = {-1, -1};
     int words[SGX535_FS_MAX_STRIDE_LEVELS], sizes[SGX535_FS_MAX_STRIDE_LEVELS][2], lod_sa[4];
     if (!held || selected < 0 || (!color && filter < 0) || (direct_border && flag < 0))
         return fail(e, i, "temporaries", SGX535_FS_ERR_LIMIT);
     for (unsigned k = 0; k < levels; k++) {
-        words[k] = word_triple(e, SGX535_FS_CONSTANT_TEXTURE_STRIDE_LEVEL,
-                               (uint32_t)in->index << 8 | k << 4);
+        words[k] = texture_words(e, SGX535_FS_CONSTANT_TEXTURE_STRIDE_LEVEL,
+                                 (uint32_t)in->index << 8 | k << 4);
         if (words[k] < 0)
             return fail(e, i, "constants", SGX535_FS_ERR_LIMIT);
         if (!color || spatial)
@@ -2269,8 +2330,8 @@ static enum sgx535_fs_status chain_levels_texture(struct emitter *e, uint32_t i,
              nearest_border_flag(e, s, 2, (uint32_t)r.base, TEMP((uint32_t)flag));
     ok = ok && (!color || spatial || lod_coordinates(e, NULL, s, &r));
     const uint8_t state = (uint8_t)selected;
-    const struct sgx535_use_operand dimensions[2] = {TEMP((uint32_t)selected + 3u),
-                                                     TEMP((uint32_t)selected + 4u)};
+    const struct sgx535_use_operand dimensions[2] = {TEMP((uint32_t)selected + dwords),
+                                                     TEMP((uint32_t)selected + dwords + 1u)};
     for (unsigned pass = 0; ok && pass < reads; pass++) {
         ok = lod_level_state(e, words, color && !spatial ? NULL : sizes, levels, pass,
                              !color && s->depth_mip == 1, lambda, selected, -1);
@@ -2302,8 +2363,7 @@ static enum sgx535_fs_status chain_levels_texture(struct emitter *e, uint32_t i,
     if (direct_border)
         ok = ok && copy(e, 0, TEMP((uint32_t)values[0] + 4u), TEMP((uint32_t)flag)) &&
              copy(e, 0, TEMP((uint32_t)values[0] + 5u), TEMP((uint32_t)flag + 1u));
-    release_span(e, selected, color && !spatial ? 3 : 5), release_span(e, filter, 1),
-        release_span(e, flag, 2);
+    release_span(e, selected, selection), release_span(e, filter, 1), release_span(e, flag, 2);
     release_span(e, r.rho, 2), release(e, (uint32_t)r.scratch);
     if (!r.iterated)
         release_span(e, r.base, 2);
@@ -2368,8 +2428,8 @@ static enum sgx535_fs_status mip_volume_texture(struct emitter *e, uint32_t i,
     int words[SGX535_FS_MAX_VOLUME_LEVELS], lod_sa[4], size[3], inverse[3];
     bool held = true;
     for (unsigned k = 0; k < levels; k++)
-        held &= (words[k] = word_triple(e, SGX535_FS_CONSTANT_TEXTURE_STRIDE_LEVEL,
-                                        (uint32_t)in->index << 8 | k << 4)) >= 0;
+        held &= (words[k] = texture_words(e, SGX535_FS_CONSTANT_TEXTURE_STRIDE_LEVEL,
+                                          (uint32_t)in->index << 8 | k << 4)) >= 0;
     held &= lod_constants(e, in, lod_sa);
     /* per axis N and 1 / P */
     for (unsigned k = 0; k < 3; k++) {
@@ -2402,11 +2462,12 @@ static enum sgx535_fs_status mip_volume_texture(struct emitter *e, uint32_t i,
     ok = ok && (reads == 1 || op3(e, SGX535_USE_FFRC, fraction, none, lambda, lambda));
     release_span(e, c, 3), release(e, (uint32_t)bias);
     /* the level's words, 2^-d and 2^d, N_d per axis, then the map's three per axis */
-    const int level = ok ? temps(e, 17) : -1;
+    const unsigned dwords = target(e)->sampler_words, span = dwords + 14u;
+    const int level = ok ? temps(e, span) : -1;
     int values[2] = {-1, -1};
     if (ok && level < 0)
         return fail(e, i, "temporaries", SGX535_FS_ERR_LIMIT);
-    const uint32_t scale = (uint32_t)level + 3u, sizes = scale + 2u, maps = sizes + 3u;
+    const uint32_t scale = (uint32_t)level + dwords, sizes = scale + 2u, maps = sizes + 3u;
     const uint8_t state = (uint8_t)level;
     struct sgx535_use_operand dimension[3], map[9];
     for (unsigned k = 0; k < 9; k++)
@@ -2441,7 +2502,7 @@ static enum sgx535_fs_status mip_volume_texture(struct emitter *e, uint32_t i,
     }
     ok = ok &&
          (reads == 1 || blend_values(e, (uint32_t)values[0], (uint32_t)values[1], fraction, 4));
-    release_span(e, level, 17), release_span(e, rho, 2), release(e, (uint32_t)near);
+    release_span(e, level, span), release_span(e, rho, 2), release(e, (uint32_t)near);
     release_span(e, values[1], 4);
     if (!ok)
         return exhausted(e, i);
@@ -2485,8 +2546,8 @@ static enum sgx535_fs_status stride_levels_texture(struct emitter *e, uint32_t i
     for (unsigned k = 0; ok && k < s->stride_levels; k++) {
         uint8_t sa[4] = {0};
         for (unsigned p = 0; p < planes; p++) {
-            const int at = word_triple(e, SGX535_FS_CONSTANT_TEXTURE_STRIDE_LEVEL,
-                                       (uint32_t)in->index << 8 | k << 4 | p << 2);
+            const int at = texture_words(e, SGX535_FS_CONSTANT_TEXTURE_STRIDE_LEVEL,
+                                         (uint32_t)in->index << 8 | k << 4 | p << 2);
             if (at < 0)
                 return fail(e, i, "constants", SGX535_FS_ERR_LIMIT);
             sa[p] = (uint8_t)at;
@@ -2967,7 +3028,7 @@ static enum sgx535_fs_status texture(struct emitter *e, uint32_t i)
             const uint32_t kind = (uint32_t)e->decoded >> in->index & 1u
                                       ? SGX535_FS_CONSTANT_TEXTURE_DECODE
                                       : SGX535_FS_CONSTANT_TEXTURE;
-            sa = word_triple(e, kind, w);
+            sa = texture_words(e, kind, w);
             if (sa < 0)
                 return fail(e, i, "constants", SGX535_FS_ERR_LIMIT);
             state_words(e, in)[p] = (uint8_t)sa;
@@ -3035,6 +3096,9 @@ static enum sgx535_fs_status texture(struct emitter *e, uint32_t i)
         if (!plain(e, &lod, &scratch))
             return fail(e, i, "temporaries", SGX535_FS_ERR_LIMIT);
     }
+    if (!materialize(e, &lod, &scratch,
+                     in->dim == 3 && lod.bank == SGX535_USE_C && target(e)->level_register))
+        return exhausted(e, i);
     if (result_words == 1 && !bordered(s)) {
         if (!define(e, i, &dst))
             return fail(e, i, "temporaries", SGX535_FS_ERR_LIMIT);
@@ -3057,8 +3121,7 @@ static enum sgx535_fs_status texture(struct emitter *e, uint32_t i)
     for (unsigned c = 0; s->padded_volume && c < 3; c++)
         if (!padded_volume_coordinate(e, in->index, c, TEMP((uint32_t)base + c), NULL))
             return fail(e, i, "padded volume coordinates", SGX535_FS_ERR_LIMIT);
-    /* On drc0 beside the reads in flight; no SYNCSTART (EMGD's dependent smp2d carries none,
-     * implicit LOD or not). */
+    /* On drc0 beside the reads in flight; no SYNCSTART, implicit LOD or not. */
     for (unsigned p = 0; p < plane_count; p++)
         if (!wait_to_issue(e, i) ||
             !emit(e, (struct sgx535_use_instruction){
@@ -3707,8 +3770,8 @@ static enum sgx535_fs_status fetch(struct emitter *e, uint32_t i)
     /* in a quad program the read runs in the invalid pixels too: its address is the index
      * under the mask, valid in every pixel */
     if (!wait(e) ||
-        sgx535_use_fetch4(w, (uint32_t)first, (uint32_t)addr, 0, index.number, (uint32_t)mask,
-                          e->skipinv) != SGX535_USE_OK ||
+        sgx535_use_fetch4(w, e->key->core, (uint32_t)first, (uint32_t)addr, 0, index.number,
+                          (uint32_t)mask, e->skipinv) != SGX535_USE_OK ||
         !emit_words(e, w, 5))
         return exhausted(e, i);
     e->waits += 2; /* its load and its wdf */
@@ -3766,7 +3829,8 @@ static bool witness(struct emitter *e)
     if (cap < 0 || at < 0 ||
         !compare(e, SGX535_USE_TEST_GT, TEMP(e->rounds), reg(SGX535_USE_SA, (uint32_t)cap)) ||
         !branch(e, &skip, 5, false) ||
-        sgx535_use_store_word(w, (uint32_t)at, e->rounds) != SGX535_USE_OK || !emit_words(e, w, 1))
+        sgx535_use_store_word(w, e->key->core, (uint32_t)at, e->rounds) != SGX535_USE_OK ||
+        !emit_words(e, w, 1))
         return false;
     return fence(e) && label_here(e, &skip);
 }
@@ -3790,8 +3854,8 @@ static enum sgx535_fs_status local_area(struct emitter *e)
         return fail(e, first, "constants", SGX535_FS_ERR_LIMIT);
     if (base < 0 || scale < 0 || pipe < 0)
         return fail(e, first, "temporaries", SGX535_FS_ERR_LIMIT);
-    if (sgx535_use_pipe_base(w, (uint32_t)base, (uint32_t)scale, (uint32_t)pipe, (uint32_t)sa,
-                             SGX535_USE_LOCAL_PIPE_INSTANCES * e->local_stride,
+    if (sgx535_use_pipe_base(w, e->key->core, (uint32_t)base, (uint32_t)scale, (uint32_t)pipe,
+                             (uint32_t)sa, SGX535_USE_LOCAL_PIPE_INSTANCES * e->local_stride,
                              e->skipinv) != SGX535_USE_OK ||
         !emit_words(e, w, 3))
         return fail(e, first, "code size", SGX535_FS_ERR_LIMIT);
@@ -3827,8 +3891,8 @@ static enum sgx535_fs_status local_index(struct emitter *e, uint32_t i)
             return exhausted(e, i);
         from = dst;
     }
-    return sgx535_use_index(w, dst.number, from.bank, from.number, (uint32_t)mask, e->skipinv) ==
-                       SGX535_USE_OK &&
+    return sgx535_use_index(w, e->key->core, dst.number, from.bank, from.number, (uint32_t)mask,
+                            e->skipinv) == SGX535_USE_OK &&
                    emit_words(e, w, 2)
                ? SGX535_FS_OK
                : exhausted(e, i);
@@ -3872,7 +3936,7 @@ static enum sgx535_fs_status local_dword(struct emitter *e, uint32_t i)
                                        (uint8_t)offset, zero ? 0 : e->value[in->src[0]].number,
                                        (uint8_t)sa,     {SGX535_USE_R, e->local_base, 0}};
     uint32_t w[4]; /* the offset register, then the access */
-    if (sgx535_use_local(w, &x, e->skipinv) != SGX535_USE_OK ||
+    if (sgx535_use_local(w, e->key->core, &x, e->skipinv) != SGX535_USE_OK ||
         (zero ? !emit(e, (struct sgx535_use_instruction){.opcode = SGX535_USE_LIMM,
                                                          .dst = TEMP((uint32_t)offset),
                                                          .immediate = in->imm})
@@ -6138,6 +6202,7 @@ static enum sgx535_fs_status compile_form(const struct sgx535_fs_instruction *ir
     e = calloc(1, sizeof(*e));
     if (!e)
         return SGX535_FS_ERR_LIMIT;
+    out->core = key->core;
     e->ir = ir, e->count = count, e->key = key, e->out = out;
     e->predicates = predicates;
     memset(e->var_reg, NO_REG, sizeof(e->var_reg));
@@ -6201,6 +6266,12 @@ static enum sgx535_fs_status compile_form(const struct sgx535_fs_instruction *ir
         status = iterations(e);
     if (status == SGX535_FS_OK)
         plan_conditions(e);
+    /* the link makes another PHASE of it when the program gets a second one */
+    if (status == SGX535_FS_OK && target(e)->phases &&
+        !emit(e, (struct sgx535_use_instruction){.opcode = SGX535_USE_PHASE,
+                                                 .wait = SGX535_USE_WAIT_LAST}))
+        status = fail(e, 0, "code size", SGX535_FS_ERR_LIMIT);
+    const uint32_t start = out->instruction_count;
     if (status == SGX535_FS_OK && bytes) {
         struct fog_shape fog;
         const bool fogged = e->key->unorm_fog && fog_shape(ir, count, &fog) &&
@@ -6218,7 +6289,7 @@ static enum sgx535_fs_status compile_form(const struct sgx535_fs_instruction *ir
             return SGX535_FS_OK;
         }
         /* A form that ran out holds registers and has code: the F32 body starts anew. */
-        if (out->reason || out->instruction_count) {
+        if (out->reason || out->instruction_count != start) {
             free(e);
             return compile_form(written, count, key, paired, predicates, false, out);
         }

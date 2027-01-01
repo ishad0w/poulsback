@@ -63,7 +63,8 @@ struct poulsback_video_info {
 /* Submit one picture: its host->MTX render messages at [msg_offset,
  * msg_offset + msg_bytes) of cmd_bo_handle and the command streams they name.
  * bos[] lists every BO the job touches once (implicit reservation sync), the
- * command BO included; all must be GENERAL-class BOs of this file. The kernel
+ * command BO included; all must be BOs of this file in the GENERAL class or, without
+ * POULSBACK_GPU_CAP_2D (GPU_INFO), in the 2D or DEPTH class. The kernel
  * validates a private copy of every message, control stream, register write
  * and LLDMA descriptor against the listed BOs (docs/internals/video/va-driver.md), runs the
  * repacked copy from a kernel-owned buffer in MSVDX's own page directory, and

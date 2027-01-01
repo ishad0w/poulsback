@@ -9,7 +9,8 @@ contracts for Poulsbo (GMA 500), Oak Trail and Tunnel Creek (GMA 600) live in
 
 Each tested machine has its own row below; variants that share a chassis generation link to the
 same model page. The one Tunnel Creek board that ran the driver has no page yet; its results are in
-[Tunnel Creek](../hardware/platforms.md#tunnel-creek).
+[Tunnel Creek](../hardware/platforms.md#tunnel-creek). The Fujitsu STYLISTIC Q552 (GMA 3600) has none
+yet either; its results are in [Cedar Trail](../using/limits.md#cedar-trail).
 
 | Device | Form factor | Also sold as | Platform | CPU | GPU | Tested by | Page |
 | --- | --- | --- | --- | --- | --- | --- | --- |

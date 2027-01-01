@@ -6,7 +6,8 @@
  * at most the 3D maximum each way, in rows, the last ones short, and each tile's parts of the
  * rectangles with their operands' origins and texel corners moved with them (exact for Render's
  * integer corners, in proportion for scaled ones), their extent, and every pixel of every
- * rectangle in exactly one tile's part. Expected values are written out by hand. CPU only. */
+ * rectangle in exactly one tile's part. A job's band and its cut to columns. Expected values are
+ * written out by hand. CPU only. */
 #include "poulsback_render_tile.h"
 #include <stdint.h>
 #include <stdio.h>
@@ -259,7 +260,7 @@ static uint32_t model_draw(void *user, struct poulsback_render_rect *parts, uint
     for (uint32_t first = 0; first < n; first += JOB) {
         const uint32_t count = n - first < JOB ? n - first : JOB;
         const struct poulsback_render_band band =
-            poulsback_render_band_of(&parts[first], count, m.stage_h, oy);
+            poulsback_render_band_of(&parts[first], count, m.stage_w, m.stage_h, oy);
         int top = m.stage_h, bottom = 0;
         for (uint32_t i = first; i < first + count; i++) {
             top = parts[i].dy - oy < top ? parts[i].dy - oy : top;
@@ -268,6 +269,7 @@ static uint32_t model_draw(void *user, struct poulsback_render_rect *parts, uint
                          : bottom;
         }
         /* The job's rows only, in whole groups. */
+        CHECK(band.x == 0 && band.width == (uint32_t)m.stage_w);
         CHECK(band.y >= 0 && band.y % POULSBACK_RENDER_BAND_ROWS == 0 && band.y <= top &&
               top - band.y < POULSBACK_RENDER_BAND_ROWS && band.y + (int)band.height >= bottom &&
               band.y + (int)band.height - bottom < POULSBACK_RENDER_BAND_ROWS &&
@@ -279,7 +281,7 @@ static uint32_t model_draw(void *user, struct poulsback_render_rect *parts, uint
                 return drawn;
             }
             float out[6][8];
-            poulsback_render_vertices(&parts[i], &band, ox, oy, m.stage_w, size, out);
+            poulsback_render_vertices(&parts[i], &band, ox, oy, size, out);
             const float fx0 = (out[0][0] + 1) / 2 * (float)m.stage_w,
                         fx1 = (out[2][0] + 1) / 2 * (float)m.stage_w;
             const float fy0 = (1 - out[0][1]) / 2 * (float)band.height + (float)band.y,
@@ -395,6 +397,77 @@ static void test_staged(void)
     free(stage);
 }
 
+/* Q's box from its clip positions in BAND, in the target's pixels, exactly. */
+static struct poulsback_render_box drawn_box(const struct poulsback_render_rect *q,
+                                             const struct poulsback_render_band *band)
+{
+    static const float size[2][2] = {{64, 64}, {0, 0}};
+    float out[6][8];
+    int at[4];
+    poulsback_render_vertices(q, band, 0, 0, size, out);
+    const float edge[4] = {(out[0][0] + 1) / 2 * (float)band->width + (float)band->x,
+                           (1 - out[0][1]) / 2 * (float)band->height + (float)band->y,
+                           (out[2][0] + 1) / 2 * (float)band->width + (float)band->x,
+                           (1 - out[2][1]) / 2 * (float)band->height + (float)band->y};
+    for (unsigned i = 0; i < 4; i++) {
+        at[i] = (int)(edge[i] + (edge[i] < 0 ? -0.5f : 0.5f));
+        /* a sixteenth of a pixel is the raster's step */
+        CHECK(edge[i] - (float)at[i] < 1.0f / 32 && (float)at[i] - edge[i] < 1.0f / 32);
+    }
+    return (struct poulsback_render_box){at[0], at[1], at[2], at[3]};
+}
+
+/* A 1366x768 target, no whole group wide: the columns are the groups that the rectangles touch, the
+ * last one short, and every rectangle keeps its pixels in the narrower frame. */
+static void test_columns(void)
+{
+    static const struct {
+        int rect[2][4], x, y;
+        uint32_t width, height;
+    } cases[] = {
+        {{{100, 90, 300, 300}, {0}}, 96, 64, 320, 352},
+        {{{96, 64, 32, 32}, {0}}, 96, 64, 32, 32},
+        {{{95, 63, 34, 34}, {0}}, 64, 32, 96, 96},
+        {{{0, 0, 1366, 768}, {0}}, 0, 0, 1366, 768},
+        {{{1360, 760, 6, 8}, {0}}, 1344, 736, 22, 32},
+        {{{1344, 767, 22, 1}, {0}}, 1344, 736, 22, 32},
+        {{{1365, 0, 1, 1}, {0}}, 1344, 0, 22, 32},
+        {{{1330, 0, 36, 1}, {0}}, 1312, 0, 54, 32},
+        {{{700, 10, 5, 5}, {30, 400, 10, 10}}, 0, 0, 736, 416},
+        /* outside on one side each, and one with no pixel inside: the whole target */
+        {{{-10, -10, 50, 50}, {1300, 700, 100, 100}}, 0, 0, 1366, 768},
+        {{{-10, 5, 60, 10}, {0}}, 0, 0, 64, 32},
+        {{{1366, 768, 5, 5}, {0}}, 0, 0, 1366, 768},
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const int (*r)[4] = cases[i].rect;
+        const uint32_t count = r[1][2] ? 2 : 1;
+        const struct poulsback_render_rect q[2] = {
+            rect(0, 0, 0, 0, r[0][0], r[0][1], r[0][2], r[0][3]),
+            rect(0, 0, 0, 0, r[1][0], r[1][1], r[1][2], r[1][3])};
+        struct poulsback_render_band band = poulsback_render_band_of(q, count, 1366, 768, 0);
+        CHECK(!band.x && band.width == 1366 && band.y == cases[i].y &&
+              band.height == cases[i].height);
+        poulsback_render_band_columns(q, count, &band);
+        CHECK(band.x == cases[i].x && band.width == cases[i].width && band.y == cases[i].y &&
+              band.height == cases[i].height);
+        for (uint32_t k = 0; k < count; k++)
+            CHECK(same_box(drawn_box(&q[k], &band), q[k].dx, q[k].dy, q[k].dx + q[k].width,
+                           q[k].dy + q[k].height));
+    }
+    /* every place and width in a row of the target */
+    for (int x = 0; x < 1366; x += 7)
+        for (int w = 1; x + w <= 1366; w += 37) {
+            const struct poulsback_render_rect q = rect(0, 0, 0, 0, x, 5, w, 3);
+            struct poulsback_render_band band = poulsback_render_band_of(&q, 1, 1366, 768, 0);
+            poulsback_render_band_columns(&q, 1, &band);
+            const int end = band.x + (int)band.width;
+            CHECK(band.x % 32 == 0 && band.x <= x && x - band.x < 32 && end >= x + w &&
+                  end - x - w < 32 && (end % 32 == 0 || end == 1366));
+            CHECK(same_box(drawn_box(&q, &band), x, 5, x + w, 8));
+        }
+}
+
 int main(void)
 {
     test_extent();
@@ -402,6 +475,7 @@ int main(void)
     test_clip();
     test_cover();
     test_staged();
+    test_columns();
     printf("render-tile: %lu checks, 0 failures\n", checks);
     return 0;
 }

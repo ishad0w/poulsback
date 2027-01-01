@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-/* RAM edges for the exact locked/integration-patched Linux bodies. */
+/* RAM edges for the bodies of kernel/gma500. */
 #include <assert.h>
 #include <errno.h>
 #include <limits.h>
@@ -14,12 +14,10 @@
 #include <string.h>
 #include "poulsback_vm_layout.h"
 #include "poulsback_twod.h"
-#include "psb_reg.h"
-#include "probe-mask.current.inc"
 
 typedef uint64_t resource_size_t;
 typedef uint32_t u32;
-typedef uint64_t u64;
+typedef unsigned long long u64;
 typedef uint16_t u16;
 typedef uint8_t u8;
 #define __iomem
@@ -165,7 +163,7 @@ struct mutex {
     unsigned int held, initialized;
 };
 #include "gtt-struct.current.inc"
-struct psb_test_ops {
+struct psb_ops {
     int (*power_up)(struct drm_device *dev);
     int (*restore_regs)(struct drm_device *dev);
     int (*save_regs)(struct drm_device *dev);
@@ -173,6 +171,17 @@ struct psb_test_ops {
     void (*save_crtc)(struct drm_crtc *crtc);
     void (*restore_crtc)(struct drm_crtc *crtc);
     int (*sgx_power)(struct drm_device *dev, bool on);
+    int mmio_size;
+    u32 pgetbl_mask, max_vblank_count;
+    bool (*sleep_supported)(struct drm_device *dev);
+    int (*sleep_window)(struct drm_device *dev, bool resume, u32 *aperture, u32 *window,
+                        bool *unknown);
+    int (*sleep_ports)(struct drm_device *dev, bool resume, bool *unknown);
+    int (*sleep_blank)(struct drm_device *dev);
+    int (*sleep_gtt_wake)(struct drm_device *dev, u32 root, bool *unknown);
+    bool sleep_no_gtt_bars, sleep_pipes_off;
+    int (*hotplug)(struct drm_device *dev);
+    void (*sleep_probe)(struct drm_device *dev);
 };
 struct poulsback_display_owner;
 struct psb_intel_mode_device {
@@ -199,7 +208,7 @@ struct drm_psb_private {
         struct psb_state psb;
     } regs;
     int backlight_duty_cycle;
-    u32 gatt_free_offset, irqmask_lock, poulsback_fifo_lock;
+    u32 irqmask_lock, poulsback_fifo_lock;
     struct page *scratch_page;
     u32 *gtt_map;
     struct mutex gtt_mutex;
@@ -218,16 +227,16 @@ struct drm_psb_private {
         void *header;
         u32 asls;
     } opregion;
-    const struct psb_test_ops *ops;
+    const struct psb_ops *ops;
     u32 *poulsback_sleep_gtt;
     u32 poulsback_sleep_entries;
     u16 poulsback_sleep_gmch;
+    bool cdv_sleep;
     int poulsback_sleep_error;
     bool poulsback_sleeping, poulsback_restored, poulsback_poweroff_entered,
         poulsback_sleep_prepared, poulsback_display_cycling;
     bool poulsback_display_island_unknown;
     struct mutex poulsback_island_lock;
-    u32 bif_reset_fault_clears;
     bool use_msi, poulsback_intx_inhibited, poulsback_intx_original_disabled;
     void *poulsback_pm_i2c_owner;
     unsigned int poulsback_display_users, poulsback_display_bindings;
@@ -273,7 +282,18 @@ static struct {
     bool lid_user, lid_rearm, retire_delayed;
     bool unknown_at_leave; /* the leaving user is a cycle that ended unknown */
 } park;
+/* An overlay with a picture, which leaves after so many waits (0: never). */
 static struct {
+    bool retained;
+    unsigned int leave_after, sleeps;
+} overlay;
+static bool poulsback_overlay_retained(struct drm_device *dev)
+{
+    (void)dev;
+    return overlay.retained;
+}
+static struct {
+    /* Oak Trail; `unsupported`: a board of it whose ports or memory do not admit sleep. */
     bool unsupported, oaktrail, unbound, lost, retained, allocation_error, root_write_ignored;
     bool root_enable_ignored, asls_write_ignored, pci_d3_ignored;
     bool flip_release_queued;
@@ -299,8 +319,7 @@ static struct {
         on_mask;
     unsigned int lid_pauses, lid_resumes, asle_pauses, asle_resumes;
     unsigned int crtc_saves, crtc_restores, display_reads, priority_sets, priority_after;
-    unsigned int port_checks, port_resumes, island_notes, blanks, msac_reads, irq_holds, irq_seals,
-        irq_unseals;
+    unsigned int port_checks, port_resumes, blanks, msac_reads, irq_holds, irq_seals, irq_unseals;
     bool expect_sealed, vblank_disable_pending, apm_mismatch, ospm_mismatch;
     bool bar_read_error, runtime_gmch_read_error, sch_ro_gmch, bsm_write_ignored, intx_ignore_write,
         intx_fail_after_install, intx_fail_after_unseal, intx_lose_after_install, gmch_write_error;
@@ -313,9 +332,6 @@ static struct {
     /* A hibernation image's return (gma_system_restore). */
     unsigned int cache_flushes, console_clears, cursor_loads, mailbox_restores, level_restores;
     struct drm_framebuffer *cursor_loaded;
-    /* Oak Trail pipe B, lit again after the loading kernel's display went off. */
-    u32 pipe_b;
-    unsigned int pipe_b_stops;
     u16 command, saved_command, pmcsr;
     u8 msac;
 } sleep_model;
@@ -463,14 +479,8 @@ static int pci_write_config_word(struct pci_dev *p, int where, u16 value)
     }
     return 0;
 }
-#define PIPEBCONF 0x71008
-#define PIPEBCONF_ENABLE (1U << 31)
 static u32 register_read(struct drm_psb_private *p, u32 where)
 {
-    if (where == PIPEBCONF) {
-        CHECK(sleep_model.oaktrail && !sleep_model.saves);
-        return sleep_model.pipe_b;
-    }
     CHECK(p == &owner && where == PSB_PGETBL_CTL);
     mmio_reads++;
     return pgetbl;
@@ -539,6 +549,8 @@ static u32 ioread32(const u32 *where)
 /* HW-TNC-005: the owned table's RAM: one order-sized block, zeroed, whose
  * cache mode and release order the tests record. */
 #define GFP_KERNEL 0
+#define __GFP_DMA32 0x4u
+#define POULSBACK_VM_GFP (GFP_KERNEL | __GFP_DMA32) /* poulsback_vm_layout.h */
 #define __GFP_ZERO 2U
 #define dev_info(...) message(__VA_ARGS__)
 static __attribute__((unused)) unsigned int get_order(resource_size_t bytes)
@@ -551,7 +563,7 @@ static __attribute__((unused)) unsigned int get_order(resource_size_t bytes)
 static __attribute__((unused)) struct page *alloc_pages(unsigned int gfp, unsigned int order)
 {
     size_t i;
-    CHECK(gfp == (GFP_KERNEL | __GFP_ZERO) && !allocation);
+    CHECK(gfp == (GFP_KERNEL | __GFP_DMA32 | __GFP_ZERO) && !allocation);
     owned_allocs++;
     if (owned_alloc_error)
         return NULL;
@@ -646,16 +658,8 @@ static void release_owner(void);
 /* The real init/reset bodies use only these explicit CPU MMIO boundaries. */
 static bool finish_budget_test;
 static unsigned int finish_budget_calls[2], finish_budget_sleeps;
-static u32 sgx_regs[0x1000 / sizeof(u32)];
-static unsigned int requester_writes, epoch_binds;
-static u32 requester_values[4], last_sgx_read;
-/* psb_spank's BIF_CTRL and SOFT_RESET writes in order (HW-BOOT-005). */
-static u32 spank_log[16][2];
-static unsigned int spank_writes;
+static unsigned int sgx_resets, epoch_binds;
 #define spin_lock_init(p) (*(p) = 0)
-static void wmb(void)
-{
-}
 /* One poll of a framebuffer retirement (a delayed work on the display queue):
  * the last ends it and drops the display user it holds; any other requeues it
  * 5 ms later, which a flush does not wait for. */
@@ -686,54 +690,28 @@ static void msleep(unsigned int milliseconds)
             if (park.unknown_at_leave)
                 owner.poulsback_display_island_unknown = true;
         }
+    } else if (overlay.retained) {
+        CHECK(milliseconds == 5);
+        jiffies += 5;
+        CHECK(++overlay.sleeps <= 201);
+        if (overlay.sleeps == overlay.leave_after)
+            overlay.retained = false;
     } else {
         CHECK(milliseconds == 1);
     }
 }
 static int sgx535_epoch_bind(struct drm_device *dev)
 {
-    CHECK(dev == &owner.dev && last_sgx_read == PSB_CR_BIF_TWOD_REQ_BASE);
+    CHECK(dev == &owner.dev && sgx_resets == 1);
     epoch_binds++;
     return 0;
 }
-static u32 sgx_read(struct drm_psb_private *p, u32 offset)
+static void poulsback_sgx_reset(struct drm_device *dev)
 {
-    CHECK(p == &owner && offset < sizeof(sgx_regs) && !(offset & 3));
-    last_sgx_read = offset;
-    return sgx_regs[offset / sizeof(u32)];
+    CHECK(dev == &owner.dev);
+    sgx_resets++;
 }
-static void sgx_write(struct drm_psb_private *p, u32 value, u32 offset)
-{
-    CHECK(p == &owner && offset < sizeof(sgx_regs) && !(offset & 3));
-    if (offset == PSB_CR_BIF_TWOD_REQ_BASE) {
-        CHECK(requester_writes < 4);
-        requester_values[requester_writes++] = value;
-    }
-    if ((offset == PSB_CR_BIF_CTRL || offset == PSB_CR_SOFT_RESET) && spank_writes < 16) {
-        spank_log[spank_writes][0] = offset;
-        spank_log[spank_writes++][1] = value;
-    }
-    sgx_regs[offset / sizeof(u32)] = value;
-}
-#define PSB_RSGX32(offset) sgx_read(dev_priv, offset)
-#define PSB_WSGX32(value, offset) sgx_write(dev_priv, value, offset)
-/* psb_spank's soft-reset holds: 1 ms each, not a jiffy-rounded msleep. */
-static void spank_hold(unsigned long min, unsigned long max)
-{
-    CHECK(min == 1000 && max == 2000);
-}
-#define usleep_range(min, max) spank_hold(min, max)
-/* psb_spank's BIF pause holds (HW-BOOT-005): 10 us each. */
-static unsigned int spank_pauses;
-static void spank_pause(unsigned long us)
-{
-    CHECK(us == 10);
-    spank_pauses++;
-}
-#define udelay(us) spank_pause(us)
 #include "probe.current.inc"
-#undef udelay
-#undef usleep_range
 
 #define ALIGN(x, a) (((x) + ((a) - 1)) & ~((__typeof__(x))(a) - 1))
 #define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
@@ -791,6 +769,56 @@ static struct psb_gem_object *psb_gem_create(struct drm_device *dev, u64 size, c
     return ret ? (struct psb_gem_object *)(intptr_t)ret : pobj;
 }
 #include "console-stolen.current.inc"
+
+/* A dumb buffer's size, past which no page may be written: the pages asked for hold every row. */
+static u64 dumb_bytes; /* what the object was asked for; 0: never */
+static struct psb_gem_object *dumb_object(struct drm_device *dev, u64 size, const char *name,
+                                          bool stolen, u32 align)
+{
+    static struct psb_gem_object object;
+    (void)dev, (void)name;
+    CHECK(!stolen && align == PAGE_SIZE);
+    dumb_bytes = size;
+    return &object;
+}
+static int drm_gem_handle_create(struct drm_file *file, struct drm_gem_object *obj, u32 *handle)
+{
+    (void)file, (void)obj;
+    *handle = 1;
+    return 0;
+}
+static void drm_gem_object_put(struct drm_gem_object *obj)
+{
+    (void)obj;
+}
+#define psb_gem_create dumb_object
+#include "gem-dumb.current.inc"
+#undef psb_gem_create
+static void dumb_sizes(void)
+{
+    static const struct {
+        u32 width, height, bpp, pitch;
+        u64 size; /* 0: refused */
+    } rows[] = {
+        {1024, 600, 32, 4096, 600 * 4096},
+        {1366, 768, 32, 5504, 1032 * 4096},
+        {1, 1, 1, 64, 4096},
+        {1, 0x03ffffc0, 8, 64, 0xfffff000},
+        /* Each passes DRM's own check, and their rounded sizes do not fit 32 bits. */
+        {1, 0x03ffffc1, 8, 0, 0},
+        {1, 0x04000001, 8, 0, 0},
+        {1, 0xfffff000, 8, 0, 0},
+        {0xffffffc1, 1, 8, 0, 0},
+        {0, 1, 8, 0, 0},
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(rows); i++) {
+        struct drm_mode_create_dumb a = {
+            .width = rows[i].width, .height = rows[i].height, .bpp = rows[i].bpp};
+        dumb_bytes = 0;
+        CHECK(psb_gem_dumb_create(NULL, NULL, &a) == (rows[i].size ? 0 : -EINVAL));
+        CHECK(dumb_bytes == rows[i].size && a.size == rows[i].size && a.pitch == rows[i].pitch);
+    }
+}
 static u32 console_bpp;
 #if LINUX_SERIES < 606
 static int psbfb_create(struct drm_fb_helper *helper, struct drm_fb_helper_surface_size *size)
@@ -811,18 +839,15 @@ struct drm_client_buffer;
 struct drm_format_info {
     u32 bpp;
 };
-#define DRM_FORMAT_MOD_LINEAR 0
 #define SZ_64 64U
 __attribute__((unused)) static u32 drm_mode_legacy_fb_format(u32 bpp, u32 depth)
 {
     CHECK((bpp == 32 && depth == 24) || (bpp == 16 && depth == 16));
     return bpp;
 }
-__attribute__((unused)) static const struct drm_format_info *
-drm_get_format_info(struct drm_device *dev, u32 format, u64 modifier)
+static const struct drm_format_info *drm_format_info(u32 format)
 {
     static struct drm_format_info info;
-    CHECK(dev && !modifier);
     info.bpp = format;
     return &info;
 }
@@ -864,17 +889,11 @@ struct fb_info {
 #define VM_MIXEDMAP 2UL
 #define VM_DONTEXPAND 4UL
 #define VM_DONTDUMP 8UL
-#if LINUX_SERIES >= 606
-#define psb_fbdev_fb_mmap console_mmap
-static const int psb_fbdev_vm_ops;
 static void vm_flags_set(struct vm_area_struct *vma, unsigned long flags)
 {
     vma->vm_flags |= flags;
 }
-#else
-#define psbfb_mmap console_mmap
-static const int psbfb_vm_ops;
-#endif
+static const int psb_fbdev_vm_ops;
 #include "console-mmap.current.inc"
 static void console_mapping(void)
 {
@@ -889,7 +908,7 @@ static void console_mapping(void)
         struct vm_area_struct vma = {.vm_start = 0x10000000UL, .vm_pgoff = rows[i].pgoff};
 
         vma.vm_end = vma.vm_start + rows[i].pages * PAGE_SIZE;
-        CHECK(console_mmap(&info, &vma) == rows[i].ret && !vma.vm_ops == !!rows[i].ret);
+        CHECK(psb_fbdev_mmap(&info, &vma) == rows[i].ret && !vma.vm_ops == !!rows[i].ret);
     }
 }
 
@@ -1271,46 +1290,13 @@ static void requester_domains(void)
         struct psb_gtt physical = owner.gtt;
         size_t display_writes = writes;
         u32 first_pte = owner.gtt_map[0];
-        memset(sgx_regs, 0, sizeof(sgx_regs));
-        requester_writes = epoch_binds = 0;
+        sgx_resets = epoch_binds = 0;
         CHECK(psb_do_init(&owner.dev) == 0);
-        probe_request_bases(&owner);
-        CHECK(sgx_regs[PSB_CR_PDS_EXEC_BASE / sizeof(u32)] == POULSBACK_VM_PDS_EXEC_BASE);
-        CHECK(sgx_regs[PSB_CR_BIF_3D_REQ_BASE / sizeof(u32)] == POULSBACK_VM_3D_REQ_BASE);
-        CHECK(epoch_binds == 1 && requester_writes == 2);
-        CHECK(requester_values[0] == 0xd0000000u && requester_values[1] == 0xd0000000u);
-        CHECK(sgx_regs[PSB_CR_SOFT_RESET / sizeof(u32)] == 0);
+        CHECK(epoch_binds == 1 && sgx_resets == 1);
         CHECK(!memcmp(&physical, &owner.gtt, sizeof(physical)));
         CHECK(owner.gtt.gatt_start == apertures[a] &&
               host_pci.resource[PSB_GATT_RESOURCE].start == apertures[a]);
         CHECK(writes == display_writes && owner.gtt_map[0] == first_pte);
-        /* The same real reset entrypoint must not restore a PCI-derived base. */
-        requester_writes = 0;
-        sgx_regs[PSB_CR_BIF_TWOD_REQ_BASE / sizeof(u32)] = apertures[a];
-        psb_spank(&owner);
-        CHECK(requester_writes == 1 && requester_values[0] == 0xd0000000u);
-        /* HW-BOOT-005: the BIF pauses before the soft reset; a pending fault is
-         * cleared while paused, counted once; the BIF ends unpaused. */
-        for (unsigned int fault = 0; fault < 2; fault++) {
-            const u32 pause = _PSB_CB_CTRL_PAUSE, clear = _PSB_CB_CTRL_CLEAR_FAULT;
-            unsigned int reset_at = 16, i, n = fault ? 3 : 1;
-            spank_writes = spank_pauses = 0;
-            owner.bif_reset_fault_clears = 0;
-            sgx_regs[PSB_CR_BIF_CTRL / sizeof(u32)] = 0;
-            sgx_regs[PSB_CR_BIF_INT_STAT / sizeof(u32)] = fault ? _PSB_CBI_STAT_FAULT_2D : 0;
-            psb_spank(&owner);
-            for (i = 0; i < spank_writes && reset_at == 16; i++)
-                if (spank_log[i][0] == PSB_CR_SOFT_RESET)
-                    reset_at = i;
-            CHECK(reset_at == n);
-            CHECK(spank_log[0][0] == PSB_CR_BIF_CTRL && spank_log[0][1] == pause);
-            if (fault)
-                CHECK(spank_log[1][1] == (pause | clear) && spank_log[2][1] == pause);
-            CHECK(owner.bif_reset_fault_clears == fault && spank_pauses == n);
-            CHECK(!(sgx_regs[PSB_CR_BIF_CTRL / sizeof(u32)] & (pause | clear)));
-        }
-        sgx_regs[PSB_CR_BIF_INT_STAT / sizeof(u32)] = 0;
-        CHECK(!memcmp(&physical, &owner.gtt, sizeof(physical)));
         sgx535_u64 start, end;
         CHECK(!poulsback_vm_class_range(POULSBACK_VM_2D, &start, &end));
         for (unsigned int edge = 0; edge < 2; edge++) {
@@ -1324,7 +1310,7 @@ static void requester_domains(void)
             CHECK(poulsback_twod_plan(&bo, 1, &surface, 1, &op, 1, words, 32, &plan) ==
                   POULSBACK_TWOD_OK);
             CHECK(plan.count == 16 && plan.expected == 4);
-            CHECK((sgx535_u64)sgx_regs[PSB_CR_BIF_TWOD_REQ_BASE / sizeof(u32)] + words[2] == bo.va);
+            CHECK((sgx535_u64)POULSBACK_VM_TWOD_REQ_BASE + words[2] == bo.va);
             CHECK(words[10] == 0); /* The real appended scratch fill addresses the private base. */
             bo.va = edge ? end : start - 4096;
             CHECK(poulsback_twod_plan(&bo, 1, &surface, 1, &op, 1, words, 32, &plan) ==
@@ -1479,17 +1465,18 @@ static int save_regs(struct drm_device *dev)
     CHECK(owner.poulsback_pm_i2c_owner);
     CHECK(!sleep_model.flip_release_queued);
     sleep_model.saves++;
-    if (sleep_model.pipe_b & PIPEBCONF_ENABLE)
-        return -EOPNOTSUPP;
     if (sleep_model.real_panel)
         return psb_save_display_registers(dev);
     return sleep_model.save_error;
 }
+static int psb_power_down(struct drm_device *dev);
 static int power_down(struct drm_device *dev)
 {
     CHECK(dev == &owner.dev && owner.poulsback_sleeping && sleep_model.sgx_off_calls == 1);
     if (owner.use_msi)
         CHECK(sleep_model.command & PCI_COMMAND_INTX_DISABLE);
+    if (!sleep_model.oaktrail)
+        CHECK(!psb_power_down(dev));
     sleep_model.downs++;
     return sleep_model.down_error;
 }
@@ -1540,8 +1527,6 @@ static int sgx_power(struct drm_device *dev, bool on)
     sleep_model.sgx_off_calls++;
     return sleep_model.sgx_off_error;
 }
-static const struct psb_test_ops ops = {power_up,  restore_regs, save_regs, power_down,
-                                        save_crtc, restore_crtc, sgx_power};
 static struct drm_device *pci_get_drvdata(struct pci_dev *p)
 {
     CHECK(p == &host_pci);
@@ -1561,9 +1546,6 @@ static bool psb_gem_retained(struct drm_device *dev)
 struct sgx535_epoch_snapshot {
     bool bound, loss;
 };
-/* Oak Trail: `unsupported` is any board but the admitted Q550 (`oaktrail`). */
-#define IS_MRST(dev) (sleep_model.unsupported || sleep_model.oaktrail)
-#define IS_PSB(dev) (!IS_MRST(dev))
 #define THIS_MODULE (&sleep_model)
 #define SGX535_EPOCH_PM 4
 #define drm_err(...) message(__VA_ARGS__)
@@ -1794,12 +1776,6 @@ static void poulsback_hdmi_sleep(struct drm_device *dev, bool sleep)
 {
     (void)dev;
     (void)sleep;
-}
-static void poulsback_hdmi_pipe_stop(struct drm_device *dev)
-{
-    CHECK(dev == &owner.dev && sleep_model.oaktrail && !sleep_model.saves);
-    sleep_model.pipe_b = 0;
-    sleep_model.pipe_b_stops++;
 }
 static void poulsback_hdmi_reprobe(struct drm_device *dev)
 {
@@ -2042,23 +2018,10 @@ static bool oaktrail_sleep_admitted(struct drm_device *dev)
     CHECK(dev == &owner.dev);
     return sleep_model.oaktrail && !sleep_model.unsupported;
 }
-/* The power ports alone, which the console must not ask for: an Oak Trail board has them. */
-static __attribute__((unused)) bool oaktrail_sleep_supported(struct drm_device *dev)
+static bool psb_sgx_has_island(struct drm_device *dev)
 {
-    return dev == &owner.dev && IS_MRST(dev);
-}
-#include "console-switch.current.inc"
-/* fbdev's console leaves the screen to the PM console switch on each machine that can sleep:
- * its power ports alone do not make an Oak Trail board one. */
-static void console_vt_switch(void)
-{
-    memset(&sleep_model, 0, sizeof(sleep_model));
-    CHECK(!console_skips_vt_switch(&owner.dev));
-    sleep_model.oaktrail = true;
-    CHECK(!console_skips_vt_switch(&owner.dev));
-    sleep_model.unsupported = true;
-    CHECK(console_skips_vt_switch(&owner.dev));
-    memset(&sleep_model, 0, sizeof(sleep_model));
+    CHECK(dev == &owner.dev);
+    return sleep_model.oaktrail;
 }
 static int oaktrail_sleep_ports(struct drm_device *dev, bool resume, bool *unknown)
 {
@@ -2069,11 +2032,6 @@ static int oaktrail_sleep_ports(struct drm_device *dev, bool resume, bool *unkno
         *unknown = true;
     return sleep_model.ports_error;
 }
-static void oaktrail_sleep_islands_note(struct drm_device *dev)
-{
-    CHECK(dev == &owner.dev && sleep_model.oaktrail);
-    sleep_model.island_notes++;
-}
 /* Each chip's own blank, before the display registers return. Their bodies run
  * in test_oaktrail_system_sleep.c and test_psb_sleep_blank.c. */
 static int sleep_blank_model(struct drm_device *dev, bool oaktrail)
@@ -2081,8 +2039,19 @@ static int sleep_blank_model(struct drm_device *dev, bool oaktrail)
     CHECK(dev == &owner.dev && sleep_model.oaktrail == oaktrail && !restore_calls);
     /* HW-DISP-001: the save reads a pipe's registers, so never after its stop. */
     CHECK(sleep_model.saves);
+    /* A wake, after the power-down, has the power back first: Cedarview's self-refresh goes off
+     * with it. */
+    CHECK(power_calls || !sleep_model.downs);
     sleep_model.blanks++;
     return sleep_model.blank_error;
+}
+static int psb_sleep_blank(struct drm_device *dev)
+{
+    return sleep_blank_model(dev, false);
+}
+static int oaktrail_sleep_blank(struct drm_device *dev)
+{
+    return sleep_blank_model(dev, true);
 }
 void gma_display_put(struct drm_device *dev);
 /* The atomic helpers the loader of an image turns its display off and on with. */
@@ -2180,14 +2149,59 @@ static void gma_acpi_backlight_restore(struct drm_device *dev)
     gma_display_put(dev);
     sleep_model.level_restores++;
 }
-#define oaktrail_sleep_blank(dev) sleep_blank_model((dev), true)
-#define psb_sleep_blank(dev) sleep_blank_model((dev), false)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 #include "power-resume.current.inc"
+#include "sleep-chips.current.inc"
 #pragma GCC diagnostic pop
-#undef oaktrail_sleep_blank
-#undef psb_sleep_blank
+/* A process may not call this: the interrupt handler's locks do not keep the interrupt out. */
+static int hotplug_interrupt(struct drm_device *dev)
+{
+    (void)dev;
+    CHECK(!"hotplug called by a sleep");
+    return 0;
+}
+/* The chips' own sleep data and PCI steps over this file's power models. */
+#define MODEL_OPS                                                                                  \
+    .hotplug = hotplug_interrupt, .power_up = power_up, .restore_regs = restore_regs,              \
+    .save_regs = save_regs, .power_down = power_down, .save_crtc = save_crtc,                      \
+    .restore_crtc = restore_crtc, .sgx_power = sgx_power
+static const struct psb_ops ops = {MODEL_OPS, PSB_SLEEP_DATA};
+static const struct psb_ops oaktrail_ops = {MODEL_OPS, OAKTRAIL_SLEEP_DATA};
+/* Reads the outputs again: with the pipes back and the poll on, which the probe needs. */
+static unsigned int probes;
+/* The driver's own refuses every board; what follows a sleep that it admits is tested here. */
+static bool cdv_sleep_supported(struct drm_device *dev)
+{
+    return dev == &owner.dev && owner.cdv_sleep;
+}
+
+static void cdv_sleep_probe(struct drm_device *dev)
+{
+    CHECK(dev == &owner.dev && !owner.poulsback_sleep_prepared && !owner.poulsback_quiesced);
+    CHECK(sleep_model.poll_enables == sleep_model.poll_disables);
+    probes++;
+}
+static const struct psb_ops cdv_ops = {MODEL_OPS, .sleep_probe = cdv_sleep_probe, CDV_SLEEP_DATA};
+#include "console-switch.current.inc"
+/* fbdev's console leaves the screen to the PM console switch on each machine that can sleep:
+ * its power ports alone do not make an Oak Trail board one. */
+static void console_vt_switch(void)
+{
+    static const struct psb_ops none = {MODEL_OPS};
+    memset(&sleep_model, 0, sizeof(sleep_model));
+    owner.ops = &none;
+    CHECK(console_skips_vt_switch(&owner.dev));
+    owner.ops = &ops;
+    CHECK(!console_skips_vt_switch(&owner.dev));
+    owner.ops = &oaktrail_ops;
+    sleep_model.oaktrail = true;
+    CHECK(!console_skips_vt_switch(&owner.dev));
+    sleep_model.unsupported = true;
+    CHECK(console_skips_vt_switch(&owner.dev));
+    memset(&sleep_model, 0, sizeof(sleep_model));
+    owner.ops = NULL;
+}
 #undef WARN_ON
 
 /* Compile the applied PCI and PM initializers over typed host boundaries. */
@@ -2534,7 +2548,7 @@ static void display_finish_budget(void)
  * its stolen pages (psb_modeset_init), on Poulsbo and Oak Trail alike, before psbfb_probe sizes
  * the console against all of stolen memory and psbfb_create allocates it there. 32 bpp needs
  * the console beside the cursors; a console that fits stolen memory but not beside them gets
- * no buffer at all before Linux 7.3 and 16 bpp from there on; below that 16 bpp, whose typed
+ * no buffer at all on Linux 6.1 and 16 bpp on every other series; below that 16 bpp, whose typed
  * shows display_pitch_join refuses; below 16 bpp beside the cursors, no console. */
 static void console_stolen(void)
 {
@@ -2543,7 +2557,7 @@ static void console_stolen(void)
     static struct drm_fb_helper helper = {.dev = &owner.dev, .client = {&owner.dev, NULL}};
     static const unsigned int chip_crtcs[] = {PSB_CRTC_CURSORS, OAKTRAIL_CRTC_CURSORS};
     const size_t count = sizeof(panels) / sizeof(panels[0]);
-    const bool retry = LINUX_SERIES >= 703;
+    const bool retry = LINUX_SERIES != 601;
     reset(256, 64);
     host_pci.resource[PSB_GATT_RESOURCE].start = 0xD0000000UL;
     host_pci.resource[PSB_GATT_RESOURCE].end = 0xD0000000UL + (256UL << 20) - 1;
@@ -2582,6 +2596,7 @@ static void console_stolen(void)
     release_owner();
 }
 
+/* An APERTURE_MB of 0: a chip without BARs for its aperture and page table. */
 static void sleep_prepared_for(unsigned int aperture_mb)
 {
     memset(&sleep_model, 0, sizeof(sleep_model));
@@ -2589,9 +2604,12 @@ static void sleep_prepared_for(unsigned int aperture_mb)
     snapshot_bad_read = snapshot_bad_persistent = asls_read_error = false;
     snapshot_bad_reads = 0;
     memset(&park, 0, sizeof(park));
+    memset(&overlay, 0, sizeof(overlay));
     jiffies = 0;
-    unsigned int pages = aperture_mb / 4;
-    reset(aperture_mb, pages);
+    unsigned int pages = aperture_mb ? aperture_mb / 4 : 64;
+    reset(aperture_mb, aperture_mb ? pages : 0);
+    if (!aperture_mb)
+        host_pci.resource[PSB_GTT_RESOURCE].start = host_pci.resource[PSB_GATT_RESOURCE].start = 0;
     owner.dev.mode_config.poll_running = true;
     sleep_model.stolen = 0x3f800000U;
     pgetbl = sleep_model.stolen + SZ_8M - (pages << PAGE_SHIFT);
@@ -2639,6 +2657,7 @@ static void sleep_prepare_cancel(void)
         sleep_prepared();
         switch (failure) {
         case 0:
+            owner.ops = &oaktrail_ops;
             sleep_model.unsupported = true;
             break;
         case 1:
@@ -2668,6 +2687,7 @@ static void sleep_prepare_cancel(void)
             break;
         case 9:
             /* The board is named before the state: deep sleep would not work here either. */
+            owner.ops = &oaktrail_ops;
             sleep_model.unsupported = true;
             pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
             break;
@@ -2788,7 +2808,7 @@ static void sleep_cancel_before_power(void)
             sleep_model.allocation_error = true;
             break;
         case 3:
-            sleep_model.save_error = -EIO;
+            sleep_model.save_error = -ENOMEM; /* -EIO holds */
             break;
         case 4:
             sleep_model.suspend_error = -ETIMEDOUT;
@@ -2797,11 +2817,10 @@ static void sleep_cancel_before_power(void)
             sleep_model.pci_save_error = -ENOMEM;
             break;
         }
-        int expected = failure < 2                    ? -ENODEV
-                       : failure == 2 || failure == 6 ? -ENOMEM
-                       : failure == 3                 ? -EIO
-                       : failure == 4                 ? -ETIMEDOUT
-                                                      : -EBUSY;
+        int expected = failure < 2    ? -ENODEV
+                       : failure == 4 ? -ETIMEDOUT
+                       : failure == 5 ? -EBUSY
+                                      : -ENOMEM;
         CHECK(gma_system_suspend(&host_pci.dev) == expected);
         CHECK(!host_pci.state_saved && !sleep_model.pci_suspends);
         CHECK(sleep_model.pci_saves == (failure == 4 || failure == 6));
@@ -3521,6 +3540,7 @@ static void sleep_prepared_q550(void)
 {
     sleep_prepared_for(256);
     sleep_model.oaktrail = true;
+    owner.ops = &oaktrail_ops;
     host_pci.length[PSB_MMIO_RESOURCE] = 0x100000U;
 }
 
@@ -3576,12 +3596,12 @@ static void quiesce_not_for_suspend(void)
     gma_display_put(&owner.dev);
     release_owner();
 
-    /* Nor does its suspend stop a lit pipe B: it refuses, as ever. */
+    /* Nor does it change what Oak Trail's save says of a lit pipe B. */
     sleep_prepared_q550();
     gma_pm_notifier.notifier_call(&gma_pm_notifier, PM_RESTORE_PREPARE, NULL);
-    sleep_model.pipe_b = PIPEBCONF_ENABLE;
+    sleep_model.save_error = -EOPNOTSUPP;
     CHECK(!gma_system_prepare(&host_pci.dev));
-    CHECK(gma_system_suspend(&host_pci.dev) == -EOPNOTSUPP && !sleep_model.pipe_b_stops);
+    CHECK(gma_system_suspend(&host_pci.dev) == -EOPNOTSUPP);
     /* The refusal names its reason, as every other one. */
     CHECK(sleep_model.uevents == 1 && !strcmp(sleep_model.uevent, "POULSBACK_SLEEP=hdmi"));
     gma_system_complete(&host_pci.dev);
@@ -3637,13 +3657,11 @@ static void quiesce_cycles(void)
         /* The bounded wait still runs for a user that stays. */
         CHECK(park.expiry_logs == (c == NOT_LOADING || c == OFF_FAILS || c == USERS_STAY));
         if (!refused) {
-            /* The loading kernel's freeze stops what is still lit: Poulsbo's
-             * pipes after the save, where a failure does not refuse, and Oak
-             * Trail's pipe B before it (its power_down stops pipe A). */
-            sleep_model.pipe_b = oaktrail ? PIPEBCONF_ENABLE : 0;
+            /* The loading kernel's freeze stops what is still lit after the
+             * save, where Poulsbo's failure does not refuse. */
             sleep_model.blank_error = c == STOP_FAILS ? -EIO : 0;
             CHECK(!quiesce.ons && !gma_system_freeze(&host_pci.dev));
-            CHECK(sleep_model.blanks == !oaktrail && sleep_model.pipe_b_stops == oaktrail);
+            CHECK(sleep_model.blanks == !oaktrail);
             CHECK(sleep_model.downs == 1);
             sleep_model.blank_error = 0;
             CHECK(!gma_system_resume(&host_pci.dev) && !quiesce.ons);
@@ -3725,7 +3743,6 @@ static void hibernate_cycles(void)
         hibernate_prepared(oaktrail);
         CHECK(!gma_system_freeze(&host_pci.dev));
         CHECK(sleep_model.pmcsr == PCI_D0 && host_pci.state_saved && sleep_model.downs == 1);
-        CHECK(sleep_model.island_notes == oaktrail);
         CHECK(!gma_system_resume(&host_pci.dev));
         host_pci.state_saved = false;
         hibernate_finish(false);
@@ -3809,7 +3826,7 @@ static void sleep_q550_success(void)
             gmch &= (u16)~_PSB_GMCH_ENABLED;
         CHECK(!gma_system_suspend(&host_pci.dev));
         CHECK(sleep_model.port_checks == 1 && !sleep_model.port_resumes && !sleep_model.msac_reads);
-        CHECK(sleep_model.island_notes == 1 && !sleep_model.blanks && sleep_model.downs == 1);
+        CHECK(!sleep_model.blanks && sleep_model.downs == 1);
         CHECK(sleep_model.sgx_off_calls == 1 && !island_handovers && qos_adds == (cycle == 2) &&
               !qos_removes);
         CHECK(owner.poulsback_sleep_entries == owner.gtt.gatt_pages);
@@ -3892,6 +3909,155 @@ static void sleep_q550_failures(void)
     }
 }
 
+/* Cedarview: no BAR for the aperture or its page table, which has room for more entries than the
+ * aperture has pages, and an enable bit that reads 0. */
+static void sleep_prepared_cdv(void)
+{
+    sleep_prepared_for(0);
+    CHECK(owner.gtt.gtt_pages == 64 && owner.gtt.gatt_pages == 32768 && capacity == 65536);
+    owner.ops = &cdv_ops;
+    owner.cdv_sleep = true;
+    host_pci.length[PSB_MMIO_RESOURCE] = SZ_1M;
+    pgetbl &= PAGE_MASK;
+    sleep_model.root_enable_ignored = true;
+    memset(&quiesce, 0, sizeof(quiesce));
+    kept_crtc = (struct drm_crtc_state){.enable = true};
+    probes = 0;
+}
+
+/* A picture on the overlay refuses the sleep with the pipes lit and nothing taken. One that just
+ * went off does not, nor one on a chip that keeps its pipes, nor one before a hibernation image. */
+static void sleep_overlay(void)
+{
+    sleep_prepared_cdv();
+    overlay.retained = true;
+    CHECK(gma_system_prepare(&host_pci.dev) == -EBUSY && overlay.sleeps == 201);
+    CHECK(!quiesce.offs && !quiesce.ons && !owner.poulsback_quiesced && !probes);
+    CHECK(!owner.poulsback_sleep_prepared && !sleep_model.prepares && !sleep_model.uevents);
+    CHECK(!sleep_model.poll_disables && !sleep_model.lid_pauses && !park.sleeps);
+    CHECK(!sleep_model.module_refs && !sleep_model.device_refs && !sleep_model.allocations);
+    gma_system_complete(&host_pci.dev);
+    CHECK(!quiesce.ons && !sleep_model.poll_enables && !gma_display_get(&owner.dev));
+    gma_display_put(&owner.dev);
+    /* The next attempt, the picture gone. */
+    overlay.leave_after = 3;
+    overlay.sleeps = 0;
+    CHECK(!gma_system_prepare(&host_pci.dev) && overlay.sleeps == 3 && quiesce.offs == 1);
+    gma_system_complete(&host_pci.dev);
+    CHECK(quiesce.ons == 1);
+    release_owner();
+
+    sleep_prepared();
+    memset(&quiesce, 0, sizeof(quiesce));
+    overlay.retained = true;
+    CHECK(!gma_system_prepare(&host_pci.dev) && !overlay.sleeps && !quiesce.offs);
+    gma_system_complete(&host_pci.dev);
+    release_owner();
+
+    sleep_prepared_cdv();
+    overlay.retained = true;
+    pm_suspend_target_state = PM_SUSPEND_ON;
+    gma_pm_notifier.notifier_call(&gma_pm_notifier, PM_RESTORE_PREPARE, NULL);
+    CHECK(!gma_system_prepare(&host_pci.dev) && !overlay.sleeps && quiesce.offs == 1);
+    gma_system_complete(&host_pci.dev);
+    gma_pm_notifier.notifier_call(&gma_pm_notifier, PM_POST_RESTORE, NULL);
+    release_owner();
+}
+
+/* Every sleep turns the pipes off before the gate closes, and complete lights them again: after
+ * the wake, after a refusal, but not on a held device. */
+static void sleep_cedarview(void)
+{
+    /* The base that the firmware left at 0 is written back; one left alone is not. */
+    for (unsigned int lost = 0; lost < 2; lost++) {
+        sleep_prepared_cdv();
+        CHECK(!gma_display_get(&owner.dev)); /* the lit pipe's; its mode set gives it back */
+        CHECK(!gma_system_prepare(&host_pci.dev));
+        CHECK(quiesce.offs == 1 && owner.poulsback_quiesced);
+        CHECK(!gma_system_suspend(&host_pci.dev));
+        CHECK(sleep_model.pci_suspends == 1 && owner.poulsback_sleep_entries == 32768);
+        pci_core_resume();
+        memset(owner.gtt_map, 0, (size_t)owner.gtt.gatt_pages * sizeof(u32));
+        pgetbl = 0;
+        if (lost)
+            sleep_model.stolen = 0;
+        CHECK(!gma_system_resume(&host_pci.dev));
+        CHECK(sleep_model.bsm_writes == lost && sleep_model.stolen == owner.stolen_base);
+        CHECK(pgetbl == owner.gtt.gtt_phys_start && !sleep_model.msac_reads);
+        for (u32 i = 0; i < capacity; i++)
+            CHECK(owner.gtt_map[i] ==
+                  (i < owner.gtt.gatt_pages ? ((i << PAGE_SHIFT) | 1U) : 0xdeadbeefU));
+        CHECK(restore_calls == 1 && irq_calls == 1 && !sleep_model.losses && !quiesce.ons);
+        CHECK(!probes);
+        gma_system_complete(&host_pci.dev);
+        CHECK(quiesce.ons == 1 && quiesce.puts == 1 && !owner.poulsback_quiesced && probes == 1);
+        CHECK(!sleep_model.module_refs && !sleep_model.device_refs);
+        release_owner();
+    }
+
+    /* A board that the load did not admit keeps its picture. */
+    sleep_prepared_cdv();
+    owner.cdv_sleep = false;
+    CHECK(gma_system_prepare(&host_pci.dev) == -EOPNOTSUPP && !quiesce.offs);
+    CHECK(!strcmp(sleep_model.uevent, "POULSBACK_SLEEP=board"));
+    release_owner();
+
+    /* Pipes that do not go off refuse; an engine that refuses gets them lit again. */
+    sleep_prepared_cdv();
+    quiesce.off_error = -ENOMEM;
+    CHECK(gma_system_prepare(&host_pci.dev) == -EBUSY);
+    CHECK(!owner.poulsback_quiesced && !owner.poulsback_sleep_prepared && !sleep_model.prepares);
+    quiesce.off_error = 0;
+    sleep_model.prepare_error = -ETIMEDOUT;
+    CHECK(gma_system_prepare(&host_pci.dev) == -ETIMEDOUT);
+    CHECK(quiesce.offs == 2 && quiesce.ons == 1 && !owner.poulsback_quiesced);
+    release_owner();
+
+    sleep_overlay();
+
+    /* A cached table with less room than the aperture has pages. */
+    sleep_prepared_cdv();
+    CHECK(!gma_system_prepare(&host_pci.dev));
+    owner.gtt.gtt_pages = 31;
+    CHECK(gma_system_suspend(&host_pci.dev) == -ENODEV && !config_reads && !sleep_model.irq_seals);
+    gma_system_complete(&host_pci.dev);
+    CHECK(quiesce.ons == 1);
+    owner.gtt.gtt_pages = 64;
+    release_owner();
+
+    /* The firmware's own table, base or graphics control: held, and dark. */
+    for (unsigned int c = 0; c < 3; c++) {
+        sleep_prepared_cdv();
+        CHECK(!gma_system_prepare(&host_pci.dev));
+        CHECK(!gma_system_suspend(&host_pci.dev));
+        pci_core_resume();
+        if (c == 0)
+            pgetbl -= SZ_1M;
+        if (c == 1)
+            sleep_model.stolen -= SZ_1M;
+        if (c == 2)
+            gmch ^= 0x10;
+        size_t table_writes = writes;
+        CHECK(gma_system_resume(&host_pci.dev) == (c == 2 ? -EIO : -ENODEV));
+        CHECK(writes == table_writes && !restore_calls && !irq_calls);
+        sleep_held();
+        CHECK(!quiesce.ons && !probes);
+    }
+
+    /* Held before any power goes: the pipes stay off all the same, until the reboot. */
+    sleep_prepared_cdv();
+    CHECK(!gma_system_prepare(&host_pci.dev));
+    sleep_model.save_error = -EIO;
+    CHECK(gma_system_suspend(&host_pci.dev) == -EIO && owner.poulsback_sleep_error == -EIO);
+    CHECK(!sleep_model.downs && !sleep_model.pci_suspends && sleep_model.losses == 1);
+    gma_system_complete(&host_pci.dev);
+    CHECK(owner.poulsback_quiesced && !quiesce.ons && !probes);
+    CHECK(sleep_model.module_refs == 1 && sleep_model.device_refs == 1);
+    kvfree(owner.poulsback_sleep_gtt); /* host-only */
+    owner.poulsback_sleep_gtt = NULL;
+    release_owner();
+}
+
 /* The stolen base reset by firmware is restored at resume; a moved
  * or all-ones base holds with no write, and so does a write the chip ignores.
  * Graphics control must match its suspend-time word, the enable bit aside,
@@ -3958,7 +4124,7 @@ static void sleep_q550_power_and_refusal(void)
         CHECK(gma_system_suspend(&host_pci.dev) == -ETIMEDOUT);
         CHECK(sleep_model.sgx_off_calls == 1 && sleep_model.downs == c &&
               !sleep_model.pci_suspends);
-        CHECK(!sleep_model.island_notes && sleep_model.port_checks == 1);
+        CHECK(sleep_model.port_checks == 1);
         sleep_held();
     }
     sleep_prepared_q550();
@@ -3968,7 +4134,7 @@ static void sleep_q550_power_and_refusal(void)
     CHECK(!sleep_model.losses && !owner.poulsback_sleeping && !owner.poulsback_sleep_gtt);
     CHECK(sleep_model.allocations == sleep_model.frees && sleep_model.irq_cancel_publishes == 1);
     CHECK(!sleep_model.sgx_off_calls && !sleep_model.downs && !sleep_model.pci_suspends);
-    CHECK(sleep_model.port_checks == 1 && !sleep_model.blanks && !sleep_model.island_notes);
+    CHECK(sleep_model.port_checks == 1 && !sleep_model.blanks);
     CHECK(!owner.poulsback_sleep_gmch);
     gma_system_complete(&host_pci.dev);
     CHECK(!sleep_model.module_refs && !sleep_model.device_refs);
@@ -3991,7 +4157,7 @@ static void sleep_q550_gmch_unreadable(void)
         CHECK(sleep_model.pci_pins == 1 && sleep_model.losses == 1 && sleep_model.irq_holds == 1);
         CHECK(!sleep_model.sgx_off_calls && !sleep_model.downs && !sleep_model.pci_suspends);
         CHECK(!owner.poulsback_sleep_gtt && !sleep_model.allocations && !sleep_model.saves);
-        CHECK(!owner.poulsback_sleep_gmch && !sleep_model.island_notes);
+        CHECK(!owner.poulsback_sleep_gmch);
         gma_system_complete(&host_pci.dev);
         CHECK(sleep_model.module_refs == 1 && sleep_model.device_refs == 1);
         sleep_model.runtime_gmch_read_error = false;
@@ -4143,12 +4309,13 @@ static void sleep_panel_restore(bool on, int expected, int pipe)
     }
 }
 
-/* A device outside the admitted SCH scope (Oak Trail, 4102) is refused before
- * any engine, GTT, PCI configuration or register access, and resume is a no-op. */
+/* A chip whose ops have no system sleep (Tunnel Creek) is refused before any engine, GTT, PCI configuration or register access, and resume is a no-op. */
 static void sleep_unsupported_untouched(void)
 {
+    static const struct psb_ops none = {MODEL_OPS};
+
     sleep_prepared();
-    sleep_model.unsupported = true;
+    owner.ops = &none;
     CHECK(gma_system_prepare(&host_pci.dev) == -EOPNOTSUPP);
     CHECK(gma_system_suspend(&host_pci.dev) == -EOPNOTSUPP);
     CHECK(!gma_system_resume(&host_pci.dev));
@@ -4484,6 +4651,7 @@ static void display_retire_dates(void)
     const struct {
         u32 stored, unmap_frame;
     } cases[] = {{0x1234, 0}, {0, 2}, {1, 0}, {0xffffff, 1}, {0xfffffe, 0}};
+    owner.ops = &ops;
     o.window.dev = &owner.dev;
     o.window.lock.initialized = 1;
     shown.window = old.window = &o.window;
@@ -4652,6 +4820,7 @@ int main(int argc, char **argv)
     console_mapping();
     display_pitch_join();
     console_stolen();
+    dumb_sizes();
     console_vt_switch();
     display_windows();
     panel_duty();
@@ -4689,6 +4858,7 @@ int main(int argc, char **argv)
     hibernate_cycles();
     quiesce_cycles();
     quiesce_not_for_suspend();
+    sleep_cedarview();
     sleep_q550_success();
     sleep_q550_failures();
     sleep_q550_config_words();

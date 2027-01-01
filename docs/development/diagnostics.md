@@ -90,8 +90,8 @@ not by themselves classify GPU completion or authorize resource release.
 For userspace, `POULSBACK_TRACE=1` enables Mesa driver decision and timing
 messages on stderr, among them each vertex program's and each linked fragment variant's
 instruction words (`vs: program`, `fs: variant`; a fragment variant with its epilogue key's
-blend, alpha test, logic, stencil_pt, target and colour mask, marked `(alpha-dead body)` for
-that body).
+blend, alpha test, logic, stencil_pt, `two_sided` where it is set, target and colour mask,
+marked `(alpha-dead body)` for that body).
 
 Refusals also report their origin, in every build and with no variable:
 
@@ -103,7 +103,8 @@ A skipped draw, clear or texture map names its reason once per fragment CSO
 (`poulsback: draw skipped: REASON`), as does a blit skipped because the frame or the framebuffer
 around it was refused. A draw skipped for `the frame writer's refusal` is named once per context.
 A blit or texture copy that no route takes names its reason when it differs
-from the context's previous one of this kind.
+from the context's previous one of this kind; where Mesa's blitter had a draw for it that was
+refused, that is the draw's reason.
 
 An application that turns on `GL_DEBUG_OUTPUT` (`GL_KHR_debug`) gets the same text as a debug
 message of source API, type OTHER and severity NOTIFICATION: in its callback, or in the message log
@@ -217,7 +218,7 @@ Counts are cumulative; a reader takes per-frame rates from `frame` and `t_us`.
 | `upload_bytes` | Bytes written into buffers through explicit flushes and mapped writes, counted at the unmap: those of a `glBegin` program arrive in lumps of up to 512 KiB, as Mesa keeps that buffer mapped from draw to draw |
 | `ws_completed_seq`, `slab_completed_seq` | Job completion the last reap recorded, and the slab's last report |
 | `refused_eN`, `refused_total` | `POULSBACK_REFUSED` calls by errno N, present when nonzero; `refused_e0` holds a value that is no errno |
-| `skipped_draws`, `skipped_clears`, `skipped_blits`, `skipped_maps`, `programs_refused`, `context_stops` | Work with no path, counted per call. A blit may be a draw of Mesa's blitter: when that draw is refused, it counts in `skipped_draws` |
+| `skipped_draws`, `skipped_clears`, `skipped_blits`, `skipped_maps`, `programs_refused`, `context_stops` | Work with no path, counted per call. A blit may be a draw of Mesa's blitter. When that draw is refused and the CPU makes the copy, none of these counts it; without a copy the blit counts once, in `skipped_blits`, for the draw's reason. A mipmap level's draw is no blit: refused, it counts in `skipped_draws`, though the CPU makes the level |
 | `frame_worst_gap_us`, `frame_stalls` | Largest gap between swaps, and gaps of 100 ms or more, since the start |
 | `frame_window_worst_us`, `frame_gap_p99_us` | Largest and 99th-percentile (nearest rank) gap since the previous sample |
 | `draws_gpu`, `vertices_gpu` | The vertex route: the USSE ([GPU vertex shading](../internals/mesa/draw-state.md#gpu-vertex-shading)) counts each accepted subdraw and its vertices. There is no CPU vertex route; a refused vertex program's draws are `skipped_draws` |

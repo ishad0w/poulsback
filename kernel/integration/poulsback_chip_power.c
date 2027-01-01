@@ -20,7 +20,7 @@
 
 #include "poulsback_errsite.h"
 #include "poulsback_hdmi.h"
-#include "poulsback_teardown.h"
+#include "poulsback_sgx.h"
 #include "psb_drv.h"
 #include "psb_intel_reg.h"
 #include "psb_reg.h"
@@ -191,7 +191,7 @@ bool oaktrail_sleep_supported(struct drm_device *dev)
 {
 	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
 
-	return IS_MRST(dev) && dev_priv->apm_base && dev_priv->ospm_base;
+	return dev_priv->apm_base && dev_priv->ospm_base;
 }
 
 /* Whether system sleep is admitted: the ports, and the BAR sizes and stolen
@@ -263,7 +263,6 @@ static void oaktrail_power_bases(struct drm_device *dev)
 			 (u16)apm, (u16)ospm, why);
 		return;
 	}
-	dev_priv->apm_reg = apm;
 	dev_priv->apm_base = (u16)apm;
 	dev_priv->ospm_base = (u16)ospm;
 	drm_info(dev, "Oak Trail ports APM 0x%04x OSPM 0x%04x\n", dev_priv->apm_base,
@@ -333,7 +332,80 @@ int oaktrail_sleep_ports(struct drm_device *dev, bool resume, bool *unknown)
 	return 0;
 }
 
-/* The islands as the platform enters S3 (evidence line, ports only). */
+/* What a wake may lose of the PCI configuration that the PCI core does not restore. A suspend saves
+ * the graphics control word, for that suspend only: a cancel and a finished resume clear it
+ * (gmch_sleep_gtt_wake writes it back). The stolen base may come back as 0; it is written back. */
+int gmch_sleep_config(struct drm_device *dev, bool resume, bool *unknown)
+{
+	struct drm_psb_private *p = to_drm_psb_private(dev);
+	struct pci_dev *pci = to_pci_dev(dev->dev);
+	u32 stolen;
+	u16 gc;
+	int ret;
+
+	if (resume) {
+		ret = pci_read_config_dword(pci, PSB_BSM, &stolen);
+		if (!ret && !stolen && p->stolen_base)
+			ret = pci_write_config_dword(pci, PSB_BSM, p->stolen_base);
+	} else {
+		ret = pci_read_config_word(pci, PSB_GMCH_CTRL, &gc);
+		if (!ret && gc == U16_MAX)
+			ret = -EIO;
+		if (!ret)
+			p->poulsback_sleep_gmch = gc;
+	}
+	if (ret) {
+		*unknown = true;
+		return POULSBACK_ERRSITE(pcibios_err_to_errno(ret));
+	}
+	return 0;
+}
+
+/* The Q550/C's fixed BARs and 8 MiB stolen window (HW-GMA600-001, -008), the only
+ * layout oaktrail_sleep_admitted lets through. */
+int oaktrail_sleep_window(struct drm_device *dev, bool resume, u32 *aperture, u32 *window,
+			  bool *unknown)
+{
+	*aperture = SZ_256M;
+	*window = SZ_8M;
+	return gmch_sleep_config(dev, resume, unknown);
+}
+
+/* Graphics control as suspend saved it, apart from the enable; anything else (a
+ * stolen-size field) is unknown. */
+static int gmch_sleep_check(struct drm_device *dev, bool *unknown)
+{
+	u16 saved = to_drm_psb_private(dev)->poulsback_sleep_gmch, gc;
+	int ret = pci_read_config_word(to_pci_dev(dev->dev), PSB_GMCH_CTRL, &gc);
+
+	if (ret)
+		return pcibios_err_to_errno(ret);
+	if (gc == U16_MAX || ((gc ^ saved) & ~_PSB_GMCH_ENABLED)) {
+		*unknown = true;
+		return -EIO;
+	}
+	return 0;
+}
+
+/* The table enable, then the saved graphics control word with its enable, before
+ * any display register restore. */
+int gmch_sleep_gtt_wake(struct drm_device *dev, u32 root, bool *unknown)
+{
+	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
+	int ret = gmch_sleep_check(dev, unknown);
+
+	if (ret)
+		return POULSBACK_ERRSITE(ret);
+	PSB_WVDC32(root, PSB_PGETBL_CTL);
+	ret = pci_write_config_word(to_pci_dev(dev->dev), PSB_GMCH_CTRL,
+				    dev_priv->poulsback_sleep_gmch | _PSB_GMCH_ENABLED);
+	if (ret)
+		return POULSBACK_ERRSITE(pcibios_err_to_errno(ret));
+	ret = gmch_sleep_check(dev, unknown);
+	return ret ? POULSBACK_ERRSITE(ret) : 0;
+}
+
+/* The islands before the function enters D3hot (ports only). */
 void oaktrail_sleep_islands_note(struct drm_device *dev)
 {
 	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
@@ -342,23 +414,11 @@ void oaktrail_sleep_islands_note(struct drm_device *dev)
 		 inl(dev_priv->apm_base + PSB_APM_STS), inl(dev_priv->ospm_base + PSB_PM_SSS));
 }
 
-/* Poulsbo's power-on clock gating, every unit's clock on, before the probe's
- * reset. Only CLKGATECTL is written: CLKGATECTLOVR keeps the value the
- * firmware left. */
-static void oaktrail_sgx_clocks(struct drm_device *dev)
-{
-	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
-	const struct poulsback_teardown_write *w =
-		&poulsback_teardown_clock_gating[POULSBACK_TEARDOWN_CLOCK_GATING_WRITES - 1];
-
-	PSB_WSGX32(w->value, w->offset);
-	PSB_RSGX32(PSB_CR_CLKGATECTL);
-}
-
 /* The graphics island: off is APM_CMD bits 1:0 = 3, on is 0, each confirmed in
  * APM_STS. Power-up leaves the SGX at its reset values, so the clock gating
  * follows; psb_sgx_power restores the rest. An island the engine's idle
- * power-down already cut is not cut again. */
+ * power-down already cut is not cut again. Only CLKGATECTL is written:
+ * CLKGATECTLOVR keeps the value the firmware left. */
 static int oaktrail_sgx_island(struct drm_device *dev, bool on)
 {
 	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
@@ -378,7 +438,7 @@ static int oaktrail_sgx_island(struct drm_device *dev, bool on)
 		ret = oaktrail_set_island(dev, port + PSB_APM_CMD, port + PSB_APM_STS,
 					  PSB_PWRGT_GFX_MASK, on, false);
 	if (!ret && on)
-		oaktrail_sgx_clocks(dev);
+		poulsback_sgx_clocks(dev, false);
 	return ret;
 }
 
@@ -414,7 +474,7 @@ void oaktrail_init_pm(struct drm_device *dev)
 {
 	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
 
-	oaktrail_sgx_clocks(dev);
+	poulsback_sgx_clocks(dev, false);
 	oaktrail_power_bases(dev);
 	/* The islands as the firmware handed them over, for teardown. */
 	dev_priv->apm_sts_load =
@@ -505,5 +565,43 @@ int psb_sleep_blank(struct drm_device *dev)
 		if ((conf[pipe] & PIPEACONF_ENABLE) &&
 		    (REG_READ(dev_priv->regmap[pipe].conf) & PIPEACONF_ENABLE))
 			return POULSBACK_ERRSITE(-EIO);
+	return 0;
+}
+
+/* SCH datasheet sections 9.4.8–11, 9.4.16 and 9.4.18–19. */
+#define SCH_MSAC 0x62
+#define SCH_MSAC_APERTURE 0x3
+#define SCH_GC_GMS_SHIFT 4
+#define SCH_GC_GMS_MASK 0x7
+
+/* The aperture and the stolen window that the SCH's configuration names. */
+int psb_sleep_window(struct drm_device *dev, bool resume, u32 *aperture, u32 *window, bool *unknown)
+{
+	static const u32 allocations[] = {0, SZ_1M, SZ_4M, SZ_8M};
+	struct pci_dev *pci = to_pci_dev(dev->dev);
+	u32 gms;
+	u16 gc;
+	u8 msac;
+	int ret;
+
+	ret = pci_read_config_byte(pci, SCH_MSAC, &msac);
+	if (!ret)
+		ret = pci_read_config_word(pci, PSB_GMCH_CTRL, &gc);
+	if (ret)
+		return POULSBACK_ERRSITE(pcibios_err_to_errno(ret));
+	switch (msac & SCH_MSAC_APERTURE) {
+	case 2:
+		*aperture = SZ_256M;
+		break;
+	case 3:
+		*aperture = SZ_128M;
+		break;
+	default:
+		return POULSBACK_ERRSITE(-ENODEV);
+	}
+	gms = (gc >> SCH_GC_GMS_SHIFT) & SCH_GC_GMS_MASK;
+	if (gms >= ARRAY_SIZE(allocations))
+		return POULSBACK_ERRSITE(-ENODEV);
+	*window = allocations[gms];
 	return 0;
 }

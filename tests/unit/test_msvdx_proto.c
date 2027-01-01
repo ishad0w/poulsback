@@ -219,7 +219,8 @@ static void patch_vector(struct vector_file *f, const struct vector_line *l)
     memset(storage + 1 + bytes, 0x77, sizeof(storage) - 1 - bytes);
     memcpy(before, storage, sizeof(storage));
     msvdx_proto_stamp_renders(storage + 1, (uint32_t)(bytes / MSVDX_RENDER_BYTES),
-                              vector_u32(l, "ptd"), vector_u32(l, "ctx"), vector_u32(l, "fence"));
+                              vector_u32(l, "ptd"), vector_u32(l, "ctx"), vector_u32(l, "fence"),
+                              vector_u32(l, "burst"));
     vector_reset(&o);
     emit_bytes(&o, "out", storage + 1, bytes);
     memmove(o.text, o.text + 1, o.used--); /* the only field: no separator */

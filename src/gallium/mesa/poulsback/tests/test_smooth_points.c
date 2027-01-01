@@ -41,12 +41,14 @@ void __wrap_poulsback_metrics_skipped(enum poulsback_metrics_skip what, const ch
     skipped++;
     __real_poulsback_metrics_skipped(what, why);
 }
-int __real_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *, const poulsback_frame_shape *,
+int __real_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *,
+                                        const struct poulsback_frame_shape *,
                                         const struct poulsback_frame_gpu_draw *);
-int __wrap_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *, const poulsback_frame_shape *,
+int __wrap_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *,
+                                        const struct poulsback_frame_shape *,
                                         const struct poulsback_frame_gpu_draw *);
 int __wrap_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *r,
-                                        const poulsback_frame_shape *shape,
+                                        const struct poulsback_frame_shape *shape,
                                         const struct poulsback_frame_gpu_draw *g)
 {
     draws++;
@@ -65,11 +67,12 @@ nir_shader *__wrap_nir_shader_clone(void *owner, const nir_shader *s)
 }
 __typeof__(sgx535_fs_from_nir_reserved) __real_sgx535_fs_from_nir_reserved,
     __wrap_sgx535_fs_from_nir_reserved;
-enum sgx535_fs_status __wrap_sgx535_fs_from_nir_reserved(const nir_shader *s, uint32_t reserved,
+enum sgx535_fs_status __wrap_sgx535_fs_from_nir_reserved(uint8_t core, const nir_shader *s,
+                                                         uint32_t reserved,
                                                          struct sgx535_fs_nir *out)
 {
     compiles++;
-    return __real_sgx535_fs_from_nir_reserved(s, reserved, out);
+    return __real_sgx535_fs_from_nir_reserved(core, s, reserved, out);
 }
 /* no vertex program for a point one pixel larger, while set */
 static bool no_larger;

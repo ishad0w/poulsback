@@ -13,6 +13,7 @@
 #include "../../kernel/memory/poulsback_vm.c"
 #include "vm-mocks/poulsback_colour.h"
 #define DEFINE_MUTEX(name) struct mutex name
+#include "../../kernel/engine/poulsback_gpu.c"
 #include "../../kernel/engine/poulsback_scene.c"
 
 #include <stdio.h>
@@ -55,6 +56,8 @@ static unsigned checks, failures;
             fprintf(stderr, "scene check %u line %d: %s\n", checks, __LINE__, #x);                 \
         }                                                                                          \
     } while (0)
+
+static const struct poulsback_gpu_programs *programs; /* of the core that the scenes are for */
 
 static u32 pte_at(struct poulsback_vm *vm, u64 va)
 {
@@ -113,7 +116,7 @@ static void fails_clean(struct poulsback_vm *vm, int error)
     unsigned pages = mock_pages_live, kv = mock_kv_live, n = nodes(vm);
     u64 budget = reserved_bytes;
     int ref = vm->ref.refcount;
-    struct poulsback_scene *scene = poulsback_scene_create(vm);
+    struct poulsback_scene *scene = poulsback_scene_create(vm, programs);
     CHECK(IS_ERR(scene) && PTR_ERR(scene) == error);
     CHECK(mock_pages_live == pages && mock_kv_live == kv && vm->ref.refcount == ref);
     CHECK(reserved_bytes == budget && nodes(vm) == n);
@@ -121,12 +124,13 @@ static void fails_clean(struct poulsback_vm *vm, int error)
 
 int main(void)
 {
-    struct poulsback_vm *vm = poulsback_vm_create(), *held;
+    struct poulsback_vm *vm = poulsback_vm_create(&poulsback_sgx535), *held;
     struct poulsback_scene *scene, *other, *slots[64];
     struct sgx535_engine121_scene sizes;
     u32 count, empty, i;
     unsigned pages;
 
+    programs = poulsback_sgx535.programs;
     CHECK(vm && !sgx535_engine121_scene_build(POULSBACK_SUBMIT_MAX_SIZE, POULSBACK_SUBMIT_MAX_SIZE,
                                               &sizes));
     /* the scene, then the DPM state table's page */
@@ -174,7 +178,7 @@ int main(void)
     /* A scene maps its pages at the lowest free slot; its last put unmaps
      * and frees. */
     pages = mock_pages_live;
-    scene = poulsback_scene_create(vm);
+    scene = poulsback_scene_create(vm, programs);
     CHECK(!IS_ERR(scene) && scene->count == count && scene->vm == vm && vm->ref.refcount == 2);
     CHECK(scene->accounted_bytes == (u64)count * PAGE_SIZE &&
           reserved_bytes == scene->accounted_bytes);
@@ -267,16 +271,25 @@ int main(void)
               empty_holds(scene, 9u | 1u << 16) != 0 && empty_holds(scene, 2u | 1u << 16) != 0);
         CHECK(empty_table_is(scene, empty_holds(scene, 9u | 1u << 16), 9, 1));
     }
+    /* A core whose raster-only jobs walk a box of tiles: no array for them, the state table's
+     * page behind the scene. */
+    CHECK(!poulsback_sgx545.programs->scene(POULSBACK_SUBMIT_MAX_SIZE, POULSBACK_SUBMIT_MAX_SIZE,
+                                            &sizes));
+    other = poulsback_scene_create(vm, poulsback_sgx545.programs);
+    CHECK(!IS_ERR(other) && other->count == 0x43u + 1u &&
+          sgx535_engine121_scene_bytes(&sizes, 2) == 0x43000u &&
+          poulsback_scene_state_table(other) == other->node.start + 0x43000u);
+    poulsback_scene_put(other);
     /* A recreated context's scene while the old one still retires takes the
      * next free slot. */
-    other = poulsback_scene_create(vm);
+    other = poulsback_scene_create(vm, programs);
     CHECK(!IS_ERR(other) && vm->ref.refcount == 3 &&
           other->node.start == POULSBACK_VM_SCENE_VA + POULSBACK_VM_SCENE_SLOT);
     poulsback_scene_put(scene);
     CHECK(vm->ref.refcount == 2 && !pte_at(vm, POULSBACK_VM_SCENE_VA));
     /* With every slot taken the next one fails with -ENOSPC and unwinds. */
     for (i = 0; i < 63; i++) {
-        slots[i] = poulsback_scene_create(vm);
+        slots[i] = poulsback_scene_create(vm, programs);
         CHECK(!IS_ERR(slots[i]));
     }
     fails_clean(vm, -ENOSPC);
@@ -290,7 +303,7 @@ int main(void)
     /* Its context lets it go while a job holds it: until the job's release
      * only jobs hold its bytes, which a charge over the budget may wait for.
      * One its context drops last is never counted. */
-    scene = poulsback_scene_create(vm);
+    scene = poulsback_scene_create(vm, programs);
     CHECK(scene != NULL);
     if (scene) {
         u64 bytes = scene->accounted_bytes;
@@ -300,14 +313,14 @@ int main(void)
         poulsback_scene_put(scene); /* the job's release */
     }
     CHECK(!jobs_only_bytes && !reserved_bytes && vm->ref.refcount == 1);
-    other = poulsback_scene_create(vm);
+    other = poulsback_scene_create(vm, programs);
     poulsback_scene_put_context(other);
     CHECK(!jobs_only_bytes && !reserved_bytes && vm->ref.refcount == 1);
 
     /* A job an SGX recovery retained holds its scene for good: never counted as
      * reclaimable, whether its context went before the retention or after. */
-    scene = poulsback_scene_create(vm);
-    other = poulsback_scene_create(vm);
+    scene = poulsback_scene_create(vm, programs);
+    other = poulsback_scene_create(vm, programs);
     CHECK(scene != NULL && other != NULL);
     if (scene && other) {
         u64 bytes = scene->accounted_bytes;
@@ -327,8 +340,8 @@ int main(void)
 
     /* A frozen address space keeps a scene's pages, node and PTEs (HOLD); the
      * scene drops only its address-space reference. */
-    held = poulsback_vm_create();
-    scene = poulsback_scene_create(held);
+    held = poulsback_vm_create(&poulsback_sgx535);
+    scene = poulsback_scene_create(held, programs);
     CHECK(scene && held->ref.refcount == 2);
     poulsback_vm_freeze();
     pages = mock_pages_live;

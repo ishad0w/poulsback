@@ -4,7 +4,7 @@
  * SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
  */
 
-/* The interrupt route across sleep, and the register and flag of a pipe's vblank. */
+/* The interrupt route across sleep, and the status register of a pipe. */
 #ifndef POULSBACK_IRQ_H
 #define POULSBACK_IRQ_H
 
@@ -25,18 +25,7 @@ static inline u32 gma_pipestat(int pipe)
 	BUG();
 }
 
-/* The IIR bit that carries a pipe's vblank. Oak Trail and Tunnel Creek route
- * pipe B's PIPEBSTAT through the pipe event bit 4; the VSYNC bit 5 does not
- * rise with its output on (HW-GMA600-013, HW-TNC-009). */
-static inline u32 gma_vblank_flag(struct drm_device *dev, unsigned int pipe)
-{
-	if (pipe == 0)
-		return _PSB_VSYNC_PIPEA_FLAG;
-	if (pipe == 1)
-		return IS_MRST(dev) ? _MDFLD_PIPEB_EVENT_FLAG : _PSB_VSYNC_PIPEB_FLAG;
-	return 0;
-}
-
+void gma_irq_route(struct drm_psb_private *dev_priv);
 /* No handler work from here on, until the route is unsealed or published. */
 void gma_irq_seal(struct drm_device *dev);
 /* A HOLD exit's seal: the same exclusion, named for its call sites. */

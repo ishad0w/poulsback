@@ -6,30 +6,26 @@
 #include "poulsback_refuse.h"
 #include "sgx535_engine121.h"
 #include "sgx535_isp_words.h"
-#include "sgx535_mesh.h"
 #include "sgx535_texture_words.h"
-#include "sgx535_vertex.h"
-#include "sgx535_zls.h"
-#include "sgx535_background_internal.h"
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include "poulsback_frame_private.h"
 #include "sgx535_bytes.h"
 
-static const uint32_t fs_class[FS_BOS] = {POULSBACK_BO_CLASS_PDS, POULSBACK_BO_CLASS_CODE,
-                                          POULSBACK_BO_CLASS_CODE, POULSBACK_BO_CLASS_GENERAL};
-static const uint32_t arena_class[ARENAS] = {POULSBACK_BO_CLASS_PDS, POULSBACK_BO_CLASS_CODE,
-                                             POULSBACK_BO_CLASS_CODE};
-static const uint32_t arena_chunk[ARENAS] = {65536u, ARENA_CODE_CHUNK, ARENA_CODE_CHUNK};
+static const uint32_t bo_class[SGX535_FRAME_MEMORIES] = {
+    [SGX535_FRAME_PDS] = POULSBACK_BO_CLASS_PDS,
+    [SGX535_FRAME_VERTEX_CODE] = POULSBACK_BO_CLASS_CODE,
+    [SGX535_FRAME_FRAGMENT_CODE] = POULSBACK_BO_CLASS_CODE,
+    [SGX535_FRAME_VERTICES] = POULSBACK_BO_CLASS_GENERAL};
 /* A code arena's first chunk is CODE_FIRST_CHUNK. */
 static uint32_t arena_bytes(unsigned which, uint32_t chunk)
 {
-    return which == ARENA_PDS ? arena_chunk[which] : code_chunk_bytes(chunk, arena_chunk[which]);
+    return which == SGX535_FRAME_PDS ? 65536u : code_chunk_bytes(chunk, ARENA_CODE_CHUNK);
 }
 static uint32_t arena_chunks(unsigned which)
 {
-    return which == ARENA_PDS ? ARENA_PDS_CHUNKS : ARENA_CHUNKS;
+    return which == SGX535_FRAME_PDS ? ARENA_PDS_CHUNKS : ARENA_CHUNKS;
 }
 
 void poulsback_frame_put(const struct poulsback_frame_bo *bo, uint64_t offset, const void *data,
@@ -51,33 +47,18 @@ void poulsback_frame_put(const struct poulsback_frame_bo *bo, uint64_t offset, c
     memcpy(bo->map + offset, data, bytes);
 }
 
-/* Every scalar of a shape: its identity apart from the uniform words. */
-static void shape_key(const poulsback_frame_shape *s, uint32_t key[SHAPE_KEY])
+/* G and S lie in frames of one state, which has the shape's other fields. */
+static bool group_is(const struct group *g, const struct poulsback_frame_shape *s)
 {
-    const struct sgx535_window_mesh_request *m = &s->scene.foreground;
-    uint32_t n = 0;
-#define K(x) key[n++] = (x)
-    K(s->version), K(s->format), K(s->no_depth), K(s->reserved);
-    K(s->scene.version);
-    K(s->scene.reserved[0]), K(s->scene.reserved[1]);
-    K(m->version), K(m->profile), K(m->core_id), K(m->revision), K(m->width), K(m->height);
-    K(m->order), K(m->interpolation), K(m->uniform_word_count);
-    K(m->reserved[0]), K(m->reserved[1]), K(m->reserved[2]), K(m->cull);
-#undef K
-}
-static bool group_is(const struct group *g, const poulsback_frame_shape *s,
-                     const uint32_t key[SHAPE_KEY])
-{
-    const struct sgx535_window_mesh_request *m = &s->scene.foreground;
-    return !memcmp(g->key, key, sizeof(g->key)) &&
-           (!m->uniform_word_count ||
-            !memcmp(g->uniforms, m->uniforms, m->uniform_word_count * 4u));
+    return g->shape.shade == s->shade && g->shape.cull == s->cull &&
+           (s->shade != POULSBACK_FRAME_SOLID ||
+            !memcmp(g->shape.colour, s->colour, sizeof(s->colour)));
 }
 
-static void state_bo_free(struct poulsback_frame_writer *w, uint32_t bo_class,
+static void state_bo_free(struct poulsback_frame_writer *w, enum sgx535_frame_memory memory,
                           struct poulsback_frame_bo *bo)
 {
-    if (bo_class == POULSBACK_BO_CLASS_CODE)
+    if (bo_class[memory] == POULSBACK_BO_CLASS_CODE)
         w->state_code -= bo->size;
     w->ops.free(w->ops.data, bo);
 }
@@ -87,13 +68,13 @@ static void state_free(struct poulsback_frame_writer *w, struct state *fs)
         return;
     for (uint32_t i = 0; i < fs->group_count; i++)
         free(fs->groups[i]);
-    for (unsigned i = 0; i < FS_BOS; i++)
+    for (unsigned i = 0; i < SGX535_FRAME_MEMORIES; i++)
         if (fs->bo[i].handle)
-            state_bo_free(w, fs_class[i], &fs->bo[i]);
+            state_bo_free(w, i, &fs->bo[i]);
     for (unsigned i = 0; i < ARENAS; i++) {
         struct arena *a = &fs->arena[i];
         for (uint32_t k = 0; k < a->count; k++)
-            state_bo_free(w, arena_class[i], &a->bo[k]);
+            state_bo_free(w, i, &a->bo[k]);
         memset(a, 0, sizeof(*a));
     }
     free(fs);
@@ -114,45 +95,46 @@ static bool state_evict(struct poulsback_frame_writer *w, const struct state *ke
     *slot = NULL;
     return true;
 }
-/* A BO of BO_CLASS for state KEEP: a CODE one first evicts other states while the states' CODE
+/* A BO of MEMORY for state KEEP: a CODE one first evicts other states while the states' CODE
  * would pass STATE_CODE_BYTES. */
 static int state_alloc(struct poulsback_frame_writer *w, const struct state *keep,
-                       uint32_t bo_class, uint64_t bytes, struct poulsback_frame_bo *bo)
+                       enum sgx535_frame_memory memory, uint64_t bytes,
+                       struct poulsback_frame_bo *bo)
 {
-    while (bo_class == POULSBACK_BO_CLASS_CODE && w->state_code + bytes > STATE_CODE_BYTES &&
-           state_evict(w, keep))
+    const bool code = bo_class[memory] == POULSBACK_BO_CLASS_CODE;
+    while (code && w->state_code + bytes > STATE_CODE_BYTES && state_evict(w, keep))
         ;
-    const int ret = w->ops.alloc(w->ops.data, bo_class, bytes, bo);
-    if (!ret && bo_class == POULSBACK_BO_CLASS_CODE)
+    const int ret = w->ops.alloc(w->ops.data, bo_class[memory], bytes, bo);
+    if (!ret && code)
         w->state_code += bo->size;
     return ret;
 }
-/* Drops every template of FS, once no job reads them, and refills its arenas from their first
+/* Drops every kind's state of FS, once no job reads it, and refills its arenas from their first
  * chunk. */
-static int state_reset_templates(struct poulsback_frame_writer *w, struct state *fs)
+static int state_reset_kinds(struct poulsback_frame_writer *w, struct state *fs)
 {
     int ret = w->ops.idle(w->ops.data);
     if (ret)
         return ret;
     for (uint32_t i = 0; i < fs->group_count; i++)
-        fs->groups[i]->t.built = false;
+        fs->groups[i]->built = false;
     for (unsigned i = 0; i < ARENAS; i++)
         fs->arena[i].current = fs->arena[i].used = 0;
     return 0;
 }
 
-static bool state_is(const struct state *fs, const poulsback_frame_shape *s)
+static bool state_is(const struct state *fs, const struct poulsback_frame_shape *s)
 {
-    const struct sgx535_window_mesh_request *m = &s->scene.foreground;
-    return fs->width == m->width && fs->height == m->height && fs->no_depth == s->no_depth;
+    return fs->width == s->width && fs->height == s->height && fs->no_depth == s->no_depth;
 }
 
 /* 0, or a negative errno (an idle failure keeps its own). */
 static int poulsback_frame_state_get(struct poulsback_frame_writer *w,
-                                     const poulsback_frame_shape *s, struct state **out)
+                                     const struct poulsback_frame_shape *s, struct state **out)
 {
-    const struct sgx535_window_mesh_request *m = &s->scene.foreground;
     struct state *fs, **slot = NULL;
+    if (!s->width || !s->height || s->width > 2048 || s->height > 2048)
+        return POULSBACK_REFUSED(-EOPNOTSUPP);
     for (unsigned i = 0; i < STATES; i++) {
         fs = w->states[i];
         if (fs && state_is(fs, s)) {
@@ -171,19 +153,19 @@ static int poulsback_frame_state_get(struct poulsback_frame_writer *w,
     fs = calloc(1, sizeof(*fs));
     if (!fs)
         return -ENOMEM;
-    fs->width = m->width;
-    fs->height = m->height;
+    fs->width = s->width;
+    fs->height = s->height;
     fs->no_depth = s->no_depth;
-    fs->stride = (m->width * 4u + 127u) & ~127u;
+    fs->stride = (s->width * 4u + 127u) & ~127u;
     *slot = fs;
     *out = fs;
     return 0;
 }
 
-/* state_reset_templates, and frees the groups: only while no draw names one. */
+/* state_reset_kinds, and frees the groups: only while no draw names one. */
 static int state_drop_groups(struct poulsback_frame_writer *w, struct state *fs)
 {
-    int ret = state_reset_templates(w, fs);
+    int ret = state_reset_kinds(w, fs);
     if (ret)
         return ret;
     for (uint32_t i = 0; i < fs->group_count; i++)
@@ -195,37 +177,30 @@ static int state_drop_groups(struct poulsback_frame_writer *w, struct state *fs)
 
 /* The group of frame state FS for SHAPE, in *OUT. 0, a negative errno, or
  * POULSBACK_PREPARE_NO_FIT: the groups are full. */
-static int poulsback_frame_group_get(struct state *fs, const poulsback_frame_shape *s,
+static int poulsback_frame_group_get(struct state *fs, const struct poulsback_frame_shape *s,
                                      struct group **out)
 {
-    const struct sgx535_window_mesh_request *m = &s->scene.foreground;
-    uint32_t key[SHAPE_KEY];
     struct group *g;
-    shape_key(s, key);
-    if (fs->last_group && group_is(fs->last_group, s, key)) {
+    if (fs->last_group && group_is(fs->last_group, s)) {
         *out = fs->last_group;
         return 0;
     }
     for (uint32_t i = 0; i < fs->group_count; i++)
-        if (group_is(fs->groups[i], s, key)) {
+        if (group_is(fs->groups[i], s)) {
             *out = fs->last_group = fs->groups[i];
             return 0;
         }
-    if (m->uniform_word_count > SGX535_FRAGMENT_UNIFORM_WORDS ||
-        (m->uniform_word_count && !m->uniforms))
-        return -EINVAL;
+    /* here, where a new colour comes in: a refused one takes no group and no arena space */
+    for (uint32_t i = 0; s->shade == POULSBACK_FRAME_SOLID && i < 4u; i++)
+        if (!finite(s->colour[i]))
+            return POULSBACK_REFUSED(-EOPNOTSUPP);
     if (fs->group_count == GROUPS)
         return POULSBACK_PREPARE_NO_FIT;
     g = calloc(1, sizeof(*g));
     if (!g)
         return -ENOMEM;
     g->shape = *s;
-    g->shape.scene.packed_background_argb = 0;
-    memcpy(g->key, key, sizeof(g->key));
-    if (m->uniform_word_count)
-        memcpy(g->uniforms, m->uniforms, m->uniform_word_count * 4u);
-    g->shape.scene.foreground.uniforms = m->uniform_word_count ? g->uniforms : NULL;
-    g->inputs = m->interpolation != SGX535_WINDOW_MESH_NO_INPUT;
+    g->inputs = s->shade != POULSBACK_FRAME_SOLID;
     fs->groups[fs->group_count++] = g;
     *out = fs->last_group = g;
     return 0;
@@ -234,7 +209,7 @@ static int poulsback_frame_group_get(struct state *fs, const poulsback_frame_sha
 /* The group the last prepare resolved for a draw of SHAPE, once; else NULL, and what that prepare
  * reserved is no draw's any more. The frame state is w->fs. */
 struct group *poulsback_frame_resolved(struct poulsback_frame_writer *w,
-                                       const poulsback_frame_shape *s)
+                                       const struct poulsback_frame_shape *s)
 {
     for (uint32_t i = w->resolved_next; w->prepared && i < w->resolved_count; i++)
         if (w->resolved[i].shape == s) {
@@ -247,112 +222,30 @@ struct group *poulsback_frame_resolved(struct poulsback_frame_writer *w,
     return NULL;
 }
 
-static int background_copy(const struct sgx535_background_image *bg,
-                           const struct poulsback_frame_bo *code,
-                           const struct poulsback_frame_bo *pds,
-                           const struct poulsback_frame_bo *object)
+/* FS's words. INPUTS: the draws that share its vertex program have a colour. */
+static int state_build(struct poulsback_frame_writer *w, struct state *fs, bool inputs)
 {
-    for (uint32_t i = 0; i < bg->section_count; i++) {
-        const struct sgx535_background_section *s = &bg->sections[i];
-        const struct poulsback_frame_bo *bo = s->role == SGX535_BACKGROUND_USE   ? code
-                                              : s->role == SGX535_BACKGROUND_PDS ? pds
-                                                                                 : object;
-        if (s->byte_offset > sizeof(bg->bytes) ||
-            s->byte_count > sizeof(bg->bytes) - s->byte_offset ||
-            s->resource_offset + (uint64_t)s->byte_count > bo->size)
-            return POULSBACK_REFUSED(-EINVAL);
-        poulsback_frame_put(bo, s->resource_offset, bg->bytes + s->byte_offset, s->byte_count);
-    }
-    return 0;
-}
-
-/* Where a section lies that is AT bytes into BO, a buffer of kind BUFFER. */
-static struct sgx535_scene_place place_at(const struct poulsback_frame_bo *bo, uint32_t at,
-                                          uint32_t buffer)
-{
-    const bool code = buffer == FS_USE_VERTEX || buffer == FS_USE_FRAGMENT;
-    return (struct sgx535_scene_place){bo->gpu_va, bo->size, at,
-                                       code ? code_bank(bo->gpu_va, buffer == FS_USE_FRAGMENT) : 0};
-}
-/* Every section's place in FS's buffers. */
-static void state_places(const struct state *fs, struct sgx535_scene_place place[SCENE_SECTIONS])
-{
-    for (unsigned i = 0; i < SCENE_SECTIONS; i++) {
-        const struct sgx535_scene_layout l = sgx535_scene_layout(fs->scene.colour, i);
-        place[i] = place_at(&fs->bo[l.buffer], l.offset, l.buffer);
-    }
-}
-/* The copies of the event's two PIXELBE messages whose final emit selects SRCSEL 1..3: sideband
- * bits 8:6 are bits 5:3 of that message's high word (sgx535_pixel_event.c), zero in the program
- * itself. They follow the state's own programs in FS_USE_FRAGMENT. */
-static bool state_srcsels(struct state *fs)
-{
-    const struct sgx535_scene_layout l = sgx535_scene_layout(fs->scene.colour, SCENE_CLEAR_USE);
-    const uint32_t at = align(l.offset + l.bytes, 16);
-    fs->event_pixelbe[0] = fs->scene.event_pds[SCENE_EVENT_PIXELBE];
-    for (uint32_t n = 1; n <= EVENT_SRCSELS; n++) {
-        const struct sgx535_scene_place place =
-            place_at(&fs->bo[FS_USE_FRAGMENT], at + (n - 1u) * 16u, FS_USE_FRAGMENT);
-        uint32_t copy[4];
-        memcpy(copy, fs->scene.event_use + SCENE_PIXELBE, sizeof(copy));
-        copy[3] |= n << 3;
-        fs->event_pixelbe[n] = fs->event_pixelbe[0];
-        if (!sgx535_scene_use_link(&place, 0, true, &fs->event_pixelbe[n]))
-            return false;
-        poulsback_frame_put(&fs->bo[FS_USE_FRAGMENT], place.at, copy, sizeof(copy));
-    }
-    return true;
-}
-/* The first stream entry of a frame, from ENTRY of the scene's stream: IDXPRES3 set and the
- * WRAPCOUNT word after word 2 of its INDEXLIST (TA_WRAP). */
-static void ta_header_build(uint32_t out[TA_HEADER / 4u], const uint32_t entry[TA_ENTRY / 4u])
-{
-    memcpy(out, entry, TA_WRAP_AT);
-    out[ENTRY_LIST] |= INDEXLIST_PRES3;
-    out[TA_WRAP_AT / 4u] = INDEXLIST_WRAPCOUNT;
-    memcpy(out + TA_WRAP_AT / 4u + 1u, entry + TA_WRAP_AT / 4u, TA_ENTRY - TA_WRAP_AT);
-}
-/* FS's words, from G's shape as a frame of one draw: its buffers and stream headers. */
-static int state_build(struct poulsback_frame_writer *w, struct state *fs, const struct group *g)
-{
-    struct sgx535_scene *scene = &fs->scene;
-    struct sgx535_scene_place place[SCENE_SECTIONS];
-    int ret = sgx535_scene_build(&g->shape, scene) ? 0 : POULSBACK_REFUSED(-EOPNOTSUPP);
-    /* one page each */
-    for (unsigned i = 0; !ret && i < FS_BOS; i++)
-        ret = state_alloc(w, fs, fs_class[i], 4096, &fs->bo[i]);
-    if (!ret) {
-        scene->pbe[1] = TARGET_STAND_IN;
-        state_places(fs, place);
-        if (!sgx535_scene_link(scene, UINT32_MAX, place) || !state_srcsels(fs))
-            ret = POULSBACK_REFUSED(-EINVAL);
-    }
+    int ret = 0;
+    w->state_builds++;
+    for (unsigned i = 0; !ret && i < SGX535_FRAME_MEMORIES; i++)
+        ret = state_alloc(w, fs, i, SGX535_FRAME_STATE_BYTES, &fs->bo[i]);
+    if (!ret && !w->core->state(fs->bo, fs->width, fs->height, inputs, &fs->words))
+        ret = POULSBACK_REFUSED(-EOPNOTSUPP);
+    fs->built = !ret;
     if (ret) {
-        for (unsigned i = 0; i < FS_BOS; i++)
+        for (unsigned i = 0; i < SGX535_FRAME_MEMORIES; i++)
             if (fs->bo[i].handle)
-                state_bo_free(w, fs_class[i], &fs->bo[i]);
+                state_bo_free(w, i, &fs->bo[i]);
         memset(fs->bo, 0, sizeof(fs->bo));
-        return ret;
     }
-    for (unsigned i = 0; i < SCENE_SECTIONS; i++) {
-        const struct sgx535_scene_layout l = sgx535_scene_layout(scene->colour, i);
-        poulsback_frame_put(&fs->bo[l.buffer], l.offset, sgx535_scene_words(scene, i), l.bytes);
-    }
-    ta_header_build(fs->ta_mask, scene->stream);
-    ta_header_build(fs->ta_clear, scene->stream + SCENE_STREAM_CLEAR);
-    fs->depth_bytes = page_up(poulsback_frame_depth_bytes(fs->width, fs->height));
-    fs->built = true;
-    return 0;
+    return ret;
 }
 
 static int arena_place(struct poulsback_frame_writer *w, struct state *fs, unsigned which,
-                       uint32_t bytes, uint32_t alignment, const struct poulsback_frame_bo **bo,
-                       uint32_t *offset)
+                       uint32_t bytes, uint32_t alignment, struct sgx535_frame_place *place)
 {
     struct arena *a = &fs->arena[which];
     uint32_t at = align(a->used, alignment);
-    if (bytes > arena_chunk[which])
-        return POULSBACK_REFUSED(-E2BIG);
     if (!a->count || at + bytes > arena_bytes(which, a->current)) {
         uint32_t next = a->count ? a->current + 1u : 0;
         while (next < arena_chunks(which) && bytes > arena_bytes(which, next))
@@ -361,8 +254,7 @@ static int arena_place(struct poulsback_frame_writer *w, struct state *fs, unsig
             return POULSBACK_PREPARE_NO_FIT;
         /* a chunk skipped as too small is made too */
         while (a->count <= next) {
-            int ret = state_alloc(w, fs, arena_class[which], arena_bytes(which, a->count),
-                                  &a->bo[a->count]);
+            int ret = state_alloc(w, fs, which, arena_bytes(which, a->count), &a->bo[a->count]);
             if (ret)
                 return ret;
             a->count++;
@@ -370,60 +262,29 @@ static int arena_place(struct poulsback_frame_writer *w, struct state *fs, unsig
         a->current = next;
         at = 0;
     }
-    *bo = &a->bo[a->current];
-    *offset = at;
+    *place = (struct sgx535_frame_place){&a->bo[a->current], at};
     a->used = at + bytes;
     return 0;
 }
-/* G's programs in FS's arenas, and what each of its draws copies: the vertex PDS program and the
- * stream entry. What they name besides is the frame state's. */
-static int template_build(struct poulsback_frame_writer *w, struct state *fs, struct group *g)
+/* The state of G's draws, placed in FS's arenas. */
+static int kind_build(struct poulsback_frame_writer *w, struct state *fs, struct group *g)
 {
-    static const unsigned arena[FS_BOS] = {ARENA_PDS, ARENA_USE_VERTEX, ARENA_USE_FRAGMENT, ARENAS};
-    struct template *t = &g->t;
-    const struct poulsback_frame_bo *bo[SCENE_SECTIONS];
-    struct sgx535_scene_place place[SCENE_SECTIONS];
-    struct sgx535_scene scene;
-    /* the solid SECONDARY program names an empty program in the event's code */
-    uint32_t own = SCENE_DRAW_SECTIONS |
-                   (g->inputs ? 0 : 1u << SCENE_EVENT_USE | 1u << SCENE_SECONDARY) |
-                   (g->inputs != fs->scene.colour ? 1u << SCENE_VERTEX_USE : 0);
-    if (!sgx535_scene_build(&g->shape, &scene))
-        return POULSBACK_REFUSED(-EOPNOTSUPP);
-    state_places(fs, place);
-    for (unsigned i = 0; i < SCENE_SECTIONS; i++) {
-        const struct sgx535_scene_layout l = sgx535_scene_layout(scene.colour, i);
-        uint32_t offset;
-        if (!(own >> i & 1u))
+    struct sgx535_frame_place at[SGX535_FRAME_PARTS] = {{0}};
+    for (unsigned i = 0; i < SGX535_FRAME_PARTS; i++) {
+        enum sgx535_frame_memory memory;
+        uint32_t bytes, alignment;
+        if (!sgx_frame_part(w->core, i, g->inputs, g->inputs != fs->words.colours, &memory, &bytes,
+                            &alignment))
             continue;
-        int ret = arena_place(w, fs, arena[l.buffer], l.bytes, l.alignment, &bo[i], &offset);
+        const int ret = arena_place(w, fs, memory, bytes, alignment, &at[i]);
         if (ret)
             return ret;
-        place[i] = place_at(bo[i], offset, l.buffer);
     }
-    if (!sgx535_scene_link(&scene, own | 1u << SCENE_VERTEX_PDS | 1u << SCENE_STREAM, place))
-        return POULSBACK_REFUSED(-EINVAL);
-    for (unsigned i = 0; i < SCENE_SECTIONS; i++)
-        if (own >> i & 1u)
-            poulsback_frame_put(bo[i], place[i].at, sgx535_scene_words(&scene, i),
-                                sgx535_scene_layout(scene.colour, i).bytes);
-    memcpy(t->vertex_pds, scene.vertex_pds, sizeof(t->vertex_pds));
-    memcpy(t->entry, scene.stream + SCENE_STREAM_DRAW, sizeof(t->entry));
-    /* The output vertex: 16 B (position) or 32 B (position and colour). */
-    const uint32_t size = g->inputs ? 2u : 1u;
-    const uint32_t partsize = CPU_PARTITION_DWORDS / (size * 4u) - 1u;
-    const uint32_t advance = partsize < CPU_ADVANCE_MAX ? partsize : CPU_ADVANCE_MAX;
-    t->entry[ENTRY_LIST] -= 3u; /* the triangle's index count; a draw adds its own */
-    t->entry[ENTRY_LIST + 1u] = (uint32_t)w->indices.gpu_va;
-    t->entry[ENTRY_LIST + 2u] |= CPU_INSTANCES << 28;
-    t->entry[ENTRY_LIST + 3u] |= partsize << 28;
-    t->entry[ENTRY_LIST + 4u] =
-        (t->entry[ENTRY_LIST + 4u] & ~(0x7fu << 25)) | size << 25 | advance << 23;
-    t->built = true;
-    return 0;
+    g->built = w->core->kind(&fs->words, &g->shape, at, &g->kind);
+    return g->built ? 0 : POULSBACK_REFUSED(-EOPNOTSUPP);
 }
 
-/* A reservation changes caches only. Templates are recycled only in the frame's first one. */
+/* A reservation changes caches only. The kinds' state is recycled only in the frame's first one. */
 int poulsback_frame_prepare(struct poulsback_frame_writer *w, const struct poulsback_frame_space *s,
                             const struct poulsback_frame_prepare *in, uint32_t count)
 {
@@ -434,6 +295,12 @@ int poulsback_frame_prepare(struct poulsback_frame_writer *w, const struct pouls
     if (!w->open || !in || !count || in != s->items || count != s->item_count ||
         count != s->objects || count > POULSBACK_FRAME_MAX_DRAWS)
         return -EINVAL;
+    for (uint32_t i = 0; POULSBACK_SELFCHECK && i < count; i++) {
+        const struct poulsback_frame_gpu_draw *const d = in[i].gpu;
+        if (d && (d->program->core != w->core->use ||
+                  (d->fragment && d->fragment->core != w->core->use)))
+            return POULSBACK_REFUSED(-EINVAL);
+    }
     uint32_t stream_bytes, gpu_pds_bytes;
     const bool quick = poulsback_frame_space_quick(w, s, &stream_bytes, &gpu_pds_bytes);
     if (!quick || POULSBACK_SELFCHECK) {
@@ -469,22 +336,22 @@ int poulsback_frame_prepare(struct poulsback_frame_writer *w, const struct pouls
         if (e)
             return e;
     }
-    e = !fs->built ? state_build(w, fs, groups[0]) : 0;
+    e = !fs->built ? state_build(w, fs, groups[0]->inputs) : 0;
     bool reset = false;
     for (uint32_t i = 0; !e && i < count; ++i) {
-        if (!groups[i]->t.built) {
-            /* A template may grow any of the arenas, even if a later build fails.
+        if (!groups[i]->built) {
+            /* A kind may grow any of the arenas, even if a later build fails.
              * End before touching one if this operation borrows a place. A quick
              * reservation has no exact count until the plan runs here. */
             if (quick && !POULSBACK_SELFCHECK && !poulsback_frame_space_plan(w, s, &planned))
                 return POULSBACK_PREPARE_NO_FIT;
             if (planned.total_extra > POULSBACK_FRAME_EXTRA_BOS)
                 return POULSBACK_PREPARE_NO_FIT;
-            e = template_build(w, fs, groups[i]);
+            e = kind_build(w, fs, groups[i]);
         }
         if (e == POULSBACK_PREPARE_NO_FIT && first && !reset) {
             reset = true;
-            e = state_reset_templates(w, fs);
+            e = state_reset_kinds(w, fs);
             i = UINT32_MAX;
         }
     }
@@ -503,22 +370,23 @@ int poulsback_frame_prepare(struct poulsback_frame_writer *w, const struct pouls
             w->plan.places = w->places;
         }
         if (!w->clear_captured) {
-            w->clear_argb = in[0].shape->scene.packed_background_argb;
+            w->clear_argb = in[0].shape->clear_argb;
             w->clear_captured = true;
         }
     }
     return e;
 }
 
-int poulsback_frame_writer_create(const struct poulsback_frame_bo_ops *ops,
+int poulsback_frame_writer_create(const struct poulsback_frame_bo_ops *ops, enum sgx_use_core core,
                                   struct poulsback_frame_writer **out)
 {
     struct poulsback_frame_writer *w = calloc(1, sizeof(*w));
     uint16_t *sequence = malloc(POULSBACK_FRAME_SEQUENCE * 2u);
-    int ret = w && sequence ? 0 : -ENOMEM;
+    int ret = core >= SGX_USE_CORES ? -EINVAL : w && sequence ? 0 : -ENOMEM;
     /* glDrawArrays' indices */
     if (!ret) {
         w->ops = *ops;
+        w->core = sgx_frame_core_of(core);
         ret = w->ops.alloc(w->ops.data, POULSBACK_BO_CLASS_GENERAL, POULSBACK_FRAME_SEQUENCE * 2u,
                            &w->indices);
     }
@@ -552,7 +420,7 @@ static void memo_reset(struct poulsback_frame_writer *w)
         w->memo_epoch = 1;
     }
 }
-/* The states go with the programs: their templates link the programs' addresses. */
+/* The states go with the programs, which their kinds of draw name: the writer is as a new one. */
 uint64_t poulsback_frame_writer_trim(struct poulsback_frame_writer *w)
 {
     if (!w || w->open)
@@ -585,8 +453,10 @@ static void frame_reset(struct poulsback_frame_writer *w)
     w->load_code = w->load_object = NULL;
     w->fs = NULL;
     w->clear_captured = w->sampled = false;
+    memset(w->offset, 0, sizeof(w->offset));
     w->draw_count = w->vertex_bytes = w->gpu_pds_bytes = w->extra_count = w->window_bytes = 0;
-    w->ta_samples = false;
+    w->after_points_bytes = 0;
+    w->ta_samples = w->points = false;
     memo_reset(w); /* a memo names this frame's state tasks */
     w->last_fragment = NULL;
     w->secondary.serial = 0;
@@ -611,6 +481,10 @@ bool poulsback_frame_open(const struct poulsback_frame_writer *w)
 void poulsback_frame_discard(struct poulsback_frame_writer *w)
 {
     frame_reset(w);
+}
+void poulsback_frame_offset(struct poulsback_frame_writer *w, const uint32_t words[3])
+{
+    memcpy(w->offset, words, sizeof(w->offset));
 }
 void poulsback_frame_load(struct poulsback_frame_writer *w, const struct poulsback_frame_bo *code,
                           const struct poulsback_frame_bo *object)
@@ -649,21 +523,19 @@ int poulsback_frame_extent(const struct poulsback_frame_writer *w, uint32_t *wid
     return 0;
 }
 
-static int draw_cpu(struct poulsback_frame_writer *w, const poulsback_frame_shape *s,
+static int draw_cpu(struct poulsback_frame_writer *w, const struct poulsback_frame_shape *s,
                     const struct poulsback_frame_vertices *in)
 {
-    const struct sgx535_window_mesh_request *m = &s->scene.foreground;
     struct group *g;
     struct draw x = {0};
     uint32_t bytes;
     int ret;
     if (!w->open || !in->count || in->count % 3u || !in->clip)
         return POULSBACK_REFUSED(-EINVAL);
-    if (m->order != SGX535_WINDOW_MESH_DEINDEXED || m->version != SGX535_WINDOW_MESH_CLIP_VERSION ||
-        m->interpolation != SGX535_WINDOW_MESH_NO_INPUT || !m->width || !m->height ||
-        m->width > 2048 || m->height > 2048)
+    if (s->shade != POULSBACK_FRAME_SOLID || !s->width || !s->height || s->width > 2048 ||
+        s->height > 2048)
         return POULSBACK_REFUSED(-EOPNOTSUPP);
-    if (w->window_bytes > TA_WINDOW - WINDOW_CPU_DRAW)
+    if (w->window_bytes > TA_WINDOW - window_cpu_draw(w->core))
         return POULSBACK_REFUSED(-EOPNOTSUPP);
     g = poulsback_frame_resolved(w, s);
     if (!g)
@@ -683,13 +555,15 @@ static int draw_cpu(struct poulsback_frame_writer *w, const poulsback_frame_shap
     if (POULSBACK_SELFCHECK && !within_plan(w, bytes))
         return POULSBACK_REFUSED(-EPROTO);
     w->draws[w->draw_count++] = x;
-    w->window_bytes += VERTEX_PDS_DRAW + draw_ta_bytes(&x);
+    w->window_bytes += VERTEX_PDS_DRAW + draw_ta_bytes(w->core, &x);
     w->vertex_bytes += bytes;
-    use_draw(w, sgx535_isp_uses_zs(in->isp, in->isp_groups),
-             sgx535_isp_writes_zs(in->isp, in->isp_groups), in->cover);
+    /* a polygon offset's object draws nothing, and its words are no tests */
+    const bool tests = !in->isp_groups || !sgx545_isp_is_offset(in->isp[0]);
+    use_draw(w, tests && sgx535_isp_uses_zs(in->isp, in->isp_groups),
+             tests && sgx535_isp_writes_zs(in->isp, in->isp_groups), in->cover);
     return 0;
 }
-int poulsback_frame_draw(struct poulsback_frame_writer *w, const poulsback_frame_shape *s,
+int poulsback_frame_draw(struct poulsback_frame_writer *w, const struct poulsback_frame_shape *s,
                          const struct poulsback_frame_vertices *in)
 {
     const uint32_t stream = w->vertex_bytes, pds = w->gpu_pds_bytes;
@@ -698,17 +572,6 @@ int poulsback_frame_draw(struct poulsback_frame_writer *w, const poulsback_frame
     if (ret)
         w->vertex_bytes = stream, w->gpu_pds_bytes = pds;
     return ret;
-}
-
-uint32_t poulsback_frame_job_zls_pitch(const struct poulsback_frame_job *job)
-{
-    uint32_t pitch = job->width;
-    for (uint32_t i = 0; i < job->raster_count; i++) {
-        const uint32_t zls = ((job->raster[i].value & SGX535_ZLS_EXTENT_MASK) >> 8) * 16u + 16u;
-        if (job->raster[i].offset == ZLSCTL && zls > pitch)
-            pitch = zls;
-    }
-    return pitch;
 }
 
 /* A chain scratch's bytes, with a stencil plane or without; the bytes without one are the stencil
@@ -747,232 +610,34 @@ static bool chain_valid(const struct poulsback_frame_writer *w,
            c->rows >= w->fs->height && c->scratch_size >= chain_bytes(c, c->stencil);
 }
 
-/* ENABLE, bit 31 of the stencil load base (0x48c) and store base (0x490): set on both when
- * stencil is loaded and stored apart from depth, as a chain's scratch holds it. */
-#define STENCIL_BASE_ENABLE UINT32_C(0x80000000)
-
-/* A chain job's ZLS base register: a plane the job loads from the scratch, or stores to it, takes
- * the scratch (SCRATCH_BO, its 1-based place in the BO list), the stencil plane at STENCIL_AT under
- * STENCIL_BASE_ENABLE. The rest stay on the attachment at offset 0, the stencil bases too when the
- * scratch has no stencil plane. 0xcb0, the bases' top address bits, stays the attachment's, and
- * SUBMIT refuses a scratch outside its 256 MiB window. */
-static void chain_base(struct poulsback_submit_reg *r, const struct poulsback_frame_depth_chain *c,
-                       uint32_t scratch_bo, uint32_t stencil_at)
-{
-    const bool stencil = r->offset == 0x48c || r->offset == 0x490;
-    const bool load = r->offset == 0x484 || r->offset == 0x48c;
-    if (r->offset == 0xcb0 || (stencil && !c->stencil) ||
-        !(load ? c->load_scratch : c->store_scratch))
-        return;
-    r->bo = scratch_bo;
-    r->bo_offset = stencil ? stencil_at : 0;
-    if (stencil)
-        r->value = STENCIL_BASE_ENABLE;
-}
-
-/* The scratch is listed after the depth and the target and before the continuation's BOs, written
- * only when the job stores it. */
-static void chain_job(struct poulsback_frame_job *job, const struct poulsback_frame_buffer *depth)
-{
-    const struct poulsback_frame_depth_chain *c = chain_of(depth);
-    if (!c)
-        return;
-    job->bos[job->bo_count++] = (struct poulsback_submit_bo){
-        c->scratch_handle, c->store_scratch ? POULSBACK_SUBMIT_BO_WRITE : 0};
-    for (uint32_t i = 0; i < job->raster_count; i++)
-        if (SCENE_RASTER_DEPTH >> i & 1u)
-            chain_base(&job->raster[i], c, job->bo_count, (uint32_t)chain_bytes(c, false));
-}
-
-static struct sgx535_background_binding background_binding(const struct poulsback_frame_writer *w,
-                                                           const struct poulsback_frame_bo *code,
-                                                           const struct poulsback_frame_bo *object)
-{
-    return (struct sgx535_background_binding){
-        .epoch = 1,
-        .parameter_storage_id = KERNEL_STORAGE,
-        .fragment_bank_index = code_bank(code->gpu_va, 1),
-        .pds_exec_base = PDS_EXEC_BASE,
-        .bif_3d_req_base = PARAMETER_VA,
-        .parameter_va = PARAMETER_VA,
-        .parameter_bytes = PARAMETER_BYTES,
-        .resources = {{code->handle, code->gpu_va, code->size, SGX535_BACKGROUND_USE,
-                       SGX535_TASK_ACCESS_READ},
-                      {w->pds.handle, w->pds.gpu_va, w->pds.size, SGX535_BACKGROUND_PDS,
-                       SGX535_TASK_ACCESS_READ},
-                      {object->handle, object->gpu_va, object->size, SGX535_BACKGROUND_RASTGEOM,
-                       SGX535_TASK_ACCESS_READ}}};
-}
-
 /* The clear program holds its colour, so each colour has a place of its own in the slot's code BO,
- * by a hash into the 64 places after the other backgrounds' program. Colours that take turns then
+ * by a hash into the 64 places after the sampled background's program. Colours that take turns then
  * change no code. */
 static uint32_t constant_code_at(uint32_t argb)
 {
-    return SGX535_BACKGROUND_NORMALIZED_USE_OFFSET + 32u * (argb * UINT32_C(0x9e3779b1) >> 26);
+    return 1536u + 32u * (argb * UINT32_C(0x9e3779b1) >> 26);
 }
-static int constant_background(struct poulsback_frame_writer *w, struct poulsback_frame_job *job,
-                               uint32_t object_bo)
+uint32_t poulsback_frame_load_pitch(uint32_t width, uint32_t height)
 {
-    const struct poulsback_frame_bo *code = &w->background_code, *object = &w->background_object;
-    const struct sgx535_background_request request = {.version =
-                                                          SGX535_BACKGROUND_WINDOW_MESH_VERSION,
-                                                      .core_id = SGX535_ENGINE121_CORE_ID,
-                                                      .revision = SGX535_ENGINE121_REVISION,
-                                                      .width = job->width,
-                                                      .height = job->height,
-                                                      .packed_argb = w->clear_argb};
-    const struct sgx535_background_placement placement = {
-        constant_code_at(w->clear_argb), POULSBACK_FRAME_GPU_PDS + align(w->gpu_pds_bytes, 32), 0};
-    const struct sgx535_background_binding binding = background_binding(w, code, object);
-    struct sgx535_background_bound bg;
-    if (!w->clear_captured || sgx535_background_window_mesh_bind_placed(
-                                  &request, &placement, &binding, &bg) != SGX535_TASK_OK)
-        return POULSBACK_REFUSED(-EOPNOTSUPP);
-    struct poulsback_submit_reg *tag = NULL;
-    for (uint32_t i = 0; i < job->raster_count; ++i)
-        if (job->raster[i].offset == 0x4c4)
-            tag = &job->raster[i];
-    /* The frame's own draw-mask and depth controls stay; the leaf's default ones are not
-     * installed. */
-    if (!tag)
-        return POULSBACK_REFUSED(-EPROTO);
-    int e = background_copy(&bg.image, code, &w->pds, object);
-    if (!e)
-        *tag = (struct poulsback_submit_reg){0x4c4, bg.bgobjtag_word & 0x3f000000u, object_bo, 0};
-    return e;
+    /* The background's positions fit up to the 2048-pixel render maximum. */
+    if (!width || !height || width > 2048 || height > 2048)
+        return 0;
+    return ((width + 31u) & ~31u) * 4u;
 }
-
-/* The sampled object's request for the render's target, its PDS leaf LEAF bytes after the first one
- * at the dynamic PDS tail. TEXTURE_WIDTH is the unregioned frame's logical width: a region samples
- * its left job->width texels (docs/internals/mesa/frames.md#region-frame-state). A mixed frame's
- * continuation over colour rows wider than the frame's pitch names the rows' width (the target's
- * stride / 4). */
-static struct sgx535_background_stride_load_request
-stride_load(const struct poulsback_frame_writer *w, const struct poulsback_frame_buffer *target,
-            const struct poulsback_frame_job *job, uint32_t leaf, uint32_t texture_width)
-{
-    return (struct sgx535_background_stride_load_request){
-        .target = {target->handle,
-                   target->gpu_va,
-                   target->size,
-                   SGX535_BACKGROUND_TARGET,
-                   SGX535_TASK_ACCESS_READ | SGX535_TASK_ACCESS_WRITE,
-                   {0, 0}},
-        .width = job->width,
-        .height = job->height,
-        .pitch_bytes = target->stride,
-        .pds_offset = POULSBACK_FRAME_GPU_PDS + align(w->gpu_pds_bytes, 32) + leaf,
-        .texture_width = texture_width,
-    };
-}
-
-/* Binds the sampled object to the render's target and idle slot. The frame's BGOBJ mask, depth and
- * ZLS controls still govern the render. */
-static int sampled_background(struct poulsback_frame_writer *w,
-                              const struct poulsback_frame_buffer *target,
-                              struct poulsback_frame_job *job, uint32_t object_bo,
-                              uint32_t texture_width)
-{
-    const struct poulsback_frame_bo *code = w->load_code, *object = w->load_object;
-    const struct sgx535_background_stride_load_request request =
-        stride_load(w, target, job, 0, texture_width);
-    const struct sgx535_background_binding binding = background_binding(w, code, object);
-    struct sgx535_background_bound bg, scratch;
-    struct poulsback_submit_reg *tag = NULL;
-    bool control = false, depth = false;
-    int ret;
-
-    if (target->twiddled || target->format != POULSBACK_FRAME_TARGET_B8G8R8A8 ||
-        sgx535_background_stride_load_bind(&request, &binding, &bg, &scratch) != SGX535_TASK_OK)
-        return POULSBACK_REFUSED(-EOPNOTSUPP);
-    for (uint32_t i = 0; i < job->raster_count; i++) {
-        struct poulsback_submit_reg *r = &job->raster[i];
-        if (r->offset == 0x4c4)
-            tag = r;
-        else if (r->offset == 0x4bc)
-            control = r->value == bg.bgobj_word;
-        else if (r->offset == 0x4b8)
-            depth = r->value == bg.bgdepth_word;
-    }
-    if (!tag || !control || !depth)
-        return POULSBACK_REFUSED(-EPROTO);
-    ret = background_copy(&bg.image, code, &w->pds, object);
-    if (!ret) {
-        *tag = (struct poulsback_submit_reg){0x4c4, bg.bgobjtag_word & 0x3f000000u, object_bo, 0};
-        POULSBACK_TRACE("frame: sampled background BO %u, target BO %u, %u draws\n", object->handle,
-                        target->handle, w->draw_count);
-    }
-    return ret;
-}
-/* A raster-only job of the frame's one sampled draw
- * (docs/internals/mesa/frames.md#raster-only-utility-frames): the sampled object replaces the
- * constant background, IPFMISC PROCESSEMPTY shades every (empty) tile with it, and ZLSCTL 0 loads
- * and stores no depth. The draw's TA stream is written but never read. */
-static int raster_only(struct poulsback_frame_writer *w, struct poulsback_frame_job *job,
-                       uint32_t object_bo)
-{
-    struct poulsback_submit_reg *tag = NULL, *ipfmisc = NULL, *zls = NULL, *control = NULL,
-                                *depth = NULL;
-    for (uint32_t i = 0; i < job->raster_count; i++)
-        switch (job->raster[i].offset) {
-        case 0x4c4:
-            tag = &job->raster[i];
-            break;
-        case 0x4bc:
-            control = &job->raster[i];
-            break;
-        case 0x4b8:
-            depth = &job->raster[i];
-            break;
-        case IPFMISC:
-            ipfmisc = &job->raster[i];
-            break;
-        case ZLSCTL:
-            zls = &job->raster[i];
-            break;
-        }
-    /* the launch prefix writes IPFMISC (UPASSSTART) */
-    if (!tag || !ipfmisc || !control || !depth)
-        return POULSBACK_REFUSED(-EPROTO);
-    const struct poulsback_frame_bo *code = &w->background_code, *object = &w->background_object;
-    const struct sgx535_background_sample_request request = {
-        .width = job->width,
-        .height = job->height,
-        .words = {w->sample.words[0], w->sample.words[1], w->sample.words[2]},
-        .uv = {w->sample.uv[0], w->sample.uv[1], w->sample.uv[2], w->sample.uv[3]},
-        .pds_offset = POULSBACK_FRAME_GPU_PDS + align(w->gpu_pds_bytes, 32),
-    };
-    const struct sgx535_background_binding binding = background_binding(w, code, object);
-    struct sgx535_background_bound bg, scratch;
-    if (sgx535_background_sample_bind(&request, &binding, &bg, &scratch) != SGX535_TASK_OK)
-        return POULSBACK_REFUSED(-EOPNOTSUPP);
-    /* the frame's BGOBJ and BGOBJDEPTH words are the sampled object's too */
-    if (control->value != bg.bgobj_word || depth->value != bg.bgdepth_word)
-        return POULSBACK_REFUSED(-EPROTO);
-    int ret = background_copy(&bg.image, code, &w->pds, object);
-    if (ret)
-        return ret;
-    if (zls)
-        zls->value = 0;
-    ipfmisc->value |= IPFMISC_PROCESSEMPTY;
-    *tag = (struct poulsback_submit_reg){0x4c4, bg.bgobjtag_word & 0x3f000000u, object_bo, 0};
-    job->ta_count = 0;
-    job->continuation = 0;
-    job->raster_only = true;
-    POULSBACK_TRACE("frame: raster-only %ux%u, texture %08x\n", job->width, job->height,
-                    w->sample.words[2]);
-    return 0;
-}
-/* The sampled object's request for a target the stride load does not take (twiddled, or a form
- * other than B8G8R8A8): one level of the target's stored form, nearest and clamped, so the tile's
- * pixel comes back as the target holds it (docs/internals/mesa/frames.md#what-the-writer-builds):
- * 16-bit forms as U8X4, A8 and R8 as replicated U8, R8G8 as U88. A twiddled square level is sampled
- * at its size; stride rows as the frame's width, or the rows' own width when the frame is narrower,
- * their pitch the texture unit's (rows of 32 texels). Nonzero: no such texture. */
-static int target_sample(const struct poulsback_frame_buffer *target,
-                         const struct poulsback_frame_job *job, uint32_t pds_offset,
-                         struct sgx535_background_sample_request *out)
+/* The background that loads TARGET into a render of WIDTH x HEIGHT: one level of the target's
+ * stored form, nearest and clamped, so the tile's pixel comes back as the target holds it: 16-bit
+ * forms as U8X4, A8 and R8 as replicated U8, R8G8 as U88. False: no such texture, or the core's unit
+ * does not replicate and the one byte would come back where the store does not take it.
+ *
+ * B8G8R8A8 rows are a texture of TEXTURE_WIDTH texels, the unregioned frame's logical width (a
+ * region samples its left texels) or, where the rows are wider than the frame, their own width: a
+ * box of them is sampled COLUMN texels into the whole rows, so the texture ends where they do. A
+ * twiddled square level is sampled at its size; other rows as the render's width, or the rows' own
+ * when the render is narrower, their pitch the texture unit's (rows of 32 texels). */
+static bool target_background(const struct sgx_frame_core *core,
+                              const struct poulsback_frame_buffer *target, uint32_t width,
+                              uint32_t height, uint32_t texture_width,
+                              struct poulsback_frame_background *out)
 {
     static const uint8_t texel[] = {SGX535_TEXEL_B8G8R8A8_UNORM,
                                     SGX535_TEXEL_B5G6R5_UNORM,
@@ -984,70 +649,116 @@ static int target_sample(const struct poulsback_frame_buffer *target,
                          bytes[] = {4, 2, 2, 2, 1, 1, 2};
     static const struct sgx535_texture_sampler nearest = {
         .wrap = {SGX535_WRAP_CLAMP_TO_EDGE, SGX535_WRAP_CLAMP_TO_EDGE}};
-    const uint32_t b = bytes[target->format];
-    uint32_t width = target->twiddled && target->level_width ? target->level_width : job->width;
-    uint32_t height = target->twiddled && target->level_height ? target->level_height : job->height;
-    if (!target->twiddled && ((width + 31u) & ~31u) * b != target->stride) {
-        width = target->stride / b;
-        if (target->stride % b || width % 32u)
-            return -1;
+    uint32_t w = texture_width, h = height, left = 0;
+    *out = (struct poulsback_frame_background){.sampled = true};
+    if (!target->twiddled && target->format == POULSBACK_FRAME_TARGET_B8G8R8A8) {
+        const uint32_t pitch = poulsback_frame_load_pitch(w, h);
+        left = target->column;
+        /* the sampler reads whole groups of 32 texels, which a target clipped at its last pixel
+         * does not hold; a frame narrower than the rows reads its own of the last row */
+        if (!pitch || width > w || left > w - width || target->stride != pitch ||
+            (uint64_t)pitch * (h - 1u) + (((left + width + 31u) & ~31u) - left) * 4u > target->size)
+            return false;
+        core->background_rows(target->gpu_va - left * 4u, w, h, &out->texture);
+    } else {
+        const uint32_t b = bytes[target->format];
+        struct sgx535_texture_layout layout;
+        w = target->twiddled && target->level_width ? target->level_width : width;
+        h = target->twiddled && target->level_height ? target->level_height : height;
+        if (!target->twiddled && ((w + 31u) & ~31u) * b != target->stride) {
+            w = target->stride / b;
+            if (target->stride % b || w % 32u)
+                return false;
+        }
+        if ((target->twiddled && w != h) ||
+            core->texture_layout(&layout, SGX535_TEXTURE_2D, texel[target->format], w, h, 1, 0,
+                                 !target->twiddled) != SGX535_TEXTURE_OK ||
+            layout.level_pitch[0] != (target->twiddled ? 0u : target->stride) ||
+            (b == 1u && !layout.chan_replicate) ||
+            core->texture_words(&layout, &nearest, &(struct sgx535_texture_view){0},
+                                (uint32_t)target->gpu_va, &out->texture) != SGX535_TEXTURE_OK)
+            return false;
     }
-    struct sgx535_texture_layout layout;
-    if ((target->twiddled && width != height) ||
-        sgx535_texture_layout_init(&layout, SGX535_TEXTURE_2D, texel[target->format], width, height,
-                                   1, 0, !target->twiddled) != SGX535_TEXTURE_OK ||
-        layout.level_pitch[0] != (target->twiddled ? 0u : target->stride) ||
-        sgx535_texture_words(&layout, &nearest, &(struct sgx535_texture_view){0},
-                             (uint32_t)target->gpu_va, out->words) != SGX535_TEXTURE_OK)
-        return -1;
-    out->width = job->width;
-    out->height = job->height;
-    out->uv[0] = out->uv[2] = 0.0f;
-    out->uv[1] = (float)job->width / (float)width;
-    out->uv[3] = (float)job->height / (float)height;
-    out->use_offset = out->object_offset = 0;
-    out->pds_offset = pds_offset;
-    return 0;
+    out->uv[0] = (float)left / (float)w;
+    out->uv[1] = (float)(left + width) / (float)w;
+    out->uv[3] = (float)height / (float)h;
+    return true;
 }
-
+/* TARGET, which the background samples while the job writes it, has 32-bit addresses and shares no
+ * handle or byte with the buffers that hold the background. */
+static bool target_apart(const struct poulsback_frame_buffer *target,
+                         const struct poulsback_frame_bo *code,
+                         const struct poulsback_frame_bo *pds,
+                         const struct poulsback_frame_bo *object)
+{
+    const struct poulsback_frame_bo *const own[] = {code, pds, object};
+    const uint64_t limit = UINT64_C(1) << 32;
+    if (!target->handle || target->gpu_va >= limit || target->size > limit - target->gpu_va)
+        return false;
+    for (unsigned i = 0; i < 3; i++)
+        if (target->handle == own[i]->handle || (target->gpu_va < own[i]->gpu_va + own[i]->size &&
+                                                 own[i]->gpu_va < target->gpu_va + target->size))
+            return false;
+    return true;
+}
+/* Where the background's PDS programs lie, after the last of the draws'. */
+static uint32_t background_pds_at(const struct poulsback_frame_writer *w)
+{
+    return POULSBACK_FRAME_GPU_PDS + align(w->gpu_pds_bytes, 32);
+}
+/* JOB's background: the frame's one sampled draw (RASTER_ONLY), a loading frame's target, or the
+ * captured clear colour. */
+static int job_background(struct poulsback_frame_writer *w,
+                          const struct poulsback_frame_buffer *target,
+                          const struct poulsback_frame_job *job, bool raster_only,
+                          uint32_t texture_width)
+{
+    const uint32_t pds_at = background_pds_at(w);
+    const struct poulsback_frame_bo *code = &w->background_code, *object = &w->background_object;
+    struct poulsback_frame_background b = {.colour = w->clear_argb};
+    if (raster_only) {
+        b.sampled = true;
+        b.texture = w->sample.words;
+        memcpy(b.uv, w->sample.uv, sizeof(b.uv));
+        POULSBACK_TRACE("frame: raster-only %ux%u, texture %08x\n", job->width, job->height,
+                        b.texture.word[2]);
+    } else if (w->load_object) {
+        code = w->load_code, object = w->load_object;
+        if (target->twiddled || target->format != POULSBACK_FRAME_TARGET_B8G8R8A8 ||
+            !target_background(w->core, target, job->width, job->height, texture_width, &b) ||
+            !target_apart(target, code, &w->pds, object))
+            return POULSBACK_REFUSED(-EOPNOTSUPP);
+        POULSBACK_TRACE("frame: sampled background BO %u, target BO %u, %u draws\n", object->handle,
+                        target->handle, w->draw_count);
+    }
+    return w->core->background(&w->fs->words, &b, job->width, job->height, code,
+                               b.sampled ? 0 : constant_code_at(b.colour), &w->pds, pds_at, object)
+               ? 0
+               : POULSBACK_REFUSED(-EOPNOTSUPP);
+}
 /* SUBMIT's continuation (docs/internals/mesa/frames.md#what-the-writer-builds): a loading frame's
- * own background, else the sampled object bound to the target in the continuation buffers. A target
- * neither samples leaves none, and the kernel then cannot split the scene. */
+ * own background, at OBJECT_BO of the list, else the target sampled in the continuation buffers. A
+ * target that no texture samples, or a background that cannot be bound, leaves none, and the kernel
+ * then cannot split the scene. */
 static int continuation(struct poulsback_frame_job *job, struct poulsback_frame_writer *w,
                         const struct poulsback_frame_buffer *target, uint32_t object_bo,
                         uint32_t texture_width)
 {
-    struct sgx535_background_bound bg, scratch;
-    job->continuation = 0;
+    const uint32_t pds_at = background_pds_at(w) + BACKGROUND_PDS_SECOND;
+    struct poulsback_frame_background b;
     if (w->load_object) {
-        for (uint32_t i = 0; i < job->raster_count; i++)
-            if (job->raster[i].offset == 0x4c4)
-                job->continuation = object_bo | (job->raster[i].value & 0x3f000000u);
+        job->continuation = object_bo | SGX535_FRAME_BACKGROUND_TAG;
         return 0;
     }
-    if (!w->cont_object)
+    if (!w->cont_object ||
+        !target_background(w->core, target, job->width, job->height, texture_width, &b) ||
+        !target_apart(target, w->cont_code, &w->pds, w->cont_object) ||
+        !w->core->background(&w->fs->words, &b, job->width, job->height, w->cont_code, 0, &w->pds,
+                             pds_at, w->cont_object))
         return 0;
-    const uint32_t leaf = align(SGX535_BACKGROUND_BYTES, 32);
-    const struct sgx535_background_binding binding =
-        background_binding(w, w->cont_code, w->cont_object);
-    if (target->twiddled || target->format != POULSBACK_FRAME_TARGET_B8G8R8A8) {
-        struct sgx535_background_sample_request sample;
-        if (target_sample(target, job, POULSBACK_FRAME_GPU_PDS + align(w->gpu_pds_bytes, 32) + leaf,
-                          &sample) ||
-            sgx535_background_sample_bind(&sample, &binding, &bg, &scratch) != SGX535_TASK_OK)
-            return 0;
-    } else {
-        const struct sgx535_background_stride_load_request request =
-            stride_load(w, target, job, leaf, texture_width);
-        if (sgx535_background_stride_load_bind(&request, &binding, &bg, &scratch) != SGX535_TASK_OK)
-            return 0;
-    }
-    int ret = background_copy(&bg.image, w->cont_code, &w->pds, w->cont_object);
-    if (ret)
-        return ret;
     job->bos[job->bo_count++] = (struct poulsback_submit_bo){w->cont_code->handle, 0};
     job->bos[job->bo_count++] = (struct poulsback_submit_bo){w->cont_object->handle, 0};
-    job->continuation = job->bo_count | (bg.bgobjtag_word & 0x3f000000u);
+    job->continuation = job->bo_count | SGX535_FRAME_BACKGROUND_TAG;
     return 0;
 }
 
@@ -1060,24 +771,11 @@ static uint32_t level_height(const struct state *fs, const struct poulsback_fram
     return target->level_height ? target->level_height : fs->height;
 }
 
-/* The PBE words of a frame of FS into TARGET, whose pixel has BYTES and PACKMODE: the second emit's
- * source 0 (PACKMODE 31:28, MEMLAYOUT 27:26, LINESTRIDE 25:16 in pairs of pixels less one, COUNT
- * 15:8), the address, the first emit's source 0 (XSIZE 31:28, YSIZE 27:24) and the clip's last row
- * and column, the frame's. A twiddled target's sizes and stride are its level's (EMGD's transfer
- * queue writes sub-rectangles of twiddled surfaces so); a sub-tile level (TAIL) has no size and
- * uses one tile. */
-static void pbe_words(const struct state *fs, const struct poulsback_frame_buffer *target,
-                      uint32_t bytes, uint32_t packmode, bool tail, uint32_t words[4])
+/* The bytes of a stencil plane beside DEPTH's rows. */
+static uint64_t stencil_bytes(const struct state *fs, const struct poulsback_frame_buffer *depth)
 {
-    const uint32_t width = level_width(fs, target), height = level_height(fs, target);
-    const uint32_t pitch = target->twiddled ? width : target->stride / bytes;
-    words[0] =
-        packmode << 28 | (target->twiddled ? 2u << 26 : 0u) | (pitch - 1u) / 2u << 16 | 0x8000u;
-    words[1] = (uint32_t)target->gpu_va;
-    words[2] = target->twiddled && !tail ? (uint32_t)(__builtin_ctz(width) - 4) << 28 |
-                                               (uint32_t)(__builtin_ctz(height) - 4) << 24
-                                         : 0u;
-    words[3] = (fs->height - 1u) << 12 | (fs->width - 1u);
+    const uint32_t pitch = depth->stride ? depth->stride / 4u : fs->width;
+    return poulsback_frame_depth_bytes(pitch, fs->height) / 4u;
 }
 
 /* Whether a frame of FS ends into TARGET (BYTES a pixel) and DEPTH; *MIXED_PITCH: the attachments'
@@ -1093,20 +791,20 @@ static bool end_fits(const struct state *fs, const struct poulsback_frame_buffer
     const bool linear_pitch =
         target->stride >= fs->width * bytes && !(target->stride & 127u) && target->stride <= 8192u;
     const uint32_t width = level_width(fs, target), height = level_height(fs, target);
-    /* A depthless region needs only the colour's pitch, the PBE's LINESTRIDE. A depth attachment
-     * keeps its own at the ZLS, under any colour form. */
-    *mixed_pitch =
-        fs->no_depth && !depth->stride
-            ? linear && linear_pitch && target->region_width && target->stride != fs->stride
-            : depth->stride && depth->stride >= fs->width * 4u && !(depth->stride & 127u) &&
-                  depth->stride <= 8192u &&
-                  (uint64_t)depth->stride * ((fs->height + 31u) & ~31u) <= depth->size &&
-                  (!linear || linear_pitch);
+    /* A depthless frame, a region or a box of wider rows, needs only the colour's pitch, the PBE's
+     * LINESTRIDE. A depth attachment keeps its own at the ZLS, under any colour form. */
+    *mixed_pitch = fs->no_depth && !depth->stride
+                       ? linear && linear_pitch && target->stride != fs->stride
+                       : depth->stride && depth->stride >= fs->width * 4u &&
+                             !(depth->stride & 127u) && depth->stride <= 8192u &&
+                             (uint64_t)depth->stride * ((fs->height + 31u) & ~31u) <= depth->size &&
+                             (!linear || linear_pitch);
     *mip_tail = target->twiddled && target->format < POULSBACK_FRAME_TARGET_A8 && width &&
                 width <= 8 && height == width;
     /* The MONO forms are stride rows only; LINESTRIDE (10 bits of pixel pairs less one) reaches
      * 2048 pixels at most. */
-    return !(target->twiddled && target->format >= POULSBACK_FRAME_TARGET_A8) &&
+    return !(target->gpu_va & 3u) && target->gpu_va <= UINT32_MAX &&
+           !(target->twiddled && target->format >= POULSBACK_FRAME_TARGET_A8) &&
            (target->twiddled || target->stride / bytes <= 2048u) &&
            !(target->twiddled
                  ? (!*mip_tail && (width < 16 || height < 16)) ||
@@ -1120,19 +818,15 @@ static bool end_fits(const struct state *fs, const struct poulsback_frame_buffer
                  : (!*mixed_pitch && target->stride != fs->stride) ||
                        (uint64_t)(fs->height - 1u) * target->stride + (uint64_t)fs->width * bytes >
                            target->size) &&
-           depth->size >= fs->depth_bytes && (!depth->stride || *mixed_pitch);
+           depth->size >= page_up(poulsback_frame_depth_bytes(fs->width, fs->height)) &&
+           !(depth->stencil_at & 15u) &&
+           (!depth->stencil_at || (depth->stencil_at >= 4u * stencil_bytes(fs, depth) &&
+                                   depth->stencil_at + stencil_bytes(fs, depth) <= depth->size)) &&
+           (!depth->stride || *mixed_pitch);
 }
 
-/* S's shape for a frame of WIDTH x HEIGHT at the same origin. */
-static void region_shape(const poulsback_frame_shape *s, uint32_t width, uint32_t height,
-                         poulsback_frame_shape *out)
-{
-    *out = *s;
-    out->scene.foreground.width = width;
-    out->scene.foreground.height = height;
-}
 /* Frees FS, a region frame state whose groups or arenas are full: the next build starts from a
- * fresh one, without the wait state_reset_templates needs (state_evict's rule). */
+ * fresh one, without the wait state_reset_kinds needs (state_evict's rule). */
 static void region_state_drop(struct poulsback_frame_writer *w, struct state *fs)
 {
     for (unsigned i = 0; i < STATES; i++)
@@ -1146,13 +840,14 @@ static void region_state_drop(struct poulsback_frame_writer *w, struct state *fs
 static int region_build(struct poulsback_frame_writer *w, uint32_t width, uint32_t height,
                         struct state **out)
 {
-    poulsback_frame_shape shape;
+    struct poulsback_frame_shape shape;
     struct state *fs = NULL;
     int ret = 0;
     for (unsigned attempt = 0; attempt < 2; attempt++) {
         if (fs)
             region_state_drop(w, fs);
-        region_shape(&w->draws[0].g->shape, width, height, &shape);
+        shape = w->draws[0].g->shape;
+        shape.width = width, shape.height = height;
         ret = poulsback_frame_state_get(w, &shape, &fs);
         if (ret)
             return ret;
@@ -1162,14 +857,15 @@ static int region_build(struct poulsback_frame_writer *w, uint32_t width, uint32
                 w->region[i] = w->region[i - 1u];
                 continue;
             }
-            region_shape(&g->shape, width, height, &shape);
+            shape = g->shape;
+            shape.width = width, shape.height = height;
             ret = poulsback_frame_group_get(fs, &shape, &w->region[i]);
         }
         if (!ret && !fs->built)
-            ret = state_build(w, fs, w->region[0]);
+            ret = state_build(w, fs, w->region[0]->inputs);
         for (uint32_t i = 0; !ret && i < w->draw_count; i++)
-            if (!w->region[i]->t.built)
-                ret = template_build(w, fs, w->region[i]);
+            if (!w->region[i]->built)
+                ret = kind_build(w, fs, w->region[i]);
         if (ret != POULSBACK_PREPARE_NO_FIT && ret != -ENOSPC)
             break;
     }
@@ -1199,19 +895,19 @@ static bool region_vertices(struct poulsback_frame_writer *w, uint32_t width, ui
     }
     return true;
 }
-/* The first tile (column 31:24, row 15:8 of the terminate record's box) of a depthless region frame
- * of WIDTH x HEIGHT whose region starts at pixel (X0, Y0), a whole tile. The raster's DPM
+/* The first tile, *X and *Y, of a depthless region frame of
+ * WIDTH x HEIGHT whose region starts at pixel (X0, Y0), a whole tile. The raster's DPM
  * deallocation frees a macrotile's parameter pages as the ISP renders it, and on the GMA 500 a
  * box that missed a macrotile left its pages allocated. So the box starts no later than the last
  * tile before the macrotile split on each axis (sgx535_engine121_macrotile_tiles) and reaches every
- * macrotile; the last holds its far corner. 0: the frame starts at the origin. */
-static uint32_t region_first_tile(uint32_t width, uint32_t height, uint32_t x0, uint32_t y0)
+ * macrotile; the last holds its far corner. */
+static void region_first_tile(uint32_t width, uint32_t height, uint32_t x0, uint32_t y0,
+                              uint32_t *x, uint32_t *y)
 {
     const uint32_t mx = sgx535_engine121_macrotile_tiles((width + 15u) / 16u);
     const uint32_t my = sgx535_engine121_macrotile_tiles((height + 15u) / 16u);
-    const uint32_t left = x0 / 16u < mx ? x0 / 16u : mx - 1u;
-    const uint32_t top = y0 / 16u < my ? y0 / 16u : my - 1u;
-    return left << 24 | top << 8;
+    *x = x0 / 16u < mx ? x0 / 16u : mx - 1u;
+    *y = y0 / 16u < my ? y0 / 16u : my - 1u;
 }
 /* The open frame as a frame of TARGET's region: at the window's origin to the region's far corner,
  * so every vertex keeps the window's position and the ISP's clamp range
@@ -1244,10 +940,10 @@ static int region_frame(struct poulsback_frame_writer *w,
     if (w->extra_count > POULSBACK_FRAME_EXTRA_BOS)
         return -EINVAL;
     /* The sampled object the job binds samples the window's texture, whose pitch comes from the
-     * window's logical width (sgx535_background_stride_load_pitch): a region it would not sample at
+     * window's logical width (poulsback_frame_load_pitch): a region it would not sample at
      * the target's pitch ends whole, before anything changes. */
     if ((w->load_object || w->cont_object) &&
-        sgx535_background_stride_load_pitch(window->width, height) != target->stride)
+        poulsback_frame_load_pitch(window->width, height) != target->stride)
         return -EOPNOTSUPP;
     int ret = region_build(w, width, height, &fs);
     if (ret)
@@ -1268,19 +964,33 @@ static int region_frame(struct poulsback_frame_writer *w,
     return 0;
 }
 
+/* Writes the end of the tiles of DESC's job, whose program goes into CODE of the job's list, its
+ * registers, and what the kernel is told of DESC. */
+static int job_words(struct poulsback_frame_writer *w, const struct state *fs,
+                     const struct poulsback_frame_desc *desc,
+                     const struct sgx535_frame_places *places,
+                     const struct poulsback_frame_bo *code, struct poulsback_frame_job *job)
+{
+    if (!w->core->tile_end(&fs->words, desc, &w->pds, places->event_at, code) ||
+        !w->core->registers(desc, places, job))
+        return POULSBACK_REFUSED(-EOPNOTSUPP);
+    job->width = desc->width;
+    job->height = desc->height;
+    job->zs_pitch = desc->zs.pitch;
+    job->raster_only = desc->raster_only;
+    job->continuation = 0;
+    return 0;
+}
+
 int poulsback_frame_end(struct poulsback_frame_writer *w,
                         const struct poulsback_frame_buffer *target,
                         const struct poulsback_frame_buffer *depth, struct poulsback_frame_job *job)
 {
     struct poulsback_frame_buffer region_depth, region_target;
     uint8_t *ta;
-    uint32_t vertex_pds[VERTEX_PDS_DRAW / 4u], cpu_entry[TA_ENTRY / 4u];
-    uint32_t event[sizeof(((struct sgx535_scene *)0)->event_pds) / 4u];
-    uint32_t pbe[PBE_BYTES / 4u];
-    uint32_t event_at, pbe_at, ta_at, ta_bytes, n = 0, object_bo = 0, objects = 0;
-    /* a target's pixel, PACKMODE (HW-TEX-004; MONO16 7, MONO8 8) and final-emit SRCSEL */
-    static const uint8_t pixel[] = {4, 2, 2, 2, 1, 1, 2}, packmode[] = {0, 3, 4, 5, 8, 8, 7},
-                         srcsel[] = {0, 0, 0, 0, 0, 1, 1};
+    uint32_t header[SGX_FRAME_HEADER_WORDS], end[SGX_FRAME_END_WORDS];
+    uint32_t event_at, ta_at, ta_bytes, n = 0, object_bo = 0, objects = 0;
+    static const uint8_t pixel[] = {4, 2, 2, 2, 1, 1, 2};
     const uint32_t bytes = pixel[target->format];
     bool mixed_pitch, mip_tail;
     int ret = 0;
@@ -1292,7 +1002,7 @@ int poulsback_frame_end(struct poulsback_frame_writer *w,
     if (w->extra_count > frame_extra_limit(w))
         return POULSBACK_REFUSED(-EPROTO);
     /* the unregioned frame's logical width, the sampled texture's */
-    const uint32_t texture_width = w->fs->width;
+    uint32_t texture_width = w->fs->width;
     /* a region is asked only for a stride BGRA8 target, outside a depth chain */
     if (POULSBACK_SELFCHECK && target->region_width &&
         (chain_of(depth) || target->twiddled || target->format != POULSBACK_FRAME_TARGET_B8G8R8A8))
@@ -1310,23 +1020,27 @@ int poulsback_frame_end(struct poulsback_frame_writer *w,
     if (kept)
         POULSBACK_TRACE("frame: sampled draw kept on the TA path, %s\n", kept);
     /* A region that the frame does not admit ends at the whole extent (the caller counts it). */
-    uint32_t term_start = 0, region_x = 0, region_y = 0;
-    if (target->region_width &&
+    uint32_t tile_x = 0, tile_y = 0, region_x = 0, region_y = 0;
+    if (target->region_width && w->core->terminate &&
         !region_frame(w, target, depth, bytes, &region_depth, &region_target)) {
         region_x = target->region_x, region_y = target->region_y;
         depth = &region_depth, target = &region_target;
     }
     struct state *fs = w->fs;
     if (fs->no_depth && (region_x || region_y))
-        term_start = region_first_tile(fs->width, fs->height, region_x, region_y);
+        region_first_tile(fs->width, fs->height, region_x, region_y, &tile_x, &tile_y);
     if (!chain_valid(w, target, depth) ||
         !end_fits(fs, target, depth, bytes, &mixed_pitch, &mip_tail))
         return POULSBACK_REFUSED(-EINVAL);
+    /* a colour wider than its frame, under a depth's own pitch or without depth, is a texture of its
+     * rows' width, of which the job reads the left fs->width texels */
+    if (target != &region_target && (depth->stride || !target->region_width) &&
+        target->stride != fs->stride)
+        texture_width = target->stride / 4u;
     for (uint32_t i = 0; i < w->draw_count; i++)
         objects += !w->draws[i].gpu;
     event_at = objects * VERTEX_PDS_DRAW;
-    pbe_at = align(event_at + sizeof(event), 16);
-    ta_at = align(pbe_at + PBE_BYTES, 16);
+    ta_at = event_at + SGX_FRAME_EVENT_BYTES;
     const struct poulsback_frame_depth_chain *chain = chain_of(depth);
     const bool load_depth =
         w->load && !fs->no_depth && (!depth->no_depth_load || (chain && chain->load_scratch));
@@ -1337,96 +1051,64 @@ int poulsback_frame_end(struct poulsback_frame_writer *w,
      * overwrite a loaded depth, and nothing in a frame without depth compares depth
      * (docs/internals/mesa/frames.md#stream-start). */
     const bool depth_clear = !fs->no_depth && !load_depth;
-    ta_bytes = TA_HEADER + TA_TRAILER;
+    const uint32_t header_bytes = 4u * w->core->header_words, end_bytes = 4u * w->core->end_words;
+    ta_bytes = header_bytes + end_bytes + w->after_points_bytes;
     for (uint32_t i = 0; i < w->draw_count; i++)
-        ta_bytes += draw_ta_bytes(&w->draws[i]);
+        ta_bytes += draw_ta_bytes(w->core, &w->draws[i]);
     if (ta_at + ta_bytes > POULSBACK_FRAME_GPU_PDS || POULSBACK_FRAME_GPU_PDS > w->pds.size)
         return POULSBACK_REFUSED(-E2BIG);
     /* The terminate copy goes after the stream when the TA window left it room; else the frame
      * renders every tile from the origin. */
     const uint32_t term_at = align(ta_at + ta_bytes, 32);
-    if (term_start &&
-        term_at + TASK_PDS_BYTES + sizeof(fs->scene.terminate) > POULSBACK_FRAME_GPU_PDS) {
+    if ((tile_x || tile_y) && term_at + TASK_PDS_BYTES + 8u > POULSBACK_FRAME_GPU_PDS) {
         POULSBACK_TRACE("frame: region renders from the origin, no room for its terminate\n");
-        term_start = 0;
+        tile_x = tile_y = 0;
     }
     /* in order: the slot is write-combined */
     ta = w->pds.map + ta_at;
-    memcpy(ta, depth_clear ? fs->ta_clear : fs->ta_mask, TA_HEADER);
-    ta_bytes = TA_HEADER;
+    w->core->open(&fs->words, depth_clear, w->load_object != NULL, &w->pds, background_pds_at(w),
+                  header);
+    memcpy(ta, header, header_bytes);
+    ta_bytes = header_bytes;
     objects = 0;
     for (uint32_t i = 0; i < w->draw_count; i++) {
         const struct draw *d = &w->draws[i];
-        const struct template *t = &d->g->t;
-        uint8_t *entry = ta + ta_bytes;
-        if (d->gpu) {
-            /* the group's STATE, a backend program's own after it, the tail */
-            memcpy(entry, t->entry, TA_STATE);
-            memcpy(entry + TA_STATE, d->state.word, own_state_bytes(d));
-            entry += own_state_bytes(d);
-            ta_bytes += own_state_bytes(d);
-            memcpy(entry + TA_STATE, d->tail, sizeof(d->tail));
-            ta_bytes += TA_GPU_ENTRY;
-            continue;
-        }
-        const uint32_t pds_at = VERTEX_PDS_DRAW * objects++;
-        const uint64_t pds_va = w->pds.gpu_va + pds_at;
-        ta_bytes += TA_ENTRY;
-        memcpy(vertex_pds, t->vertex_pds, VERTEX_PDS_DRAW);
-        vertex_pds[0] = (uint32_t)w->vertices.gpu_va + d->offset;
-        memcpy(w->pds.map + pds_at, vertex_pds, VERTEX_PDS_DRAW);
-        memcpy(cpu_entry, t->entry, TA_ENTRY);
-        cpu_entry[ENTRY_LIST] += d->count;
-        cpu_entry[ENTRY_LIST + 3u] =
-            sgx535_scene_pds_address(cpu_entry[ENTRY_LIST + 3u], SCENE_STREAM_PDS, pds_va);
-        memcpy(entry, cpu_entry, TA_STATE);
-        if (d->pixel) {
-            memcpy(entry + TA_STATE, d->state.word, TA_STATE);
-            entry += TA_STATE;
+        const struct sgx535_frame_kind *kind = &d->g->kind;
+        if (!d->kept || d->kept == AFTER_POINTS) {
+            if (d->kept) {
+                memcpy(ta + ta_bytes, fs->words.after_points, 4u * w->core->after_points_words);
+                ta_bytes += 4u * w->core->after_points_words;
+            }
+            memcpy(ta + ta_bytes, kind->entry, TA_STATE);
             ta_bytes += TA_STATE;
         }
-        memcpy(entry + TA_STATE, cpu_entry + ENTRY_LIST, TA_ENTRY - TA_STATE);
-    }
-    {
-        uint32_t trailer[TA_TRAILER / 4u];
-        memcpy(trailer, fs->scene.stream + SCENE_STREAM_END, sizeof(trailer));
-        if (term_start) {
-            /* the terminate's own copy: its PDS program, then the record it reads */
-            const uint64_t va = w->pds.gpu_va + term_at;
-            uint32_t task[sizeof(fs->scene.terminate_pds) / 4u];
-            const uint32_t record[2] = {fs->scene.terminate[0],
-                                        fs->scene.terminate[1] | term_start};
-            memcpy(task, fs->scene.terminate_pds, sizeof(task));
-            task[0] = (uint32_t)va + TASK_PDS_BYTES;
-            memcpy(w->pds.map + term_at, task, sizeof(task));
-            memcpy(w->pds.map + term_at + TASK_PDS_BYTES, record, sizeof(record));
-            trailer[0] = sgx535_scene_pds_address(trailer[0], SCENE_STREAM_PDS, va);
+        if (d->kept != KEPT_STATE) {
+            memcpy(ta + ta_bytes, d->state.word, own_state_bytes(d));
+            ta_bytes += own_state_bytes(d);
         }
-        memcpy(ta + ta_bytes, trailer, TA_TRAILER);
+        if (d->gpu) {
+            memcpy(ta + ta_bytes, d->tail, sizeof(d->tail));
+            ta_bytes += 4u * d->tail_words;
+        } else {
+            const uint32_t pds_at = VERTEX_PDS_DRAW * objects++;
+            uint32_t program[SGX535_FRAME_VERTEX_PDS_WORDS], list[SGX_FRAME_CPU_LIST_WORDS];
+            w->core->cpu_draw(&fs->words, kind, d->count, w->vertices.gpu_va + d->offset,
+                              w->indices.gpu_va, w->pds.gpu_va + pds_at, program, list);
+            memcpy(w->pds.map + pds_at, program, sizeof(program));
+            memcpy(ta + ta_bytes, list, 4u * w->core->cpu_list_words);
+            ta_bytes += 4u * w->core->cpu_list_words;
+        }
     }
-    memcpy(event, fs->scene.event_pds, sizeof(event));
-    event[SCENE_EVENT_PBE] = (uint32_t)w->pds.gpu_va + pbe_at;
-    /* A target whose final emit selects another part of the tile links its SRCSEL copy. */
-    event[SCENE_EVENT_PIXELBE] = fs->event_pixelbe[srcsel[target->format]];
-    /* The clipped write extent, never the final row's padding. */
-    const uint64_t extent =
-        target->twiddled
-            ? (uint64_t)level_width(fs, target) * level_height(fs, target) * bytes
-            : (uint64_t)(fs->height - 1u) * target->stride + (uint64_t)fs->width * bytes;
-    if ((target->gpu_va & 3u) || target->gpu_va > UINT32_MAX || extent > target->size)
-        return POULSBACK_REFUSED(-EINVAL);
-    pbe_words(fs, target, bytes, packmode[target->format], mip_tail, pbe);
-    if (mip_tail && w->load)
-        POULSBACK_TRACE("frame: loaded sub-tile %ux%u PBE %08x %08x %08x %08x target BO %u\n",
-                        fs->width, fs->height, pbe[0], pbe[1], pbe[2], pbe[3], target->handle);
-    memcpy(w->pds.map + event_at, event, sizeof(event));
-    memcpy(w->pds.map + pbe_at, pbe, PBE_BYTES);
+    if (tile_x || tile_y)
+        w->core->terminate(&fs->words, fs->width, fs->height, tile_x, tile_y, &w->pds, term_at,
+                           term_at + TASK_PDS_BYTES, end);
+    else
+        memcpy(end, fs->words.end, end_bytes);
+    memcpy(ta + ta_bytes, end, end_bytes);
     job->stream_bytes = w->vertex_bytes;
-    job->width = fs->width;
-    job->height = fs->height;
     job->bos[n++] = (struct poulsback_submit_bo){w->pds.handle, 0};
     job->bos[n++] = (struct poulsback_submit_bo){w->vertices.handle, 0};
-    for (unsigned i = 0; i < FS_BOS; i++)
+    for (unsigned i = 0; i < SGX535_FRAME_MEMORIES; i++)
         job->bos[n++] = (struct poulsback_submit_bo){fs->bo[i].handle, 0};
     job->bos[n++] = (struct poulsback_submit_bo){w->indices.handle, 0};
     for (unsigned i = 0; i < ARENAS; i++)
@@ -1447,60 +1129,156 @@ int poulsback_frame_end(struct poulsback_frame_writer *w,
     job->bos[n++] = (struct poulsback_submit_bo){background_object->handle, 0};
     object_bo = n;
     job->bos[n++] = (struct poulsback_submit_bo){depth->handle, POULSBACK_SUBMIT_BO_WRITE};
+    const uint32_t depth_bo = n;
     job->bos[n++] = (struct poulsback_submit_bo){target->handle, POULSBACK_SUBMIT_BO_WRITE};
+    /* A split chain's scratch is written only when the job stores it. */
+    if (chain)
+        job->bos[n++] = (struct poulsback_submit_bo){
+            chain->scratch_handle, chain->store_scratch ? POULSBACK_SUBMIT_BO_WRITE : 0};
     job->bo_count = n;
-    job->ta_count = SCENE_TA_REGISTERS;
-    job->raster_count = SCENE_RASTER_REGISTERS;
-    for (uint32_t i = 0; i < SCENE_TA_REGISTERS; i++)
-        job->ta[i] = (struct poulsback_submit_reg){sgx535_scene_ta[i].offset,
-                                                   sgx535_scene_ta[i].value, 0, 0};
-    for (uint32_t i = 0; i < SCENE_RASTER_REGISTERS; i++)
-        job->raster[i] = (struct poulsback_submit_reg){
-            sgx535_scene_raster[i].offset, sgx535_scene_raster[i].value,
-            SCENE_RASTER_DEPTH >> i & 1u ? n - 1u : 0u, 0}; /* depth: the second to last BO */
-    job->ta[SCENE_TA_STREAM].bo = 1u + JOB_SLOT_PDS;
-    job->ta[SCENE_TA_STREAM].bo_offset = ta_at;
-    job->raster[SCENE_RASTER_EVENT].bo = 1u + JOB_SLOT_PDS;
-    job->raster[SCENE_RASTER_EVENT].bo_offset = event_at;
     /* A frame without depth loads its colour only (ZLS load bits only with a depth/stencil buffer,
      * as EMGD's GL does). A job stores nothing when its planes are discarded, absent, or loaded
      * from the buffer it stores them to and unwritten
      * (docs/internals/mesa/frames.md#unchanged-depth), and only with NOSTORE_SPLIT: a kernel
-     * without it would HOLD such a job's second out of memory. */
+     * without it would HOLD such a job's second out of memory. No forced load meets an empty tile
+     * with PROCESSEMPTY clear: a loading job keeps its mask entry. */
     const bool zs_unchanged = load_depth && !chain && !w->use.zs_written;
     const bool zs_skip =
         depth->nostore_split && (depth->no_depth_store || zs_unchanged || fs->no_depth);
-    const uint32_t zls_pitch = mixed_pitch && depth->stride / 4u ? depth->stride / 4u : fs->width;
-    if (zls_pitch > 4096u)
-        return POULSBACK_REFUSED(-EOPNOTSUPP);
-    /* No forced load meets an empty tile with PROCESSEMPTY clear: a loading job keeps its mask
-     * entry. */
-    job->raster[SCENE_RASTER_ZLSCTL].value = sgx535_scene_zlsctl(
-        &(struct sgx535_scene_zls){.pitch = zls_pitch,
-                                   .load = load_depth,
-                                   .store = !zs_skip,
-                                   .tiled = depth->tiled,
-                                   .force_store = !term_start,
-                                   .load_scratch = chain && chain->load_scratch,
-                                   .store_scratch = chain && chain->store_scratch,
-                                   .scratch_stencil = chain && chain->stencil});
-    chain_job(job, depth);
-    job->raster_only = false;
-    if (sampled)
-        ret = raster_only(w, job, object_bo);
-    else
-        ret = w->load_object ? sampled_background(w, target, job, object_bo, texture_width)
-                             : constant_background(w, job, object_bo);
-    job->ta_samples = w->ta_samples && !job->raster_only;
-    /* a mixed frame's colour, wider than its own pitch, is sampled as a texture of its rows' width,
-     * of which the continuation reads the left job->width texels */
-    if (!ret && !sampled)
-        ret = continuation(job, w, target, object_bo,
-                           depth->stride && target != &region_target && target->stride != fs->stride
-                               ? target->stride / 4u
-                               : texture_width);
+    const struct poulsback_frame_desc desc = {
+        .width = fs->width,
+        .height = fs->height,
+        .raster_only = sampled,
+        .offset = {w->offset[0], w->offset[1], w->offset[2]},
+        .sampled = sampled || w->load_object,
+        .target = {.address = target->gpu_va,
+                   .format = target->format,
+                   .row = target->twiddled ? level_width(fs, target) : target->stride / bytes,
+                   .twiddled = target->twiddled,
+                   .tail = mip_tail,
+                   .width = level_width(fs, target),
+                   .height = level_height(fs, target)},
+        .zs = {.pitch = align(depth->stride ? depth->stride / 4u : fs->width, 32),
+               .load = load_depth,
+               .store = !zs_skip,
+               .store_untouched = !tile_x && !tile_y,
+               .tiled = depth->tiled,
+               .load_scratch = chain && chain->load_scratch,
+               .store_scratch = chain && chain->store_scratch,
+               .scratch_stencil = chain && chain->stencil,
+               .bo = depth_bo,
+               .scratch_bo = n,
+               .stencil_at = depth->stencil_at,
+               .scratch_stencil_at = chain ? (uint32_t)chain_bytes(chain, false) : 0u}};
+    const struct sgx535_frame_places places = {
+        .pds = 1u + JOB_SLOT_PDS, .stream_at = ta_at, .event_at = event_at, .object = object_bo};
+    ret = job_words(w, fs, &desc, &places, background_code, job);
     if (ret)
         return ret;
+    if (mip_tail && w->load)
+        POULSBACK_TRACE("frame: loaded sub-tile %ux%u target BO %u\n", fs->width, fs->height,
+                        target->handle);
+    job->ta_samples = w->ta_samples && !sampled;
+    ret = job_background(w, target, job, sampled, texture_width);
+    if (!ret && !sampled)
+        ret = continuation(job, w, target, object_bo, texture_width);
+    if (ret)
+        return ret;
+    fs->last_use = ++w->frames;
+    return 0;
+}
+
+uint32_t poulsback_frame_state_builds(const struct poulsback_frame_writer *w)
+{
+    return w->state_builds;
+}
+
+/* Where a copy's words lie in the slot's PDS buffer: what the end of a tile runs and the background's
+ * programs. */
+enum { COPY_EVENT = 0, COPY_BACKGROUND = 192 };
+_Static_assert(COPY_EVENT + SGX_FRAME_EVENT_BYTES <= COPY_BACKGROUND, "a copy's words");
+
+/* The columns before a copy that its job renders, too: a target that begins at a multiple of 64 bytes
+ * takes less time, and the target's words keep these columns as they are. They lie in the target's
+ * buffer, which begins with a page. */
+static uint32_t copy_left(const struct poulsback_frame_buffer *target)
+{
+    return (uint32_t)(target->gpu_va & 63u) / 4u;
+}
+
+/* The bytes from a target's first pixel to its last fit its buffer, and the PBE takes its rows. */
+static bool copy_fits(const struct poulsback_frame_copy *c,
+                      const struct poulsback_frame_buffer *target)
+{
+    const uint64_t row = (uint64_t)c->width * 4u;
+    return c->source && c->width && c->height && c->width <= 2048u - copy_left(target) &&
+           c->height <= 2048u && !target->twiddled &&
+           target->format == POULSBACK_FRAME_TARGET_B8G8R8A8 && target->handle && target->gpu_va &&
+           !(target->gpu_va & 3u) && !(target->stride & 127u) && target->stride >= row &&
+           target->stride <= 8192u && target->size <= UINT32_MAX &&
+           target->gpu_va + target->size - 1u <= UINT32_MAX &&
+           (uint64_t)target->stride * (c->height - 1u) + row <= target->size;
+}
+
+int poulsback_frame_end_copy(struct poulsback_frame_writer *w, const struct poulsback_frame_copy *c,
+                             const struct poulsback_frame_buffer *target,
+                             struct poulsback_frame_job *job)
+{
+    /* The end of a tile is the same program for a frame of every size: the smallest's, which stays
+     * in use. */
+    static const struct poulsback_frame_shape smallest = {
+        .width = 32, .height = 32, .no_depth = true};
+    struct poulsback_frame_background b = {.sampled = true, .texture = c->sample.words};
+    uint32_t n = 0;
+    struct state *fs;
+    const bool empty = w->open && !w->draw_count && !w->fs;
+    w->open = false;
+    if (!empty || !copy_fits(c, target))
+        return POULSBACK_REFUSED(-EINVAL);
+    if (c->order && !w->core->orders_tiles)
+        return POULSBACK_REFUSED(-EOPNOTSUPP);
+    int ret = poulsback_frame_state_get(w, &smallest, &fs);
+    if (!ret && !fs->built)
+        ret = state_build(w, fs, false);
+    if (ret)
+        return ret;
+    memcpy(b.uv, c->sample.uv, sizeof(b.uv));
+    const uint32_t left = copy_left(target), width = c->width + left;
+    /* the texture's place at the render's left edge */
+    b.uv[0] -= (b.uv[1] - b.uv[0]) * (float)left / (float)c->width;
+    if (!w->core->background(&fs->words, &b, width, c->height, &w->background_code, 0, &w->pds,
+                             COPY_BACKGROUND, &w->background_object))
+        return POULSBACK_REFUSED(-EOPNOTSUPP);
+    /* no depth: its registers name no buffer */
+    const struct poulsback_frame_desc desc = {.width = width,
+                                              .height = c->height,
+                                              .raster_only = true,
+                                              .order = c->order,
+                                              .sampled = true,
+                                              .target = {.address = target->gpu_va - left * 4u,
+                                                         .row = target->stride / 4u,
+                                                         .width = width,
+                                                         .height = c->height,
+                                                         .left = left},
+                                              .zs = {.pitch = align(width, 32)}};
+    job->bos[n++] = (struct poulsback_submit_bo){w->pds.handle, 0};
+    job->bos[n++] = (struct poulsback_submit_bo){fs->bo[SGX535_FRAME_FRAGMENT_CODE].handle, 0};
+    if (fs->words.no_constants) /* the background runs this program of the state's */
+        job->bos[n++] = (struct poulsback_submit_bo){fs->bo[SGX535_FRAME_PDS].handle, 0};
+    job->bos[n++] = (struct poulsback_submit_bo){w->background_code.handle, 0};
+    job->bos[n++] = (struct poulsback_submit_bo){w->background_object.handle, 0};
+    const struct sgx535_frame_places places = {
+        .pds = 1u + JOB_SLOT_PDS, .event_at = COPY_EVENT, .object = n};
+    ret = job_words(w, fs, &desc, &places, &w->background_code, job);
+    if (ret)
+        return ret;
+    job->bos[n++] = (struct poulsback_submit_bo){target->handle, POULSBACK_SUBMIT_BO_WRITE};
+    /* one buffer is listed once, as written */
+    if (c->source != target->handle)
+        job->bos[n++] = (struct poulsback_submit_bo){c->source, 0};
+    job->bo_count = n;
+    job->stream_bytes = 0;
+    job->ta_samples = false;
     fs->last_use = ++w->frames;
     return 0;
 }

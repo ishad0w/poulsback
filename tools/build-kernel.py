@@ -28,28 +28,16 @@ LICENSE_PATHS = (
     "LICENSES/GPL-2.0-only.txt",
     "LICENSES/Linux-syscall-note.txt",
 )
-# Project objects linked beside the patched gma500 sources.
-MODULE_OBJECTS = (
-    "poulsback_engine.o poulsback_mk.o poulsback_overlap.o poulsback_teardown.o "
-    "poulsback_context.o "
-    "poulsback_scene.o "
-    "poulsback_submit.o "
-    "poulsback_regtable.o poulsback_twod.o sgx535_2d_encoder.o "
-    "poulsback_file.o poulsback_bo.o poulsback_bo_use.o poulsback_colour.o poulsback_wcpool.o poulsback_vm.o poulsback_vm_layout.o poulsback_code_check.o "
-    "poulsback_display.o poulsback_framebuffer.o poulsback_hdmi.o "
-    "poulsback_overlay.o poulsback_overlay_regs.o poulsback_island.o "
-    "poulsback_display_psb_source.o sgx535_debug.o poulsback_metrics.o sgx535_source_epoch.o "
-    "poulsback_gem_hold.o poulsback_gem_object.o poulsback_display_gate.o poulsback_atomic.o poulsback_connector.o poulsback_lvds.o poulsback_acpi_backlight.o poulsback_lid.o poulsback_irq.o poulsback_engine_power.o poulsback_chip_power.o poulsback_tunnel_creek.o poulsback_sleep.o sgx535_engine_irq.o sgx535_engine121.o sgx535_use_code_bank.o "
-    "sgx535_spm.o "
-    "poulsback_cpu_power_control.o "
-    "poulsback_msvdx_hw.o poulsback_msvdx_fw.o poulsback_video.o msvdx_proto.o msvdx_s3.o msvdx_validate.o"
-)
+# The files of kernel/ besides the sources that the module's directory takes.
+BUILD_FILES = ("Kbuild", "Kconfig")
 # Indirect calls the aggregate follows: the IRQ route's executor handler.
 STACK_CALLBACKS = {"sgx535_engine_irq_route_locked": ("engine_irq",)}
 # Functions that call themselves, with how often at most: hdmi_cycle's refused begin ends the cycle.
 STACK_RECURSION = {"poulsback_hdmi_cycle": 1}
 # Retpoline thunks and static-call trampolines (tracepoints) jump through a pointer: indirect calls.
 STACK_TRAMPOLINES = ("__x86_indirect_thunk_", "__SCT__")
+# objtool's name for the padding before a function (CONFIG_PREFIX_SYMBOLS, x86_64): no code runs there.
+STACK_PADDING = "__pfx_"
 # The deepest chains the stack report lists.
 STACK_PATHS = 40
 
@@ -187,9 +175,10 @@ def kernel_stack_policy(lock):
             "basis",
         }
         or policy["schema"] != "poulsback-kernel-stack-policy-v1"
-        or policy["architecture"] != "x86_32"
+        or policy["architecture"] not in build_targets.ARCHITECTURES
         or type(policy["thread_size_bytes"]) is not int
-        or policy["thread_size_bytes"] != 8192
+        or policy["thread_size_bytes"]
+        != build_targets.ARCHITECTURES[policy["architecture"]].thread_size
         or type(policy["config_frame_warn_bytes"]) is not int
         or type(policy["fatal_frame_bytes"]) is not int
         or not 0
@@ -199,7 +188,7 @@ def kernel_stack_policy(lock):
         or not isinstance(policy["basis"], str)
         or not policy["basis"].strip()
     ):
-        raise ValueError("No reviewed x86_32 kernel stack policy for this ABI configuration")
+        raise ValueError("No reviewed kernel stack policy for this ABI configuration")
     if (
         not isinstance(config, dict)
         or set(config) != {"bytes", "sha256"}
@@ -216,43 +205,63 @@ def kernel_stack_policy(lock):
     }
 
 
-def kernel_object_function_symbols(path):
-    """Read defined ELF32/i386 functions and bindings without executing tools."""
-    raw = path.read_bytes()
+def elf_sections(raw, arch):
+    """The section headers of ARCH's ordinary relocatable object, each as (name, type, flags,
+    address, offset, size, link, info, alignment, entry size)."""
+    target = build_targets.ARCHITECTURES[arch]
+    header, table, counts, entry = {
+        32: (52, "<I", 46, "<10I"),
+        64: (64, "<Q", 58, "<IIQQQQIIQQ"),
+    }[target.elf_class]
     if (
-        len(raw) < 52
-        or raw[:7] != b"\x7fELF\x01\x01\x01"
-        or struct.unpack_from("<HH", raw, 16) != (1, 3)
+        len(raw) < header
+        or raw[:7] != b"\x7fELF" + bytes((target.elf_class // 32, 1, 1))
+        or struct.unpack_from("<HH", raw, 16) != (1, target.machine)
     ):
-        raise ValueError("ordinary ELF32 i386 relocatable object required")
-    offset = struct.unpack_from("<I", raw, 32)[0]
-    entry_size, count = struct.unpack_from("<HH", raw, 46)
-    if entry_size != 40 or not count or offset + count * 40 > len(raw):
-        raise ValueError("bounded ELF32 section table required")
+        raise ValueError(f"ordinary {arch} relocatable object required")
+    offset = struct.unpack_from(table, raw, 32 if header == 52 else 40)[0]
+    entry_size, count = struct.unpack_from("<HH", raw, counts)
+    size = struct.calcsize(entry)
+    if entry_size != size or not count or offset + count * size > len(raw):
+        raise ValueError("bounded ELF section table required")
+    return [struct.unpack_from(entry, raw, offset + i * size) for i in range(count)]
+
+
+def elf_symbols(raw, section, arch):
+    """(name offset, value, size, info, section index) of each symbol of the symbol table SECTION."""
+    entry = {32: "<IIIBBH", 64: "<IBBHQQ"}[build_targets.ARCHITECTURES[arch].elf_class]
+    start, size, stride = section[4], section[5], section[9]
+    if stride != struct.calcsize(entry) or size % stride or start + size > len(raw):
+        raise ValueError("bounded ELF symbol table required")
+    for fields in struct.iter_unpack(entry, raw[start : start + size]):
+        if entry == "<IIIBBH":
+            name, value, length, info, _other, index = fields
+        else:
+            name, info, _other, index, value, length = fields
+        yield name, value, length, info, index
+
+
+def kernel_object_function_symbols(path, arch):
+    """Read ARCH's defined functions and bindings without executing tools."""
+    raw = path.read_bytes()
+    sections = elf_sections(raw, arch)
     found = False
     functions = []
-    for index in range(count):
-        section = struct.unpack_from("<10I", raw, offset + index * 40)
+    for section in sections:
         if section[1] != 2:  # SHT_SYMTAB
             continue
         found = True
-        start, size, stride = section[4], section[5], section[9]
-        if stride != 16 or size % stride or start + size > len(raw):
-            raise ValueError("bounded ELF32 symbol table required")
-        if section[6] >= count:
-            raise ValueError("bounded ELF32 symbol string table required")
-        strings = struct.unpack_from("<10I", raw, offset + section[6] * 40)
+        if section[6] >= len(sections):
+            raise ValueError("bounded ELF symbol string table required")
+        strings = sections[section[6]]
         if strings[1] != 3 or strings[4] + strings[5] > len(raw):
-            raise ValueError("ordinary ELF32 symbol string table required")
+            raise ValueError("ordinary ELF symbol string table required")
         names = raw[strings[4] : strings[4] + strings[5]]
-        for position in range(start, start + size, stride):
-            name_offset, value, _size, info, _other, defined = struct.unpack_from(
-                "<IIIBBH", raw, position
-            )
+        for name_offset, value, _size, info, defined in elf_symbols(raw, section, arch):
             if info & 15 in (2, 10) and defined:  # STT_FUNC / STT_GNU_IFUNC
                 end = names.find(b"\0", name_offset)
                 if name_offset >= len(names) or end < 0:
-                    raise ValueError("bounded ELF32 function name required")
+                    raise ValueError("bounded ELF function name required")
                 functions.append(
                     {
                         "name": names[name_offset:end].decode("ascii"),
@@ -261,12 +270,12 @@ def kernel_object_function_symbols(path):
                     }
                 )
     if not found:
-        raise ValueError("ELF32 symbol table required for empty stack report")
+        raise ValueError("ELF symbol table required for empty stack report")
     return functions
 
 
-def kernel_object_has_functions(path):
-    return bool(kernel_object_function_symbols(path))
+def kernel_object_has_functions(path, arch):
+    return bool(kernel_object_function_symbols(path, arch))
 
 
 def kernel_stack_symbol(name):
@@ -274,15 +283,17 @@ def kernel_stack_symbol(name):
     return re.sub(r"\.(constprop|isra)\.\d+(?=\.|$)", r".\1", name)
 
 
-def kernel_section_relocations(raw):
-    """Name the function behind each i386 PC32/PLT32 relocation against a section.
+def kernel_section_relocations(raw, arch):
+    """Name the function behind each PC32/PLT32 relocation of ARCH against a section.
 
-    Keys are (relocated section, offset); the REL addend in place plus the 4-byte
-    displacement gives the destination offset inside the symbol's section.
+    Keys are (relocated section, offset); the addend (in place, or in the entry of a RELA
+    section) plus the 4-byte displacement gives the destination offset inside the symbol's
+    section.
     """
-    shoff = struct.unpack_from("<I", raw, 32)[0]
-    count, names_index = struct.unpack_from("<HH", raw, 48)
-    sections = [struct.unpack_from("<10I", raw, shoff + i * 40) for i in range(count)]
+    target = build_targets.ARCHITECTURES[arch]
+    entry, shift = {9: ("<II", 8), 4: ("<QQq", 32)}[target.relocation_section]
+    sections = elf_sections(raw, arch)
+    names_index = struct.unpack_from("<H", raw, 50 if target.elf_class == 32 else 62)[0]
 
     def string(table, offset):
         start = sections[table][4] + offset
@@ -290,25 +301,29 @@ def kernel_section_relocations(raw):
 
     result = {}
     for rel in sections:
-        if rel[1] != 9 or rel[7] >= count or rel[6] >= count:  # SHT_REL
+        if (
+            rel[1] != target.relocation_section
+            or rel[7] >= len(sections)
+            or rel[6] >= len(sections)
+        ):
             continue
         symtab = sections[rel[6]]
-        symbols = [
-            struct.unpack_from("<IIIBBH", raw, symtab[4] + j * 16) for j in range(symtab[5] // 16)
-        ]
+        symbols = list(elf_symbols(raw, symtab, arch))
         relocated = sections[rel[7]]
-        for k in range(rel[5] // 8):
-            offset, info = struct.unpack_from("<II", raw, rel[4] + k * 8)
-            if info & 0xFF not in (2, 4) or (info >> 8) >= len(symbols):
+        for offset, info, *addend in struct.iter_unpack(entry, raw[rel[4] : rel[4] + rel[5]]):
+            index = info >> shift
+            if info & ((1 << shift) - 1) not in (2, 4) or index >= len(symbols):
                 continue
-            section_symbol = symbols[info >> 8]
+            section_symbol = symbols[index]
             if section_symbol[3] & 15 != 3:  # STT_SECTION
                 continue
-            destination = struct.unpack_from("<i", raw, relocated[4] + offset)[0] + 4
+            if not addend:
+                addend = struct.unpack_from("<i", raw, relocated[4] + offset)
+            destination = addend[0] + 4
             for symbol in symbols:
                 if (
                     symbol[3] & 15 == 2
-                    and symbol[5] == section_symbol[5]
+                    and symbol[4] == section_symbol[4]
                     and symbol[1] <= destination < symbol[1] + symbol[2]
                 ):
                     key = (string(names_index, relocated[0]), offset)
@@ -317,19 +332,20 @@ def kernel_section_relocations(raw):
     return result
 
 
-def kernel_stack_calls(path, env):
-    """Join emitted i386 functions to real call/jump relocation targets."""
+def kernel_stack_calls(path, arch, env):
+    """Join ARCH's emitted functions to real call/jump relocation targets."""
     if path.is_symlink() or not path.is_file():
         raise ValueError("Ordinary aggregate object required: " + path.name)
     before = identity(path)
-    kernel_object_has_functions(path)  # Also validates ELF32/i386 relocatable ABI.
+    kernel_object_has_functions(path, arch)  # Also validates the relocatable ABI.
     tool = tool_path(env.get("OBJDUMP", "objdump"), env)
     tool_pin = identity(tool)
     argv = [str(tool), "-drw", "--no-show-raw-insn", "-Mintel", str(path)]
     child = subprocess.run(argv, capture_output=True, timeout=30, env=env)
     if child.returncode or identity(path) != before or identity(tool) != tool_pin:
         raise ValueError("Aggregate disassembly failed or inputs changed: " + path.name)
-    sections = kernel_section_relocations(path.read_bytes())
+    sections = kernel_section_relocations(path.read_bytes(), arch)
+    prefix = build_targets.ARCHITECTURES[arch].relocation_prefix
     functions = {}
     current = section = None
     for line in child.stdout.decode("utf-8", errors="strict").splitlines():
@@ -347,13 +363,21 @@ def kernel_stack_calls(path, env):
             continue
         if current is None:
             continue
-        instruction = re.match(r"\s*([0-9a-f]+):\s+(call|jmp)\s+(.+)", line)
+        instruction = re.match(
+            r"\s*([0-9a-f]+):\s+(?:(?:cs|notrack|bnd)\s+)*(call|jmp)\s+(.+)", line
+        )
         if instruction is None:
             continue
-        relocation = re.search(r"([0-9a-f]+):\s+R_386_(?:PC32|PLT32)\s+([^\s]+)", instruction[3])
+        # Through a pointer in memory: on x86_64 its relocation names the pointer, not a function.
+        through_memory = " PTR " in instruction[3]
+        relocation = re.search(
+            rf"([0-9a-f]+):\s+{prefix}_(?:PC32|PLT32)\s+([^\s]+)", instruction[3]
+        )
         target = re.search(r"<([^>]+)>", instruction[3])
         name = relocation[2] if relocation else target[1] if target else None
-        if relocation and name.startswith("."):
+        if through_memory:
+            name = None
+        elif relocation and name.startswith("."):
             name = sections.get((section, int(relocation[1], 16)), name)
         if name is None:
             functions[current]["edges"].append(
@@ -414,15 +438,16 @@ def kernel_module_stack_usage(stage, policy, frames, env=None):
     self-call STACK_RECURSION bounds, whose frames all count. Other indirect calls and
     kernel frames use the explicit reserve, not measured.
     """
-    reserve = 2048
+    arch, thread_size = policy["architecture"], policy["thread_size_bytes"]
+    reserve = thread_size // 4
     result = {
         "status": "FAIL",
         "scope": "module-functions",
-        "thread_size_bytes": policy["thread_size_bytes"],
+        "thread_size_bytes": thread_size,
         "kernel_reserve_bytes": reserve,
-        "module_limit_bytes": policy["thread_size_bytes"] - reserve,
-        "basis": "Qualified i386 8192-byte THREAD_SIZE minus explicit 2048-byte kernel reserve "
-        "policy; conservative GCC .su module-frame sums over emitted direct calls",
+        "module_limit_bytes": thread_size - reserve,
+        "basis": f"Qualified {arch} {thread_size}-byte THREAD_SIZE minus explicit {reserve}-byte "
+        "kernel reserve policy; conservative GCC .su module-frame sums over emitted direct calls",
         "paths": [],
         "objects": [],
         "kernel_external_calls": [],
@@ -435,13 +460,11 @@ def kernel_module_stack_usage(stage, policy, frames, env=None):
         key = (Path(row["report"]).stem, kernel_stack_symbol(row["location"].rsplit(":", 1)[-1]))
         index.setdefault(key, []).append(row)
     try:
-        if policy["architecture"] != "x86_32" or policy["thread_size_bytes"] != 8192:
-            raise ValueError("No qualified module aggregate stack policy for this target")
         graphs, definitions, functions = {}, {}, set()
         for obj in sorted(stage.glob("*.o")):
             if not obj.with_suffix(".c").is_file() or obj.name.endswith(".mod.o"):
                 continue
-            graph, receipt = kernel_stack_calls(obj, env)
+            graph, receipt = kernel_stack_calls(obj, arch, env)
             result["objects"].append(receipt)
             # A hot/cold split shares one frame; the cold part joins its parent.
             for name in [name for name in graph if name.endswith(".cold")]:
@@ -456,10 +479,13 @@ def kernel_module_stack_usage(stage, policy, frames, env=None):
                 ]
             graphs[obj.stem] = graph
             at = {}
-            for symbol in kernel_object_function_symbols(obj):
+            for symbol in kernel_object_function_symbols(obj, arch):
                 name = kernel_stack_symbol(symbol["name"])
                 at.setdefault(symbol["address"], []).append((obj.stem, name))
-                # Not an alias the disassembly leaves out, nor a trampoline, which has no frame.
+                # Not an alias the disassembly leaves out, nor a trampoline or padding, which have
+                # no frame.
+                if name.startswith(STACK_PADDING) and name in graph and not graph[name]["edges"]:
+                    continue
                 if name in graph and not name.startswith(STACK_TRAMPOLINES):
                     functions.add((obj.stem, name))
                 if symbol["binding"] in (1, 2):  # STB_GLOBAL / STB_WEAK
@@ -594,7 +620,10 @@ def kernel_stack_usage(stage, policy, stdout, stderr, *, env=None):
             obj = path.with_suffix(".o")
             try:
                 object_pin = identity(obj)
-                if kernel_object_has_functions(obj) or identity(obj) != object_pin:
+                if (
+                    kernel_object_has_functions(obj, policy["architecture"])
+                    or identity(obj) != object_pin
+                ):
                     raise ValueError("empty report for defined functions or changed object")
             except (OSError, ValueError) as error:
                 result["errors"].append(f"Incomplete stack usage: {path.name}: {error}")
@@ -638,7 +667,16 @@ def kernel_stack_usage(stage, policy, stdout, stderr, *, env=None):
     return result
 
 
+def module_objects(*, root=ROOT):
+    """The objects kernel/Kbuild links into the module, on every series together."""
+    text = (root / "kernel/Kbuild").read_text().replace("\\\n", " ")
+    lists = re.findall(r"^poulsback-(?:y|own|\$\(CONFIG_ACPI\)) (?:\+=|:=)(.*)$", text, re.M)
+    return [name for line in lists for name in line.split() if name.endswith(".o")]
+
+
 def project_sources(*, root=ROOT):
+    """Every file of the module: kernel/ without the series' Linux inputs, and the src/ and UAPI
+    files it shares."""
     kernel = root / "kernel"
     for path in sorted(kernel.rglob("*")):
         relative = path.relative_to(kernel)
@@ -648,7 +686,9 @@ def project_sources(*, root=ROOT):
             raise ValueError(
                 "Project source symlink is not allowed: " + str(path.relative_to(root))
             )
-        if not path.is_file() or path.suffix not in (".c", ".h", ".inc"):
+        if not path.is_file():
+            continue
+        if path.suffix not in (".c", ".h", ".inc") and path.name not in BUILD_FILES:
             continue
         if "test" in relative.parts or "_test." in path.name:
             continue
@@ -657,6 +697,8 @@ def project_sources(*, root=ROOT):
         yield root / "include/uapi/poulsback" / name
     for name in (
         "raster/sgx535_engine121",
+        "raster/sgx545_engine",
+        "raster/sgx545_spm",
         "raster/sgx535_2d_encoder",
         "compiler/sgx535_use_code_bank",
         "raster/sgx535_spm",
@@ -666,6 +708,9 @@ def project_sources(*, root=ROOT):
     ):
         yield root / "src" / (name + ".c")
         yield root / "src" / (name + ".h")
+    # What the programs of both cores share.
+    yield root / "src/raster/sgx535_engine121_internal.h"
+    yield root / "src/raster/sgx535_spm_internal.h"
     # sgx535_spm.c includes this header-only owner of the ZLS bits.
     yield root / "src/raster/sgx535_zls.h"
     # msvdx_validate.c includes the command-stream opcodes and limits and the firmware's memory
@@ -682,38 +727,24 @@ def module_selfcheck(selfcheck=False):
     return bool(selfcheck)
 
 
-def stage_module(
-    stage,
-    sources,
-    *,
-    module_objects=MODULE_OBJECTS,
-    extra_flags=(),
-    selfcheck=False,
-    release=None,
-):
-    """Stage the project sources beside gma500. RELEASE is the module's version: the packages'
-    or checkout_version's, none unless the caller gives one."""
-    selfcheck = module_selfcheck(selfcheck)
+def stage_module(stage, sources, *, extra_flags=(), selfcheck=False, release=None):
+    """Fill STAGE, which takes the place of Linux's gma500 directory, with the module's sources,
+    flat. RELEASE is the module's version: the packages' or checkout_version's, none unless the
+    caller gives one."""
+    if release is not None and not re.fullmatch(
+        r"0\.[0-9]{8}\.[0-9]{1,5}|git-[0-9a-f]{8}(-changed)?", release
+    ):
+        raise ValueError("Invalid release: " + release)
+    if stage.exists():
+        shutil.rmtree(stage)
+    stage.mkdir()
     for path in sources:
         with (stage / path.name).open("xb") as stream:
             stream.write(path.read_bytes())
-    with (stage / "Makefile").open("a") as stream:
-        stream.write(f"\npoulsback-y += {module_objects}\n")
-        stream.write(
-            f"ccflags-y += -I$(src) -DPOULSBACK_SELFCHECK={int(selfcheck)} -fstack-usage\n"
-        )
-        stream.write(
-            "ccflags-y += -ffile-prefix-map=$(src)=/poulsback-kernel "
-            "-ffile-prefix-map=$(abspath $(src))=/poulsback-kernel\n"
-        )
-        if release is not None:
-            if not re.fullmatch(r"0\.[0-9]{8}\.[0-9]{1,5}|git-[0-9a-f]{8}(-changed)?", release):
-                raise ValueError("Invalid release: " + release)
-            stream.write(f"ccflags-y += -DPOULSBACK_RELEASE='\"{release}\"'\n")
-        if extra_flags:
-            stream.write("ccflags-y += " + " ".join(extra_flags) + "\n")
-        for name in module_objects.split():
-            stream.write(f"CFLAGS_{name} += -Werror=unused-value\n")
+    flags = [f"-DPOULSBACK_SELFCHECK={int(module_selfcheck(selfcheck))}"]
+    if release is not None:
+        flags.append(f"-DPOULSBACK_RELEASE='\"{release}\"'")
+    (stage / "build.mk").write_text("ccflags-y += " + " ".join([*flags, *extra_flags]) + "\n")
 
 
 def prepare_sources(
@@ -722,23 +753,21 @@ def prepare_sources(
     *,
     driver=ROOT,
     series=kernel_source.SERIES,
+    arch="i686",
     extra_flags=(),
     selfcheck=False,
     release=None,
 ):
     source_dir = kernel_source.series_directory(series, driver)
-    lock = kernel_source.load_lock(source_dir)
+    lock = kernel_source.load_lock(source_dir, arch)
     archive, signature = kernel_source.verified_archive(inputs, output, source_dir)
     linux = output / "linux"
     kernel_source.extract_archive(archive, linux)
     # Recheck the same local input used by tar after signature verification.
     for name in ("archive", "signature"):
         kernel_source.checked_input(inputs, lock[name])
+    kernel_source.patch_linux(linux, source_dir, lock, output / "linux-patch.log")
     stage = linux / kernel_source.GMA500
-    for number, patch in enumerate(lock["patches"], 1):
-        if patch.get("tree") != "gma500":
-            raise ValueError(f"{patch['file']}: a lock patch applies to the gma500 tree only")
-        kernel_source.apply_patch(source_dir / patch["file"], stage, output / f"patch-{number}.log")
     stage_module(
         stage,
         project_sources(root=driver),
@@ -758,7 +787,7 @@ def verify_stack(stage, config, policy, build_log):
     policy = kernel_stack_policy(
         {"stack_policy": policy, "abi_inputs": {".config": identity(config)}}
     )
-    if kernel_object_has_functions(stage / "poulsback.mod.o"):
+    if kernel_object_has_functions(stage / "poulsback.mod.o", policy["architecture"]):
         raise ValueError("Generated module metadata unexpectedly contains functions")
     with tempfile.TemporaryDirectory(dir=build_log.parent) as work:
         scan = Path(work)
@@ -774,11 +803,12 @@ def verify_stack(stage, config, policy, build_log):
     return result
 
 
-def build_command(driver, series, release, jobs, payload, timestamp):
+def build_command(driver, series, arch, release, jobs, payload, timestamp):
     return [
         "sh",
         str(driver / "packaging/tools/build-kernel.sh"),
         str(series),
+        arch,
         release,
         str(jobs),
         str(payload),
@@ -791,13 +821,11 @@ def recipe_paths(source_dir, lock):
     return (
         *((source_dir / lock[key]).resolve() for key in kernel_source.CONFIG_INPUTS),
         ROOT / "tools/kernel_config.py",
-        source_dir / "gma500.patch",
         source_dir / "sources.lock.json",
         Path(kernel_source.__file__),
         Path(__file__),
         ROOT / "packaging/tools/build-kernel.sh",
         (source_dir / lock["signature"]["key"]).resolve(),
-        *((source_dir / patch["file"]).resolve() for patch in lock["patches"]),
     )
 
 
@@ -856,7 +884,6 @@ def build_kernel(
         raise ValueError("Use a new output directory outside the source and inputs")
     source_dir = kernel_source.series_directory(series)
     lock = kernel_source.load_lock(source_dir)
-    integration_patch = source_dir / "gma500.patch"
     source_files = {path.relative_to(ROOT).as_posix(): identity(path) for path in project_sources()}
     recipe_files = {
         path.relative_to(ROOT).as_posix(): identity(path) for path in recipe_paths(source_dir, lock)
@@ -878,7 +905,6 @@ def build_kernel(
         "module_loaded": False,
         "gpu_operations_qualified": False,
         "kernel_stack_usage": {},
-        "integration_patch": recipe_files[integration_patch.relative_to(ROOT).as_posix()],
     }
     env = kernel_source.kernel_env()
     env.update(
@@ -906,9 +932,7 @@ def build_kernel(
         stage = linux / kernel_source.GMA500
         (output / "physical").symlink_to(stage.relative_to(output), target_is_directory=True)
         report["staged_sources"] = {
-            path.name: identity(path)
-            for path in sorted(stage.iterdir())
-            if path.is_file() and (path.suffix in (".c", ".h", ".inc") or path.name == "Makefile")
+            path.name: identity(path) for path in sorted(stage.iterdir()) if path.is_file()
         }
         report["license_inputs"] = {}
         for name, raw in notices.items():
@@ -916,7 +940,7 @@ def build_kernel(
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(raw)
             report["license_inputs"][name] = identity(path)
-        command = build_command(ROOT, source_dir, release, jobs, payload, timestamp)
+        command = build_command(ROOT, source_dir, "i686", release, jobs, payload, timestamp)
         build_log = output / "kernel-build.log"
         with build_log.open("wb") as log:
             result = subprocess.run(

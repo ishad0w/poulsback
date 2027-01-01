@@ -5,6 +5,7 @@
 #include "poulsback_file.h"
 #include "poulsback_engine.h"
 #include "poulsback_errsite.h"
+#include "poulsback_gpu.h"
 #include "sgx535_debug.h"
 #include "poulsback_vm.h"
 
@@ -40,7 +41,7 @@ int poulsback_file_open(struct drm_device *dev, struct drm_file *file)
 	pf = kzalloc(sizeof(*pf), GFP_KERNEL);
 	if (!pf)
 		return -ENOMEM;
-	pf->vm = poulsback_vm_create();
+	pf->vm = poulsback_vm_create(poulsback_sgx_gpu(dev));
 	pf->exec = poulsback_exec_file_create();
 	if (!pf->vm || !pf->exec) {
 		poulsback_exec_file_destroy(pf->exec);

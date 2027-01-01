@@ -18,8 +18,14 @@ its own setup ([Tunnel Creek](#tunnel-creek)); the CE4100 has no PCI match in it
 | Tunnel Creek, Atom E6xx | GMA 600 | `8086:4108` | Experimental: device results on one board, with Linux 6.1 |
 | Atom CE4100 | GMA 500 | `8086:2e5b` | Not supported |
 
-Cedar Trail (Atom N2000/D2000, GMA 3600/3650) has a PowerVR SGX545, not an SGX535; the stock
-gma500 driver handles its display, and Poulsback does not support it.
+## Cedar Trail
+
+Cedar Trail (Atom N2000/D2000, GMA 3600/3650, `8086:0be0`–`0bef`) has a PowerVR SGX545, not an
+SGX535, and a display controller of its own, Cedarview. The driver has
+[device results](../using/limits.md#cedar-trail) on two tablets of one model, with Linux 6.1.
+[Cedarview](../internals/kernel/display.md#cedarview) describes the outputs, and
+[GPU cores](../architecture/gpu-cores.md) how the SGX545 differs. The SGX is at BAR 0
+offset `0x80000`, as on Oak Trail. The rest of this page is about the SGX535 platforms.
 
 ## Graphics identity
 
@@ -36,7 +42,8 @@ On Oak Trail ([Fujitsu STYLISTIC Q550](../devices/tablets/fujitsu-stylistic-q550
 host bridge is `8086:4110`, the GPU BAR0 is 1 MiB, the aperture is 256 MiB and the separate HDMI
 function is `8086:080d`. PCI revision and SGX core revision are separate fields.
 
-The driver requires this core and revision on every machine its PCI match admits. The
+The driver requires this core and revision on every SGX535 platform it binds; the
+[core profile](../architecture/gpu-cores.md#the-core-profile) says what it asks of an SGX545. The
 `8109` identity is supported by the applicable PSB and Windows mappings.
 
 The bootstrap writes DMS_CTRL (`0xA74`) `0x05188200`: two vertex partitions, four pixel
@@ -72,6 +79,11 @@ event can start a task of the lost program while the units leave reset
 | 4 | `SOFT_RESET`, then `BIF_CTRL` | `0x7E`, then invalidate | All units but the BIF leave reset |
 | 5 | The drain below | while `BIF_INT_STAT` reports a fault | Requests in flight end at a dummy page |
 | 6 | `SOFT_RESET` | `0x7F` | Then the bring-up's own reset and program follow |
+
+The values are SGX535's. SGX545 has no 2D unit in `SOFT_RESET`, so its values are `0x3F` and `0x3E`;
+it skips step 1, because the BIF's reset clears its faults, and its fault bits are 15:0. With
+`BIF_CTRL` bits 15:8 a requester goes past the page tables, so each pass below writes `BIF_CTRL` 0 before
+its `0x3E`, as step 3 does before the first one. The reset of a core at rest left them clear.
 
 One pass of the drain in step 5:
 
@@ -204,7 +216,7 @@ writes a table rooted there, which would be low RAM; it builds its own (HW-TNC-0
 and palettes, the integrated LVDS port and VGA. The second function, `8086:8182` (PCI device 3),
 holds the SDVO port, pipe B's PLL, a second copy of pipe B's timings and pipe word, and the GMBUS. The
 LVDS panel's DDC is not on the GMBUS but on the LPC bridge's GPIO pair (GPIOSUS 3 clock, 4 data), as on
-Oak Trail. The driver reads the LVDS EDID there alone, never on the system's I²C adapter `i2c_bus`. It
+Oak Trail. The driver reads the LVDS EDID there alone, never on the system's I²C adapter. It
 drives the SGX, both pipes, the LVDS and SDVO ports and the MSVDX decoder; it leaves the Topaz encoder
 alone.
 
@@ -213,8 +225,8 @@ comes from a fuse word read over the host bridge's message port (unit 0x81, regi
 lanes): bits 14:12 with the values 0, 1 and 2 mean 200, 100 and 166 MHz. The driver refuses any other
 value, and reads the word only through a Tunnel Creek host bridge (`8086:4114`, or `4115` on the ULP
 parts). The SGX sits at MMIO offset `0x80000`, as on Oak Trail, and is powered as Poulsbo's: clock
-gating, no power island and no PUnit port. The identity gate is the same as on the other IDs and, on
-`4108`, logs the words it read when it refuses. There is no backlight control, and system sleep is
+gating, no power island and no PUnit port. The identity gate is the same as on the other IDs and
+logs the words it read when it refuses. There is no backlight control, and system sleep is
 refused. As on the other IDs the device is never runtime-suspended.
 
 <a id="hw-tnc-004"></a>**HW-TNC-004, device 3, ASLE and rotation.** The driver takes PCI

@@ -61,9 +61,11 @@ by the envelope codec.
 
 `msvdx_proto_stamp_renders` patches the validator's output, a count of whole render
 envelopes back to back: every render gets the supplied PTD at byte 4, the same context
-at byte 12 and the same fence at byte 16, each exactly as supplied. No other bytes
-change. This transaction does not prove that the firmware accepts the
-batch or that its fence represents final use.
+at byte 12 and the same fence at byte 16, each exactly as supplied. Every `burst`-th render
+that is not the last (`msvdx_render_interim`) also gets `HOST_INT` and loses `NO_RESPONSE` in its
+flags at byte 28: its reply feeds the next renders. No other bytes change, so a resubmitted picture
+can be stamped again. This transaction does not prove that the firmware accepts the batch or that
+its fence represents final use.
 
 ## Host-ring plan
 

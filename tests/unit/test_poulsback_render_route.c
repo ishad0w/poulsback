@@ -236,6 +236,30 @@ static void flips(void)
     for (unsigned c = POULSBACK_ROUTE_UNMEASURED; c <= POULSBACK_ROUTE_OVER_TILE; c++)
         if (c != POULSBACK_ROUTE_OVER_ARGB && c != POULSBACK_ROUTE_OVER_SOLID_A8)
             CHECK(poulsback_route_inside((enum poulsback_route_class)c) == c);
+    /* A copy by the CPU, 42 ns a pixel: a job's fixed 80 us, then with one row group of the front. */
+    CHECK(!poulsback_route_copy(1904, 0) && poulsback_route_copy(1905, 0));
+    const uint64_t group_ns = 80000 + band_px(GROUP_ROWS) * 114 / 10;
+    CHECK(!poulsback_route_copy(group_ns / 42, band_px(GROUP_ROWS)) &&
+          poulsback_route_copy(group_ns / 42 + 1, band_px(GROUP_ROWS)));
+    CHECK(!poulsback_route_copy(44 * 44, band_px(GROUP_ROWS)));
+    CHECK(poulsback_route_copy((uint64_t)FRONT_WIDTH * FRONT_HEIGHT, band_px(FRONT_HEIGHT)));
+    /* Never more than 48,000 pixels, about 2 ms, however dear the band is. */
+    for (unsigned rows = 5 * GROUP_ROWS; rows <= FRONT_HEIGHT; rows += GROUP_ROWS)
+        CHECK(!poulsback_route_copy(48000, band_px(rows)) &&
+              poulsback_route_copy(48001, band_px(rows)));
+    CHECK(!poulsback_route_copy(48000, UINT32_MAX) && poulsback_route_copy(48001, UINT32_MAX));
+    /* A narrow scroll over the whole height, its band two groups of columns: the job's from the 20th
+     * column on. */
+    CHECK(!poulsback_route_copy(19 * FRONT_HEIGHT, 64 * FRONT_HEIGHT) &&
+          poulsback_route_copy(20 * FRONT_HEIGHT, 64 * FRONT_HEIGHT));
+    /* Rectangles at both sides, their band the whole front: 48,000 pixels are 60 columns. */
+    CHECK(!poulsback_route_copy(60 * FRONT_HEIGHT, band_px(FRONT_HEIGHT)) &&
+          poulsback_route_copy(61 * FRONT_HEIGHT, band_px(FRONT_HEIGHT)));
+    /* Small boxes from the top to the bottom, added up: the 26th of 43 x 43 is one too many. */
+    unsigned boxes = 1;
+    while (!poulsback_route_copy(boxes * 43 * 43, band_px(FRONT_HEIGHT)))
+        boxes++;
+    CHECK(boxes == 26);
     /* A text-sized mask (8 x 12) and a line of 40 of them stay on fb. */
     CHECK(!one_quad(POULSBACK_ROUTE_OVER_SOLID_A8, false, 8 * 12, band_px(GROUP_ROWS)));
     CHECK(!one_quad(POULSBACK_ROUTE_OVER_SOLID_A8, false, 8 * 12 * 40, band_px(GROUP_ROWS)));

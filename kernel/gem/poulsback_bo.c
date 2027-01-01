@@ -8,12 +8,14 @@
 #include "poulsback_errsite.h"
 #include "sgx535_debug.h"
 #include "poulsback_file.h"
+#include "poulsback_gpu.h"
 #include "poulsback_code_check.h"
 #include "poulsback_colour.h"
 #include "poulsback_wcpool.h"
 #include "poulsback_vm.h"
 #include "poulsback_vm_layout.h"
 
+#include <linux/atomic.h>
 #include <linux/dma-buf.h>
 #include <linux/fdtable.h>
 #include <linux/highmem.h>
@@ -712,7 +714,7 @@ int poulsback_bo_create_ioctl(struct drm_device *dev, void *data, struct drm_fil
 		ret = poulsback_wcpool_alloc(
 			(bo->flags & POULSBACK_BO_SCANOUT) ? POULSBACK_COLOUR_DISPLAY
 							   : POULSBACK_COLOUR_GPU,
-			bo->count, GFP_USER | __GFP_DMA32 | __GFP_ACCOUNT, &bo->pages);
+			bo->count, GFP_USER | POULSBACK_VM_GFP | __GFP_ACCOUNT, &bo->pages);
 		/* A failed WB restore holds the pages, so the BO keeps its charge. */
 		if (ret == -EIO) {
 			bo->pages_held = true;
@@ -721,8 +723,9 @@ int poulsback_bo_create_ioctl(struct drm_device *dev, void *data, struct drm_fil
 		if (ret)
 			goto put;
 	} else {
-		bo->pages = poulsback_colour_alloc_pages(POULSBACK_COLOUR_GPU, bo->count,
-							 GFP_USER | __GFP_DMA32 | __GFP_ACCOUNT);
+		bo->pages =
+			poulsback_colour_alloc_pages(POULSBACK_COLOUR_GPU, bo->count,
+						     GFP_USER | POULSBACK_VM_GFP | __GFP_ACCOUNT);
 		if (!bo->pages) {
 			ret = -ENOMEM;
 			goto put;
@@ -790,31 +793,36 @@ int poulsback_bo_read(struct drm_gem_object *obj, u64 offset, void *dst, size_t 
 static int bo_code_store(struct poulsback_bo *bo, u64 offset, const void __user *src, u32 len,
 			 u32 *words, struct poulsback_bo_code_write *args)
 {
+	const struct poulsback_code_rules *const rules = poulsback_sgx_gpu(bo->base.dev)->code;
 	const u32 count = len / POULSBACK_CODE_INSTRUCTION;
 	u32 *page, *dst, i;
 	if (copy_from_user(words, src, len))
 		return POULSBACK_REFUSE(-EFAULT);
-	i = poulsback_code_check(words, count);
+	i = poulsback_code_check(rules, words, count, offset / POULSBACK_CODE_INSTRUCTION,
+				 bo->base.size / POULSBACK_CODE_INSTRUCTION);
 	if (i < count) {
 		args->refused_offset = offset + i * POULSBACK_CODE_INSTRUCTION;
 		args->refused_word = words[2 * i + 1];
 		if (sgx535_debug_on(SGX535_DEBUG_SUBMIT))
-			printk_ratelimited(
-				KERN_NOTICE "poulsback: BO %u: shader code at 0x%llx refused: "
-					    "0x%08x 0x%08x, %s\n",
-				args->handle, (unsigned long long)args->refused_offset,
-				words[2 * i], args->refused_word,
-				args->refused_word >> 27 == 31	 ? "special form not on the list"
-				: args->refused_word >> 27 >= 29 ? "reserved load or store mode"
-								 : "no SGX535 instruction");
+			printk_ratelimited(KERN_NOTICE
+					   "poulsback: BO %u: shader code at 0x%llx refused: "
+					   "0x%08x 0x%08x\n",
+					   args->handle, (unsigned long long)args->refused_offset,
+					   words[2 * i], args->refused_word);
 		return POULSBACK_REFUSE(-EINVAL);
 	}
-	/* The GPU may be fetching from this page: whole words, so that it never sees a high word
-	 * that was not checked. The page may be write-combined, so it is not read. */
+	/* The GPU may be fetching from this page and must never see what was not checked: whole
+	 * words where the high word alone decides, else whole instructions. On i686 the latter reads
+	 * the page, which may be write-combined, so only a core that needs it pays. */
 	page = kmap_local_page(bo->pages[offset >> PAGE_SHIFT]);
 	dst = page + (offset & ~PAGE_MASK) / sizeof(*dst);
-	for (i = 0; i < 2 * count; i++)
-		WRITE_ONCE(dst[i], words[i]);
+	if (rules->both_words)
+		for (i = 0; i < count; i++)
+			atomic64_set((atomic64_t *)(dst + 2 * i),
+				     (u64)words[2 * i + 1] << 32 | words[2 * i]);
+	else
+		for (i = 0; i < 2 * count; i++)
+			WRITE_ONCE(dst[i], words[i]);
 	kunmap_local(page);
 	return 0;
 }
@@ -950,7 +958,7 @@ int poulsback_bo_info_ioctl(struct drm_device *dev, void *data, struct drm_file 
 		args->features = POULSBACK_BO_FEATURE_DISPLAY_WAIT |
 				 POULSBACK_BO_FEATURE_NOSTORE_SPLIT | POULSBACK_BO_FEATURE_2D_VIEW |
 				 POULSBACK_BO_FEATURE_CODE_WRITE | POULSBACK_BO_FEATURE_2D_TURN |
-				 POULSBACK_BO_FEATURE_2D_OVER;
+				 POULSBACK_BO_FEATURE_2D_OVER | POULSBACK_BO_FEATURE_CONTEXT_STATUS;
 	}
 put:
 	if (obj)

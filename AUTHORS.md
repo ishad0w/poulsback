@@ -11,6 +11,10 @@ work when it is adapted or included in a release.
 - [Alex / ishad0w](https://github.com/ishad0w) — project author and maintainer.
 - [DoubleDensity](https://github.com/DoubleDensity) — system sleep, display memory
   reserve, MPEG-2 decoding fixes, the reference kernel container and tests.
+- [Ultrarr](https://github.com/Ultrarr) — fewer frame splits with exact depth, cheaper
+  small viewports, shared buffers for small textures.
+- [deadarch](https://github.com/deadarch) — the joint driver for the SGX535 and the
+  SGX545: support for the GMA 3600 and GMA 3650 (Cedar Trail), and the x86_64 builds.
 
 This file keeps project credit with source archives and public snapshots, even
 when they do not contain the full development history.

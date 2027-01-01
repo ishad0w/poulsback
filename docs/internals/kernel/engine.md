@@ -1,6 +1,7 @@
 # Kernel GPU engine
 
-The execution engine runs every 3D and 2D job on the SGX535 graphics core. It sits between the
+The execution engine runs every 3D and 2D job on the
+[SGX core](../../architecture/gpu-cores.md). It sits between the
 render-node ioctls (`SUBMIT`, `SUBMIT_2D`) and the hardware: it checks each job once, builds its
 register programs, schedules its passes and handles interrupts, out-of-memory events and faults.
 
@@ -57,13 +58,48 @@ firmware GTT control words stay unchanged across system sleep and are restored a
 final teardown. When this binding advertised ASLE readiness, teardown withdraws that
 readiness before interrupt removal and mailbox drain.
 
-### Clock gating at load
+#### HOLD during an unload
 
-Before the probe's reset, every load programs the SGX clocks, whatever the BIOS or an
-earlier unload left:
+A reference taken after the module's exit began stops nothing: the kernel frees the text once the
+exit returns. But a decoder in HOLD, a held GEM object or a retained display or overlay leaves the
+interrupt handler registered, and an engine that refuses its unload leaves the connectors' I²C
+adapters. Each of them takes a reference to the device and one to the module. A GEM object takes its
+two when it is held, so it counts also when that happens after the unload has looked for held ones.
+`psb_exit` looks for a reference to the module after the driver's removal, and with one it does not
+return:
 
-1. `CLKGATECTLOVR` ← 0, on Poulsbo and Tunnel Creek; on Oak Trail it keeps the firmware's value;
-2. `CLKGATECTL` ← `0x00111111` (every unit's clock on).
+- `rmmod` hangs, the text stays, and the log says `hardware kept at the unload`;
+- the exit waits without a lock, so a restart goes its usual way. It cannot be killed, so whoever
+  stops all processes first waits for it in vain;
+- a system sleep fails, as the waiting task does not freeze.
+
+A forced `rmmod -f` over a reference that is still held ends in the same wait.
+
+### The core outside the engine
+
+`poulsback_sgx.c` programs the SGX while no engine runs on it: at probe, after a power-up and
+before a recovery's bring-up. The display side (`kernel/gma500/`) cuts and restores the power
+island and routes the interrupt line; it writes no SGX register itself. The table gives SGX535's
+values; they come from the [core profile](../../architecture/gpu-cores.md#the-core-profile).
+
+| Step | Writes | When |
+| --- | --- | --- |
+| Clock gating | `CLKGATECTLOVR` ← 0 on Poulsbo and Tunnel Creek (on Oak Trail it keeps the firmware's value), then `CLKGATECTL` ← `0x00111111`, every unit's clock on | Before the reset, whatever the BIOS or an earlier unload left |
+| Reset | BIF banks 0 and no MMU bypass, the BIF paused and a pending fault cleared ([HW-BOOT-005](../../re/register.md)), `SOFT_RESET` `0x7F` for 1 ms, the BIF unpaused, the 2D request base | Probe and every wake |
+| Bases | Context 0's directory, `INVALDC`, the PDS and 3D request bases | After the identity check at probe; after the reset on a wake |
+| Host events | 2D complete and BIF fault on, or none | With the interrupt handler's installation |
+
+The probe checks `CORE_ID` and `CORE_REVISION` against the profile before it takes the display over,
+and leaves the device unbound on any other core.
+
+Context 0's directory is one zeroed page, flushed from the CPU cache because the BIF reads
+directories without snooping, and nothing writes it: a request that names no client's address
+space faults. Display objects and stolen memory are reachable only through the display GTT. The
+unload clears the base before it frees the page.
+
+`poulsback_sgx_service` reads the pending events under the engine's IRQ lock and hands them to the
+engine, which acknowledges them. Events that come without an engine are a loss of the
+[source](memory.md#the-source-epoch): they are reported and acknowledged here.
 
 ### Idle power-down
 
@@ -73,7 +109,7 @@ The module parameter `gpu_idle_off_ms` sets the delay after the last job:
 
 | Value | Effect |
 | --- | --- |
-| -1 (default) | 1000 ms on Oak Trail, where the island can be cut; never on Poulsbo and Tunnel Creek, which have no island the driver can cut; stopping only the clocks there is not measured (a delay set there does nothing, and the kernel log says so once per value) |
+| -1 (default) | 1000 ms on Oak Trail, where the island can be cut; never on Poulsbo, Tunnel Creek and Cedar Trail, which have no island the driver can cut; stopping only the clocks there is not measured (a delay set there does nothing, and the kernel log says so once per value) |
 | 0 | Never powers the SGX down, for the most performance |
 | Above 0 | On Oak Trail the delay in ms; a value below 100 acts as 100 |
 
@@ -158,17 +194,20 @@ The idle power-down stays off as long as a CPU is offline
   `0x30000000` and the DPM tables (256 KiB) at `0x48000000`, mapped by nine page tables
   of a kernel directory;
 - the work queues and the CPU latency request;
-- the two `drm_sched` schedulers, with a 2 s job timeout. A split scene's timeout
+- the two `drm_sched` schedulers, with a 2 s job timeout, which on SGX545 the 3D one's timer reaches
+  in [looks of 100 ms](execution.md#a-core-without-a-fault-event). A split scene's timeout
   counts again from each completed partial render; see [out of memory](#out-of-memory).
 
 **Register programming** needs the GPU as probe left it: core `0x01130000` rev
 `0x00010201`, reset released, no event pending, `BANK0` 0. The steps are:
 
 1. use the freshly zeroed areas, or zero and flush the DPM tables again on
-   reprogramming (the pool's pages are reused uncleared while running anyway);
+   reprogramming (the pool's pages are reused uncleared while running anyway). A core whose
+   [profile](../../architecture/gpu-cores.md#the-core-profile) asks for links gets them in place of
+   the zeros, the first time too;
 2. program the USE code windows (bank 3 + 2*w* vertex, 4 + 2*w* pixel, *w* = 0–5,
    from `0x40000000`), the unused banks 0 to 2 (address 0, unmapped) and `PDS_EXEC_BASE`;
-3. run engine121's 17-action enable program;
+3. run the profile's start-up words, on SGX535 the 17 actions of `sgx535_engine121_bootstrap`;
 4. put the kernel directory in `DIR_LIST_BASE15`, route every requester there
    (`BANK0` `0x000FFFFF`), set `TA_REQ_BASE`, pulse `INVALDC` with readback;
 5. write the pool sharing compare bits `0x664` = 5 (as EMGD's pool loads do before
@@ -177,8 +216,8 @@ The idle power-down stays off as long as a CPU is offline
 6. bind the engine's IRQ route (once) and set the static enables, `HOST_ENABLE2` `0x10` first:
     - with the default resident microkernel (`mk=1`): `HOST_ENABLE` `0x1200700E`, and, once the
       microkernel's [start-up](../../hardware/microkernel.md#start-up) finished, `EVENT_PDS_ENABLE`
-      `0x08040001` (disjoint host/MK event masks);
-    - with `mk=0`: `HOST_ENABLE` `0x1A04300F`.
+      `0x08040001` (disjoint host/MK event masks); on SGX545 `0x0200700E` and `0x00040001`;
+    - with `mk=0`: `HOST_ENABLE` `0x1A04300F`, on SGX545 `0x0204300F`.
 
 A refused allocation returns everything ([claim](#claim-and-unload)); the microkernel's 16
 pages are allocated with `mk=0` too. A failure of a programming step keeps what was
@@ -192,28 +231,49 @@ A job timeout is a loss: the core is reset ([recovery](execution.md#recovery)) o
 held, and no job is retried. A timeout of a job whose fence already signalled is spurious:
 the job stays for the scheduler's cleanup and nothing stops.
 
-**Owner change.** The DPM tables are mapped in every file's directory, so any job's USE or
-PBE stores can reach them. Each address space has a serial that is never 0 and never reused
-(not its pointer). The engine records the tables' owner:
+**Owner change.** The DPM's free list is a chain of links, one 4-byte entry for each of the 8192 pool
+pages, at the start of the DPM tables. Each address space that runs a TA has links of its own: 8 pages,
+allocated at its first job with a TA (`ENOMEM` if there is no memory) and freed with it. The page table
+that maps them is the engine's and stands in every directory, so all requesters see the same links,
+whichever space each of them runs for. The engine turns its first eight entries:
 
-- 0 after a DPM load (bring-up, wake, reload);
-- the serial S while every 3D job since then (TA or raster-only) came from S;
-- mixed once jobs of two spaces ran.
+| Entries map | When |
+| --- | --- |
+| The links of the space whose list is loaded | From the start of its TA that runs alone |
+| The engine's own eight pages, which no list in use needs | While a raster-only job of another space runs, and until the owner's next 3D job |
 
-A TA of S uses the tables as they are only while the owner is 0 or S. Otherwise it joins
-no raster and the MK chain refuses it (`NO_VM`), so it starts alone, with no DPM context
-held. There, before the ZLS restore and the root clear, the engine:
+A raster-only job takes no page, so it needs no links, and its USE and PBE stores, whose addresses the
+client chooses, cannot reach another space's list. For it the turn costs eight words before the
+`INVALDC` which that start makes anyway. The owner's next TA, which brings its list back into view,
+pays four register reads, a look at two links in memory and an `INVALDC` of its own.
 
-1. zeroes and flushes the table pages the free lists use (pages 0–7: 8192 entries of 4 bytes for the
-   8192 pool pages);
-2. writes `0x664` = 5;
-3. runs the same 21-action DPM program as bring-up step 5.
+A TA joins a raster, or a chain of the microkernel, only when its space's list is loaded; else it starts
+alone. No DPM context is held then, and no TA, raster or 2D job runs, so nothing follows the links while
+they change. Before the ZLS restore and the root clear, the engine:
 
-The owner becomes S and ZLS is back at its base. A failure is the loss, as in bring-up.
+1. keeps the loaded list with its space: head and tail (`0x700`), the page before the tail (`0x710`) and
+   whether every page is back in it (`0x724`, `0x72c`). No event says that the DPM has stored the last
+   link, so the engine looks in memory whether the last two pages name each other, and waits up to 1 ms
+   for it;
+2. turns the entries to the links of the TA's space and pulses `INVALDC`;
+3. loads that space's list into the TA's and the 3D's view, and looks whether the registers name it.
+   If the list was only out of reach, it is still loaded, and this step falls away.
 
-debugfs reports the count and the longest reload (`dpm_reloads`). Jobs of one space never
-reload; the parameter pool itself stays uncleared
-([limits](../../using/limits.md#isolation-between-clients)).
+The list is made anew instead at the space's first TA, when pages were missing, when its last two pages
+do not name each other, when the space's list was loaded at a loss or a power-down, and when the
+registers name another: the links' pages are written and flushed as for bring-up, `0x664` is set to 5
+and the 21-action DPM program runs, which puts ZLS back at its base. A failure of a load or of the
+program is the loss, as in bring-up.
+
+Bring-up, a wake and a recovery make the list of the space that ran last, or the engine's own when there
+is none or a loss holds that space. The lists of the other spaces stay as they were.
+
+With `POULSBACK_SELFCHECK` the engine also follows every link of the list in step 1, after the load in
+step 3, and at a turn back too. One that does not lead through all pages is reported once, counted, and
+made anew.
+
+debugfs counts what happened (`dpm_lists`, [diagnostics](diagnostics.md)). The parameter pool itself is
+shared and stays uncleared ([limits](../../using/limits.md#isolation-between-clients)).
 
 ### Teardown
 
@@ -231,8 +291,9 @@ there. System sleep and unload share it:
 - **A recovery is part of the drain.** When it leaves the engine ready, the sleep goes
   on. An unload still powers the engine down, but keeps its memory: the fence of a job
   the recovery held stays alive, and the release below is refused.
-- **No progress is a HOLD.** When no job ends and no
-  [split scene](#split-scenes) finishes a render for two job timeouts and 100 ms, the
+- **No progress is a HOLD.** When no job ends, no
+  [split scene](#split-scenes) finishes a render and no timeout serves an
+  [event without an interrupt](execution.md#a-core-without-a-fault-event) for two job timeouts and 100 ms, the
   timeout has failed to judge a job. The GPU's state is unknown and the engine wedges.
 - **System sleep has a limit of 10 s.** A client's four frames in flight normally take
   at most 8 s; its image copies and split scenes can add to that. The engine can hold
@@ -245,14 +306,16 @@ there. System sleep and unload share it:
 **Power-down** runs after quiesce, in one IRQ-lock section. It reads:
 
 - `EVENT_STATUS`, `EVENT_STATUS2`, `BLIT_STATUS`, `BIF_INT_STAT`;
-- `USE0_DM_SLOT` and `USE1_DM_SLOT` (`0xaaaaaaaa` with no task in any USSE slot, the
+- each USSE pipe's `USE_DM_SLOT` (`0xaaaaaaaa` with no task in any USSE slot, the
   microkernel's own included);
-- the microkernel ring's unconsumed commands.
+- the microkernel ring's unconsumed commands;
+- on SGX545 `CLKGATESTATUS` (`0x008`), which shows the clock of every unit that works. The bit
+  of the DPM (5) does not count: its clock never stops.
 
-An unacknowledged event, a busy 2D core, a BIF fault, a USSE task or a pending command
-refuses it with nothing written. Otherwise it writes the EMGD deinit sequence:
+An unacknowledged event, a busy 2D core, a BIF fault, a USSE task, a pending command or a
+running clock refuses it with nothing written. Otherwise it writes the EMGD deinit sequence:
 `0xa58`, `0xa68`, `0xa6c`, `0xa70`, `0xa48`, `HOST_ENABLE`, `HOST_ENABLE2`,
-`CLKGATECTL` ← 0. With no event raised no microkernel task can start after the
+`CLKGATECTL` ← 0, and on SGX545 `CLKGATECTL2` ← 0 after it. With no event raised no microkernel task can start after the
 readout, so its pages are free once the power-down writes are done.
 
 **Release** runs after quiesce, with the engine ready and no hardware fence alive. It
@@ -269,9 +332,11 @@ refusal:
   page, islands and mappings remain until reboot;
 - the SGX gets no further write;
 - PCI enable and bus mastering remain retained;
-- if no video, GEM, display or overlay owner prevents it, the display side, IRQ
-  handler and [I²C adapters](execution.md#bus-transfers-at-unload) are released;
-- the driver logs `GPU engine kept at unload`.
+- if no video, GEM, display or overlay owner prevents it, the display side, the IRQ
+  handler and the GMBUS and HDMI [I²C adapters](execution.md#bus-transfers-at-unload)
+  are released; the connectors' own adapters stay;
+- the driver logs `GPU engine kept at unload`, and `rmmod`
+  [does not return](#hold-during-an-unload).
 
 The decisions are `kernel/engine/poulsback_teardown.c` (host suite `teardown`).
 
@@ -313,7 +378,9 @@ the kernel's own programs.
 The BO list names every buffer the job reads or writes. Each is resolved to its VA in
 the file's space, and the job waits for and then fences their reservations (read or
 write), plus an optional in-syncobj. An optional out-syncobj gets the job's finished
-fence.
+fence. `kernel/engine/poulsback_sched_resv.h`, which video jobs share, leaves out the fences
+that cannot hold the job up: signalled ones and those of its own entity, whose jobs run in
+order. The scheduler would drop them too, but only after its list had taken memory for them.
 
 #### Registers
 
@@ -341,13 +408,36 @@ Rules for particular registers:
   word (`0xA64`) `0x4FFF`, a pixel task: the user driver writes one event program shape,
   and any other value is refused with `EINVAL` before the job is queued.
 
+The [core's profile](../../architecture/gpu-cores.md#the-core-profile) names the table, and a job with
+the other core's words is refused. The rules above are SGX535's. SGX545 differs in this:
+
+- `TE_PSG` is `0x01400000` and nothing else: bit 24 set, and the scene ends with its only start.
+- The sample positions, `TE_AA`, `3D_AA_MODE`, `0x494` and `0x800` are not in the table. The start-up
+  words set them, for one sample.
+- The box of tiles (`0x40C`, `0x410`) belongs to the kernel's raster program, and `ISP_RENDER` (`0x404`),
+  too. A raster-only job may name it to turn the order of its tiles: 3, with bit 4 for columns from the
+  right and bit 5 for rows from the bottom. No other value is taken, and none in a job with a TA.
+- `ZLSCTL` has [other bits](#depth-word-of-the-sgx545), and only the format 0 passes: a depth is 32
+  bits, a stencil a plane of its own.
+- The four bases are distances from `0xCB0`, in steps of 16 bytes. `0xCB0` takes the BO address's top
+  four bits here, so a distance is the address's low 28 bits. A bound stencil base always has bit 31.
+- The task word `0xA64` is 1, the number of temporaries in groups of four.
+- `BGOBJTAG` takes a number of coordinate sets in bits 26:25, at most two, and no other bit beside the
+  address.
+- `0x4BC` is `0x300`, or `0x200` in a job without a TA; `0x414` is `0xF0000`, `0xF0100` (the empty tiles
+  too) or `0x100`; the background's depth `0x4B8` is a float from 0 to 1.
+- `0x23C` (`0xA2`), `0x240` and `0x244` (`0x358637BD`), `0x400` (`0x80`) and `0x4DC` (0) take one value
+  each. What another would do is not known.
+
+The depth bias (`0x41C`, `0x420`, `0x424`) alone takes any word: it moves the job's own triangles.
+
 The kernel derives tile, macrotile and scene words from the job's size. Kicks, resets,
 routing, DPM, code banks and enables are kernel-owned.
 
 #### Kernel programs and the scene buffer
 
-The kernel appends engine121's TA and resident raster programs (scene, DPM state,
-caches and kicks). The raster frees the parameter pages in the DPM context the TA
+The kernel appends the core's [TA and raster programs](../../hardware/3d.md#engine-plans)
+(scene, DPM state, caches and kicks). The raster frees the parameter pages in the DPM context the TA
 used, without a state-table store/load.
 
 Each execution context lazily allocates its scene buffer on its first 3D submit:
@@ -393,8 +483,8 @@ retains it.
 
 - dimensions 1–2048;
 - 1–128 BOs;
-- per phase, exactly the registers of that phase's table: all 7 TA and all 26 raster
-  registers, each once.
+- per phase, exactly the registers of that phase's table, each once: 7 for the TA and 26 for
+  the raster on SGX535, 5 and 18 on SGX545, whose raster-only job may also name `ISP_RENDER`.
 
 A job inherits no register state from an earlier job, so an incomplete set is refused
 before anything is queued. A register's `bo` is a one-based index into the BO list,
@@ -404,16 +494,16 @@ and `bo_offset = 0`.
 **ZLS extent.** A ZLS base (`0x484`-`0x490`) bound to a BO has the frame's ZLS extent
 behind it:
 
-- rows of `ZLSCTL`'s extent plus one tiles of 16 pixels (at least the width rounded
+- rows of `ZLSCTL`'s extent plus one tiles of 16 pixels, on SGX545 of 32 (at least the width rounded
   to 32);
 - the height rounded to 32;
 - 2 bytes per element for 16-bit depth and 4 otherwise.
 
-That is the backing the user driver allocates for each base, as the vendor stack's surface rounds
-both axes to 32.
+That is the backing the user driver allocates for each base. SGX545's stencil plane has one byte per
+element and needs a quarter of it.
 
 That size holds because every render is one sample per pixel over the job's own tiles: `TE_AA`
-(`0x204`), `3D_AA_MODE` (`0x42c`) and `ISP_RENDER` (`0x404`) admit only 0, and the kernel writes
+(`0x204`), `3D_AA_MODE` (`0x42c`) and, on SGX535, `ISP_RENDER` (`0x404`) admit only 0, and the kernel writes
 the TE screen words from the job's size. (4x would double the grid in both axes and needs this
 size changed with its admission.)
 
@@ -430,6 +520,23 @@ planes; no other value bit, and only with a BO. Therefore:
   `STOREMASK` count as Z load and store) needs its base bound.
 
 Otherwise the access lands below the address space or in another range.
+
+<a id="depth-word-of-the-sgx545"></a>
+**The depth word of the SGX545.** `ZLSCTL` (`0x480`) on this core:
+
+| Bits | Meaning |
+| --- | --- |
+| 1, 2 | load, store every tile, not only those with a triangle (inferred: always set with 14 and 18). Without 1 and 15 the bits 13 and 14 load nothing (measured) |
+| 11:3 | the rows' length in units of 32 pixels, less 1 |
+| 12, 16 | the planes of the loads, of the stores are tiled: 16 × 16 pixels to a tile, the tiles in rows, and in a tile the pixel's number has Y's bits in the even places and X's in the odd ones |
+| 13, 17 | load, store the stencil |
+| 14, 18 | load, store the depth |
+| 15, 19 | load, store the draw mask as bit 31 of each depth, set where a pixel may be drawn |
+| 20 | planes are given |
+| 23:21 | the format, 0 |
+
+Bit 0, for a job without a colour target, is refused. The rules above hold with these bits: 1, 14
+and 15 need the base `0x484`, 2, 18 and 19 `0x488`, 13 `0x48C`, 17 `0x490`.
 
 **Fences on ZLS bases.**
 
@@ -466,20 +573,23 @@ no TA pass. It has no TA registers, no occlusion query and no continuation, and 
 needs `ZLSCTL` = 0 and `ISP_IPFMISC` PROCESSEMPTY (bit 8). The job takes no DPM context
 and no parameter pages.
 
-Its raster program is the TA → 3D job's with two changes:
+Its raster program is the TA → 3D job's (`sgx535_engine121_raster_build`) with two differences:
 
 - `DPM_3D_DEALLOCATE` = 0;
 - `ISP_RGN_BASE` at a region table in the scene's raster-only area.
+
+`SUBMIT` keeps only the client's raster writes. The raster's start builds the program after them,
+because the table's address exists only then.
 
 **Region tables.** The raster-only area follows both region-header arrays and has room
 for one header per tile of the largest render. It keeps up to eight tables, one per
 tile box, each on a 64-byte boundary. A table holds one EMPTY header per tile of its
 box, in rows, with X and Y in 8-pixel units, and marks the last LASTREGION.
 
-Before the kick, the raster's work item points the job's `ISP_RGN_BASE` at its box's table. On a
-miss it first writes that table after the last one (back at the area's start when it would not
-fit) and forgets every table whose bytes it overwrites, the oldest record giving way to a ninth
-box. So only the background object and the pixel program draw.
+Before the kick, the raster's start looks up its box's table for `ISP_RGN_BASE`. On a
+miss the raster's work item starts it, and first writes that table after the last one (back at the
+area's start when it would not fit) and forgets every table whose bytes it overwrites, the oldest
+record giving way to a ninth box. So only the background object and the pixel program draw.
 
 The raster ends at pixel end alone: no 3D memory free comes with DEALLOCATE 0. Under `mk=1` the
 host tells the MK first ([microkernel](../../hardware/microkernel.md#event-ownership)).
@@ -565,7 +675,20 @@ job stores:
 
 Each plane needs both ZLS bases its partial renders load and store bound to a BO
 (depth `0x484` and `0x488`, stencil `0x48c` and `0x490`); without them the job has no
-planes.
+planes. On SGX545 a job that loads a stencil and binds no base to store it has none
+either: each part would load the stencil from before the job again. Nor has one whose word lacks
+bit 20 or names rows shorter than the frame, as the word 0 does, whose rows are 32 pixels: they
+lie over each other, and what one part leaves is not what the next one reads (measured with the word
+0; bit 20 alone was not). So a job there that is to be split and
+
+- only reads its stencil binds `0x490`, too, to a BO listed `WRITE`. The plane that it loads will do
+  if bits 12 and 16 are equal; otherwise the first part would load tiles and store rows, or the
+  other way round, in the same plane;
+- draws into a stencil that it neither loads nor stores binds both stencil bases: the kernel cannot
+  see such a stencil, and the parts would lose it.
+
+SUBMIT does not tell the client of a job that cannot be split: it runs, and is lost only when its
+scene outgrows the parameter memory.
 
 **Jobs without a store bit.** A bound store base may be written by the job's partial
 renders even when its `ZLSCTL` has no store bit (such a job's final render still stores
@@ -586,7 +709,11 @@ without it takes a job's planes only from `ZSTOREEN` (F32Z's stencil from `SSTOR
 so a job without a store bit has none there, and Mesa keeps every store bit on such a
 kernel.
 
-Only a job with planes and a continuation can be split by partial renders
+**Jobs without planes.** On SGX545 a job with a continuation can be split without planes, too, when
+its `ZLSCTL` is 0 and it binds no base. With that it says that no draw depends on the depth or the
+stencil that an earlier draw left: nothing of either passes from one part to the next.
+
+Otherwise only a job with planes and a continuation can be split by partial renders
 ([out of memory](#out-of-memory)); for the others the second out of memory is a loss that
 [recovery](execution.md#recovery) covers.
 
@@ -620,6 +747,9 @@ it. It must be:
   and bases, so the job's attachment ends as without a split.
 
 A job whose planes have no stencil loads and stores no stencil on the scratch's side.
+
+**SGX545** keeps the mask in the job's own depth plane, so a job with one needs no scratch, and
+`mask_bo` is `EINVAL`. A flagged job that can be split without a depth plane is refused with `ENOSPC`.
 
 **Refusal and counters.** A flagged job that can be split (planes and a continuation)
 without `mask_bo` is refused with `ENOSPC` before publication, as its partial renders
@@ -673,15 +803,43 @@ Linux 6.12 on, a work queue of high priority):
 - a 2D job of a size the microkernel takes that may start, or that can follow the running 2D job.
 
 The microkernel starts the raster of a TA it runs, and a chained TA
-([flows](../../hardware/microkernel.md#flows)). The other starts run on the engine's work items.
-Two of them share one ordered queue:
+([flows](../../hardware/microkernel.md#flows)).
 
-1. a raster (`raster_work`: DALLOC, the ISP reset, the raster program; their waits
-   poll, so not in hard IRQ);
+Any other raster starts [at once](#raster-start), under the IRQ lock of the event that lets it start,
+mostly in the interrupt handler. The other starts run on the engine's work items. Two of them share
+one ordered queue:
+
+1. what a raster's start left (`raster_work`);
 2. then a TA (`start_work`).
 
-So on this queue a raster always kicks before the TA the same event lets start. The feeding work
+So a raster always kicks before the TA the same event lets start. The feeding work
 item (`twod_work`), on an ordered queue of its own, starts the 2D jobs that `run_job` did not.
+
+<a id="raster-start"></a>
+**Raster start.** `engine_raster_now_locked` takes the raster slot. A raster-only job that is not
+beside a TA shows the links for its own space (`engine_links_show_locked`): its own pages when that
+space's list is loaded, else the engine's own, so another space's loaded list stays out of its reach.
+When that show would turn the entries — the set loaded now is not the job's — the job is left to
+`raster_work` (`turn`, below) rather than run in the event: nothing says the DPM has stored its last
+link to the space that just ended by its memory-free event, and a turn in the same event could drop
+that store from the old list. A job whose entries already stand right starts under the lock: it writes
+DALLOC (a raster-only job: `DIR_LIST_BASE0`) and `BANK0`, pulses the ISP reset and runs the raster
+program up to its kick.
+The program's waits have 20 late reads together. If they do not suffice, `raster_work` goes on at the
+wait that is not over; no step runs twice, and no TA starts before the rest ran.
+
+These rasters are left to `raster_work` whole, which may sleep and starts them the same way:
+
+| Reason | Why not under the lock |
+| --- | --- |
+| `ta`: a TA starts, runs or ends | Its program polls and acks the same cache events |
+| `split`: the final raster after partial renders, or a scene that was rendered whole | It pauses and reloads the DPM lists; the other has no raster |
+| `busy`: the raster before it works on after its end's wait (SGX545) | A little more time: the work item does not look again |
+| `table`: a raster-only job whose region table is not written | Pages of stores and flushes |
+| `mk`: a USE task runs, in two looks | It may be the microkernel's that counted the last completion: the raster program invalidates the USE cache it runs from, and before a raster-only job on the SGX535 its clear of `r3d_events` may still be on the way ([event ownership](../../hardware/microkernel.md#event-ownership)). The work item does not look again: there only its wake-up gives the task time to end |
+| `turn`: a raster-only job whose start would turn the links to a set other than the one loaded now | Nothing says the DPM stored its last link to the space that just ended by its memory-free event; the work item runs after the event, by when the free list is done, so a turn never drops a trailing store; a list without its last link would be made anew |
+
+debugfs counts them ([diagnostics](diagnostics.md#engine-debugfs)).
 
 **TA start.** A TA points `DIR_LIST_BASE0` at the file's directory and `BANK0.TA`/`.3D`
 at slot 0 (`0x000F0F0F`), pulses `INVALDC` and runs the TA program; beside a raster it
@@ -689,7 +847,7 @@ keeps the directory. After the program and before the kick the USE cache is inva
 raster the engine does both with the 3D's USSE idle:
 
 1. `DMS_CTRL` stops the PDS issuing tasks;
-2. both pipes' pixel queues drain and their task slots go idle;
+2. the pipes' pixel queues drain and their task slots go idle;
 3. the TA program runs up to its kick;
 4. the USE cache is invalidated;
 5. the PDS issues again;
@@ -723,10 +881,12 @@ none runs.
 free-list loads) spin for 1 ms, then sleep between reads up to their bound (the flush
 1 ms, the others 100 ms).
 
-A program's waits sleep between reads from the first, except the TA program's, which first read the
-register up to 20 times: the clears it starts are expected within a few reads, and a sleep costs
-more. The raster program never spins: a spin there hung the GPU on ordinary jobs (seen on one
-Poulsbo machine).
+A program's waits sleep between reads from the first, except where a sleep costs more than the
+wait: each of the TA program's first reads the register up to 20 times, and the raster program's
+share 20 late reads under the IRQ lock. With four vertex partitions in `DMS_CTRL` the raster
+hangs after some thousand jobs (seen on one Poulsbo machine), and sooner with a spin in its program;
+with the [two that the driver sets](../../hardware/platforms.md) that machine runs, also with the
+spin.
 
 **Raster end.** `PIXELBE` end plus DPM memory free end a raster: the fence signals, a TA
 that waited for memory restarts, and the next raster and TA may start. With no 3D job
@@ -753,7 +913,7 @@ vertex tasks to declare their maximum input instances
 **Out of memory.** When a TA runs out of parameter pages, the engine either waits for
 pages to be freed, resumes the TA once with more pages, or splits the scene into
 partial renders. Which route it takes depends on what else is running and on whether
-the job can split (planes and a continuation).
+the job can split: it has planes and a continuation, or on SGX545 a continuation and no depth word.
 
 #### Waiting for a raster
 
@@ -765,15 +925,65 @@ the job can split (planes and a continuation).
 
 #### No raster running or queued
 
-- A job that can split (planes and a continuation) splits at once.
+- A job that can split splits at once.
 - One that cannot takes one resume instead: ZLS raised into the reserve (N − 4), the
   free list reloaded and the TA restarted. ZLS goes back down at a TA that starts with no
   raster running or queued (no TA joins a raster until then), and its next out of memory
   is refused.
 
+- SGX545 has no such reserve: a TA gets N − 4 pages from its start. A job that cannot split is lost
+  at its first out of memory there, with `-ENOSPC`; dmesg names the limit (32,752 KiB) and the pages in
+  use.
+
 The [partial-render contract](../../re/findings/partial-render.md) distinguishes the DPM
-requester states. When no other job holds a DPM context, the host waits for the
-allocation state to settle and reads the requester.
+requester states. When no other job holds a DPM context, the host waits on SGX535 for the
+allocation state to settle and reads the requester; on SGX545 it reads the requester at once, to
+learn whether [the global list is to run out first](#the-limit-on-sgx545).
+
+#### The limit on SGX545
+
+An SGX545 always renders before it raises the limit, by the [partial render](#partial-render-abort)
+below; where its vertex unit alone asks for a page, after the second stop described here. It has no TE
+steps, no idle abort and no search for a page.
+
+- **Success is two pages.** A render after which the TA has at least two pages fewer in use than
+  before it lets the TA go on.
+- **The limit rises once.** After a render that freed less, the TA goes on all the same, and its next
+  out of memory raises the limit to N − 2 (`0x624`; that of the global list, `0x628`, by one page) and
+  restarts it. The limit then stays up until the scene's end, which is the
+  [whole-scene route](#whole-scene-route), with the limit taken back once the flush of
+  that end is over. debugfs counts a raise in `te_steps`.
+- **A scene that stands still is lost**, with the message above: a render that frees fewer than two
+  pages with the limit up, or more than 32 renders of one job that each leave more than half of the pool
+  in use.
+
+**The global list runs out first.** The TA of an SGX545 is not ended while its vertex unit alone asks
+for a page (`0x734` bit 0 clear). Before the split:
+
+1. the global list's limit (`0x628`) goes down to the pages that the list holds (`0x72C`, upper half,
+   read before), with the vertex data master paused; the free list is reloaded, the master works again
+   and the TA restarts;
+2. the TA stops at once for the global list (`EVENT_STATUS` bit 2);
+3. the limit goes back to where it was, with the master paused again, and the scene is split.
+
+The second stop splits whichever unit it is for. A stop at which bit 0 of `0x734` is set and one that
+raises the limit take no detour. If the TA finishes instead, both limits go back to their base once the
+flush of the scene's end is over, before its raster and before another TA starts; after a loss the
+recovery sets them. debugfs counts the lowered limits in `globals`.
+
+The reason is a measurement. Ended at the first stop of one scene of random triangles, the TA kept one
+page, for macrotile 0, and the GPU stopped in the raster of the next part, in macrotile 2. Ended at the
+second stop it kept two, in the rows of macrotiles 0 and 2, and the picture was right. Why is not known.
+At all 65 pairs of stops that were read, the pages in use, those of the global list and the free list
+were the same at both, and the vertex unit still asked at the second: no page is handed out between
+them. The host drove every step there.
+
+A split scene can leave bit 12 of `EVENT_STATUS2` set, which the next TA program would take for its
+own and which refuses sleep and unload. So the driver acknowledges it once the flush at the scene's end
+is over, for a scene that ends with its own raster and for one drawn whole.
+
+The TA's state goes to the other context by that context's own address register: `0x62C` for the
+first, `0x674` for the second.
 
 #### TE steps
 
@@ -797,7 +1007,7 @@ the record is cleared at the render's end).
 
 A TA that finishes after TE steps since the last render takes the whole-scene route:
 
-1. ZLS back to its base with every data master on;
+1. ZLS back to its base with every data master on (on SGX545 after step 4 and the flush);
 2. the handoff without the partial-render flag;
 3. the whole scene rendered from the other context;
 4. then the state, control and OTPM clears.
@@ -847,12 +1057,12 @@ table into the other context, and that context's scene renders:
 - with the continuation background after the first.
 
 When the render has ended and freed its pages, the TA's pages must be below the ZLS
-base, ZLS goes back to its base after TE steps, a control clear follows and the TA
-restarts.
+base (SGX545: [its own rule](#the-limit-on-sgx545)), ZLS goes back to its base after TE steps,
+a control clear follows and the TA restarts.
 
 The scene's own raster after partial renders loads the planes and uses the
-continuation; its fence is the job's one fence. The host writes its registers, as for every raster
-`raster_work` starts: a 2D job may run beside it, and [the microkernel may be busy feeding
+continuation; its fence is the job's one fence. `raster_work` writes its registers, not the
+microkernel: a 2D job may run beside it, and [the microkernel may be busy feeding
 one](../../hardware/microkernel.md#flows).
 
 **Reloading planes.** The renders after the job's first (the later partial renders, and the
@@ -871,30 +1081,47 @@ builder refuses one that would.
 
 These are a loss that resets the core ([recovery](execution.md#recovery)):
 
-- an out of memory of a job without planes or continuation that has had its resume;
+- an out of memory of a job that cannot split and has had its resume, if its core has one;
+- on SGX545 a scene that stands still, or ZLS out of memory;
+- an out of memory of a split scene's TA after its end;
+- a scene that goes on after 1024 partial renders;
 - a BIF fault;
 - a job timeout.
 
 These wedge the engine (HOLD, [the loss](execution.md#the-loss)):
 
 - a `TA_TERMINATE` outside the abort;
-- ZLS out of memory;
+- ZLS out of memory on SGX535;
+- an out of memory that needs a split while another 3D job is in the engine;
 - a DPM fault;
-- a render event or out of memory that does not fit;
-- too little progress;
+- a TA's end during a split, or a render event that comes twice;
+- too little progress on SGX535;
 - a failed wait.
 
 In both cases the job's fences complete with `-EIO` so that waiters return, and the job's
 buffers, scene and address space are never released.
+
+**Out of memory after the TA's end.** Once a split has ended the TA, it should ask for no page until the
+next part. If it raises an out of memory all the same, as during the part's raster, dmesg says
+`the TA of a split scene ran out of memory after its end`. This is a loss with recovery on both cores.
+Whether such a scene raises that event or its raster only stands until the job's timeout is chance, and
+the timeout is recovered, too. The reset makes the lists of pages anew.
 
 **Timeouts.** Each completed partial render re-arms the job's 2 s timeout
 (`drm_sched_resume_timeout` in `oom_work`), so a scene that needs several renders is timed per
 fill and render, never in total. One that does not finish within 2 s of the last render still
 times out.
 
-A job timeout during a split, or with TE steps outstanding, first reads, without writing
-anything, the event, ISP, DPM, DMS and TE registers of the split and the first words of the
-region-header array the ISP reads. dmesg shows them for each such timeout as `split-snapshot`,
+**A scene that never ends.** A command stream that links back into itself fills the pool again and
+again, each time within its 2 s. So a job has 1024 partial renders at most; the end of one more is a loss
+with `a scene goes on after 1024 partial renders` in dmesg. If each render empties the pool, such a scene
+has filled 32 GiB of parameter memory, at 74 bytes for the smallest triangle more than 400 million
+triangles; pages that stay in use make it less. The bound counts parts, not time: one whose parts each
+take nearly 2 s keeps the GPU for about 34 minutes.
+
+A job timeout during a split, with TE steps outstanding or with the global list's limit down, first
+reads, without writing anything, the event, ISP, DPM, DMS and TE registers of the split and the first
+words of the region-header array the ISP reads. dmesg shows them for each such timeout as `split-snapshot`,
 debugfs those of the last one. A job that completed meanwhile is no loss and leaves them alone.
 
 ### CPU latency limit
@@ -950,6 +1177,7 @@ microkernel feeds a long job.
 
 | Request | Result |
 | --- | --- |
+| Any request, on a GPU [without a 2D core](../../architecture/gpu-cores.md#without-a-2d-core) | `-EOPNOTSUPP` |
 | A copy between formats, an Over whose source is not ARGB8888 or whose target is RGB565 | `-EOPNOTSUPP` |
 | An Over or a turned copy within one BO | `-EINVAL` |
 | A malformed request | `-EINVAL` |
@@ -963,7 +1191,7 @@ everything else reads. One surface onto itself copies as if through a temporary,
 kernel picks the copy order. Two different views of one BO are refused.
 
 A job that encodes anything ends with a 1×1 fill of the file's scratch page at
-`TWOD_REQ_BASE` (`0xD0000000`, mapped in every file's address space). This is because
+`TWOD_REQ_BASE` (`0xD0000000`, mapped in the address space of every file on a core with a 2D core). This is because
 the 2D core touches the last page a job wrote again when the next 2D job starts, under
 that job's directory ([HW-2D-004](../../re/register.md)).
 
@@ -1012,7 +1240,7 @@ stands in a reservation for a job still writing.
 
 ### Resident USSE microkernel
 
-**Resident USSE microkernel (`mk=1`, default).** At bring-up and at every wake the engine
+**Resident USSE microkernel (`mk=1`, default).** On SGX535, at bring-up and at every wake the engine
 loads its [resident microkernel](../../hardware/microkernel.md) into 16 pages linked into
 the kernel directory. `HOST_ENABLE` and `EVENT_PDS_ENABLE` (`0x0a58`) then split the
 events disjointly. The microkernel:
@@ -1024,12 +1252,16 @@ events disjointly. The microkernel:
   completion ([job chain](../../hardware/microkernel.md#job-chain));
 - feeds and chains up to four 2D jobs of at most 1024 words.
 
+On the SGX545 its [own image](../../hardware/microkernel.md#the-sgx545s-image) does the first two: a scene
+raises one interrupt instead of two there. It also runs the register
+steps of a [split scene](#split-scenes), four commands for a part without a raise of the limit.
+
 The host keeps out of memory, faults and every decision. A 2D job over that size and a
 partial render hand the events back to the host for their duration; the register steps of a
 partial render and of a whole-scene render still run in the microkernel, those of the scene's
 own raster after partial renders on the host.
 
-Each microkernel register poll gives up after about 151 ms, below the host's 200 ms
+Each microkernel register poll gives up after about 151 ms (SGX545: 55 ms), below the host's 200 ms
 synchronous wait and 2 s job timeout. The abort is a loss, which
 [recovery](execution.md#recovery) covers once the engine is ready.
 

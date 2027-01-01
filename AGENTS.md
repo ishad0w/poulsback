@@ -114,7 +114,8 @@ Read this file, then [MEMORY.md](MEMORY.md) for the working context and
   `quality-debts.txt` entry in the same commit; a count only falls. A new entry only
   continues one the same commit removes (a moved function) or records a hit that a change to
   the gates finds in unchanged code, never to pass a check, except a `SAME-TEXT` clones entry
-  (same text, different meaning; one-line reason), which may also rise.
+  (same text, different meaning; one-line reason), which may also rise. `kernel/gma500/` entered
+  [once](docs/development/tests.md#pre-commit-hook) with functions that no host test runs.
 - The pre-commit hook checks the staged tree; never stash, never `--no-verify`.
 - A pull request title is `type(area): summary`
   ([titles](CONTRIBUTING.md#pull-request-titles)); check it before opening.

@@ -5,48 +5,35 @@
 
 #include "sgx535_engine121.h"
 #include "sgx535_isp_words.h"
-#include "sgx535_pixel_pds.h"
+#include "sgx_frame_core.h"
 #include <errno.h>
 #include <string.h>
 
-bool poulsback_video_program(const struct sgx535_render_key *key,
+bool poulsback_video_program(enum sgx_use_core core, const struct sgx535_render_key *key,
                              const struct sgx535_fs_epilogue_key *epilogue,
                              struct sgx535_fs_variant *out)
 {
     struct sgx535_render_ir ir;
     return sgx535_render_ir(key, &ir) == SGX535_FS_OK &&
-           poulsback_video_program_ir(&ir, epilogue, out);
+           poulsback_video_program_ir(core, &ir, epilogue, out);
 }
 
-bool poulsback_video_program_ir(const struct sgx535_render_ir *ir,
+bool poulsback_video_program_ir(enum sgx_use_core core, const struct sgx535_render_ir *ir,
                                 const struct sgx535_fs_epilogue_key *epilogue,
                                 struct sgx535_fs_variant *out)
 {
     struct sgx535_fs_program body;
-    return sgx535_fs_compile(ir->instruction, ir->count, &ir->key, &body) == SGX535_FS_OK &&
+    struct sgx535_fs_key key = ir->key;
+    key.core = core;
+    return sgx535_fs_compile(ir->instruction, ir->count, &key, &body) == SGX535_FS_OK &&
            sgx535_fs_link(&body, epilogue, out) == SGX535_FS_OK &&
            out->constant_count <= SGX535_FS_MAX_CONSTANTS && !out->phase2 && !out->no_color;
 }
 
-void poulsback_video_shape(uint32_t width, uint32_t height, poulsback_frame_shape *s)
+void poulsback_video_shape(uint32_t width, uint32_t height, struct poulsback_frame_shape *s)
 {
-    static const uint32_t black[4] = {0, 0, 0, 0x3f800000};
-    memset(s, 0, sizeof(*s));
-    s->version = SGX535_DEPTH_WINDOW_MESH_GL_WINDOW_VERSION;
-    s->format = SGX535_DEPTH_D24S8;
-    s->no_depth = true;
-    s->scene.version = SGX535_WINDOW_MESH_GL_WINDOW_BACKGROUND_VERSION;
-    s->scene.foreground =
-        (struct sgx535_window_mesh_request){.version = SGX535_WINDOW_MESH_CLIP_VERSION,
-                                            .profile = SGX535_WINDOW_MESH_PROFILE,
-                                            .core_id = SGX535_ENGINE121_CORE_ID,
-                                            .revision = SGX535_ENGINE121_REVISION,
-                                            .width = width,
-                                            .height = height,
-                                            .order = SGX535_WINDOW_MESH_DEINDEXED,
-                                            .interpolation = SGX535_WINDOW_MESH_NO_INPUT,
-                                            .uniforms = black,
-                                            .uniform_word_count = 4};
+    *s = (struct poulsback_frame_shape){
+        .width = width, .height = height, .no_depth = true, .colour = {0, 0, 0, 0x3f800000}};
 }
 
 bool poulsback_video_fragment(const struct sgx535_fs_variant *v, uint64_t id, uint32_t generation,
@@ -56,7 +43,7 @@ bool poulsback_video_fragment(const struct sgx535_fs_variant *v, uint64_t id, ui
     struct sgx535_isp_words isp;
     const struct sgx535_isp_state state = {
         .front_ccw = 1, .colormask = 15, .pass_type = v->pass_type};
-    (void)sgx535_isp_words(&state, &isp);
+    (void)sgx535_isp_words(v->core, &state, &isp);
     poulsback_frame_fragment_init(v, id, constants, f);
     f->isp_groups = isp.has_ispc ? 7 : 3;
     f->isp[0] = isp.ispa, f->isp[1] = isp.ispb, f->isp[2] = isp.ispc;
@@ -67,12 +54,12 @@ bool poulsback_video_fragment(const struct sgx535_fs_variant *v, uint64_t id, ui
         f->texture_bo[f->texture_bo_count++] = src->bos[i];
     for (uint32_t i = 0; i < v->iteration_count; i++) {
         const struct sgx535_fs_iteration *it = &v->iteration[i];
-        f->iteration[i] = it->douti;
+        f->iteration[i] = sgx_frame_core_of(v->core)->iterate(it, false);
         if (it->texture) {
             if (it->sampler >= src->samplers)
                 return false;
             f->texture_mask |= 1u << i;
-            memcpy(f->texture[i], src->words[it->sampler], sizeof(src->words[0]));
+            f->texture[i] = src->words[it->sampler];
         }
     }
     memset(constants, 0, SGX535_FS_MAX_CONSTANTS * sizeof(*constants));
@@ -83,7 +70,7 @@ bool poulsback_video_fragment(const struct sgx535_fs_variant *v, uint64_t id, ui
         } else if (c->kind == SGX535_FS_CONSTANT_TEXTURE) {
             if (c->value >> 4 >= src->samplers)
                 return false;
-            constants[i] = src->words[c->value >> 4][c->value & 3u];
+            constants[i] = src->words[c->value >> 4].word[c->value & 3u];
         } else if (!src->constant || !src->constant(src->user, c, &constants[i])) {
             return false;
         }
@@ -107,7 +94,7 @@ void poulsback_video_draw_init(const struct poulsback_frame_gpu_program *vertex,
                                               .tc = {2, 2}};
 }
 
-int poulsback_video_prepare(struct poulsback_engine *engine, const poulsback_frame_shape *s,
+int poulsback_video_prepare(struct poulsback_engine *engine, const struct poulsback_frame_shape *s,
                             const struct poulsback_frame_gpu_draw *draw, uint32_t count)
 {
     struct poulsback_frame_prepare items[POULSBACK_FRAME_WINDOW_DRAWS];
@@ -123,7 +110,7 @@ int poulsback_video_prepare(struct poulsback_engine *engine, const poulsback_fra
     return poulsback_engine_prepare(engine, &space, items, count);
 }
 
-static int draws(struct poulsback_engine *engine, const poulsback_frame_shape *s,
+static int draws(struct poulsback_engine *engine, const struct poulsback_frame_shape *s,
                  struct poulsback_frame_gpu_draw *draw, uint32_t count,
                  poulsback_video_vertices_fn vertices, void *user, bool load)
 {
@@ -146,14 +133,15 @@ static int draws(struct poulsback_engine *engine, const poulsback_frame_shape *s
     return error;
 }
 
-int poulsback_video_draws(struct poulsback_engine *engine, const poulsback_frame_shape *s,
+int poulsback_video_draws(struct poulsback_engine *engine, const struct poulsback_frame_shape *s,
                           struct poulsback_frame_gpu_draw *draw, uint32_t count,
                           poulsback_video_vertices_fn vertices, void *user)
 {
     return draws(engine, s, draw, count, vertices, user, true);
 }
 
-int poulsback_video_draws_covered(struct poulsback_engine *engine, const poulsback_frame_shape *s,
+int poulsback_video_draws_covered(struct poulsback_engine *engine,
+                                  const struct poulsback_frame_shape *s,
                                   struct poulsback_frame_gpu_draw *draw, uint32_t count,
                                   poulsback_video_vertices_fn vertices, void *user)
 {

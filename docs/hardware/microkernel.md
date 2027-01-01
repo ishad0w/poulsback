@@ -1,16 +1,20 @@
 # Resident SGX microkernel
 
 The [GPU engine](../internals/kernel/engine.md#resident-usse-microkernel) loads a small USSE
-program, the resident microkernel (MK), into the SGX535 at bring-up. It runs as Event data master
+program, the resident microkernel (MK), into the GPU at bring-up. It runs as Event data master
 tasks inside the GPU and takes over the hardware events that would otherwise each cost a host
 interrupt:
 
 - it starts a job's 3D pass when its TA pass finishes;
 - it merges the two 3D completion events into one;
-- it feeds and chains 2D jobs;
+- it feeds and chains 2D jobs (SGX535);
 - it runs register programs the host hands it.
 
 The host keeps scheduling, memory, out-of-memory handling and every error decision.
+
+The same sources give an [image for the SGX545](#the-sgx545s-image), which has no 2D jobs and no job
+chain. What differs between the images on the host's side is a record
+(`struct poulsback_mk_image`) that the [core's profile](../architecture/gpu-cores.md) names.
 
 This page owns the MK's contracts: memory map, event ownership, ring and packet
 protocol, flows, ordering, failure and power rules, its debugfs file and the
@@ -24,13 +28,55 @@ master facts the MK relies on are in the [MK assembly reference](microkernel-isa
 | `kernel/engine/mk/resident-main.use` | The event task: every event and host kick runs it (header: registers, scratch words, continuation codes) |
 | `kernel/engine/mk/init-emit.use`, `resident-init2.use` | The two init tasks of the first kick |
 | `kernel/engine/mk/launch.pds`, `secondary.pds`, `event.pds` | PDS programs that start those tasks |
-| `kernel/engine/mk/manifest.json` | Byte length and SHA-256 of the resident USE and PDS images and of the assembly of `event.pds`, `launch.pds`, `resident-init2.use` and `resident-main.use` |
-| `kernel/engine/poulsback_mk_image.h` | Generated: the resident USE and PDS images as byte arrays, and the PDS entry addresses |
+| `kernel/engine/mk/manifest.json` | Byte length and SHA-256 of the resident USE and PDS images and of the assembly of `event.pds`, `launch.pds`, `resident-init2.use` and `resident-main.use`; the SGX545's below `sgx545/` |
+| `kernel/engine/poulsback_mk_image.h` | Generated: the resident USE and PDS images of both cores as byte arrays, and the PDS entry addresses |
 | `kernel/engine/poulsback_mk_layout.h` | The 16 pages, their virtual addresses and page-table entries |
 | `kernel/engine/poulsback_mk_ring.h` | Control and scratch page layouts, commands, quad packets and the packer |
 | `kernel/engine/poulsback_mk.{c,h}` | Host side: pages, re-arm, ring producers, completions, debugfs |
 | `kernel/engine/poulsback_sgx_regs.h` | Event bits and the host's `HOST_ENABLE` masks |
 | `tools/check-mk.py` | Builds and checks the image ([workflow](#developer-workflow)) |
+
+## The SGX545's image
+
+A line `.core sgx535` or `.core sgx545` in a source starts lines for that core alone, `.core all` ends
+them; `tools/check-mk.py` builds an image for each core. The event task is the same program but for:
+
+| Part | SGX535 | SGX545 |
+| --- | --- | --- |
+| Start of a program | Its first instruction | A [phase word](microkernel-isa.md), then an empty instruction |
+| Addresses of the ring, the scratch page and the payloads | Secondary attributes that the init tasks load | Immediates in the program |
+| Init tasks of the first kick | `init-emit`, the secondary one, `resident-init2` | `resident-init2` alone |
+| Task words | Two; the temporaries' number in the second | Three; the temporaries' number in the first, 2 in the second |
+| Last attribute of the event program | Once | Three times |
+| Data of a PDS program (`0x0A6C`) | 3 × 16 bytes | 16 bytes |
+| 2D jobs, `HWR_SAMPLE`, the [job chain](#job-chain) | Yes | No: their registers are not there or elsewhere. The commands count as unknown |
+| `CORE_ID` | `0x010`, `0x014` | `0x01C`, `0x020` |
+| Event tasks that come together | One after the other, by `0x0A70` | One after the other, by a [mutex](#one-event-task-at-a-time) |
+| Resident USE and PDS bytes | 5624 and 440 | 2712 and 408 |
+
+Values below that name no core are the SGX535's. The SGX545's image takes `EVENT_PDS_ENABLE` =
+`0x00040001` between jobs and `0x00042001` for a TA pass, beside `HOST_ENABLE` = `0x0200700e`. Its
+Phase 2 has no ISP reset pulse, which that core does not need.
+
+### One event task at a time
+
+All event tasks change the same words: the ring's `read_idx`, the pending Phase 2, `r3d_events` and
+the counts. Two at once could lose one of a raster's two end events, and its job would time out.
+
+On the SGX545 those two events can come apart: a raster then takes a task for its pixel end and one
+for its 3D memory free, and `r3d_irqs` grows by two for one completion in `r3d_done`. The first of
+the two raises no interrupt. Tasks that the host kicks run one after the other there; whether the two
+tasks of a raster's end do has not been watched, and the image does not rely on it. A task takes
+mutex 0 before its first look at memory or a register and gives it back behind its last fence; a
+second one waits at its start. Only `SW_EVENT` is raised after that.
+
+- A task has one way out, also after an abort, so none ends with the mutex.
+- A client's shader cannot take it: the
+  [check of its code](../internals/kernel/memory.md#checked-code) refuses the instruction.
+- The core is reset below a task with the mutex only if that task itself hangs, or if a fault or
+  another loss of the job is handled in just that moment: a task's waits end long before the job's
+  time-out. What a reset does to a taken mutex has not been measured, so the init task takes it once and gives it back before it writes `init_done`: if it stayed
+  taken, the re-arm would fail after its 200 ms and the engine would go to HOLD, with no job sent.
 
 ## Memory map
 
@@ -146,14 +192,25 @@ both is not established. A host kick reaches the MK with `EVENT_PDS_ENABLE` = 0
 | A host-fed 2D job (`twod_host_fallback`) | `0x1a00700e` | `0x00040001` | pixel end, 3D memory free |
 | A partial render (split) | `0x1a04700f` | 0 | nothing; kicks still run |
 | `mk=0` | `0x1a04300f` | 0 (bring-up program) | MK not loaded |
+| SGX545, steady | `0x0200700e` | `0x00040001` | pixel end, 3D memory free |
+| SGX545, a TA pass the MK will finish | `0x0200500e` | `0x00042001` | also TA finished |
+| SGX545, a partial render (split) | `0x0204700f` | 0 | nothing; kicks still run |
+| SGX545, `mk=0` | `0x0204300f` | 0 | MK not loaded |
 
 A raster with `DPM_3D_DEALLOCATE` = 0 (a raster-only job) frees no pages, so it ends at pixel
 end alone.
 
 The host kicks that raster only with no raster on the GPU. Before the kick it sets `r3d_events` to
 the 3D memory free bit (`POULSBACK_MK_R3D_FREE`, `poulsback_mk_r3d_no_free`), so the MK counts the
-completion at pixel end. A later chained or pipelined TA may follow that completion as after any
-raster.
+completion at pixel end. The MK clears that word just before it counts a completion. The SGX545's
+image fences the clear before the count. The SGX535's has no fence between, and the host may see the
+count first. So the host starts such a raster at once, under the lock of the event that lets it
+start, only with every USE task slot idle (`use_slots` of the core's record; `0xaa4` and `0xaa8` on
+the SGX535, on the SGX545 also `0xb80` and `0xb84`): each task ends with a store fence, and a task
+that starts later writes the word only for an event of a raster. The SGX545 needs the idle slots,
+too: a raster's program invalidates the USE cache, which a task runs from. With a busy slot the
+start goes to [the raster's work item](../internals/kernel/engine.md#raster-start). A later chained or pipelined
+TA may follow that completion as after any raster.
 
 The host keeps the out-of-memory, TA terminate, ZLS and DPM fault events in every state; the MK
 reports through `SW_EVENT` (bit 14), which the host enables in every MK state.
@@ -207,8 +264,8 @@ A packet list is an array of 16-byte quads `{w0, w1, w2, w3}`
 | Extended | `w0` = `0x80000000 \| op << 16 \| index` | `op` 1 `READ`; 2 `WAIT_EQ` until `(reg & w1) == w2`; 5 `SET_BITS` (`reg \|= w1`); 6 `CLEAR_BITS` (`reg &= w1`, the packer stores the inverted mask); 7 `USE_INV`: `USE_CACHE` ← 1, read back and wait, within one 128-byte instruction-cache line |
 
 Other extended operations are skipped. `struct poulsback_mk_packer` turns engine121 and SPM actions
-into quads: writes pair up, readbacks become `READ`, waits `WAIT_EQ`, a `USE_CACHE` write followed
-by its readback becomes `USE_INV`.
+into quads: writes pair up, readbacks become `READ`, waits `WAIT_EQ`, a `USE_CACHE` write,
+with its readback if it has one, becomes `USE_INV`.
 
 `SUBMIT` packs a TA → 3D job's two phases once, into at most 72 quads
 (`POULSBACK_MK_JOB_MAX_QUADS`): its register tables and programs have a fixed length that fits, and
@@ -242,7 +299,10 @@ here.
 3. On TA finished the MK checks that `EVENT_PDS_ENABLE` bit 13 is still set (the host clears it to
    cancel) and runs Phase 2, then counts `ta3d_jobs`.
 4. The host sees the hand-off on the next `SW_EVENT` or poll and moves the job to the raster slot
-   (`engine_mk_promote_ta_locked`), so the next TA or a 2D job can start beside the raster.
+   (`engine_mk_promote_ta_locked`), so the next TA or a 2D job can start beside the raster. With one
+   3D job at a time (SGX545) nothing can, and the job stays in the TA's slot until its raster ended;
+   the TA's out-of-memory events (`EV_OOM_MT`, `EV_OOM_GBL`) no longer concern it, and a loss names it as
+   rasterising.
 5. On pixel end and 3D memory free the MK acknowledges each, and when both arrived it counts
    `r3d_done_seq` and raises one `SW_EVENT`; the host completes the job
    (`poulsback_mk_poll_r3d_done`).
@@ -316,7 +376,7 @@ are armed (`POULSBACK_MK_CHAIN_DEPTH`), the second behind the first.
 
     | Counter | Refused when |
     | --- | --- |
-    | `vm` | The job is in another address space than the one before it, or a job of another space may have written the DPM tables since their load |
+    | `vm` | The job is in another address space than the one before it, or its space's free list is not loaded ([owner change](../internals/kernel/engine.md#bring-up)) |
     | `2d` | A 2D job runs or waits, including one the overlap admitted that `engine_start2d` has not yet handed to the MK |
     | `split` | A split is on, or the job on the GPU was split |
     | `oom` | An out-of-memory event, ZLS raised, a resumed TA, a deferral or a raster-queue drain before it |
@@ -417,8 +477,8 @@ worker waits for a late decision. The worker therefore rechecks the chain ID and
 - The MK accesses memory with cache-bypassing loads and stores. A value the host
   must see before another is followed by a data fence (`idf drc0, st` and
   `wdf drc0`): the 2D FIFO entry, `init_done` before `SW_EVENT`, `act_abort` and
-  `last_seq` before `read_idx` on an abort, and every task's stores before its
-  `SW_EVENT`.
+  `last_seq` before `read_idx` on an abort, on the SGX545 the cleared `r3d_events` before
+  `r3d_done_seq`, and every task's stores before its `SW_EVENT`.
 - The doorbell is a two-sided handshake: the host stores `ta_notify_seq`, flushes,
   issues `mb()` and reads `ta3d_jobs` again; the MK stores `ta3d_jobs`, fences and
   reads `ta_notify_seq`. Either the host sees the new count or the MK sees the
@@ -431,6 +491,12 @@ worker waits for a late decision. The worker therefore rechecks the chain ID and
   checked. A raster-only raster that starts beside a TA
   [leaves it out](../internals/kernel/engine.md#raster-only-jobs). The standalone path's
   invalidate is the MK's own `USE_INV`.
+- The MK must read `USE_CACHE` back and wait, on both cores: its next instructions come from the cache
+  that it clears. The host's own list for an SGX545 raster writes it without a readback: writes reach
+  the core in order and the raster's start comes last, so no pixel task runs from the cache before.
+  A raster-only job there may follow a task of the MK. The host normally learns of the task's work from
+  `SW_EVENT`, after which only the task's last instruction runs. What a clear does to a task that still
+  runs has not been measured on that core.
 
 ## Waits and failures
 
@@ -438,9 +504,11 @@ Each MK register poll (`TWOD_BUSY`, `SOCIF` room, `WAIT_EQ`) gives up after `0x4
 about 151 ms at 576.5 ns per iteration (idle USSE, measured on the
 [Dell](../devices/netbooks/dell-inspiron-1210.md#graphics) and the
 [LOOX](../devices/umpc/fujitsu-loox-u-c50n.md#graphics); `gfx.mk.poll-iter` in [Device
-metrics](../development/device-metrics.md)). Not measured on GMA 600.
+metrics](../development/device-metrics.md)). Not measured on GMA 600. On the SGX545 an iteration of a
+like loop took 208 ns, which makes about 55 ms.
 
-The budget is per loop; `tools/check-mk.py` holds the three loops to 100–200 ms at that rate. The
+The budget is per loop; `tools/check-mk.py` holds the SGX535's three loops to 100–200 ms and the
+SGX545's one to 50–200 ms at those rates. The
 host's register, synchronous MK and job limits are 100 ms, 200 ms and 2 s. The 2D port's (`SOCIF`)
 time-out is not reached in a normal run; that path has been run on the host model only
 (`tests/unit/test_mk_program.py`).
@@ -517,12 +585,12 @@ registers and `USE_CODE_BASE15` off, and in a recovery.
 ## Module parameter (`mk=0`)
 
 `poulsback.mk` is read-only at runtime (`0444`); `mk=0` at load is a diagnostic switch. The engine
-then never loads or kicks the MK: the host owns every event (`HOST_ENABLE` `0x1a04300f`), finishes
+then never loads or kicks the MK: the host owns every event (`HOST_ENABLE` `0x1a04300f`, `0x0204300f` on the SGX545), finishes
 TA → 3D and feeds 2D itself with one 2D credit, `SUBMIT` packs no quads and partial-render steps run
 on the host.
 
-The pages are still allocated. `PDS` control holds the bootstrap's `0x4c` as under `mk=1`. Not
-measured: `mk=0` with that word on a device.
+The pages are still allocated. `PDS` control holds the bootstrap's `0x4c` as under `mk=1`.
+This mode has run with that word on a GMA 500.
 
 ## Debugfs
 
@@ -574,9 +642,9 @@ spm 0`, while `spm_runs` here counts that render's segments.
     It covers:
 
     - every instruction decodes and re-encodes to the same words;
-    - the PDS programs take their routes (secondary: DMA then task with IR0 = 0, task only
+    - for each core, the PDS programs take their routes (secondary: DMA then task with IR0 = 0, task only
       otherwise; event: IR0 and IR1 to `pa0`/`pa1`, then the task);
-    - the three wait budgets;
+    - the wait budgets: three, one in the SGX545's image;
     - a single `USE_CACHE` invalidate within one 128-byte line;
     - no two branches in one instruction pair ([constraints](microkernel-isa.md#resident-constraints));
     - regions that neither overlap nor leave their window (8 KiB for `resident-main.use`, 4 KiB for
@@ -589,8 +657,11 @@ spm 0`, while `spm_runs` here counts that render's segments.
 
 4. The host suite (`tests/kernel/test_poulsback_engine.c`) plays the MK with a C
    model (`mk_mock_*`) of `resident-main.use`'s scratch updates; keep it in step.
-   `tests/unit/test_mk_program.py` runs `resident-main.use` itself, one task at a time, on a model
-   of memory and registers without timing.
+   `tests/unit/test_mk_program.py` runs `resident-main.use` itself as each core's image has it, one
+   task at a time, on a model of memory and registers without timing.
+   `tests/kernel/test_poulsback_mk_image.c` runs the assembled words of `poulsback_mk_image.h` in
+   the same way, with the driver's own packets and page layouts and a decoder apart from the
+   assembler's. It takes each core's image from one table (`images`) and covers no 2D command.
 5. A change to the image programs the hardware: it follows the procedure for
    hardware-programming changes in [AGENTS](../../AGENTS.md#boundaries) before it
    runs on a device.

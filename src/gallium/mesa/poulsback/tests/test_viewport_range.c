@@ -127,12 +127,14 @@ void __wrap_poulsback_metrics_skipped(enum poulsback_metrics_skip what, const ch
     skipped++;
     __real_poulsback_metrics_skipped(what, why);
 }
-int __real_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *, const poulsback_frame_shape *,
+int __real_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *,
+                                        const struct poulsback_frame_shape *,
                                         const struct poulsback_frame_gpu_draw *);
-int __wrap_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *, const poulsback_frame_shape *,
+int __wrap_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *,
+                                        const struct poulsback_frame_shape *,
                                         const struct poulsback_frame_gpu_draw *);
 int __wrap_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *r,
-                                        const poulsback_frame_shape *shape,
+                                        const struct poulsback_frame_shape *shape,
                                         const struct poulsback_frame_gpu_draw *g)
 {
     CHECK(g->fragment && g->fragment->has_viewport);

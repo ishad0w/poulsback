@@ -49,6 +49,21 @@ _Static_assert(sizeof(struct poulsback_context_fence) == 32, "context fence ABI1
 _Static_assert(offsetof(struct poulsback_context_fence, reserved) == 16, "context fence padding");
 _Static_assert(_IOC_NR(DRM_IOCTL_PB_CONTEXT_FENCE) == 0x75, "context fence slot53");
 _Static_assert(_IOC_DIR(DRM_IOCTL_PB_CONTEXT_FENCE) == _IOC_WRITE, "context fence input only");
+_Static_assert(sizeof(struct poulsback_context_status) == 32 &&
+                   offsetof(struct poulsback_context_status, error) == 8 &&
+                   offsetof(struct poulsback_context_status, done_3d) == 16 &&
+                   offsetof(struct poulsback_context_status, done_2d) == 24 &&
+                   POULSBACK_BO_FEATURE_CONTEXT_STATUS == 64,
+               "context status ABI1");
+_Static_assert(DRM_IOCTL_PB_CONTEXT_STATUS == DRM_IOWR(0x7c, struct poulsback_context_status),
+               "context status slot60");
+_Static_assert(sizeof(struct poulsback_gpu_info) == 32 &&
+                   offsetof(struct poulsback_gpu_info, core_id) == 8 &&
+                   offsetof(struct poulsback_gpu_info, reserved) == 16 &&
+                   POULSBACK_GPU_CAP_ENGINE == 1 && POULSBACK_GPU_CAP_2D == 2,
+               "GPU info ABI1");
+_Static_assert(DRM_IOCTL_PB_GPU_INFO == DRM_IOWR(0x7b, struct poulsback_gpu_info),
+               "GPU info slot59");
 _Static_assert(sizeof(struct poulsback_submit_bo) == 8, "submit BO ABI1");
 _Static_assert(sizeof(struct poulsback_submit_reg) == 16, "submit register ABI1");
 _Static_assert(sizeof(struct poulsback_submit) == 88, "submit ABI1 with the mask scratch");

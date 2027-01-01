@@ -11,7 +11,7 @@
 maintainer="Poulsback <repo@poulsback.in>"
 pkgname=xlibre-xserver
 pkgver=25.2.3
-pkgrel=1
+pkgrel=2
 pkgdesc="XLibre X server"
 url="https://github.com/X11Libre/xserver"
 arch="x86"

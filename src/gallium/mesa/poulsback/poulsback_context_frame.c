@@ -5,6 +5,7 @@
  * between frames. docs/internals/mesa/frames.md. */
 #include "poulsback_context_private.h"
 #include "poulsback_metrics.h"
+#include "poulsback_texture.h"
 
 /* The hardware keeps a stencil plane either way; only Z24S8 has one in GL. */
 bool poulsback_context_stencil_target(const struct poulsback_context *c)
@@ -46,6 +47,15 @@ static int refuse_target(struct poulsback_context *c)
     c->refusal = target_refusal(c);
     return -EOPNOTSUPP;
 }
+/* What the frame would ask of the GPU's core that it has no words for yet, or NULL. */
+static const char *core_refusal(const struct poulsback_context *c)
+{
+    const struct pipe_resource *colour = c->fb.cbufs[0].texture;
+    return colour && colour->target == PIPE_TEXTURE_3D &&
+                   !poulsback_texture_facts(c->core)->volume_slices
+               ? "a volume's slice on this GPU"
+               : NULL;
+}
 /* A window system's buffer, not an FBO's renderbuffer or texture. */
 static bool window_colour(const struct poulsback_context *c)
 {
@@ -81,6 +91,45 @@ int poulsback_context_kept_frame_submit(struct poulsback_context *c)
     e = poulsback_context_flush_frame(c);
     return e && (c->frame || !poulsback_context_capacity(e)) ? e : 0;
 }
+/* A frame for the framebuffer, none is open. DEPTH_ONLY: poulsback_context_depth_only. */
+static ATTRIBUTE_NOINLINE int frame_open(struct poulsback_context *c, bool depth_only)
+{
+    int e;
+    const char *const refusal = core_refusal(c);
+    if (refusal) {
+        c->refusal = refusal;
+        return -EOPNOTSUPP;
+    }
+    if ((e = poulsback_context_slice_prepare(c)))
+        return e;
+    if (!poulsback_context_target_supported(c))
+        return refuse_target(c);
+    if ((e = poulsback_context_depth_mip_prepare(c)))
+        return e;
+    if (depth_only && (e = poulsback_context_depth_sink_prepare(c)))
+        return e;
+    if ((e = poulsback_context_colour_copy_load(c)))
+        return e;
+    c->frame = true;
+    c->frames++;
+    c->color_load = !depth_only;
+    c->store_mask = (depth_only ? 0u : PIPE_CLEAR_COLOR0) |
+                    (c->fb.zsbuf.texture ? PIPE_CLEAR_DEPTH : 0u) |
+                    (poulsback_context_stencil_target(c) ? PIPE_CLEAR_STENCIL : 0u);
+    c->frame_cleared = false;
+    c->stencil_ready = c->mask_cut = c->job_mask_cut = c->offset_set = false;
+    c->swap_depth.stencil_used = false;
+    poulsback_ws_render_frame_start(c->render);
+    pipe_resource_reference(&c->scene_target,
+                            depth_only ? c->depth_only_sink : poulsback_context_slice_target(c));
+    p_atomic_inc(poulsback_resource_targets(c->scene_target)); /* until the frame closes */
+    pipe_resource_reference(&c->scene_depth_target, c->fb.zsbuf.texture);
+    c->frame_zs_entry_valid =
+        c->scene_depth_target ? poulsback_resource_zs_valid_mask(c->scene_depth_target) : 0u;
+    c->frame_stencil_cleared = false;
+    c->no_depth_load = ephemeral_window_zs(c) && !c->frame_zs_entry_valid;
+    return 0;
+}
 /* Opens a frame when none is open. A framebuffer change submits the open one, so its target still
  * holds. */
 int poulsback_context_ensure_frame(struct poulsback_context *c)
@@ -100,35 +149,7 @@ int poulsback_context_ensure_frame(struct poulsback_context *c)
                        c->scene_depth_target == c->fb.zsbuf.texture
                    ? 0
                    : -EINVAL;
-    if ((e = poulsback_context_slice_prepare(c)))
-        return e;
-    if (!poulsback_context_target_supported(c))
-        return refuse_target(c);
-    if ((e = poulsback_context_depth_mip_prepare(c)))
-        return e;
-    if (depth_only && (e = poulsback_context_depth_sink_prepare(c)))
-        return e;
-    if ((e = poulsback_context_colour_copy_load(c)))
-        return e;
-    c->frame = true;
-    c->frames++;
-    c->color_load = !depth_only;
-    c->store_mask = (depth_only ? 0u : PIPE_CLEAR_COLOR0) |
-                    (c->fb.zsbuf.texture ? PIPE_CLEAR_DEPTH : 0u) |
-                    (poulsback_context_stencil_target(c) ? PIPE_CLEAR_STENCIL : 0u);
-    c->frame_cleared = false;
-    c->stencil_ready = c->mask_cut = c->job_mask_cut = false;
-    c->swap_depth.stencil_used = false;
-    poulsback_ws_render_frame_start(c->render);
-    pipe_resource_reference(&c->scene_target,
-                            depth_only ? c->depth_only_sink : poulsback_context_slice_target(c));
-    p_atomic_inc(poulsback_resource_targets(c->scene_target)); /* until the frame closes */
-    pipe_resource_reference(&c->scene_depth_target, c->fb.zsbuf.texture);
-    c->frame_zs_entry_valid =
-        c->scene_depth_target ? poulsback_resource_zs_valid_mask(c->scene_depth_target) : 0u;
-    c->frame_stencil_cleared = false;
-    c->no_depth_load = ephemeral_window_zs(c) && !c->frame_zs_entry_valid;
-    return 0;
+    return frame_open(c, depth_only);
 }
 static int frame_clear(struct poulsback_context *c, const union pipe_color_union *value,
                        double depth, int stencil);
@@ -241,7 +262,7 @@ static int attachment_clear(struct poulsback_context *c, unsigned buffers, uint8
         !clear_stencil && (c->frame_zs_entry_valid & POULSBACK_ZS_VALID_STENCIL);
     c->no_depth_load = ephemeral_window_zs(c) && !need_depth && !need_stencil;
     c->frame_clear = plan.packed_color;
-    c->mask_cut = false;
+    c->mask_cut = c->offset_set = false;
     c->frame_cleared = !preserve;
     c->scene_depth_ready = !preserve;
     c->stencil_ready = false;
@@ -924,7 +945,7 @@ static int operation_prepare(struct poulsback_context *c, const struct poulsback
                              uint32_t foreground_count, uint32_t stream_bytes,
                              uint32_t anonymous_bos)
 {
-    struct poulsback_frame_prepare items[SGX535_MASK_OBJECTS + 3u]; /* the load, a pair */
+    struct poulsback_frame_prepare items[SGX535_MASK_OBJECTS + 4u]; /* load, offset, a pair */
     uint32_t count = 0;
     const bool first_cut = objects && objects->mask_cut && !c->job_mask_cut;
     if (!first_cut)
@@ -1033,11 +1054,9 @@ static int retire_jobs(struct poulsback_context *c)
 {
     int e = 0;
     if (c->last_fence) {
-        const bool finished =
-            c->base.screen->fence_finish(c->base.screen, NULL, c->last_fence, OS_TIMEOUT_INFINITE);
-        e = poulsback_fence_error(c->last_fence);
-        if (e || !finished)
-            return poulsback_fence_lost(c->last_fence, e ? e : -EIO);
+        e = poulsback_fence_wait(c->base.screen, c->last_fence);
+        if (e)
+            return e;
         e = poulsback_ws_render_reap(c->render);
         poulsback_ws_render_witnesses_done(c->render);
     }

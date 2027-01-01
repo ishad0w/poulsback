@@ -132,6 +132,7 @@ static void test_external_writer(void)
     CHECK(sgx535_epoch_external_begin(NULL) == -EINVAL);
     /* Before the bind, ordinary initialization may write. */
     CHECK(sgx535_epoch_external_begin(&dev) == 0 && admission.held && !source_lock.held);
+    CHECK(external_device == &dev && external_task == current);
     /* The same task again is a deadlock it is told about, not one it enters. */
     CHECK(sgx535_epoch_external_begin(&dev) == -EDEADLK && admission.held);
     CHECK(sgx535_epoch_external_end(&other) == -EPERM && admission.held);

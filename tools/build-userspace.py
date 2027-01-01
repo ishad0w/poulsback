@@ -21,20 +21,55 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-# The scene constructor (raster/sgx535_scene.c) and the generators it takes its words from.
-SCENE_SOURCES = [
-    "raster/sgx535_scene.c",
-    "raster/sgx535_window_programs.c",
+# What the frame writer (raster/poulsback_frame.c) calls.
+FRAME_SOURCES = [
+    "raster/sgx535_engine121.c",
+    "raster/sgx535_frame_emit.c",
+    "raster/sgx535_isp_words.c",
     "raster/sgx535_mte_state.c",
-    "raster/sgx535_pbe_state.c",
     "raster/sgx535_pixel_event.c",
     "raster/sgx535_pixel_pds.c",
-    "compiler/use_encode.c",
-    "compiler/sgx535_vertex_dma.c",
-    "compiler/sgx535_vertex_use.c",
-    "compiler/sgx535_vertex_pds.c",
-    "compiler/sgx535_use_code_bank.c",
+    "raster/sgx535_texture_layout.c",
+    "raster/sgx535_texture_words.c",
+    "raster/sgx545_texture_words.c",
+    "raster/sgx535_window_programs.c",
+    "raster/sgx545_frame_emit.c",
+    "raster/sgx545_pixel_pds.c",
     "compiler/sgx535_pds_use_link.c",
+    "compiler/sgx535_use_code_bank.c",
+    "compiler/sgx535_vertex_dma.c",
+    "compiler/sgx535_vertex_pds.c",
+    "compiler/sgx535_vertex_use.c",
+    "compiler/use_encode.c",
+]
+# The writer itself on top.
+FRAME_WRITER = [
+    *FRAME_SOURCES,
+    "raster/poulsback_frame.c",
+    "raster/poulsback_frame_gpu.c",
+    "compiler/vertex.c",
+    "compiler/vertex_texture.c",
+]
+# The VA driver without its 3D draw and its X transport.
+VA_SOURCES = [
+    "video/msvdx_proto.c",
+    "video/msvdx_cmd.c",
+    "video/msvdx_validate.c",
+    "video/msvdx_vlc.c",
+    "video/msvdx_vlc_mpeg4.c",
+    "video/msvdx_vlc_vc1.c",
+    "video/msvdx_vlc_vc1_codes.c",
+    "va/va_driver.c",
+    "va/va_drm.c",
+    "va/va_surface.c",
+    "va/va_x11.c",
+    "va/va_xv_wire.c",
+    "va/va_bob.c",
+    "va/va_vpp.c",
+    "va/codec_mpeg2.c",
+    "va/codec_h264.c",
+    "va/codec_mpeg4.c",
+    "va/codec_vc1.c",
 ]
 COMPONENTS = {
     "vm-layout": (
@@ -53,7 +88,15 @@ COMPONENTS = {
         "kernel/test_poulsback_page_pools.c",
     ),
     "scene": (
-        ["kernel/memory/poulsback_vm_layout.c", "raster/sgx535_engine121.c"],
+        [
+            "kernel/engine/poulsback_regtable.c",
+            "kernel/memory/poulsback_code_check.c",
+            "kernel/memory/poulsback_vm_layout.c",
+            "raster/sgx535_engine121.c",
+            "raster/sgx545_engine.c",
+            "raster/sgx535_spm.c",
+            "raster/sgx545_spm.c",
+        ],
         "kernel/test_poulsback_scene.c",
     ),
     "uapi": ([], "kernel/test_uapi.c"),
@@ -76,7 +119,21 @@ COMPONENTS = {
         "kernel/test_poulsback_regtable.c",
     ),
     "overlap": (["kernel/engine/poulsback_overlap.c"], "kernel/test_poulsback_overlap.c"),
+    "sgx": (
+        [
+            "kernel/engine/poulsback_gpu.c",
+            "kernel/engine/poulsback_regtable.c",
+            "kernel/memory/poulsback_code_check.c",
+            "kernel/memory/poulsback_vm_layout.c",
+            "raster/sgx535_engine121.c",
+            "raster/sgx545_engine.c",
+            "raster/sgx535_spm.c",
+            "raster/sgx545_spm.c",
+        ],
+        "kernel/test_poulsback_sgx.c",
+    ),
     "teardown": (["kernel/engine/poulsback_teardown.c"], "kernel/test_poulsback_teardown.c"),
+    "mk-image": ([], "kernel/test_poulsback_mk_image.c"),
     "msvdx-hw": (
         [
             "kernel/memory/poulsback_vm_layout.c",
@@ -99,9 +156,13 @@ COMPONENTS = {
     "submit": (
         [
             "kernel/engine/poulsback_regtable.c",
+            "kernel/memory/poulsback_code_check.c",
             "kernel/memory/poulsback_vm_layout.c",
             "raster/sgx535_2d_encoder.c",
             "raster/sgx535_engine121.c",
+            "raster/sgx545_engine.c",
+            "raster/sgx535_spm.c",
+            "raster/sgx545_spm.c",
         ],
         "kernel/test_poulsback_submit.c",
     ),
@@ -118,9 +179,13 @@ COMPONENTS = {
         [
             "kernel/engine/poulsback_overlap.c",
             "kernel/engine/poulsback_teardown.c",
+            "kernel/engine/poulsback_regtable.c",
+            "kernel/memory/poulsback_code_check.c",
             "kernel/memory/poulsback_vm_layout.c",
             "raster/sgx535_engine121.c",
+            "raster/sgx545_engine.c",
             "raster/sgx535_spm.c",
+            "raster/sgx545_spm.c",
             "raster/sgx535_2d_encoder.c",
             "compiler/sgx535_use_code_bank.c",
         ],
@@ -144,20 +209,15 @@ COMPONENTS = {
         "test_2d_encoder_vectors.c",
     ),
     "engine121": (["raster/sgx535_engine121.c"], "test_sgx535_engine121.c"),
+    "sgx545-engine": (
+        ["raster/sgx535_engine121.c", "raster/sgx545_engine.c"],
+        "test_sgx545_engine.c",
+    ),
     "window-programs": (
         ["raster/sgx535_window_programs.c", "compiler/use_encode.c"],
         "test_sgx535_window_programs.c",
     ),
-    "raster-scene": (SCENE_SOURCES, "test_sgx535_scene.c"),
     "draw-mask": (["raster/sgx535_draw_mask.c"], "test_sgx535_draw_mask.c"),
-    "background-object": (
-        [
-            "raster/sgx535_background_object.c",
-            "compiler/sgx535_use_code_bank.c",
-            "compiler/sgx535_pds_use_link.c",
-        ],
-        "test_sgx535_background_object.c",
-    ),
     "use-code-bank": (
         ["compiler/sgx535_use_code_bank.c"],
         "test_sgx535_use_code_bank.c",
@@ -171,36 +231,44 @@ COMPONENTS = {
         ["compiler/sgx535_vertex_pds.c", "compiler/sgx535_vertex_dma.c"],
         "test_sgx535_vertex_pds.c",
     ),
+    "sgx545-vertex-pds": (
+        ["compiler/sgx535_vertex_pds.c", "compiler/sgx535_vertex_dma.c"],
+        "test_sgx545_vertex_pds.c",
+    ),
     "vertex": (
         [
             "compiler/vertex.c",
             "compiler/vertex_texture.c",
             "compiler/use_encode.c",
             "compiler/sgx535_vertex_dma.c",
+            "compiler/sgx535_vertex_pds.c",
             "compiler/sgx535_vertex_use.c",
         ],
         "test_sgx535_vertex.c",
     ),
-    "pbe-state": (
-        ["raster/sgx535_pbe_state.c", "raster/sgx535_pixel_event.c"],
-        "test_sgx535_pbe_state.c",
-    ),
     "pixel-event": (["raster/sgx535_pixel_event.c"], "test_sgx535_pixel_event.c"),
     # The test includes poulsback_frame.c (Mesa-only otherwise); the other sources define its externals.
-    "frame-pbe": (
+    "frame-pbe": (FRAME_SOURCES, "test_poulsback_frame_pbe.c"),
+    "frame-golden": (FRAME_WRITER, "test_poulsback_frame_golden.c"),
+    "frame-lists": (FRAME_WRITER, "test_frame_lists.c"),
+    "sgx545-frame": (
         [
-            *SCENE_SOURCES,
-            "raster/sgx535_background_object.c",
-            "raster/sgx535_engine121.c",
-            "raster/sgx535_isp_words.c",
-            "raster/sgx535_texture_layout.c",
-            "raster/sgx535_texture_words.c",
+            *FRAME_WRITER,
+            "kernel/engine/poulsback_regtable.c",
+            "kernel/memory/poulsback_vm_layout.c",
         ],
-        "test_poulsback_frame_pbe.c",
+        "test_sgx545_frame.c",
     ),
     "pixel-pds": (["raster/sgx535_pixel_pds.c"], "test_sgx535_pixel_pds.c"),
+    "sgx545-pixel-pds": (["raster/sgx545_pixel_pds.c"], "test_sgx545_pixel_pds.c"),
     "mte-state": (
-        ["raster/sgx535_mte_state.c", "compiler/sgx535_vertex_use.c"],
+        [
+            "raster/sgx535_mte_state.c",
+            "compiler/sgx535_vertex_dma.c",
+            "compiler/sgx535_vertex_pds.c",
+            "compiler/sgx535_vertex_use.c",
+            "compiler/use_encode.c",
+        ],
         "test_sgx535_mte_state.c",
     ),
     "vertex-use": (
@@ -226,29 +294,10 @@ COMPONENTS = {
         ],
         "test_msvdx_vlc.c",
     ),
-    "poulsback-va": (
-        [
-            "video/msvdx_proto.c",
-            "video/msvdx_cmd.c",
-            "video/msvdx_validate.c",
-            "video/msvdx_vlc.c",
-            "video/msvdx_vlc_mpeg4.c",
-            "video/msvdx_vlc_vc1.c",
-            "video/msvdx_vlc_vc1_codes.c",
-            "va/va_driver.c",
-            "va/va_drm.c",
-            "va/va_surface.c",
-            "va/va_x11.c",
-            "va/va_xv_wire.c",
-            "va/va_bob.c",
-            "va/va_vpp.c",
-            "va/codec_mpeg2.c",
-            "va/codec_h264.c",
-            "va/codec_mpeg4.c",
-            "va/codec_vc1.c",
-        ],
-        "test_poulsback_va.c",
-    ),
+    "poulsback-va": (VA_SOURCES, "test_poulsback_va.c"),
+    # The test includes tests/device/video-decode.c.
+    "video-decode": (VA_SOURCES, "test_video_decode.c"),
+    "va-draw": (["va/va_bob.c"], "test_poulsback_va_draw.c"),
     "texture-layout": (["raster/sgx535_texture_layout.c"], "test_sgx535_texture_layout.c"),
     "isp-words": (["raster/sgx535_isp_words.c"], "test_sgx535_isp_words.c"),
     "use-encode": (["compiler/use_encode.c"], "test_sgx535_use_encode.c"),
@@ -258,6 +307,7 @@ COMPONENTS = {
             "compiler/fs_emit.c",
             "compiler/fs_epilogue.c",
             "compiler/fs_flow.c",
+            "raster/sgx535_pixel_pds.c",
             "raster/sgx535_render.c",
             "va/va_bob.c",
             "va/va_bob_ir.c",
@@ -265,6 +315,15 @@ COMPONENTS = {
         "test_sgx535_fs.c",
     ),
     "spm": (["raster/sgx535_engine121.c", "raster/sgx535_spm.c"], "test_sgx535_spm.c"),
+    "sgx545-spm": (
+        [
+            "raster/sgx535_engine121.c",
+            "raster/sgx535_spm.c",
+            "raster/sgx545_engine.c",
+            "raster/sgx545_spm.c",
+        ],
+        "test_sgx545_spm.c",
+    ),
     "zls-bits": ([], "test_sgx535_zls.c"),
     "refuse": ([], "test_poulsback_refuse.c"),
     "render-route": (["xorg/poulsback_render_route.c"], "test_poulsback_render_route.c"),
@@ -279,17 +338,32 @@ COMPONENTS = {
     "xorg-bo-cache": (["xorg/poulsback_bo_cache.c"], "test_poulsback_bo_cache.c"),
     "xorg-copy": (["xorg/poulsback_copy.c"], "test_poulsback_copy.c"),
     "xorg-exa-access": (
-        ["xorg/poulsback_copy.c", "raster/sgx535_2d_encoder.c"],
+        [
+            "xorg/poulsback_copy.c",
+            "xorg/poulsback_render_tile.c",
+            "raster/sgx535_2d_encoder.c",
+        ],
         "test_poulsback_exa_access.c",
+    ),
+    "xorg-render-copy": (
+        [
+            "xorg/poulsback_copy.c",
+            "xorg/poulsback_render_route.c",
+            "xorg/poulsback_render_tile.c",
+            "xorg/poulsback_render_trap.c",
+        ],
+        "test_poulsback_render_copy.c",
     ),
     "xorg-render-request": (
         [
-            *SCENE_SOURCES,
             "compiler/fs_emit.c",
             "compiler/fs_epilogue.c",
             "compiler/fs_flow.c",
+            "compiler/use_encode.c",
             "raster/poulsback_video_draw.c",
+            "raster/sgx535_pixel_pds.c",
             "raster/sgx535_render.c",
+            "raster/sgx545_pixel_pds.c",
             "xorg/poulsback_copy.c",
             "xorg/poulsback_render_route.c",
             "xorg/poulsback_render_tile.c",
@@ -314,6 +388,14 @@ COMPONENTS = {
         ["raster/sgx535_texture_layout.c", "raster/sgx535_texture_words.c"],
         "test_sgx535_texture_words.c",
     ),
+    "sgx545-texture": (
+        [
+            "raster/sgx535_texture_layout.c",
+            "raster/sgx535_texture_words.c",
+            "raster/sgx545_texture_words.c",
+        ],
+        "test_sgx545_texture.c",
+    ),
 }
 # A suite again with the GPU scheduler of another kernel series (tests/kernel/engine-mocks/
 # sched_mocks.h): the suite and LINUX_VERSION_CODE. A suite alone runs on 6.1's.
@@ -325,6 +407,8 @@ SERIES_SUITES = {
     "video-workqueue": ("video", "0x70300"),
 }
 COMPONENTS |= {name: COMPONENTS[suite] for name, (suite, _) in SERIES_SUITES.items()}
+COMPONENTS["engine-record"] = (COMPONENTS["engine"][0], "kernel/test_poulsback_engine_record.c")
+COMPONENTS["engine-sgx545"] = (COMPONENTS["engine"][0], "kernel/test_poulsback_engine_sgx545.c")
 
 
 def identity(path):
@@ -348,10 +432,24 @@ def component_options(name, libva_include=None):
     if name in SERIES_SUITES:
         suite, code = SERIES_SUITES[name]
         return [f"-DLINUX_VERSION_CODE={code}", *component_options(suite)]
-    if name in ("uapi", "twod-plan", "frame-pbe"):
+    if name == "engine-record":
+        golden = ROOT / "tests/kernel/engine-sgx535.golden"
+        return [f'-DENGINE_GOLDEN="{golden}"', *component_options("engine")]
+    if name == "engine-sgx545":
+        return component_options("engine")
+    if name in ("uapi", "twod-plan", "frame-pbe", "frame-golden", "frame-lists", "sgx545-frame"):
         libdrm = subprocess.check_output(["pkg-config", "--cflags", "libdrm"], text=True)
-        return [*shlex.split(libdrm), "-I" + str(ROOT / "include/uapi/poulsback")]
-    if name == "poulsback-va":
+        options = [*shlex.split(libdrm), "-I" + str(ROOT / "include/uapi/poulsback")]
+        if name in ("frame-golden", "frame-lists", "sgx545-frame"):
+            # The fake buffers of the Gallium fixtures.
+            options.append("-I" + str(ROOT / "src/gallium/mesa/poulsback/tests"))
+        if name == "frame-golden":
+            # The recorded frames.
+            options.append(
+                f'-DPOULSBACK_FRAME_GOLDEN="{ROOT / "tests/unit/poulsback-frame.golden"}"'
+            )
+        return options
+    if name in ("poulsback-va", "video-decode"):
         # LIBVA_INCLUDE: another libva's headers (tools/check-inputs.py libva-headers) in place of
         # the system's; the suite needs only headers.
         packages = ["libdrm"] if libva_include else ["libva", "libdrm"]
@@ -400,20 +498,28 @@ def component_options(name, libva_include=None):
             "-Wno-unused-parameter",
             "-I" + str(ROOT / "tests/unit/xorg-mocks"),
             "-I" + str(ROOT / "src/xorg"),
+            "-I" + str(ROOT / "include/uapi/poulsback"),
             *shlex.split(libdrm),
         ]
-    if name == "xorg-render-request":
+    if name in ("xorg-render-copy", "xorg-render-request"):
         # The test includes poulsback_render.c under the stand-ins above and the warnings of
-        # packaging/tools/build-ddx.py.
-        libdrm = subprocess.check_output(["pkg-config", "--cflags", "libdrm"], text=True)
+        # packaging/tools/build-ddx.py; the copies' one poulsback_exa.c before it, whose file-wide
+        # names are local ones there.
+        both = name == "xorg-render-copy"
+        packages = ["libdrm", *(["pixman-1"] if both else [])]
+        libdrm = subprocess.check_output(["pkg-config", "--cflags", *packages], text=True)
         return [
             "-std=gnu11",
+            *(["-Wno-shadow"] if both else []),
             "-Wno-conversion",
             "-Wno-unused-parameter",
             "-Wno-pedantic",
             "-Wno-sign-compare",
             "-Wno-missing-field-initializers",
             "-ffunction-sections",
+            # The linker drops what no case reaches, but not a function whose address GCC 16 has
+            # put into a vector constant: those of all functions share one section.
+            "-fno-tree-slp-vectorize",
             # sgx535_bytes.h has a finite() of its own, which gnu11 takes for the C library's
             "-fno-builtin-finite",
             # ahead of the kernel's header of the same name
@@ -423,6 +529,18 @@ def component_options(name, libva_include=None):
             "-I" + str(ROOT / "src/xorg"),
             "-I" + str(ROOT / "include/uapi/poulsback"),
             *shlex.split(libdrm),
+        ]
+    if name == "va-draw":
+        # The test includes va_draw.c over a model of the engine.
+        libdrm = subprocess.check_output(["pkg-config", "--cflags", "libdrm"], text=True)
+        return [
+            # ahead of the kernel's header of the same name
+            "-iquote",
+            str(ROOT / "src/gallium/mesa/poulsback"),
+            *shlex.split(libdrm),
+            "-I" + str(ROOT / "include/uapi/poulsback"),
+            "-I" + str(ROOT / "src/va"),
+            "-I" + str(ROOT / "src/video"),
         ]
     if name == "fs-backend":
         # VA bob's program and geometry (src/va/va_bob.c, no libva types).
@@ -449,6 +567,19 @@ def component_options(name, libva_include=None):
         # The test includes sgx535_source_epoch.c and sgx535_engine_irq.c; their kernel headers
         # resolve to CPU stand-ins.
         return ["-I" + str(ROOT / "tests/kernel/epoch-mocks")]
+    if name == "sgx":
+        # The test includes poulsback_sgx.c; its kernel headers resolve to CPU stand-ins. The
+        # kernel file does arithmetic on void __iomem pointers and has an ioctl's unused file.
+        libdrm = subprocess.check_output(["pkg-config", "--cflags", "libdrm"], text=True)
+        return [
+            "-std=gnu11",
+            "-Wno-pedantic",
+            "-Wno-pointer-arith",
+            "-Wno-unused-parameter",
+            "-I" + str(ROOT / "tests/kernel/sgx-mocks"),
+            *shlex.split(libdrm),
+            "-I" + str(ROOT / "include/uapi/poulsback"),
+        ]
     if name == "file":
         # The test includes poulsback_file.c; its kernel headers resolve to CPU stand-ins, and
         # poulsback_bo.h sits with the GEM sources. The kernel file builds under Kbuild's
@@ -489,6 +620,7 @@ def component_options(name, libva_include=None):
             "-Wno-conversion",
             "-Wno-sign-conversion",
             "-I" + str(ROOT / "tests/kernel/overlay-mocks"),
+            "-I" + str(ROOT / "kernel/display"),
             "-I" + str(ROOT / "tests/kernel/compat-mocks"),
         ]
     if name == "hdmi":
@@ -637,14 +769,14 @@ def component_options(name, libva_include=None):
             "-Wno-conversion",
             "-Wno-unused-function",
             "-Wno-pointer-arith",
-            # The vm suite's u64 is uint64_t; the kernel prints it as %llu.
-            "-Wno-format",
             "-I" + str(ROOT / "tests/kernel/video-mocks"),
             "-I" + str(ROOT / "tests/kernel/compat-mocks"),
             "-I" + str(ROOT / "kernel/compat"),
             "-I" + str(ROOT / "tests/kernel/vm-mocks"),
             "-I" + str(ROOT / "kernel/video"),
+            "-I" + str(ROOT / "kernel/engine"),
             "-I" + str(ROOT / "kernel/gem"),
+            "-I" + str(ROOT / "src/raster"),
             *shlex.split(libdrm),
             "-I" + str(ROOT / "include/uapi/poulsback"),
         ]
@@ -662,25 +794,29 @@ def component_options(name, libva_include=None):
 
 def component_link_options(name):
     return [
-        # The encoder refusals of tests/unit/test_sgx535_window_programs.c and test_sgx535_scene.c.
-        *(["-Wl,--wrap=sgx535_use_append"] if name in ("raster-scene", "window-programs") else []),
+        # The encoder refusals of tests/unit/test_sgx535_window_programs.c.
+        *(["-Wl,--wrap=sgx535_use_append"] if name == "window-programs" else []),
         *(
             ["-lm"]
             if name
             in (
+                "frame-golden",
+                "frame-lists",
                 "frame-pbe",
                 "fs-backend",
                 "overlay-plane",
                 "overlay-regs",
+                "sgx545-frame",
+                "sgx545-texture",
                 "texture-words",
                 "use-encode",
                 "vertex",
             )
             else []
         ),
-        *(["-lpixman-1"] if name in ("render-trap", "xorg-exa-access") else []),
-        # poulsback_render.c's engine side, which no request to EXA or fb reaches.
-        *(["-Wl,--gc-sections"] if name == "xorg-render-request" else []),
+        *(["-lpixman-1"] if name in ("render-trap", "xorg-exa-access", "xorg-render-copy") else []),
+        # poulsback_render.c's side that no case of the test reaches.
+        *(["-Wl,--gc-sections"] if name in ("xorg-render-copy", "xorg-render-request") else []),
     ]
 
 
@@ -1192,7 +1328,9 @@ def main():
         help="asan is ubsan with AddressSanitizer for every suite; default: strict and ubsan",
     )
     parser.add_argument(
-        "--libva-include", type=Path, help="Build poulsback-va against these libva headers"
+        "--libva-include",
+        type=Path,
+        help="Build poulsback-va and video-decode against these libva headers",
     )
     args = parser.parse_args()
     output = args.output.resolve()
@@ -1234,6 +1372,8 @@ def build(args, output, compiler):
         source_inputs.update((ROOT / "tests/vectors/msvdx-video").glob("*.txt"))
     if "native-2d-encoder" in selected:
         source_inputs.update((ROOT / "tests/vectors/2d-encoder").iterdir())
+    if "video-decode" in selected:
+        source_inputs.update((ROOT / "tests/vectors/video-decode").glob("*.case"))
     source_inputs.add(Path(__file__).resolve())
     source_inputs = sorted(source_inputs)
     report = {

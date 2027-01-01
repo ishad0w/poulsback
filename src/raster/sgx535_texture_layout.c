@@ -43,16 +43,25 @@ static const struct texel_info texels[SGX535_TEXEL_FORMAT_COUNT] = {
     [SGX535_TEXEL_R16G16B16A16_FLOAT] = {SGX535_TEXFORMAT_F1616, 8, 2, 4, 1, CV_PLANE32,
                                          CV_PLANE32},
     [SGX535_TEXEL_R32G32B32A32_FLOAT] = {SGX535_TEXFORMAT_F32, 16, 4, 4, 1, CV_PLANE32, CV_PLANE32},
+    [SGX535_TEXEL_R32_FLOAT] = {SGX535_TEXFORMAT_F32, 4, 1, 4, 1, CV_COPY32, CV_COPY32},
     [SGX535_TEXEL_DXT1] = {SGX535_TEXFORMAT_DXT1, 8, 1, 8, 4, CV_COPY64, CV_COPY64},
     [SGX535_TEXEL_DXT3] = {SGX535_TEXFORMAT_DXT3, 16, 1, 16, 4, CV_COPY128, CV_COPY128},
     [SGX535_TEXEL_DXT5] = {SGX535_TEXFORMAT_DXT5, 16, 1, 16, 4, CV_COPY128, CV_COPY128},
 };
 
-static const struct texel_info *texel(enum sgx535_texel_format format)
+/* What an SGX545 stores and names otherwise. */
+static const struct texel_info tiled_texels[SGX535_TEXEL_FORMAT_COUNT] = {
+    [SGX535_TEXEL_DXT1] = {SGX545_TEXFORMAT_DXT1, 8, 1, 8, 4, CV_COPY64, CV_COPY64},
+    [SGX535_TEXEL_DXT3] = {SGX545_TEXFORMAT_DXT3, 16, 1, 16, 4, CV_COPY128, CV_COPY128},
+    [SGX535_TEXEL_DXT5] = {SGX545_TEXFORMAT_DXT5, 16, 1, 16, 4, CV_COPY128, CV_COPY128},
+};
+
+/* FORMAT as a layout with tiles of at most TILE texels stores it. */
+static const struct texel_info *texel(enum sgx535_texel_format format, uint32_t tile)
 {
     if ((unsigned)format >= SGX535_TEXEL_FORMAT_COUNT || !texels[format].bytes)
         return NULL;
-    return &texels[format];
+    return tile && tiled_texels[format].bytes ? &tiled_texels[format] : &texels[format];
 }
 
 static bool pot(uint32_t v)
@@ -79,12 +88,34 @@ static uint32_t blocks(uint32_t texels_, uint32_t block)
     return (texels_ + block - 1) / block;
 }
 
-enum sgx535_texture_status
-sgx535_texture_layout_init(struct sgx535_texture_layout *layout, enum sgx535_texture_target target,
-                           enum sgx535_texel_format format, uint32_t width, uint32_t height,
-                           uint32_t depth, uint32_t last_level, bool stride)
+#define SGX545_TILE 16u /* the largest side of a tile, in texels */
+
+static uint32_t padded(uint32_t size, uint32_t to)
 {
-    const struct texel_info *t = texel(format);
+    return (size + to - 1u) & ~(to - 1u);
+}
+
+/* The side, in elements, of the tiles of a level of GX x GY x GZ elements: the least side rounded
+ * up to a power of two, at most MOST. */
+static uint32_t tile_side(uint32_t most, uint32_t gx, uint32_t gy, uint32_t gz, bool volume)
+{
+    uint32_t least = gx < gy ? gx : gy, side = 1;
+    if (volume && gz < least)
+        least = gz;
+    while (side < least && side < most)
+        side <<= 1;
+    return side;
+}
+
+/* TILE: the largest side of a tile in texels, 0 for a core without tiles (struct
+ * sgx535_texture_layout). */
+static enum sgx535_texture_status layout_init(uint32_t tile, struct sgx535_texture_layout *layout,
+                                              enum sgx535_texture_target target,
+                                              enum sgx535_texel_format format, uint32_t width,
+                                              uint32_t height, uint32_t depth, uint32_t last_level,
+                                              bool stride)
+{
+    const struct texel_info *t = texel(format, tile);
     uint32_t limit =
         target == SGX535_TEXTURE_3D ? SGX535_TEXTURE_MAX_SIZE_3D : SGX535_TEXTURE_MAX_SIZE;
     uint32_t largest, chain, level, offset = 0, logical_width = width, logical_height = height,
@@ -97,12 +128,12 @@ sgx535_texture_layout_init(struct sgx535_texture_layout *layout, enum sgx535_tex
         return SGX535_TEXTURE_INVALID;
     if (target == SGX535_TEXTURE_CUBE && width != height)
         return SGX535_TEXTURE_INVALID;
-    if (target == SGX535_TEXTURE_2D && (!pot(width) || !pot(height)))
+    if (!tile && target == SGX535_TEXTURE_2D && (!pot(width) || !pot(height)))
         stride = true;
     /* a padded cube (the header) */
-    if (target == SGX535_TEXTURE_CUBE && !pot(width) && t->planes == 1 && t->block == 1)
+    if (!tile && target == SGX535_TEXTURE_CUBE && !pot(width) && t->planes == 1 && t->block == 1)
         width = height = 1u << (log2u(width) + 1);
-    if (target == SGX535_TEXTURE_3D && t->planes == 1 && t->block == 1) {
+    if (!tile && target == SGX535_TEXTURE_3D && t->planes == 1 && t->block == 1) {
         if (!pot(width))
             width = 1u << (log2u(width) + 1);
         if (!pot(height))
@@ -112,7 +143,7 @@ sgx535_texture_layout_init(struct sgx535_texture_layout *layout, enum sgx535_tex
     }
     if (stride && (target != SGX535_TEXTURE_2D || t->block > 1))
         return SGX535_TEXTURE_INVALID;
-    if (!stride && (!pot(width) || !pot(height) || !pot(depth)))
+    if (!tile && !stride && (!pot(width) || !pot(height) || !pot(depth)))
         return SGX535_TEXTURE_INVALID;
     largest = width > height ? width : height;
     largest = largest > depth ? largest : depth;
@@ -133,8 +164,10 @@ sgx535_texture_layout_init(struct sgx535_texture_layout *layout, enum sgx535_tex
              : target == SGX535_TEXTURE_CUBE ? SGX535_TEXTYPE_CEM
              : target == SGX535_TEXTURE_3D   ? SGX535_TEXTYPE_3D
                                              : SGX535_TEXTYPE_2D;
-    l.hw_format = (enum sgx535_texture_hw_format)t->hw_format;
-    l.chan_replicate = t->hw_format == SGX535_TEXFORMAT_U8 || t->hw_format == SGX535_TEXFORMAT_U88;
+    l.tile = tile;
+    l.hw_format = t->hw_format;
+    l.chan_replicate =
+        !tile && (t->hw_format == SGX535_TEXFORMAT_U8 || t->hw_format == SGX535_TEXFORMAT_U88);
     l.width = width;
     l.height = height;
     l.logical_width = logical_width;
@@ -155,7 +188,10 @@ sgx535_texture_layout_init(struct sgx535_texture_layout *layout, enum sgx535_tex
             l.level_pitch[level] = ((gx + 31) & ~31u) * t->element;
             l.level_bytes[level] = l.level_pitch[level] * gy;
         } else {
-            l.level_bytes[level] = gx * gy * gz * t->element;
+            const bool volume = target == SGX535_TEXTURE_3D;
+            const uint32_t side = tile ? tile_side(tile / t->block, gx, gy, gz, volume) : 1u;
+            l.level_bytes[level] =
+                padded(gx, side) * padded(gy, side) * (volume ? padded(gz, side) : 1u) * t->element;
         }
         l.level_offset[level] = offset;
         offset += l.level_bytes[level];
@@ -165,6 +201,8 @@ sgx535_texture_layout_init(struct sgx535_texture_layout *layout, enum sgx535_tex
     if (target == SGX535_TEXTURE_CUBE && l.levels > 1 &&
         width > (t->element == 1 || t->block > 1 ? 16u : 8u))
         offset = (offset + 2047u) & ~2047u;
+    else if (tile && target == SGX535_TEXTURE_CUBE && l.levels > 1)
+        offset = (offset + 3u) & ~3u; /* the SGX545's unit steps in whole words in a chain */
     l.face_bytes = offset;
     l.plane_bytes = (offset * l.faces + 63) & ~63u;
     l.size = l.plane_bytes * l.planes;
@@ -172,23 +210,43 @@ sgx535_texture_layout_init(struct sgx535_texture_layout *layout, enum sgx535_tex
     return SGX535_TEXTURE_OK;
 }
 
-#define PITCH_MAX 16384u       /* 12 bits of 4-byte units, less one */
-#define PITCH_MAX_TEXELS 8192u /* the TAG's own limit in pixels on SGX535 */
-
-enum sgx535_texture_status sgx535_texture_layout_pitched(struct sgx535_texture_layout *layout,
-                                                         enum sgx535_texel_format format,
-                                                         uint32_t width, uint32_t height,
-                                                         uint32_t pitch)
+enum sgx535_texture_status
+sgx535_texture_layout_init(struct sgx535_texture_layout *layout, enum sgx535_texture_target target,
+                           enum sgx535_texel_format format, uint32_t width, uint32_t height,
+                           uint32_t depth, uint32_t last_level, bool stride)
 {
-    const struct texel_info *t = texel(format);
+    return layout_init(0, layout, target, format, width, height, depth, last_level, stride);
+}
+
+enum sgx535_texture_status
+sgx545_texture_layout_init(struct sgx535_texture_layout *layout, enum sgx535_texture_target target,
+                           enum sgx535_texel_format format, uint32_t width, uint32_t height,
+                           uint32_t depth, uint32_t last_level, bool stride)
+{
+    return layout_init(SGX545_TILE, layout, target, format, width, height, depth, last_level,
+                       stride);
+}
+
+/* The longest rows that the texture words hold: of an SGX535 12 bits of 4-byte units, less one, and
+ * the TAG's own limit in pixels; of an SGX545 13 bits. */
+#define PITCH_MAX 16384u
+#define PITCH_MAX_TEXELS 8192u
+#define TILED_PITCH_MAX 32768u
+
+static enum sgx535_texture_status layout_pitched(uint32_t tile,
+                                                 struct sgx535_texture_layout *layout,
+                                                 enum sgx535_texel_format format, uint32_t width,
+                                                 uint32_t height, uint32_t pitch)
+{
+    const struct texel_info *t = texel(format, tile);
     struct sgx535_texture_layout l;
     if (!layout || !t || t->planes != 1 || t->block != 1 ||
-        sgx535_texture_layout_init(&l, SGX535_TEXTURE_2D, format, width, height, 1, 0, true) !=
+        layout_init(tile, &l, SGX535_TEXTURE_2D, format, width, height, 1, 0, true) !=
             SGX535_TEXTURE_OK)
         return SGX535_TEXTURE_INVALID;
     if (pitch != l.level_pitch[0]) {
-        if (!pitch || (pitch & 3u) || pitch > PITCH_MAX || pitch / t->element > PITCH_MAX_TEXELS ||
-            pitch < width * t->element)
+        if (!pitch || (pitch & 3u) || pitch > (tile ? TILED_PITCH_MAX : PITCH_MAX) ||
+            (!tile && pitch / t->element > PITCH_MAX_TEXELS) || pitch < width * t->element)
             return SGX535_TEXTURE_INVALID;
         l.explicit_pitch = true;
     }
@@ -201,13 +259,29 @@ enum sgx535_texture_status sgx535_texture_layout_pitched(struct sgx535_texture_l
     return SGX535_TEXTURE_OK;
 }
 
+enum sgx535_texture_status sgx535_texture_layout_pitched(struct sgx535_texture_layout *layout,
+                                                         enum sgx535_texel_format format,
+                                                         uint32_t width, uint32_t height,
+                                                         uint32_t pitch)
+{
+    return layout_pitched(0, layout, format, width, height, pitch);
+}
+
+enum sgx535_texture_status sgx545_texture_layout_pitched(struct sgx535_texture_layout *layout,
+                                                         enum sgx535_texel_format format,
+                                                         uint32_t width, uint32_t height,
+                                                         uint32_t pitch)
+{
+    return layout_pitched(SGX545_TILE, layout, format, width, height, pitch);
+}
+
 enum sgx535_texture_status sgx535_texture_layout_encoded(struct sgx535_texture_layout *layout,
                                                          enum sgx535_texture_target target,
                                                          enum sgx535_texel_format format,
                                                          uint32_t width, uint32_t height,
                                                          uint32_t last_level)
 {
-    const struct texel_info *t = texel(format);
+    const struct texel_info *t = texel(format, 0);
     const bool cube = target == SGX535_TEXTURE_CUBE;
     struct sgx535_texture_layout l;
     uint32_t offset, level, face;
@@ -261,11 +335,41 @@ static void scatter(uint32_t *t, uint32_t start, uint32_t count, uint32_t mask, 
     }
 }
 
+/* The element offsets start, start + 1, ... of an axis across tiles of 1 << TILE_SHIFT elements a
+ * side: inside a tile scattered to MASK's bits, from one tile to the next STEP elements. */
+static void across_tiles(uint32_t *t, uint32_t start, uint32_t count, uint32_t tile_shift,
+                         uint32_t mask, uint32_t step, uint32_t shift)
+{
+    const uint32_t last = (1u << tile_shift) - 1u;
+    uint32_t inside[SGX545_TILE], i;
+    scatter(inside, 0, last + 1u, mask, 0);
+    for (i = 0; i < count; i++)
+        t[i] = (((start + i) >> tile_shift) * step + inside[(start + i) & last]) << shift;
+}
+
 static void linear(uint32_t *t, uint32_t start, uint32_t count, uint32_t step)
 {
     uint32_t i;
     for (i = 0; i < count; i++)
         t[i] = (start + i) * step;
+}
+
+/* R's tables from element AT for a level of GX x GY x GZ elements in tiles: the tiles in rows, the
+ * rows in slices, inside one the bits of y, x and z in turn from the lowest. */
+static void tiles(const struct sgx535_texture_layout *l, uint32_t gx, uint32_t gy, uint32_t gz,
+                  const uint32_t at[3], uint32_t shift, struct region *r)
+{
+    const bool volume = l->target == SGX535_TEXTURE_3D;
+    const uint32_t side = tile_side(l->tile / l->block, gx, gy, gz, volume),
+                   tile_shift = log2u(side), axes = volume ? 3 : 2, tile = 1u << axes * tile_shift,
+                   row = tile * (padded(gx, side) / side), slice = row * (padded(gy, side) / side);
+    uint32_t y = 0, bit;
+    for (bit = 0; bit < tile_shift; bit++)
+        y |= 1u << axes * bit;
+    across_tiles(r->tx, at[0], r->count[0], tile_shift, y << 1, tile, shift);
+    across_tiles(r->ty, at[1], r->count[1], tile_shift, y, row, shift);
+    if (volume)
+        across_tiles(r->tz, at[2], r->count[2], tile_shift, y << 2, slice, shift);
 }
 
 static bool region(const struct sgx535_texture_layout *l, uint32_t level,
@@ -297,6 +401,8 @@ static bool region(const struct sgx535_texture_layout *l, uint32_t level,
     if (l->type == SGX535_TEXTYPE_STRIDE) {
         linear(r->tx, x0, r->count[0], l->element_bytes);
         linear(r->ty, y0, r->count[1], l->level_pitch[level]);
+    } else if (l->tile) {
+        tiles(l, gx, gy, gz, (const uint32_t[]){x0, y0, box->z}, shift, r);
     } else {
         uint32_t lx = log2u(gx), ly = log2u(gy), lz = log2u(gz), mx = 0, my = 0, mz = 0;
         uint32_t i, pos = 0;
@@ -423,7 +529,7 @@ static enum sgx535_texture_status transfer(const struct sgx535_texture_layout *l
                                            enum sgx535_texel_format format, uint8_t *data,
                                            uint32_t stride, uint32_t layer_stride, bool upload)
 {
-    const struct texel_info *t = texel(format);
+    const struct texel_info *t = texel(format, l->tile);
     struct region r;
     enum conversion cv;
     uint32_t plane, z, y, step;

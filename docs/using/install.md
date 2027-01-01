@@ -7,8 +7,19 @@ returning to an earlier release. This page says what the packages are, what to c
 first boot, and how to remove them.
 
 - Debian 12 i386, Void i686, Alpine x86 and Gentoo i686 are supported.
+- Debian 12 amd64 is experimental. Its packages are for the 64-bit processors with a GMA 3600 or 3650
+  ([Cedar Trail](limits.md#cedar-trail)) and also fit the Atom E640 of
+  [Tunnel Creek](../hardware/platforms.md), where nobody has tried them. Such a computer can run
+  the i386 packages instead, on Debian i386.
 - Debian 13 i386 is experimental. It has no i386 kernel of its own: the Poulsback kernel is the only
   one, and the advice on a recovery kernel below does not apply.
+
+The packages must match the installed system, not the processor. On Debian this prints `amd64` or
+`i386`:
+
+```sh
+dpkg --print-architecture
+```
 
 The CPU must have MOVBE and SSSE3 (an Intel Atom of the Bonnell generation or later). Core 2 and the
 first three generations of Core i do not work: they lack MOVBE. The packages refuse such a CPU
@@ -35,7 +46,8 @@ the Xorg and XLibre selections exclude each other.
 - On Gentoo the `xorg` (default) and `xlibre` USE flags of `x11-drivers/poulsback-bin` make this
   choice; for Wayland alone switch both off (`USE="-xorg -xlibre"`).
 - `poulsback-mpv`, `poulsback-xfwm4` and `poulsback-labwc` are optional
-  [patched applications](../development/building.md#patched-mpv-xfwm4-and-labwc-opt-in).
+  [patched applications](../development/building.md#patched-mpv-xfwm4-and-labwc-opt-in). Which of
+  them exist depends on the distribution; Debian 12 has `poulsback-xfwm4` on i386 and none on amd64.
 
 <a id="install-the-stack"></a>
 `poulsback-exclusive` makes Poulsback the only EGL vendor, so a missing or broken driver shows an
@@ -49,12 +61,37 @@ this command; a configuration file they leave uses XLibre-only syntax:
 apt purge xserver-xlibre-core xserver-xlibre-common xlibre-x11-common
 ```
 
+<a id="debian-packages-in-a-folder"></a>
+**Debian, from `.deb` files in a folder** instead of the repository: go to the folder, which holds the
+packages of one release and one architecture, and run as root:
+
+```sh
+apt install ./linux-image-*.deb ./linux-headers-*.deb ./poulsback_*.deb ./poulsback-initramfs_*.deb \
+  ./poulsback-mesa_*.deb ./poulsback-vaapi_*.deb ./poulsback-xorg_*.deb \
+  ./xserver-xorg-video-poulsback_*.deb
+```
+
+This is the selection for Xorg. `apt` takes what else they need from Debian. Updates do not come by
+themselves this way: install the next release's files with the same command.
+
+**i386 programs on Debian 12 amd64** need the i386 Mesa beside the amd64 one, both of the same
+version. With the repository set up for both architectures, run:
+
+```sh
+dpkg --add-architecture i386
+apt update
+apt install poulsback-mesa:i386
+```
+
+Add `poulsback-vaapi:i386` for an i386 player.
+
 ## The Poulsback kernel
 
 The packages install Poulsback's own Linux 6.1.y kernel. Its `poulsback.ko` replaces the stock
-`gma500_gfx`, so the driver runs only on that kernel; distribution kernels are not supported, and
-neither is Cedar Trail (GMA 3600/3650). Linux fixes, security fixes included, arrive only with new
-Poulsback kernel packages. Upstream maintains Linux 6.1 until December 2027.
+`gma500_gfx`, so the driver runs only on that kernel; distribution kernels are not supported. For a
+GMA 3600 or 3650 read [Cedar Trail](limits.md#cedar-trail) first. Linux fixes, security
+fixes included, arrive only with new Poulsback kernel packages. Upstream maintains Linux 6.1 until
+December 2027.
 
 <a id="keep-the-previous-poulsback-kernel"></a>
 Keep two other kernels in the boot menu: a distribution kernel for recovery and the last Poulsback
@@ -150,8 +187,9 @@ apk fix && update-extlinux
 `/boot/vmlinuz-<release>` and `/boot/initramfs-<release>` in it. Repeat this after each upgrade, as
 their names change.
 
-Under a kernel without the module, a notification after login says so. An Xorg configuration of your
-own that forces the `poulsback` driver must go before you use Xorg on the recovery kernel.
+Under a kernel without the module, a notification after login says so. An
+Xorg configuration of your own that forces the `poulsback` driver must go before you use Xorg on the
+recovery kernel.
 
 This shows the Poulsback release:
 
@@ -207,6 +245,12 @@ The clean-up commands also remove packages orphaned earlier.
 
     ```sh
     apt-get purge 'poulsback*' 'xserver-*-video-poulsback' 'linux-image-*poulsback*' 'linux-headers-*poulsback*'
+    ```
+
+    On amd64 that leaves the packages for i386 programs, if you installed any. Remove them too:
+
+    ```sh
+    apt-get purge 'poulsback*:i386'
     ```
 
     Then clean up:

@@ -34,12 +34,12 @@ int main(void)
                   {POULSBACK_VM_CODE, 0x40000000, 0x40300000},
                   {POULSBACK_VM_DEPTH, 0x50000000, 0x5ffff000},
                   {POULSBACK_VM_2D, 0xd0001000, 0xdffff000},
-                  {POULSBACK_VM_PARAMETER, 0x34000000, 0x3ffff000}};
+                  {POULSBACK_VM_PARAMETER, 0x34000000, 0x3ff00000}};
     /* the device ranges, below and above, and the guard after GENERAL, PDS, DEPTH,
-     * PARAMETER and 2D */
+     * and 2D and the megabyte after PARAMETER */
     static const sgx535_u64 device[] = {0x30000000, 0x33fff000, 0x48000000, 0x49fff000, 0x4c000000,
                                         0x4ffff000, 0x1ffff000, 0xe0000000, 0,          0xcffff000,
-                                        0x2ffff000, 0x5ffff000, 0x3ffff000, 0xdffff000};
+                                        0x2ffff000, 0x5ffff000, 0x3ff00000, 0x3ffff000, 0xdffff000};
     sgx535_u64 start, end, size, align;
     sgx535_u32 word;
 
@@ -55,6 +55,21 @@ int main(void)
                                     POULSBACK_VM_PAGE));
     }
     CHECK(poulsback_vm_class_range(POULSBACK_VM_CLASSES, &start, &end) == POULSBACK_VM_BAD_CLASS);
+    /* By core: SGX535 has the ranges above, SGX545 images and depth buffers in one of their own,
+     * a whole 256 MiB window less its last page, with the address space's end behind it. */
+    for (unsigned i = 0; i < sizeof(ranges) / sizeof(ranges[0]); i++) {
+        const int top =
+            ranges[i].vm_class == POULSBACK_VM_2D || ranges[i].vm_class == POULSBACK_VM_DEPTH;
+        CHECK(!poulsback_vm_core_range(&poulsback_vm_sgx535, ranges[i].vm_class, &start, &end) &&
+              start == ranges[i].start && end == ranges[i].end);
+        CHECK(!poulsback_vm_core_range(&poulsback_vm_sgx545, ranges[i].vm_class, &start, &end) &&
+              start == (top ? 0xf0000000 : ranges[i].start) &&
+              end == (top ? 0xfffff000 : ranges[i].end));
+        CHECK(end < poulsback_vm_sgx545.end);
+    }
+    CHECK(poulsback_vm_sgx535.end == 0xe0000000 && poulsback_vm_sgx545.end == 0x100000000);
+    CHECK(poulsback_vm_core_range(&poulsback_vm_sgx545, POULSBACK_VM_CLASSES, &start, &end) ==
+          POULSBACK_VM_BAD_CLASS);
     /* The page after every class is in no class and no device range (unmapped). */
     for (unsigned i = 0; i < sizeof(ranges) / sizeof(ranges[0]); i++) {
         sgx535_u64 next = ranges[i].end;
@@ -71,12 +86,21 @@ int main(void)
     /* The requester/scratch VA is private, not the platform's BAR2 address. */
     CHECK(POULSBACK_VM_TWOD_REQ_BASE == 0xd0000000 && POULSBACK_VM_2D_SCRATCH_VA == 0xd0000000);
     /* The named device ranges and bases the engine and contexts map. */
-    CHECK(POULSBACK_VM_START == 0x20000000 && POULSBACK_VM_END == 0xe0000000);
+    CHECK(POULSBACK_VM_START == 0x20000000);
     CHECK(POULSBACK_VM_PDS_EXEC_BASE == 0x20000000 && POULSBACK_VM_PARAM_VA == 0x30000000);
     CHECK(POULSBACK_VM_TABLE_VA == 0x48000000 && POULSBACK_VM_CODE_VA == 0x40000000);
     CHECK(POULSBACK_VM_SCENE_VA == 0x4c000000 && POULSBACK_VM_SCENE_END == 0x50000000 &&
           POULSBACK_VM_SCENE_SLOT == 0x100000);
     CHECK(!in_class(POULSBACK_VM_PARAM_VA) && !in_class(POULSBACK_VM_TABLE_VA));
+    /* What an SGX545 task can fetch as code beside checked code: a relative branch goes 1 MiB down
+     * from the first window, a start 2 MiB up from a window's base or from an unused one, 0. A page
+     * there is in no class, and every device range starts above. */
+    for (sgx535_u64 va = 0x3ff00000; va < 0x40000000; va += POULSBACK_VM_PAGE)
+        CHECK(!in_class(va));
+    for (sgx535_u64 va = 0x40300000; va < 0x40480000; va += POULSBACK_VM_PAGE)
+        CHECK(!in_class(va));
+    CHECK(POULSBACK_VM_START >= 0x200000 && POULSBACK_VM_PARAM_VA + 0x4000000 <= 0x3ff00000 &&
+          POULSBACK_VM_TABLE_VA >= 0x40480000);
     for (sgx535_u64 va = POULSBACK_VM_SCENE_VA; va < POULSBACK_VM_SCENE_END;
          va += POULSBACK_VM_SCENE_SLOT)
         CHECK(!in_class(va) && !in_class(va + POULSBACK_VM_SCENE_SLOT - POULSBACK_VM_PAGE));
@@ -90,6 +114,13 @@ int main(void)
     CHECK(end + POULSBACK_VM_PAGE == POULSBACK_VM_2D_SCRATCH_VA && start > 0x50000000);
     CHECK(POULSBACK_VM_MSVDX_RENDEC_VA == 0x4a000000 && POULSBACK_VM_MSVDX_STATE_VA == 0x4a300000 &&
           !in_class(POULSBACK_VM_MSVDX_STATE_VA));
+
+    /* The same for the images and depth buffers of a core without a 2D core. */
+    CHECK((poulsback_vm_sgx545.images.start & 0x3fffffULL) == 0 &&
+          poulsback_vm_sgx545.images.end + POULSBACK_VM_PAGE == poulsback_vm_sgx545.end);
+    CHECK(poulsback_vm_sgx545.images.start >= end + POULSBACK_VM_PAGE);
+    for (unsigned i = 0; i < sizeof(device) / sizeof(device[0]); i++)
+        CHECK(device[i] < poulsback_vm_sgx545.images.start);
 
     /* Sizes: zero, limits, rounding. */
     CHECK(poulsback_vm_check_bo(POULSBACK_VM_GENERAL, 0, &size, &align) == POULSBACK_VM_BAD_SIZE);

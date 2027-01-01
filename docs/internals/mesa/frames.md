@@ -94,7 +94,7 @@ idle; they do not belong to the shared program/layout cache.
 #### Slot reuse
 
 Slot reuse waits for its last job's fence (no client deadline: the kernel's job
-timeout ends a hung job) and requires validated successful sync-file status.
+timeout ends a hung job) and requires the [job's result](#a-jobs-result) to be a success.
 
 - Pending or interrupted waits retain storage.
 - Failed or unknown completion keeps the render and its storage in
@@ -153,12 +153,6 @@ from its primary error and completion reference.
 | MAY | `-EFAULT` and an errno outside the contract. |
 | CONFIRMED | The ioctl returned success, not that rendering completed. |
 
-A queued job's fence is exported as a sync file after SUBMIT. A process at its file
-descriptor limit (`EMFILE`, `ENFILE`) would lose that completion, so the driver keeps one
-descriptor in reserve from the first engine's creation: a refused export closes it,
-exports again and takes it back. At the limit the rescued export holds that slot, so the
-reserve is taken again after the next export that finds a descriptor.
-
 A possibly published job without a trustworthy completion keeps its owners and
 sequence in HOLD. Its owners are the buffers it lists:
 
@@ -170,6 +164,40 @@ sequence in HOLD. Its owners are the buffers it lists:
 
 An unknown slot cannot be retired through an older successful syncobj fence. No
 submission error permits automatic replay.
+
+### A job's result
+
+A submission makes no sync file. Its completion fence (`poulsback_fence.c`) notes the job's number
+among its context's jobs and the syncobj that SUBMIT filled, and asks when somebody wants to know:
+
+- **By the numbers.** The kernel's [`CONTEXT_STATUS`](../kernel/execution.md#context-status) answers
+  for all jobs of the context at once: a reap asks it once, however many jobs run, and a job whose
+  number has been reached has succeeded.
+- **By the job's own fence.** A syncobj wait does not tell an error, so the ended job's fence is
+  exported as a sync file, asked once with `SYNC_IOC_FILE_INFO` and closed. This is the way from the
+  context's first failed job, unclear SUBMIT or refused `CONTEXT_STATUS` on, for the context's life;
+  on a kernel without `POULSBACK_BO_FEATURE_CONTEXT_STATUS`; and once for a job whose wait returned
+  before its number came.
+
+Each fence has a lock, held while it looks at its job; it stores the result as the last act of the
+look and never looks again. So once a job has succeeded its slot's next job may take the same syncobj.
+Where the last job is not known to have succeeded (a second job of one slot, a copy after a running
+copy), SUBMIT gets a new syncobj, and the old fence keeps the old one: it reads that alone, asks the
+context nothing more, and destroys it with its last reference. A fence that a client holds past its
+context has its result or keeps its syncobj, so it never asks for a handle that is another context's by
+then. After an unclear SUBMIT the fence gets no syncobj, as that may still hold an older job's fence.
+
+A client's wait and an exported fence each use a sync file of their own. A process at its
+file descriptor limit (`EMFILE`, `ENFILE`) could not read a result, so the driver keeps one descriptor
+in reserve from the first engine's creation: a refused export closes it, exports again and takes it
+back, or takes it at the next export that finds a descriptor.
+Where that fails too, or for want of memory, a client's wait waits on the job's syncobj, and the numbers
+still tell success. What stays unread then is no error of the fence: the next call looks again. Who needs
+the result cannot go on without it. A wait for room inside a flush drops the frame, and the reap at the
+flush's end stops the context; a context's other waits stop it at once. The error is that of the
+context's failed job where `CONTEXT_STATUS` has told one, and counts as its loss, else `-EMFILE`, which
+counts as none, so no context reports a reset for it. A look at a render's jobs, at a reap or before an
+image goes to the display, holds the render with the look's error.
 
 ### Capacity: reclaim and split
 
@@ -216,7 +244,7 @@ half as many per slice, down to one primitive.
 #### Shader code shared between contexts
 
 Every context of a screen has its own engine on the screen's one DRM file, and the file's CODE
-range (six 512 KiB windows, 3 MiB) holds the shader code of all of them:
+range (512 KiB windows: six on SGX535, four on SGX545) holds the shader code of all of them:
 
 - each engine's frame slots;
 - its utility ring (32 slots of 8 KiB);
@@ -317,8 +345,9 @@ resolves the slice from the published parts.
 
 When the slice's raw or copy job has no room either, the slice is given up with its
 context, named (`slice dropped with its context`) and counted with the dropped frames.
-Nothing was queued for the refused job, and the volume, which only the copy job
-writes, keeps the bytes from before the slice.
+Nothing was queued for the refused job. The volume, which only the copy job writes, keeps
+the bytes from before the slice; [without a 2D core](resources.md#rendering-into-volume-slices)
+the raw jobs that ran have written their rows.
 
 A stopped context submits none of its slice's jobs, with or without room: its destroy
 gives the slice up the same way. A slice whose outcome is unknown keeps its context.
@@ -371,8 +400,8 @@ What a frame needs is allocated before its appends:
 
 Three allocations come later:
 
-- a [region frame](#region-frames)'s own frame state and templates exist only once the
-  flush knows the region. They are built at the frame's end, and a failure renders the
+- a [region frame](#region-frames)'s own frame state exists only once the
+  flush knows the region. It is built at the frame's end, and a failure renders the
   part at its whole extent (counted `region_whole`);
 - the truncation witness BO is made at the first draw that has a witness, without the
   kernel's wait. Refused, the draw stores to a sink
@@ -389,19 +418,26 @@ and how clears and depth readback work.
 
 ### What the writer builds
 
-- **Frame state:** size and depth/no-depth select a persistent state.
-  The scene constructor (`src/raster/sgx535_scene.h`) supplies its mask/clear and
-  terminate words, the pixel-event program and the launch registers once. The PBE
-  words name the target, so each frame writes its own (`pbe_words`), and a copy of
-  the event program that points to them. The state has no
-  background object of its own (each job's background object below replaces
-  BGOBJTAG). Clear colour is not part of frame-state or geometry-template
-  identity.
-- **Clear payload:** the chosen batch captures packed ARGB once. A small typed
-  constant leaf is bound into the idle slot's CODE/PDS/background-object
-  owners; only BGOBJTAG is redirected, preserving ordered draw-mask/depth
-  controls. A later ClearColor setter without a clear cannot alter that
-  payload. Cached or submitted code is never patched.
+`src/raster/sgx535_frame_emit.c` writes the SGX535's words of the TA stream, the target, the
+registers and the background. What the writer needs of its core for a GPU draw is in the record of
+`src/raster/sgx_frame_core.h`. `poulsback_frame_end`
+writes the TA stream first. Then it describes the render in the terms of
+`src/raster/poulsback_frame_desc.h`: the target and what is loaded and stored, from which the
+target and register words come, and what the pixels are before the first object, from which the
+background comes. One part of that description is in hardware words already: the texture of a
+sampled background, as its texture words. Every buffer has its GPU address when its words are
+written, so a word is written once, with its final value.
+
+- **Frame state:** size and depth/no-depth select a persistent state
+  (`sgx535_frame_state`). It holds what every frame of that size shares: the
+  vertex programs, the two fullscreen objects a stream can open with, the pixel
+  event's programs and the scene's end. The PBE words name the target, so each frame
+  writes its own (`sgx535_frame_target`), and the pixel event's data that points to
+  them (the core's `tile_end`). The clear colour is not part of its identity.
+- **Clear payload:** the chosen batch captures packed ARGB once. The constant
+  background object, its program and its PDS programs are written into the idle
+  slot's own buffers, which BGOBJTAG names. A later ClearColor setter without a
+  clear cannot alter that payload. Cached or submitted code is never patched.
 - **Continuation:** a frame without a sampled load (a clearing frame, or one loaded by a TA draw)
   also binds the sampled background object for its target into the slot's second
   CODE/background-object pair, its PDS leaf after the frame's background, and names it in SUBMIT's
@@ -415,7 +451,8 @@ and how clears and depth readback work.
 
     Stride rows are read at the frame's width when their pitch is the texture unit's for it (rows
     of 32 texels), else at the rows' own width when that is a multiple of 32 texels; other rows
-    name none, and their scenes cannot be split.
+    name none, and their scenes cannot be split. So it is with A8 and R8 on an SGX545, whose unit
+    does not replicate: it returns the byte in the lowest place, and the store takes another.
 
     The kernel uses the continuation only for renders after a partial render ([split
     scenes](../kernel/engine.md#out-of-memory)).
@@ -423,13 +460,15 @@ and how clears and depth readback work.
 - **Split chain depth:** see [split chain depth](#split-chain-depth) below.
 - **Region frames:** see [region frame state](#region-frame-state) below, and
   [region frames](#region-frames) for when the context asks for one.
-- **COLOR0 draw template:** a draw's interpolation, uniforms and cull mode select
-  its program and state sections in persistent arenas.
+- **Kind of draw:** where the colour comes from, a solid draw's colour and the culled winding
+  select a state task and its programs (the core's `kind`), placed in the frame state's arenas.
+  A CPU draw adds its vertex PDS program and its list (the core's `cpu_draw`).
 - **GPU draw:** vertex code is placed once per program identity. Attribute DMA
   names VBO spans in place; client arrays and converted indices go through the
   stream.
 
-    Each draw supplies vertex SECONDARY constants/PDS and an index list. When the
+    Each draw supplies vertex SECONDARY constants/PDS and an index list (the core's
+    `gpu_draw`). When the
     constant table holds only literals and dwords of the bound uniforms, a draw names
     its block (`constants_serial`, the uniforms' change count). A draw with the last
     draw's program and name sends its SECONDARY state tasks with that block's address,
@@ -446,7 +485,7 @@ and how clears and depth readback work.
 - **Stream start:** see [stream start](#stream-start) below.
 - **Backend pixel state:** the opaque variant's USE, pixel PDS, SECONDARY block
   and per-draw ISP groups are named by an additional TA state task. Uniform
-  values are data, rather than COLOR0 template keys.
+  values are data, not part of the kind of draw.
 
     The frame keeps up to 64 pixel states, hashed by program, allocation,
     iterations, ISP words and constants; equal state reuses the earlier task, and
@@ -519,7 +558,7 @@ than its macrotile split, below), when the frame admits it.
 Such a frame has:
 
 - a real frame state of that size (its own TE screen, MTE screen, region arrays,
-  mask/clear and templates; never the window's state with a patched size);
+  mask/clear and kinds of draw; never the window's state with a patched size);
 - each draw's group rebuilt under it;
 - the colour and depth at the attachments' pitch (the PBE line stride, the ZLS extent
   from the window's depth rows). A frame without depth has only the colour's pitch and
@@ -544,6 +583,21 @@ whose stride pitch at W, rounded to 32 texels, is not the target's, or full grou
 
 The engine reports it and the Mesa driver counts it (`region_parts`, `region_whole` in the [run
 metrics](../../development/diagnostics.md#run-metrics)).
+
+### Boxes of wider rows
+
+A frame without depth and without a region also ends into linear B8G8R8A8 rows that are wider than
+itself, up to 2048 pixels: its target is a box of an image, given by the address of the box's first
+pixel, the image's pitch, the bytes left from there (`end_fits`) and the pixels of a row before it
+(`column`). X without a 2D core [renders so](../xorg.md#without-a-2d-core). Such a frame differs
+from one of the whole image in these places:
+
+- the PBE's line stride is the image's pitch, its clip the frame's size;
+- the sampled background object samples a texture of the rows' width W, a quarter of the pitch in
+  bytes. The texture begins at the start of the box's first row, as one from the box's first pixel
+  would end behind the image's last row; the box's columns are U from column / W to
+  (column + w) / W. The object reads the frame's own texels alone, so of the last row only they,
+  rounded to 32 texels, must lie in the buffer.
 
 ### Stream start
 
@@ -577,16 +631,17 @@ draw marks the frame's TA as sampling textures only once it is written.
 
 One hardware batch holds what its slot buffers take, with no draw count of its own:
 
-- each GPU draw takes its TA entry (44 to 60 bytes), and each frame helper its own (28 bytes, or 36
+- each GPU draw takes its TA entry (44 to 60 bytes; on SGX545 40 more after points, for the
+  [triangle before it](../../hardware/3d.md#draws-of-the-sgx545)), and each frame helper its own (28 bytes, or 36
   with ISP words of its own) and a 64-byte vertex PDS program, in the 64 KiB TA window at the
   start of the 512 KiB PDS slot;
 - GPU draws' programs take the rest of the slot;
 - draws take bytes of the [current vertex stream](#vertex-stream-sizing);
 - a frame starts with 512 free program places;
-- 92 additional BO places are guaranteed. The template arenas and additional BOs
+- 92 additional BO places are guaranteed. The arenas of the kinds of draw and additional BOs
   share 107 places in the 128-entry submission list.
-  After a draw, an operation with all its templates built can also use the places
-  for template arena chunks the frame state has not allocated. A new template
+  After a draw, an operation with all its kinds built can also use the places
+  for arena chunks the frame state has not allocated. A new kind
   ends the batch before it can take a borrowed place. A smaller region that
   would switch frame states falls back to the full extent while borrowing.
   The SUBMIT limit and the reserves for program chunks and other objects do not change.
@@ -605,7 +660,7 @@ Gallium plans each operation before appending any of its preservation, mask, ste
 clear or foreground objects.
 
 1. The plan accounts for object count, aligned stream/PDS storage, BO references and
-   immutable program/template placement.
+   immutable program and state placement.
    One GPU draw in a frame with draws first asks whether it fits by the most a draw can use, with
    its programs placed already: then the plan could only agree and is left out. A `POULSBACK_SELFCHECK`
    build makes the plan as well and refuses the draw where the plan does not fit, needs more or has a
@@ -749,8 +804,9 @@ against undefined values. A clear that does not start the frame over
 words. A frame that no full clear began loads its colour and depth
 ([target path](resources.md#surface-and-sampler-ownership)).
 
-A depth attachment maps its stored D24S8 planes for CPU reads (depth and stencil
-readback) once the open frame is submitted and the jobs holding it are reaped.
+A depth attachment maps for CPU reads (depth and stencil readback) once the open frame is
+submitted and the jobs holding it are reaped: its stored D24S8 planes themselves, or on the
+SGX545 [a converted copy](resources.md#depth-resources) in the same words.
 
 A Z16 resource maps 16-bit rows instead: a copy of the box, read from the planes unless
 the map discards, with each depth rounded to 16 bits:
@@ -774,7 +830,24 @@ ISP/MTE/PDS word contracts.
 
 ### Tests
 
-`poulsback-frame-writer` compares the frame state's and the draw templates' words with
+[test_poulsback_frame_golden.c](../../../tests/unit/test_poulsback_frame_golden.c) (the
+`frame-golden` CPU suite) writes frames to fake buffers: the draw kinds, sizes, culls, colours,
+targets, loads, chains and a chain's last job, regions, a prepared frame, a raster-only one, frames
+with every place for buffers taken, replaced vertex buffers and sampling programs. It reads each as
+the hardware does, from the register tables to the TA stream, the state records and the programs, and
+compares every address and word with
+[poulsback-frame.golden](../../../tests/unit/poulsback-frame.golden). A change that means to alter
+GPU words records the file again with the suite's binary, `--print`; `--frames` prints every frame
+in full, to compare two source trees.
+
+The `frame-lists` suite ([test_frame_lists.c](../../../tests/unit/test_frame_lists.c)) builds each form
+of a frame on both cores again and again, each time with one other buffer moved. Where a word
+of the job's buffers follows, it is an address in that buffer, which the job's BO list then must name.
+The registers and the continuation name a buffer by its place in the list, and the suite compares each
+such place with the buffer that belongs there. It also checks that the job flags the buffers that it
+writes, and no other.
+
+`poulsback-frame-writer` compares the words of the frame state and of the kinds of draw with
 recorded ones, wherever the writer placed them; `poulsback-frame-gpu` follows state,
 programs and constants from register tables on fake BOs, including mixed GPU/CPU draws
 and memo reuse. These fixtures are CPU checks.
@@ -883,10 +956,9 @@ The frame's TA terminate record names the render clip's tile box, the first and 
 column and row; a depthless region away from the origin starts it at a later first
 tile. The ISP renders only the box's tiles.
 
-The frame copies the state's terminate record and its PDS program after its TA stream
-and links the copy from the stream's last state task. When the TA window leaves no
-room for the copy, the frame renders every tile from the origin (a `POULSBACK_TRACE`
-line says so).
+Such a frame writes a terminate record and state task of its own after its TA stream,
+which ends with that task instead of the state's. When the TA window leaves no room for
+them, the frame renders every tile from the origin (a `POULSBACK_TRACE` line says so).
 
 #### Macrotiles and parameter pages
 
@@ -928,7 +1000,7 @@ within the bounds.
 
 While the bounds round up to a region smaller than the target, its draws carry MTE
 viewport words even under the window's default viewport, so that each names its cover (as a draw
-with polygon offset units always does).
+with polygon offset units always does on SGX535).
 A draw without a cover (the load draw, a CPU draw) still keeps the use whole. The
 region is the tiles the box rounds out to, under the conditions above.
 
@@ -1014,6 +1086,10 @@ A job whose draws cut the ISP draw mask (a viewport or scissor smaller than the 
 keeps the mask in its stored depth only when that depth is F32Z
 ([HW-RASTER-006](../../re/register.md#hw-raster-006--the-draw-mask-across-a-partial-render)),
 and attachments are D24S8 or D16.
+
+On SGX545 the stored depth of any frame keeps the mask: such a job has `DRAW_MASK_CUT` alone, and
+nothing below is made for it (`mask_in_depth` of the
+[core's record](../../architecture/gpu-cores.md#the-frames-core)).
 
 ### The mask scratch
 
@@ -1283,8 +1359,8 @@ util_blitter's coordinates are normalized here: it copies through TXF only from 
 1.30 on
 ([what that needs first](draw-state.md#constants-flat-shading-and-ownership)).
 
-The mark carries the read's texture words (DOUTT0-2, as the draw's fragment makes them)
-and the blitter's coordinates at the target's edges:
+The mark carries the read's texture words, as the draw's fragment makes them, and the blitter's
+coordinates at the target's edges:
 
 - 0 to 1 for a level, which reduces the level above it 2:1 under the same LINEAR words;
 - the blit's source box over the source level's size for a copy, a negative height
@@ -1297,16 +1373,13 @@ cleared (no load), has no depth, no region and no chain. Any other frame, a seco
 included, keeps its TA path unchanged; `POULSBACK_TRACE` names the first rule a kept
 utility frame failed (the context's, or the writer's).
 
-The sampled object's BGOBJ and BGOBJDEPTH words must equal the frame's, and the raster
-stage's launch prefix must have written IPFMISC; else the frame is refused.
-
 ### What differs from a TA job
 
 The job keeps the frame's raster program, PBE words (a twiddled level's included) and
 BO list; only these differ:
 
 - the slot's background buffers hold the sampled object
-  (`sgx535_background_sample_bind`) at the load's places instead of the
+  (the core's `background`) at the load's places instead of the
   constant one: the stride-load object with the caller's DOUTT0/1 at primary
   PDS data 2 and 3 and DOUTT2 (the address) at data 10, and one U/V pair per
   vertex (top-left, top-right, bottom-left) after the vertex block's three PDS
@@ -1323,6 +1396,47 @@ here: only a device comparison shows it.
 The kernel keeps raster order in submission order, so a copy after its part and each
 level after the one it reads keep their order with no sync words.
 
+## Copies without a draw
+
+`poulsback_frame_end_copy` ends an open frame that has no draw as a raster-only job: the copy of one
+rectangle out of a texture, for a caller that knows the target's place and needs no program of its own.
+X's copies on a GPU [without a 2D core](../xorg.md#without-a-2d-core) are such jobs.
+
+The job is the one of a [sampled frame](#raster-only-utility-frames), with these differences:
+
+- No draw was recorded, so there is no TA stream, no vertex program and no parameter memory, and the
+  job waits for no change of that memory's owner. It still counts as an owner itself: the next vertex
+  pass of another address space loads the memory's lists again.
+- The rectangle begins at any pixel of the picture. The target's address is the multiple of 64 bytes (16
+  pixels) at or before its first one, the stride that of the whole picture, and the render as wide as
+  the rectangle and the up to 15 columns in front together. The first column in the target's words is
+  the rectangle's (XMIN; on an SGX545 the store's first pixel), so the PBE writes the rectangle and
+  nothing beside it, and nothing is loaded.
+  Jobs of this form from every start column of 32, with widths from 1 to 129, were compared pixel by
+  pixel on GMA 500 and GMA 600.
+- Those columns save time. A job of 300 × 300 pixels from column 1 takes, in µs, with the rectangle's
+  first pixel as the address, with the columns in front, and from column 0: 1250, 628 and 591 on a
+  VAIO P, 1326, 645 and 607 on a LOOX U/C50N, 715, 584 and 583 on a Tunnel Creek board, 564, 494 and
+  489 on a STYLISTIC Q550.
+- The program at the end of a tile is one for every size, that of the smallest frame's state. Copies of
+  many sizes build no further [state](#what-the-writer-builds).
+- No depth buffer is named: the raster table's depth bases are 0, and `ZLSCTL` with them.
+- Its BO list has the slot's buffers, the state's buffer with the program at the end of a tile, the
+  target and the source; on an SGX545 also the state's PDS buffer, whose program without constants the
+  background runs. When target and source are one buffer it is listed once, as written.
+
+Without an `order` in the request the caller promises that no pixel is both read and written: one tile
+may be written before another has read it. With one, on an SGX545 alone (`orders_tiles` of the core's
+record), the job names the order of its tiles in [`ISP_RENDER`](../kernel/engine.md#registers): row
+after row, from the left or the right and from the top or the bottom. A move to the right starts at the
+right, a move down at the bottom, so that every tile is read before the job writes to it. That this is
+enough rests on measurement alone. On a STYLISTIC Q552, 480 moves of six rectangles in the eight
+directions by 1 to 64 pixels, alone and between frames of the same and of another client, were repeated
+300 times, with the microkernel and without it, and no picture was wrong. The opposite order, as a
+control, showed wrong pixels in every direction. The function refuses a target that is not linear
+B8G8R8A8, rows off a multiple of 32 pixels or over 2048, a size over 2048 (with the columns in front)
+and a rectangle past the buffer's end.
+
 ## Wide window stage
 
 A window system's buffer or an imported colour buffer can be wider or taller than 2048: a window on
@@ -1331,7 +1445,9 @@ ZLS pitch end at 2048 pixels, and the render size at 2048 each way.
 
 `poulsback_context_wide.c` draws such a drawable through a stage instead, up to what the 2D core
 moves: rows of at most 16256 bytes (4064 pixels at 32 bpp) and 4095 of them, and at most 16 MiB a
-buffer (`POULSBACK_IMAGE_MAX_BYTES`).
+buffer (`POULSBACK_IMAGE_MAX_BYTES`). A GPU [without a 2D
+core](../../architecture/gpu-cores.md#without-a-2d-core) has no stage, and the drawable's draws are
+refused.
 
 `poulsback_texture_linear_layout` refuses a larger one where it is created, so no stage store fails
 later. The DDX's Render stage for X targets over 2048 is the same idea ([targets over

@@ -50,7 +50,7 @@ struct drm_gem_object *gem_mocks_prime_import(struct gem_mocks_drm_device *dev, 
 #include <stdio.h>
 
 typedef uint8_t u8;
-typedef int64_t s64;
+typedef long long s64;
 typedef int64_t ktime_t;
 
 #define __iomem
@@ -226,8 +226,13 @@ struct drm_device {
     struct drm_minor *primary;
     struct device *dev;
 };
+struct poulsback_gpu;
+struct psb_ops {
+    const struct poulsback_gpu *gpu;
+};
 struct drm_psb_private {
     struct drm_device dev;
+    const struct psb_ops *ops;
     void __iomem *sgx_reg;
     struct {
         u32 gatt_pages;
@@ -531,7 +536,6 @@ static int dma_fence_add_callback(struct dma_fence *f, struct dma_fence_cb *cb,
 }
 #define rcu_read_lock() ((void)0)
 #define rcu_read_unlock() ((void)0)
-#define cmpxchg(ptr, old, new) __sync_val_compare_and_swap(ptr, old, new)
 /* NULL once the last reference went (its release runs). */
 static struct dma_fence *dma_fence_get_rcu(struct dma_fence *f)
 {

@@ -26,7 +26,7 @@ static void next(struct poulsback_overlap *s, bool joins, sgx535_u32 ro,
 	out->raster = out->ta = out->twod = false;
 	out->ready_ro = 0;
 	/* Nothing joins the raster queue during a TA: a raster that starts beside one counts on the USE
-	 * cache invalidate of that TA's start (engine_raster_program). */
+	 * cache invalidate of that TA's start (engine_raster_only_build). */
 	while (!s->ta && s->wait3d && (ro & 1U)) {
 		s->wait3d--;
 		ro >>= 1;

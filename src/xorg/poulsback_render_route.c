@@ -28,6 +28,14 @@
  * looks like one that is waited for. */
 #define ROUTE_2D_FIXED_NS 225000u
 
+/* X's own copies of an idle write-combined pixmap follow the formula with the CPU's best read there,
+ * 95 MB/s (docs/internals/kernel/memory.md#reading-gpu-memory-on-atom), for fb_ns. Not measured: a
+ * copy by the 3D core, whose gpu_ns is left out. The formula compares times only, and a band wide
+ * beside its rectangles leaves them to the CPU at any height; but X stands still while it copies and
+ * goes on beside a job. So the CPU copies no more than about 2 ms' worth, whatever the job costs. */
+#define ROUTE_WC_READ_NS 42u
+#define ROUTE_COPY_CPU_PX 48000u
+
 /* Nanoseconds per quad pixel. The crossovers of OVER_ARGB, OVER_SOLID_A8 and BLEND are measured
  * (about 85,000 to 117,000 pixels); those of the other rows follow from the formula only.
  * BLEND_INSIDE has the cost of the dearer of its two families. OVER_2D's gpu_ns is that of
@@ -130,6 +138,12 @@ bool poulsback_route_gpu_promoted(enum poulsback_route_class cls, bool must_gpu,
     if (cls == POULSBACK_ROUTE_UNMEASURED || cls == POULSBACK_ROUTE_OVER_2D)
         return must_gpu || px > ROUTE_PROMOTED_FB_PX;
     return poulsback_route_gpu(cls, must_gpu, px, band_px, quads);
+}
+
+bool poulsback_route_copy(uint64_t px, uint64_t band_px)
+{
+    return px > ROUTE_COPY_CPU_PX ||
+           ROUTE_WC_READ_NS * px * 10u > ROUTE_FIXED_NS * 10u + ROUTE_BAND_DNS * band_px;
 }
 
 void poulsback_route_fb_over_note(struct poulsback_route_fb_over *n, const void *src,

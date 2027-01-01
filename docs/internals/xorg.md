@@ -13,6 +13,11 @@ logind or seatd file descriptor. `Option "kmsdev"` selects a node in an explicit
 The platform probe opens the device and checks it before it claims the slot. It uses the server's
 descriptor, or opens the node itself.
 
+The kernel must run an engine on SGX535 or SGX545
+([`GPU_INFO`](../reference/uapi.md#gpu_info)). A GPU without a 2D core is driven too:
+[its copies and fills](#without-a-2d-core) are the 3D core's. A kernel without the query refuses it with
+`EINVAL` and drives only SGX535 with both cores; any other error declines the device.
+
 The kernel's buffer interface must be the DDX's: `DISPLAY_INFO`, a query of software state that
 refuses nothing on a matching kernel, must answer the DDX's `abi`. A kernel with another layout, or
 without the query, refuses it with `EINVAL`. The device must also have a CRTC and a connector.
@@ -182,6 +187,69 @@ A fill or a copy of at least 65,536 pixels has its own job; an Over or a turned 
 [Render acceleration](mesa/x-rendering.md#exa-render),
 [placement measurements](mesa/index.md#cpu-routes).
 
+### Without a 2D core
+
+Where `GPU_INFO` names no 2D core, the DDX sends no `SUBMIT_2D`. EXA's hooks and the batch stay as
+they are, and the batch's submission (`poulsback_exa_flush`) gives the operations to the 3D core, on
+the engine and with the programs of [EXA Render](mesa/x-rendering.md#exa-render):
+
+- Each run of copies between the same two pixmaps is one job of textured rectangles in their order,
+  or more when they do not fit. The program writes the source's word whole, as the 2D core does.
+- Each run of fills of one pixmap with the same pixel is a job of solid rectangles, whose program
+  writes the pixel whole. A fill goes there when the CPU would have to wait for the pixmap's jobs or
+  a client holds it, and when it reads nothing of the target: every bit of its result is a constant.
+  An idle pixmap is the CPU's to fill, at every size.
+- A copy of one rectangle is a job that writes exactly its pixels, without a draw and without a
+  vertex pass ([copies without a draw](mesa/frames.md#copies-without-a-draw)): it loads nothing,
+  writes from any pixel of the target on and waits for no change of the parameter memory's owner. The
+  next client's vertex pass still waits for one.
+- A job with draws loads and stores every tile of its frame, so its frame is a box of the target, the
+  *band*:
+  the rows and the columns that its rectangles touch, in whole groups of 32 pixels
+  (`poulsback_render_band_of`, `poulsback_render_band_columns`). The frame begins at the box's first
+  pixel and steps by the target's rows ([boxes of wider rows](mesa/frames.md#boxes-of-wider-rows)).
+  Composites, and Xv beside a 2D core, keep the target's full width, with which their
+  [prices](mesa/x-rendering.md#exa-render) were measured.
+- A copy out of write-combined memory between pixmaps that no job uses is made on the CPU while its
+  slow read ([42 ns a pixel](kernel/memory.md#reading-gpu-memory-on-atom)) takes less time than a job:
+  80 µs, and 11.4 ns for each pixel of the job's band (`poulsback_route_copy`, the [route
+  table](mesa/index.md#cpu-routes)'s formula), and never more than 48,000 pixels, about 2 ms
+  (`ROUTE_COPY_CPU_PX`): X stands still while the CPU copies and goes on beside a job, and where the
+  rectangles fill little of their band, the band alone costs more than the read. All rectangles of
+  the operation so far count together. The one that passes either limit and all after it are the
+  job's.
+- A copy within one pixmap whose two places share no pixel is one job. Where they overlap (a scroll by
+  less than its size), it is one job on an SGX545, whose tiles are drawn
+  [in an order](mesa/frames.md#copies-without-a-draw) that reads each pixel before it is written. The
+  SGX535's record has no such order (`orders_tiles`), so there no job reads a pixel that it writes and
+  the copy is two, through Render's stage. Each is made before the next copy, which may read what it
+  wrote.
+- Operations known not to be submitted are drawn by fb from the first such one on. After an unknown
+  result nothing of that run is drawn again.
+- The flush that CloseScreen makes is drawn by fb, since the pixmaps' EXA records are gone by then.
+
+What a hook declines goes to fb, after a wait for the GPU where the pixmap is busy: fills that read
+the target or have a planemask, copies with a function other than GXcopy, a pixmap over 2048 either
+way or at another pitch than a render loads, a Render composite onto such a target and a copy turned
+by 180 degrees ([CPU routes](mesa/index.md#x-drawing-and-pixmaps)). A plain Over is the 3D core's, as
+on a kernel whose 2D core takes none. The path was run on the Fujitsu LOOX U/C50N (GMA 500) with a
+driver built to report no 2D core: the X tests compare its pixels, and a copy of an overlapping
+500 × 500 square takes 4.8 to 6.3 ms, against 2.3 to 2.4 ms on the 2D core. X has run this way on
+the GMA 3600, which has no 2D core; its pixels were not compared there, only those of the
+[copy job](mesa/frames.md#copies-without-a-draw) by itself.
+
+A core's record names the least address at which X samples a pixmap (`texture_from`): on SGX545 the
+start of [the class of images](kernel/memory.md#fixed-layout), where X's own pixmaps lie. An imported
+pixmap may lie below it. It is then no source of a copy, a composite or a video frame, and no target
+of a job either, as a job loads its target through the texture unit, too: fb draws from it and on it.
+A video frame has no way through fb. Where the window's pixmap is such a buffer, nothing is drawn and
+the player gets `BadAlloc`; Mesa's window images lie in the class.
+
+The log names the first such source and gives a number at the end. It counts the draws that were
+refused for the source's address alone, not those that another rule had sent to fb before, and no
+targets.
+[The copy](../../src/xorg/poulsback_render.c).
+
 ### Copies between X's own pixmaps
 
 A GXcopy between idle write-back pixmaps, or within one, is made on the CPU inside EXA's copy
@@ -235,17 +303,19 @@ When an export fails (`EMFILE`), the job is not submitted; the framebuffer imple
 after the usual waits.
 
 A job's fence is signalled even when the job failed (a held job's with `EIO`). Where the DDX trusts
-a finished BO, for a staged `GetImage` copy and before a BO enters the cache, it reads its 2D
+a finished BO, for a staged `GetImage` copy by the 2D core and before a BO enters the cache, it reads its 2D
 context's job snapshot (`CONTEXT_FENCE`), which keeps an earlier job's error; an error is the GPU's
 loss.
 
-For eligible `GetImage` reads of at least 4,096 pixels from write-combined storage, the 2D core
-copies rows into write-back staging:
+For eligible `GetImage` reads of at least 4,096 pixels from write-combined storage, the 2D core, or
+the 3D core [without one](#without-a-2d-core), copies rows into write-back staging:
 
 - The copy can take up to four times the requested rows, since a client reads a large image in
   strips.
 - Adjacent strips of an unshared pixmap can reuse the copy while its write generation matches.
 - Shared pixmaps require a fresh read.
+- A copy by the 3D core is not in the 2D context's snapshot. The DDX asks its Render engine, which
+  waits for its jobs and has their results.
 
 A smaller read goes through fb, whose `memcpy` reads the WC rows directly
 ([reading GPU memory](kernel/memory.md#reading-gpu-memory-on-atom)).
@@ -255,7 +325,8 @@ framebuffer implementation directly.
 
 ### Errors and fallback
 
-The DDX classes `SUBMIT_2D` results as the [UAPI](../reference/uapi.md) does:
+The DDX classes `SUBMIT_2D` results as the [UAPI](../reference/uapi.md) does (a copy by the 3D core
+follows [Render's rules](mesa/x-rendering.md#exa-render)):
 
 | Outcome | DDX response |
 | --- | --- |
@@ -524,7 +595,8 @@ How the shadow is kept current:
    shadow is shown.
 2. While any CRTC is extended, a damage on the screen pixmap collects what X draws.
 3. Before X sleeps (the screen's BlockHandler) the 2D core copies each damaged box that meets an
-   extended CRTC into its shadow (EXA's CopyArea), and the damage is emptied.
+   extended CRTC into its shadow (EXA's CopyArea), and the damage is emptied. [Without a 2D
+   core](#without-a-2d-core) fb copies from a front over 2048.
 
 CRTCs that are not extended, and aliases, show the front's own pixels. Present does not flip while
 a CRTC is extended, alias or shadow: it copies into the front, and with a shadow the BlockHandler's

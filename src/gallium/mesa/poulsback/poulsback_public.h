@@ -11,6 +11,7 @@ enum poulsback_drm_identity {
     POULSBACK_DRM_INVALID_FD,
     POULSBACK_DRM_QUERY_FAILED,
     POULSBACK_DRM_OTHER_DRIVER,
+    POULSBACK_DRM_OTHER_CORE, /* ours, on a core this driver does not draw on */
     POULSBACK_DRM_NATIVE_UNQUALIFIED
 };
 

@@ -10,8 +10,10 @@
 #include "psb_intel_drv.h"
 #include "poulsback_hdmi.h"
 #include "poulsback_island.h"
+#include "poulsback_sgx.h"
 #include "poulsback_video.h"
 #include "psb_intel_reg.h"
+#include "psb_irq.h"
 
 /* The MSVDX clock-gating override and the auto-clock-gating disable bits the video sets before a
  * kick. A firmware load behind the cycle's closed gate skips that write, so the cycle sets them. */
@@ -112,8 +114,7 @@ int poulsback_island_cycle(struct drm_device *dev, unsigned int users,
 	spin_lock_irqsave(&dev_priv->irqmask_lock, flags);
 	display = dev_priv->vdc_irq_mask & ~engines;
 	dev_priv->vdc_irq_mask &= engines;
-	PSB_WVDC32(~dev_priv->vdc_irq_mask, PSB_INT_MASK_R);
-	PSB_WVDC32(dev_priv->vdc_irq_mask, PSB_INT_ENABLE_R);
+	gma_irq_route(dev_priv);
 	spin_unlock_irqrestore(&dev_priv->irqmask_lock, flags);
 	synchronize_irq(pci->irq);
 	WRITE_ONCE(dev_priv->poulsback_pm_i2c_owner, current);
@@ -151,15 +152,14 @@ int poulsback_island_cycle(struct drm_device *dev, unsigned int users,
 	if (!ret) {
 		PSB_WVDC32(seen->gate | ISLAND_MSVDX_CLOCKGATING_OFF, ISLAND_MSVDX_CLOCKGATING);
 		spin_lock_irqsave(&dev_priv->irqmask_lock, flags);
-		PSB_WVDC32(~dev_priv->vdc_irq_mask, PSB_INT_MASK_R);
-		PSB_WVDC32(dev_priv->vdc_irq_mask, PSB_INT_ENABLE_R);
+		gma_irq_route(dev_priv);
 		sgx = dev_priv->vdc_irq_mask & _PSB_IRQ_SGX_FLAG;
 		msvdx = dev_priv->vdc_irq_mask & _PSB_IRQ_MSVDX_FLAG;
 		spin_unlock_irqrestore(&dev_priv->irqmask_lock, flags);
 		/* An SGX or MSVDX event raised while the island's reset route was closed may not
 		 * have latched. The graphics and video islands stay on while this lock is held. */
 		if (sgx)
-			gma_sgx_service(dev);
+			poulsback_sgx_service(dev);
 		if (msvdx)
 			poulsback_video_route_opened(dev);
 	}
@@ -197,8 +197,7 @@ display:
 		/* The lower status half is write-one-to-clear. */
 		PSB_WVDC32((PSB_RVDC32(reg) & 0x7fff0000U) | PIPE_LEGACY_BLC_EVENT_ENABLE, reg);
 	}
-	PSB_WVDC32(~dev_priv->vdc_irq_mask, PSB_INT_MASK_R);
-	PSB_WVDC32(dev_priv->vdc_irq_mask, PSB_INT_ENABLE_R);
+	gma_irq_route(dev_priv);
 	spin_unlock_irqrestore(&dev_priv->irqmask_lock, flags);
 hdmi:
 	poulsback_hdmi_cycle(dev, false);

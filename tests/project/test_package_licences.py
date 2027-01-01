@@ -26,7 +26,9 @@ SPEC = json.loads((PACKAGING / "packages.json").read_text())
 APPS = {key: spec for key, spec in SPEC["packages"].items() if "app" in spec}
 # A copyright file that points at Debian's GPL copy needs the full text beside it elsewhere.
 DEBIAN_GPL = "/usr/share/common-licenses/GPL-2"
-NOTICE = re.compile(r"(?:Copyright (?:©|\([Cc]\))|SPDX-FileCopyrightText:)\s+(.+?)\s*$")
+NOTICE = re.compile(
+    r"(?:Copyright (?:(?:Â?©|\?|\([Cc]\))\s+|(?=\d{4}))|SPDX-FileCopyrightText:\s+)(.+?)\s*$"
+)
 PERMISSION = re.compile(r"Permission is hereby granted.*?IN THE\s+SOFTWARE\.", re.S)
 
 
@@ -70,6 +72,21 @@ def stanzas(path):
     return result
 
 
+def own_stanzas(path):
+    """The stanzas for repository sources: `sources` are the names of the stanza's Files, a pattern's
+    without those that a stanza names itself."""
+    found = [s for s in stanzas(path) if s.get("Files", "*") != "*"]
+    named = {name for s in found for name in s["Files"].split() if "*" not in name}
+    for stanza in found:
+        stanza["sources"] = {
+            path.relative_to(ROOT).as_posix()
+            for pattern in stanza["Files"].split()
+            for path in ROOT.glob(pattern)
+            if "*" not in pattern or path.relative_to(ROOT).as_posix() not in named
+        }
+    return found
+
+
 def words(text):
     return " ".join(text.split())
 
@@ -111,26 +128,23 @@ class TestCopyrightStanzas(unittest.TestCase):
         self.assertEqual(sources["kernel/display/poulsback_hdmi.c"], "copyright-kernel")
         for name, copyright_file in sources.items():
             with self.subTest(source=name):
-                files = [s for s in stanzas(FILES / copyright_file) if s.get("Files") == name]
+                files = [s for s in own_stanzas(FILES / copyright_file) if name in s["sources"]]
                 self.assertEqual(len(files), 1, f"{copyright_file} has no stanza for {name}")
 
     def test_stanzas_match_the_source_headers(self):
-        """Each Files stanza naming a repository source carries exactly its header's holders
-        and, when the header has one, its permission text word for word."""
+        """Each Files stanza naming repository sources carries exactly their headers' holders
+        and, when a header has one, its permission text word for word."""
         for copyright_file in FILES.glob("copyright-*"):
-            for stanza in stanzas(copyright_file):
-                name = stanza.get("Files", "*")
-                if name == "*":
-                    continue
-                with self.subTest(copyright=copyright_file.name, files=name):
-                    source = ROOT / name
-                    self.assertTrue(source.is_file(), f"{name} does not exist")
-                    holders, permission = source_notices(source)
+            for stanza in own_stanzas(copyright_file):
+                with self.subTest(copyright=copyright_file.name, files=stanza["Files"]):
+                    self.assertTrue(stanza["sources"], "no such file")
+                    notices = [source_notices(ROOT / name) for name in stanza["sources"]]
+                    holders = set().union(*(found for found, _ in notices))
                     self.assertEqual(set(stanza["Copyright"].splitlines()), holders)
                     short_name, _, body = stanza["License"].partition("\n")
                     self.assertTrue(short_name)
                     body = "\n".join(line for line in body.splitlines() if line != ".")
-                    if permission:
+                    for permission in {text for _, text in notices if text}:
                         self.assertEqual(words(body), permission)
 
     def test_bundled_third_party_licences(self):

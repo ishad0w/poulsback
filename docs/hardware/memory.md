@@ -38,6 +38,10 @@ Display aperture size, GTT backing size and active PTE count have distinct units
 four bytes per entry, a 256 MiB aperture with 4 KiB pages needs 65,536 active entries in a 64-page
 GTT. A loop bounded by the count of storage pages writes just 64 entries.
 
+One base comes from no BAR ([HW-ADDR-011](../re/register.md#hw-addr-011)): a device that reports
+no aperture BAR gets `0x40000000`, 128 MiB long. That is Linux gma500's value. Of the supported
+chips only Cedar Trail takes it.
+
 Rebuild and restore must cover the active entries before display and IRQ setup advances. This
 geometry describes the active translation range. A live pipe needs its own last-fetch witness.
 [Display address and ownership](../internals/kernel/display.md#typed-display-lifetime-foundation)
@@ -47,7 +51,7 @@ geometry describes the active translation range. A live pipe needs its own last-
 SGX VAs are byte addresses. Physical PFNs index 4096-byte pages. Each directory has 1024 PDEs and
 each table 1024 PTEs, covering 4 MiB per PDE.
 
-The driver's depth class starts at `0x50000000`, with `0x5ffff000` as the exclusive end and a 20-MiB
+On SGX535 the driver's depth class starts at `0x50000000`, with `0x5ffff000` as the exclusive end and a 20-MiB
 per-object ceiling. A ZLS span must fit in one 256-MiB window because of its high-4/low-28 address
 split; the kernel refuses a job whose span crosses one. See the project's [page and class
 definitions](../../kernel/memory/poulsback_vm_layout.c).
@@ -94,7 +98,7 @@ executor's directory-cache invalidation. The
 
 The project sets PTE bit 4 for Event data master (EDM) protection on
 the microkernel's snooped data pages; its code pages carry no protection.
-The program runs so on every chip. On one Poulsbo machine, a 2D write to
+The program runs so on every chip with an SGX535. On one Poulsbo machine, a 2D write to
 the protected scratch page reported BIF interrupt status `0x4` and the page
 address, and left the word unchanged. The next reset recovered.
 Other requesters need their own evidence.
@@ -114,6 +118,9 @@ hang dump ([diagnostics](../internals/kernel/diagnostics.md#hang-dump)):
 Recorded faults support the first meaning. The second is a hypothesis that rests on the one case: a
 read-only page or another requester may report differently. The page entries printed with the fault
 show whether the page was valid when the driver looked.
+
+On the SGX545 bits 15:0 name the requester. Bits 18:16 tell the kind of the fault, in values that are
+not known, so its cause reads `unknown cause`; bit 19 stands at rest, too.
 
 ## Read-only pages
 

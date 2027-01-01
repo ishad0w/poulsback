@@ -30,12 +30,14 @@ struct drm_psb_private {
     const struct psb_offset *regmap;
 };
 
-static const struct psb_offset regmap[2] = {
+static const struct psb_offset psb_map[2] = {
     {.cntr = DSPACNTR, .conf = PIPEACONF, .dpll = DPLL_A, .base = DSPABASE},
     {.cntr = DSPBCNTR, .conf = PIPEBCONF, .dpll = DPLL_B, .base = DSPBBASE},
 };
+#include "cdv-regmap.current.inc" /* cdv_regmap */
+static const struct psb_offset *regmap = psb_map;
 static struct device gfx;
-static struct drm_psb_private owner = {.dev = {.dev = &gfx}, .regmap = regmap};
+static struct drm_psb_private owner = {.dev = {.dev = &gfx}};
 static unsigned int checks;
 static struct {
     u32 conf[2], cntr[2], base[2], dpll[2], sdvo[2], vga, pp_control, pp_status;
@@ -256,14 +258,20 @@ static void failures(void)
 
 int main(void)
 {
-    nothing_lit();
-    for (unsigned int pipes = 1; pipes < 4; pipes++) {
-        lit(pipes, true);
-        lit(pipes, false);
+    /* Cedarview's planes latch at their surface register, and its HDMI ports are Poulsbo's
+     * SDVO ports. */
+    assert(cdv_regmap[0].base == DSPASURF && cdv_regmap[1].base == DSPBSURF);
+    for (unsigned int chip = 0; chip < 2; chip++) {
+        owner.regmap = regmap = chip ? cdv_regmap : psb_map;
+        nothing_lit();
+        for (unsigned int pipes = 1; pipes < 4; pipes++) {
+            lit(pipes, true);
+            lit(pipes, false);
+        }
+        pipe_alone();
+        sdvo();
+        failures();
     }
-    pipe_alone();
-    sdvo();
-    failures();
     printf("psb sleep blank: %u checks, 0 failures\n", checks);
     return 0;
 }

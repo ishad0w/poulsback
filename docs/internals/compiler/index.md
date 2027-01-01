@@ -11,7 +11,7 @@ Responsibilities are split as follows:
 - Mesa owns shader objects and uploads.
 - The kernel accepts BOs and validated register tables, rather than shader IR.
 - [Graphics](../mesa/index.md#frame-path) owns the integration with Mesa.
-- [Native 3D](../../hardware/3d.md#task-images-and-launch-contracts) owns
+- [Native 3D](../../hardware/3d.md#emitted-words-and-launch-contracts) owns
   packet/state construction.
 
 GPU-shaded window draws use the structured fragment backend where both the
@@ -59,6 +59,11 @@ passes in `src/compiler/nir_*.h`. Features both stages have (indexed arrays,
 loops and their caps, local memory, texture reads) are therefore built and
 tested twice.
 
+The encoder can write the instructions of two cores, SGX535 and SGX545. A
+program's key names its core, and `sgx_use_target` in
+`src/compiler/use_encode.c` holds one record per core for the encoder and the
+fragment emitter: [Two instruction sets](#two-instruction-sets).
+
 ```mermaid
 flowchart LR
     NIR[Mesa NIR] --> VS[vertex adapter and encoder]
@@ -81,6 +86,75 @@ establish physical execution, API conformance or resource retirement.
 [Result scopes](../../architecture/index.md#result-scopes) apply to every
 compiler family.
 
+### Two instruction sets
+
+Mesa builds each program for the core of its device. A zero `core` in an instruction,
+a fragment key, a vertex program and a compiled program names the SGX535. The core is
+part of what is compiled, so a draw never asks for it. For SGX545 the same instruction gives
+that core's word or a refusal:
+
+| In the compiler | On SGX545 |
+| --- | --- |
+| `FMAD`, `FFRC`, gradients | At most four iterations and no write mask. src0 has no negation: a product's goes to src1 |
+| `FMIN`, `FMAX` | A clamp with a third source, which is a temporary or PA register. The encoder puts either operand there. Where neither fits, a move brings one to a temporary first |
+| `FDP` | Three or four iterations |
+| `FMAD16` | One iteration, never the last instruction |
+| Texture reads | Four state words from src1 on, DRC 0 or 1, and `#0` in place of an absent LOD. Beside three coordinates a LOD or bias stands in a register, not in a constant. State words and gradients in temporaries, and the LOD beside three coordinates, stay as they are until the `wdf`: an instruction that would write one waits first |
+| Loads, stores | The bit that bypasses the data cache is bit 1 of word 1, not bit 19. Every store has it, as the kernel refuses another |
+| `BR`, `BA` | 18-bit targets |
+| `EMITVTX`, `EMITST` | The outputs go to the vertex buffer first (`_BUFFER`), then to the MTE. A state program steps to the outputs' next part between the two (`NEXT_OUTPUTS`) |
+| `PHASE` | SGX545's alone: opens each [phase](#phases) |
+| Depth values | ZABS fills three PA, not four, and `pcoeff` reads from the first of them on |
+| Attributes | At most 96 PA, or 80 beside more than 64 constants |
+| Temporaries | Declared in fours, and given out in sixteens for a block. A program whose pixels run together [leaves 16, 32 and 48](../../hardware/shaders.md#declared-temporaries), on SGX535 only if it multiplies with a constant |
+| Local memory | Four pipes: the pipe's number has two bits, and an area holds 256 instances |
+| Visibility | A test without feedback only before a `DEPTHF`, so a [translucent alpha test](fragment.md#translucent-alpha-test) takes two phases as any other. A line's or point's discard or alpha test [feeds back its depth](fragment.md#depth-output) |
+| Flat colours | A coordinate set is never flat. Under `GL_FLAT` the first two slots, which are colours, come as four bytes each (`packed`), which the hardware holds to [0, 1]. The flat colours must begin with the first slot and be two at most: a third one is refused, and so is a flat colour of a triangle or line beside `gl_PointCoord`, which has the first slot. A point has one vertex, so its colours stay smooth |
+| A point's own coordinate | A texture read at it stays in the program, as no [direct read](fragment.md#texture-reads-and-derivatives) takes that coordinate |
+| Clip distances | The dot product that sets a [plane's flag](../mesa/draw-state.md#user-clip-planes) has four terms, not two, and a point's size stands behind the distances |
+| [`stencil_pt`](fragment.md#stencil-workaround-stencil_pt) | Without effect: the draw mask holds back the stencil's writes, those of a failed test too |
+
+All other instructions have the same word on both.
+
+The words are checked on the CPU, against words packed by hand and in the model of
+the USE. SGX545 gives the model's results for arithmetic and its repeats, for the
+register that `FDP` writes, for a NaN in a minimum, a maximum, a test or a
+conditional move, for packs, hardware constants, branches and loops, the pipe's
+number and a program of two phases. Texture reads before a pixel program and in
+it are right ([which ones](../../hardware/3d.md#texture-memory-of-the-sgx545)),
+also at a LOD or with a bias of the program's own, and so are a vertex's reads.
+Gradients, loads, stores and the phases that wait for a visibility test have run
+there, too. Not yet compared there are reads with gradients of the program's own, the
+mix with a border's colour, the integer blends, and a phase that waits for culling.
+
+A program that loads constants has no instructions of ours on either core. On
+SGX545 one that had some would need a load and a fence before them.
+
+#### Phases
+
+An SGX545 program is a chain of phases. The first instruction of each is a
+`PHASE`, which says where the next one begins, what it waits for and how many
+temporaries it has. `END` closes a phase,
+not the program: the chain ends where a `PHASE` waits for `LAST`. The place is
+an instruction's number in the program, to which the draw adds the program's own.
+Only instruction 0 holds one: a program has two phases at most, and its branches
+are relative.
+
+A branch that instances take differently needs them to run in turn. Else the first
+of four decides for all. The task's word says so for the first phase
+(`per_instance`), and bit 13 of a `PHASE` for the one after it. Ours leaves the bit
+clear, as only first phases have branches.
+
+- **Vertex program**: the body and the emit to the vertex buffer, then, after the
+  vertices are culled, the emit to the MTE.
+- **Pixel program**: one phase. With a discard, an alpha test or a depth output
+  there are two: the body up to the visibility test, then, after its answer, the
+  colour. Without a colour to write the second is one empty `PHASE`.
+
+Temporaries end with their phase. The colour goes to the second one in pa0, as on
+SGX535, and a blend takes temporaries of the second phase's own. The model of the
+USE follows the chain and clears the temporaries between two phases.
+
 ### Operations and numerical scope
 
 The table lists what each path can construct and how far that construction is
@@ -90,7 +164,7 @@ integrated today.
 | --- | --- | --- |
 | Vertex backend | Float ALU, reciprocal/root/log/exp, comparisons, Boolean logic and selects; loops, indexed arrays, scratch memory and texture reads; direct attributes and CB0 constants | GPU execution for accepted triangle, line and point draws; a named refusal skips the draw. |
 | Fragment backend | Float ALU, comparisons/selects, derivatives, uniform flow and isolated varying loops, texture operations, colour/depth/discard outputs and epilogues | GPU draws admit the backend's programs with the bounded samplers, varyings and output state in [Graphics](../mesa/draw-state.md#fragment-state-and-blits). Library features beyond those are not screen capabilities. |
-| Fixed window programs | Two fixed sequences: a solid fill and a colour form (below) | Built by the raster for its scenes; no NIR reaches them. |
+| Fixed window programs | Two fixed sequences: a solid fill and a colour form (below) | Built for the frame writer's own kinds of draw; no NIR reaches them. |
 | Instruction/PDS codecs | Typed fields, checked register/code spans and deterministic word emission | Codecs neither allocate resources nor submit GPU work. |
 
 Some published screen capabilities name operations that still refuse at draw
@@ -102,10 +176,9 @@ precision modes or instruction combinations.
 
 ## Fixed window programs
 
-The raster builds its scenes' fragment programs without a compiler.
+The frame writer's own kinds of draw take their fragment programs without a compiler.
 `src/raster/sgx535_window_programs.c` encodes two fixed instruction sequences
-with `sgx535_use_encode`. Their C structures are internal interfaces; the kernel
-receives BOs and register entries.
+with `sgx535_use_encode`.
 
 | Program | Contract |
 | --- | --- |
@@ -113,8 +186,8 @@ receives BOs and register entries.
 | Colour | The colour, TC0's four F32 components, in PRIMARY 0/1/2/3, clamped and packed. |
 | Code-bank/PDS link | Full code extent inside a 512-KiB bank; code start, task entry and last byte lie in one 32-KiB block, with the entry 16-byte aligned. |
 
-The request carries no program. Its no-input interpolation selects the solid
-program, any other the colour program (`sgx535_mesh.h`).
+A solid draw has no input and takes the solid program, any other the colour program
+(`enum poulsback_frame_shade`).
 
 `tests/unit/test_sgx535_window_programs.c` pins the words of both as literals.
 

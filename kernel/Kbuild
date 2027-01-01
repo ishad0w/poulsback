@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+#
+# The module's one object list. tools/build-kernel.py stages every source flat in one directory,
+# which takes the place of Linux's drivers/gpu/drm/gma500 (docs/development/building.md).
+
+obj-$(CONFIG_DRM_GMA500) += poulsback.o
+
+# kernel/gma500/: the display side, a copy of Linux's gma500 changed in 2026 by ishad0w and the
+# poulsback contributors. Each file keeps its own copyright notice and licence.
+poulsback-y += \
+	backlight.o cdv_device.o cdv_intel_crt.o cdv_intel_display.o cdv_intel_hdmi.o \
+	framebuffer.o gem.o gma_device.o gma_display.o gtt.o \
+	intel_bios.o intel_gmbus.o intel_i2c.o mid_bios.o oaktrail_crtc.o oaktrail_device.o \
+	oaktrail_lvds.o oaktrail_lvds_i2c.o power.o psb_device.o psb_drv.o psb_intel_display.o \
+	psb_intel_lvds.o psb_intel_modes.o psb_intel_sdvo.o psb_irq.o
+poulsback-$(CONFIG_ACPI) += opregion.o
+# The console: Linux 6.1 has the driver restore it at the last close, later series do so themselves.
+ifeq ($(VERSION).$(PATCHLEVEL),6.1)
+poulsback-y += fbdev_6_1.o
+else
+poulsback-y += fbdev.o
+endif
+
+poulsback-own := \
+	poulsback_gpu.o poulsback_sgx.o poulsback_engine.o poulsback_mk.o poulsback_overlap.o poulsback_teardown.o \
+	poulsback_context.o poulsback_scene.o poulsback_submit.o poulsback_regtable.o \
+	poulsback_twod.o sgx535_2d_encoder.o poulsback_file.o poulsback_bo.o poulsback_bo_use.o \
+	poulsback_colour.o poulsback_wcpool.o poulsback_vm.o poulsback_vm_layout.o \
+	poulsback_code_check.o poulsback_display.o poulsback_framebuffer.o poulsback_hdmi.o \
+	poulsback_overlay.o poulsback_overlay_regs.o poulsback_island.o \
+	poulsback_display_psb_source.o sgx535_debug.o poulsback_metrics.o sgx535_source_epoch.o \
+	poulsback_gem_hold.o poulsback_gem_object.o poulsback_display_gate.o poulsback_atomic.o \
+	poulsback_connector.o poulsback_lvds.o poulsback_acpi_backlight.o poulsback_lid.o \
+	poulsback_irq.o poulsback_engine_power.o poulsback_chip_power.o poulsback_tunnel_creek.o \
+	poulsback_sleep.o sgx535_engine_irq.o sgx535_engine121.o sgx545_engine.o sgx535_use_code_bank.o \
+	sgx535_spm.o sgx545_spm.o poulsback_cpu_power_control.o poulsback_msvdx_hw.o poulsback_msvdx_fw.o \
+	poulsback_video.o msvdx_proto.o msvdx_s3.o msvdx_validate.o
+poulsback-y += $(poulsback-own)
+$(foreach object,$(poulsback-own),$(eval CFLAGS_$(object) += -Werror=unused-value))
+
+ccflags-y += -I$(src) -fstack-usage
+ccflags-y += -ffile-prefix-map=$(src)=/poulsback-kernel
+ccflags-y += -ffile-prefix-map=$(abspath $(src))=/poulsback-kernel
+# POULSBACK_SELFCHECK, the release and the caller's flags, which the staging writes.
+include $(src)/build.mk

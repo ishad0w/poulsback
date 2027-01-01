@@ -2,11 +2,11 @@
 # SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 # SPDX-License-Identifier: MIT
 
-# Run in the pinned i386 Mesa build image at the graphics output directory.
+# Run in the pinned Mesa build image of the target's architecture at the graphics output directory.
 set -eu
 export PYTHONPATH=/tool
 export PYTHONDONTWRITEBYTECODE=1
-# Build parameters (docs/development/building.md#mesa); a release build sets none of them.
+# Build parameters (docs/development/building.md#mesa); a release build sets none but POULSBACK_ARCH.
 # POULSBACK_MESA_NDEBUG: Mesa's b_ndebug, true for a release; false keeps Mesa's assertions.
 # POULSBACK_MESA_SELFCHECK: -Dpoulsback-selfcheck, false for a release; true builds the
 #   self-check driver and fixtures.
@@ -15,6 +15,7 @@ export PYTHONDONTWRITEBYTECODE=1
 #   driver without link-time optimisation.
 # POULSBACK_MESA_TARGETS: ninja targets (space-separated); when set, only they are built of the
 #   product and the script ends after them, before the fixtures and the staging.
+# POULSBACK_ARCH: the architecture (tools/build_targets.py), i686 if unset.
 # POULSBACK_BUILD_TARGETS: tools/build_targets.py, by default the one of this script's tree.
 boolean() {
     case $2 in
@@ -68,7 +69,7 @@ order=$PWD/mesa-order.ld
 sed 's/^\( *\)\*(\.text\.\([^ ]*\) .*)$/&\n\1*(.text.hot.\2 .text.hot.\2.*)/' \
     "$(dirname -- "$0")/mesa-order.ld" >"$order"
 # The library $1 has the listed functions side by side, 630 KiB of them and not a stray few, and
-# copies with libc's memcpy (I686_CPU_FLAGS in build_targets.py).
+# copies with libc's memcpy (the CPU flags in build_targets.py).
 check_library() {
     size=$(readelf -SW "$1" | sed -n 's/.* \.text\.first *PROGBITS *[0-9a-f]* [0-9a-f]* \([0-9a-f]*\) .*/\1/p')
     test $((0x${size:-0})) -ge 524288 || {
@@ -190,10 +191,12 @@ fi
 # The glvnd vendor "poulsback": libEGL/libGLX vendor libraries, the GBM backend
 # and the DRIL stub find the private libgallium through their RUNPATH.
 build "$1"
-# The libglvnd entrypoint patch fixture and the loader fixture, whose ledger dump
-# tiles this Mesa's pipe_caps, run on every release build.
-python3 -m mesonbuild.mesonmain test -C mesa-build --no-rebuild --print-errorlogs \
-    poulsback-glvnd-patch poulsback-loader-refusal
+# The libglvnd entrypoint patch fixture (only i386 has that patch) and the loader fixture, whose
+# ledger dump tiles this Mesa's pipe_caps, run on every release build.
+fixtures=poulsback-loader-refusal
+test "${POULSBACK_ARCH:-i686}" != i686 || fixtures="poulsback-glvnd-patch $fixtures"
+# shellcheck disable=SC2086  # the fixture list splits at spaces
+python3 -m mesonbuild.mesonmain test -C mesa-build --no-rebuild --print-errorlogs $fixtures
 DESTDIR=$PWD/mesa-install python3 -m mesonbuild.mesonmain install -C mesa-build --no-rebuild --quiet
 
 # The runtime, relative to the target's library directory (egl_vendor.d goes

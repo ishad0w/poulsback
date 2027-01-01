@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "sgx535_mte_state.h"
+#include "sgx535_use_encode.h"
 #include "sgx535_vertex_use.h"
 
 #include <string.h>
@@ -47,37 +48,14 @@ uint32_t sgx535_mte_record(const struct sgx535_mte_state *s, uint32_t mask,
     return header ? n : 0;
 }
 
-/* MOVS DOUTD of DS0 0 and 1; MOVS DOUTU of DS0 2, 3 and DS1 0; HALT. DOUTU0 waits for the PDS DMA
- * (21). */
-#define TASK_DOUTD UINT32_C(0x07030223)
-#define TASK_DOUTU UINT32_C(0x07040345)
-#define TASK_HALT UINT32_C(0xaf000000)
-#define DOUTU0_DMA (UINT32_C(1) << 21)
-
-bool sgx535_mte_task(uint32_t address, uint32_t count, uint32_t link,
-                     uint32_t words[SGX535_MTE_TASK_WORDS])
-{
-    if (!words || !count || count > SGX535_MTE_EMIT_COUNT)
-        return false;
-    memset(words, 0, SGX535_MTE_TASK_WORDS * sizeof(uint32_t));
-    words[0] = address;
-    words[1] = count - 1u;
-    words[2] = link | DOUTU0_DMA;
-    words[SGX535_MTE_TASK_DATA_WORDS] = TASK_DOUTD;
-    words[SGX535_MTE_TASK_DATA_WORDS + 1u] = TASK_DOUTU;
-    words[SGX535_MTE_TASK_DATA_WORDS + 2u] = TASK_HALT;
-    return true;
-}
-
 bool sgx535_mte_emit_program(uint32_t count, uint32_t words[4])
 {
+    const struct sgx535_use_instruction emit = {
+        .opcode = SGX535_USE_EMITST, .end = 1, .immediate = count};
     struct sgx535_vertex_use_projection move;
-    if (!words || sgx535_vertex_use_project(count, &move) != SGX535_VERTEX_USE_OK ||
-        move.instruction_count != 2)
+    if (!words || sgx535_vertex_use_project(SGX_USE_SGX535, count, &move) != SGX535_VERTEX_USE_OK ||
+        move.instruction_count != 2 || sgx535_use_encode(&emit, &words[2]) != SGX535_USE_OK)
         return false;
-    words[0] = move.words[0];
-    words[1] = move.words[1];
-    words[2] = UINT32_C(0xa0200000) | count << 7; /* emitst.end.freep */
-    words[3] = UINT32_C(0xfb274000);
+    memcpy(words, move.words, 2u * sizeof(uint32_t));
     return true;
 }

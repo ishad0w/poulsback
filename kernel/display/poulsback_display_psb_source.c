@@ -155,8 +155,9 @@ bool poulsback_display_psb_source_retained(struct drm_device *dev)
 	       READ_ONCE(p->poulsback_display_owners[1]);
 }
 
-/* The scanline is read right after the one PIPExFRAMEPIXEL read that gives both counters. All zero
- * for a disabled pipe. The caller keeps the display powered. */
+/* The scanline is read right after the one PIPExFRAMEPIXEL read that gives both counters; on
+ * Cedarview the frame count is PIPExFRAMEHIGH alone. All zero for a disabled pipe. The caller keeps
+ * the display powered. */
 struct psb_pipe_position {
 	u32 frame, pixel, scanline, conf;
 	bool enabled;
@@ -166,6 +167,7 @@ static int psb_pipe_position(struct drm_device *dev, u32 pipe, struct psb_pipe_p
 	u32 conf_reg = pipe ? PIPEBCONF : PIPEACONF;
 	u32 high_reg = pipe ? PIPEBFRAMEHIGH : PIPEAFRAMEHIGH;
 	u32 low_reg = pipe ? PIPEBFRAMEPIXEL : PIPEAFRAMEPIXEL;
+	bool high_alone = to_drm_psb_private(dev)->ops->max_vblank_count == PIPE_FRAME_HIGH_MASK;
 	u32 high, low, scanline, again, tries;
 	*at = (struct psb_pipe_position){};
 	/* A disabled pipe's other registers may hang the machine (HW-DISP-001). */
@@ -180,9 +182,10 @@ static int psb_pipe_position(struct drm_device *dev, u32 pipe, struct psb_pipe_p
 		scanline = REGISTER_READ(dev, conf_reg - 8);
 		again = REGISTER_READ(dev, high_reg) & PIPE_FRAME_HIGH_MASK;
 		if (high == again) {
-			at->frame =
-				(high << 8 | (low & PIPE_FRAME_LOW_MASK) >> PIPE_FRAME_LOW_SHIFT) &
-				0xffffff;
+			at->frame = high;
+			if (!high_alone)
+				at->frame = high << 8 |
+					    (low & PIPE_FRAME_LOW_MASK) >> PIPE_FRAME_LOW_SHIFT;
 			at->pixel = low & PIPE_PIXEL_MASK;
 			at->scanline = scanline;
 			return 0;
@@ -239,24 +242,6 @@ static u32 psb_legacy_pixformat(const struct drm_framebuffer *fb)
 	return fb->format->cpp[0] == 2 ? DISPPLANE_16BPP : DISPPLANE_32BPP_NO_ALPHA;
 }
 
-/* The chip's regmap must name the plane registers this file writes. Checked before any is
- * touched. */
-static int psb_owner_regmap(const struct poulsback_display_owner *o)
-{
-	const struct psb_offset *map = &to_drm_psb_private(o->window.dev)->regmap[o->pipe];
-	bool psb = IS_PSB(o->window.dev);
-	if (map->cntr != (o->pipe ? DSPBCNTR : DSPACNTR) ||
-	    map->base !=
-		    (psb ? (o->pipe ? DSPBBASE : DSPABASE) : (o->pipe ? DSPBSURF : DSPASURF)) ||
-	    (!psb && map->linoff != (o->pipe ? DSPBLINOFF : DSPALINOFF)) ||
-	    map->stride != (o->pipe ? DSPBSTRIDE : DSPASTRIDE) ||
-	    map->size != (o->pipe ? DSPBSIZE : DSPASIZE) ||
-	    map->src != (o->pipe ? PIPEBSRC : PIPEASRC) ||
-	    map->conf != (o->pipe ? PIPEBCONF : PIPEACONF))
-		return POULSBACK_ERRSITE(-EXDEV);
-	return 0;
-}
-
 /* words[1..6], PIPECONF last (HW-DISP-001). */
 static void psb_plane_read(struct drm_device *dev, const struct psb_offset *map, u32 *words)
 {
@@ -268,29 +253,28 @@ static void psb_plane_read(struct drm_device *dev, const struct psb_offset *map,
 	words[6] = REGISTER_READ(dev, map->conf);
 }
 
-/* Whether words[1..6] show legacy in mode on pipe, from pan bytes into it: Poulsbo's base includes
- * them, Oak Trail's DSPxLINOFF adds them to DSPxSURF (HW-GMA600-007). Oak Trail's plane takes its
- * size from PIPESRC, so DSPxSIZE is not checked there. */
+/* Whether words[1..6] show legacy in mode on pipe, from pan bytes into it: the base
+ * includes them, but on a plane_surf chip DSPxLINOFF adds them to DSPxSURF (HW-GMA600-007). Such a
+ * plane takes its size from PIPESRC, so DSPxSIZE is not checked there. */
 static bool psb_words_show(struct drm_device *dev, u32 pipe, const u32 *words, u32 linoff,
 			   const struct drm_framebuffer *legacy, u32 pan,
 			   const struct drm_display_mode *mode)
 {
 	u32 offset = to_psb_gem_object(legacy->obj[0])->offset;
-	bool psb = IS_PSB(dev);
+	bool surf = to_drm_psb_private(dev)->ops->plane_surf;
 	return (words[1] & BIT(31)) && (words[6] & BIT(31)) &&
 	       (words[1] & DISPPLANE_SEL_PIPE_MASK) ==
 		       (pipe ? DISPPLANE_SEL_PIPE_B : DISPPLANE_SEL_PIPE_A) &&
 	       (words[1] & DISPPLANE_PIXFORMAT_MASK) == psb_legacy_pixformat(legacy) &&
 	       words[3] == legacy->pitches[0] &&
-	       (!psb ||
+	       (surf ||
 		words[4] == ((u32)(mode->vdisplay - 1) << 16 | (u32)(mode->hdisplay - 1))) &&
 	       words[5] == ((u32)(mode->hdisplay - 1) << 16 | (u32)(mode->vdisplay - 1)) &&
-	       words[2] == (psb ? offset + pan : offset) && (psb || linoff == pan);
+	       words[2] == (surf ? offset : offset + pan) && (!surf || linoff == pan);
 }
 
 /* In a mode set (remode) the plane's present words may be another's, so the recorded ones are those
- * gma500's legacy mode set writes. On Oak Trail PGETBL_CTL's enable bit may read 0 after gma500
- * sets it, so only the GTT's base is compared (HW-GMA600-008). */
+ * gma500's legacy mode set writes. */
 static int psb_owner_words(struct poulsback_display_owner *o, bool remode)
 {
 	struct drm_device *dev = o->window.dev;
@@ -298,9 +282,10 @@ static int psb_owner_words(struct poulsback_display_owner *o, bool remode)
 	const struct psb_offset *map = &p->regmap[o->pipe];
 	const struct drm_display_mode *mode = &o->mode;
 	u32 *words = o->words;
-	bool psb = IS_PSB(dev);
-	/* The table in use: pge_ctl keeps the firmware's word (HW-TNC-005). */
-	u32 root = psb ? p->pge_ctl | _PSB_PGETBL_ENABLED : (u32)p->gtt.gtt_phys_start;
+	bool surf = p->ops->plane_surf;
+	/* The table in use, which pge_ctl need not name: it keeps the firmware's word (HW-TNC-005). */
+	u32 root = (p->gtt.gtt_phys_start | (p->pge_ctl & ~(u32)PAGE_MASK) | _PSB_PGETBL_ENABLED) &
+		   p->ops->pgetbl_mask;
 	int ret, idx;
 	ret = poulsback_display_enter(&o->window, &idx);
 	if (ret)
@@ -319,9 +304,9 @@ static int psb_owner_words(struct poulsback_display_owner *o, bool remode)
 		psb_plane_read(dev, map, words);
 	}
 	o->conf_seen = words[6];
-	if ((psb ? words[0] : words[0] & (u32)PAGE_MASK) != root ||
+	if ((words[0] & p->ops->pgetbl_mask) != root ||
 	    (!remode &&
-	     !psb_words_show(dev, o->pipe, words, psb ? 0 : REGISTER_READ(dev, map->linoff),
+	     !psb_words_show(dev, o->pipe, words, surf ? REGISTER_READ(dev, map->linoff) : 0,
 			     o->legacy, 0, mode))) {
 		drm_info(
 			dev,
@@ -358,7 +343,8 @@ static bool psb_plane_lost(struct drm_crtc *crtc, const struct drm_plane_state *
 				  (ps->src_x >> 16) * fb->format->cpp[0];
 			psb_plane_read(dev, map, words);
 			lost = !psb_words_show(dev, pipe, words,
-					       IS_PSB(dev) ? 0 : REGISTER_READ(dev, map->linoff),
+					       p->ops->plane_surf ? REGISTER_READ(dev, map->linoff)
+								  : 0,
 					       fb, pan, mode);
 			if (lost)
 				drm_info(
@@ -440,13 +426,12 @@ static int psb_owner_create(struct drm_crtc *crtc, struct drm_framebuffer *legac
 	o->crtc = crtc;
 	o->pipe = to_gma_crtc(crtc)->pipe;
 	o->legacy = legacy;
-	ret = psb_owner_regmap(o);
-	if (!ret && legacy) {
+	if (legacy) {
 		o->mode = crtc->mode;
 		o->stride = legacy->pitches[0];
 		ret = psb_owner_words(o, remode);
 		o->format = o->words[1] & DISPPLANE_PIXFORMAT_MASK;
-		o->linoff_unread = remode && !IS_PSB(dev);
+		o->linoff_unread = remode && p->ops->plane_surf;
 	}
 	if (!ret && !try_module_get(THIS_MODULE))
 		ret = POULSBACK_ERRSITE(-ENODEV);
@@ -547,7 +532,9 @@ static int psb_flip_refs(struct drm_crtc *crtc, u32 *refs)
 }
 /* target is the vblank count that proves the store latched. The tail may run past it before the arm
  * (another pipe's mode set, an overlay load's wait): the event then goes out at once and the
- * release is queued. Takes over release and both vblank references. */
+ * release is queued. Cedarview's count steps before the latch, on the last visible line, but DRM's
+ * count waits that line out (psb_intel_crtc_get_scanout_position). Takes over release and both
+ * vblank references. */
 static void psb_flip_arm(struct drm_crtc *crtc, u32 pipe, struct drm_pending_vblank_event *event,
 			 struct psb_flip_release *release, u64 target)
 {
@@ -677,7 +664,7 @@ static int psb_owner_store(struct poulsback_display_owner *o, struct drm_framebu
 	if (light) {
 		saved[0] = ioread32(p->vdc_reg + map->stride);
 		saved[1] = ioread32(p->vdc_reg + map->cntr);
-		if (!IS_PSB(dev))
+		if (p->ops->plane_surf)
 			saved[2] = ioread32(p->vdc_reg + map->linoff);
 	}
 	if (restride) {
@@ -694,9 +681,9 @@ static int psb_owner_store(struct poulsback_display_owner *o, struct drm_framebu
 			ret = POULSBACK_ERRSITE(-EIO);
 		o->format = format;
 	}
-	/* Oak Trail's plane fetches at DSPSURF + LINOFF (HW-GMA600-007), and a light pipe's LINOFF
-	 * may still hold the last legacy pan. */
-	if (!ret && light && !IS_PSB(dev)) {
+	/* A plane_surf chip fetches at DSPxSURF + DSPxLINOFF (HW-GMA600-007), and a light pipe's
+	 * LINOFF may still hold the last legacy pan. */
+	if (!ret && light && p->ops->plane_surf) {
 		iowrite32(0, p->vdc_reg + map->linoff);
 		if (ioread32(p->vdc_reg + map->linoff))
 			ret = POULSBACK_ERRSITE(-EIO);
@@ -707,7 +694,7 @@ static int psb_owner_store(struct poulsback_display_owner *o, struct drm_framebu
 	if (ret && light) {
 		iowrite32(saved[0], p->vdc_reg + map->stride);
 		iowrite32(saved[1], p->vdc_reg + map->cntr);
-		if (!IS_PSB(dev))
+		if (p->ops->plane_surf)
 			iowrite32(saved[2], p->vdc_reg + map->linoff);
 	} else if (ret) {
 		if (restride)
@@ -754,7 +741,10 @@ static int psb_owner_store_dark(struct poulsback_display_owner *o, u32 *frame)
 }
 
 /* -EAGAIN until the frame count is two past stored: the store latches at the next vblank, and that
- * frame is the last one read from the old buffer (HW-DISP-004, -005). */
+ * frame is the last one read from the old buffer (HW-DISP-004, -005). Cedarview's count steps on the
+ * last visible line, just before the latch, and not after the blank: one step can still find that
+ * line fetched, and after a store that missed the latch the last line of a whole frame more. The
+ * second step comes a frame later, wherever the store fell. */
 static int psb_owner_frames_after(struct poulsback_display_owner *o, u32 stored)
 {
 	struct drm_device *dev = o->window.dev;
@@ -765,7 +755,8 @@ static int psb_owner_frames_after(struct poulsback_display_owner *o, u32 stored)
 		return ret;
 	ret = psb_pipe_position(dev, o->pipe, &at);
 	ret = poulsback_display_exit(&o->window, idx, ret);
-	if (!ret && (!at.enabled || ((at.frame - stored) & 0xffffff) < 2))
+	if (!ret && (!at.enabled ||
+		     ((at.frame - stored) & to_drm_psb_private(dev)->ops->max_vblank_count) < 2))
 		ret = -EAGAIN;
 	return ret;
 }
@@ -905,9 +896,9 @@ int poulsback_display_psb_mode_base(struct drm_crtc *crtc, struct drm_framebuffe
 		u32 stride = fb->pitches[0], base = poulsback_display_offset(m), linoff;
 		wmb();
 		iowrite32(stride, p->vdc_reg + map->stride);
-		/* On Oak Trail LINOFF is also written where it was never read: under a late owner,
+		/* LINOFF is also written where it was never read: under a late owner,
 		 * and under one created in a mode set. */
-		if (turn || o->rotated || ((!o->legacy || o->linoff_unread) && !IS_PSB(crtc->dev)))
+		if (turn || o->rotated || ((!o->legacy || o->linoff_unread) && p->ops->plane_surf))
 			(void)psb_turn_writes(o, turn, stride, base, cntr, &linoff);
 		else
 			iowrite32(base, p->vdc_reg + map->base);
@@ -1127,13 +1118,11 @@ void poulsback_display_psb_finish(struct drm_device *dev)
 	}
 }
 
-/* Only Oak Trail's pipe A turns 180 degrees (HW-GMA600-009): the vendor's Poulsbo code never sets
- * the bit, so its meaning there is not known; on Tunnel Creek it is not tried (HW-TNC-004). */
 int poulsback_display_psb_plane_init(struct drm_plane *primary, int pipe)
 {
 	/* The overlay is 1 and the cursor 2: the core wants a zpos on every plane or on none. */
 	int ret = drm_plane_create_zpos_immutable_property(primary, 0);
-	if (ret || IS_PSB(primary->dev) || IS_TNC(primary->dev) || pipe)
+	if (ret || !(to_drm_psb_private(primary->dev)->ops->rotate_mask & BIT(pipe)))
 		return ret;
 	return drm_plane_create_rotation_property(primary, DRM_MODE_ROTATE_0,
 						  DRM_MODE_ROTATE_0 | DRM_MODE_ROTATE_180);
@@ -1142,7 +1131,8 @@ int poulsback_display_psb_plane_init(struct drm_plane *primary, int pipe)
 bool poulsback_display_psb_borrowed(const struct drm_plane_state *ps)
 {
 	const struct drm_framebuffer *fb = ps ? ps->fb : NULL;
-	return poulsback_framebuffer_is_object(fb) && IS_PSB(fb->dev) &&
+	return poulsback_framebuffer_is_object(fb) &&
+	       to_drm_psb_private(fb->dev)->ops->overlay == POULSBACK_OVERLAY_POULSBO &&
 	       fb->format->format == DRM_FORMAT_XRGB8888 &&
 	       (ps->src_w != ps->crtc_w << 16 || ps->src_h != ps->crtc_h << 16);
 }
@@ -2072,8 +2062,8 @@ static bool psb_display_show_pipe(struct seq_file *f, struct drm_device *dev, u3
 	stride = enabled ? REGISTER_READ(dev, map->stride) : 0;
 	src = enabled ? REGISTER_READ(dev, map->src) : 0;
 	base = enabled ? REGISTER_READ(dev, map->base) : 0;
-	/* On Poulsbo DSPxLINOFF is DSPxBASE. */
-	if (enabled && !IS_PSB(dev)) {
+	/* Without plane_surf DSPxLINOFF is DSPxBASE. */
+	if (enabled && p->ops->plane_surf) {
 		size = REGISTER_READ(dev, map->size);
 		linoff = REGISTER_READ(dev, map->linoff);
 	}
@@ -2129,7 +2119,7 @@ static bool psb_display_show_pipe(struct seq_file *f, struct drm_device *dev, u3
 	seq_printf(f, "pipe%u PIPECONF 0x%08x\npipe%u DSPCNTR 0x%08x\npipe%u DSPSTRIDE %u\n", pipe,
 		   conf, pipe, cntr, pipe, stride);
 	seq_printf(f, "pipe%u PIPESRC 0x%08x\npipe%u DSPBASE 0x%08x\n", pipe, src, pipe, base);
-	if (!IS_PSB(dev)) {
+	if (p->ops->plane_surf) {
 		seq_printf(f, "pipe%u DSPSIZE 0x%08x DSPLINOFF 0x%08x\n", pipe, size, linoff);
 		seq_printf(f, "pipe%u PIPESTAT 0x%08x rotate180 %d\n", pipe, stat,
 			   o ? o->rotated : 0);
@@ -2213,10 +2203,10 @@ void poulsback_display_psb_priority_fini(struct drm_device *dev)
 	p->poulsback_display_priority_set = false;
 }
 
-/* gma500's DSPARB 0x3f3e leaves Poulsbo's overlay one or two cachelines: a busy memory bus then
- * starves a scaled overlay until it stops loading images (HW-OVL-007). Poulsbo takes EMGD's split
- * and priority. */
-void poulsback_display_psb_fifo(struct drm_device *dev)
+/* Poulsbo's update_wm. gma500's DSPARB 0x3f3e leaves its overlay one or two cachelines: a busy
+ * memory bus then starves a scaled overlay until it stops loading images (HW-OVL-007). It takes
+ * EMGD's split and priority, whichever pipes run. */
+void poulsback_display_psb_fifo(struct drm_device *dev, struct drm_crtc *crtc)
 {
 	REG_WRITE(DSPARB, PSB_DSPARB_EMGD);
 	poulsback_display_psb_priority(dev);
@@ -2225,10 +2215,10 @@ void poulsback_display_psb_fifo(struct drm_device *dev)
 /* As they are, with a pipe on. DSPFW1-6 are not Poulsbo's watermarks. */
 static void psb_display_show_fifo(struct seq_file *f, struct drm_device *dev)
 {
-	static const u32 regs[] = {DSPARB,	     DSPFW1,	  DSPFW2,      DSPFW3,
-				   DSPFW4,	     DSPFW5,	  DSPFW6,      DSPCHICKENBIT,
-				   PSB_FW_BLC1,	     PSB_FW_BLC2, PSB_FW_BLC3, FW_BLC_SELF,
-				   PSB_MI_ARB_STATE, PSB_G_DEBUG};
+	const u32 fw4 = to_drm_psb_private(dev)->ops->dspfw4 ?: DSPFW4;
+	const u32 regs[] = {DSPARB,	 DSPFW1,      DSPFW2,		DSPFW3,	     fw4,
+			    fw4 + 4,	 fw4 + 8,     DSPCHICKENBIT,	PSB_FW_BLC1, PSB_FW_BLC2,
+			    PSB_FW_BLC3, FW_BLC_SELF, PSB_MI_ARB_STATE, PSB_G_DEBUG};
 	u32 v[ARRAY_SIZE(regs)], i;
 	int ret;
 	if (!gma_power_begin(dev, false)) {

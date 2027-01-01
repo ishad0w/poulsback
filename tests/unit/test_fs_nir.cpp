@@ -70,6 +70,7 @@ extern "C" {
 #include "poulsback_vertex.h"
 #undef _Static_assert
 #include "sgx535_loop_budget.h"
+#include "sgx535_pixel_pds.h"
 #include "sgx535_use_sim.h"
 }
 #include <algorithm>
@@ -796,7 +797,7 @@ static uint32_t constant_word(const struct sgx535_fs_constant *c, const Inputs &
     case SGX535_FS_CONSTANT_LITERAL:
         return c->value;
     case SGX535_FS_CONSTANT_TEXTURE:
-        return 0x7e000000u | (c->value & ~(SGX535_FS_TEXTURE_EXPLICIT | 3u));
+        return 0x7e000000u | (c->value & ~SGX535_FS_TEXTURE_EXPLICIT);
     case SGX535_FS_CONSTANT_TEXSIZE:
         return bits(in.textures->at(c->value >> 2).size[c->value & 3u]);
     case SGX535_FS_CONSTANT_FRAG_Y:
@@ -843,30 +844,21 @@ static bool load(struct sgx535_sim *sim, const struct sgx535_fs_nir *ir,
         sim->pixel[lane].g16 = in.back[lane];
         for (uint32_t t = 0; t < p->iteration_count; t++) {
             const struct sgx535_fs_iteration *it = &p->iteration[t];
-            unsigned issue = it->douti >> 12 & 15u;
             for (unsigned c = 0; c < it->dwords; c++) {
                 uint32_t value;
                 if (it->texture) {
-                    /* DOUTI names a TC; the varying's slot is the one that iterates from it
-                     * (a packed colour takes no TC, so TC and slot can differ). */
-                    unsigned slot = 0;
-                    while (slot < SGX535_FS_MAX_VARYINGS &&
-                           !(ir->key.varying[slot].components && !ir->key.varying[slot].packed &&
-                             sgx535_fs_tc(&ir->key, slot) == (it->douti & 15u)))
-                        slot++;
-                    assert(slot < SGX535_FS_MAX_VARYINGS);
-                    unsigned loc = ir->varying_location[slot], first = ir->varying_component[slot];
+                    unsigned loc = ir->varying_location[it->varying],
+                             first = ir->varying_component[it->varying];
                     float coord[3] = {in.varying[lane][loc][first],
                                       in.varying[lane][loc][first + 1u], 0};
                     value = texel(in.textures, it->sampler, 0, coord, 2);
-                } else if (issue == 13)
+                } else if (it->source == SGX535_FS_FROM_POSITION)
                     value = bits(in.window[lane][c]);
-                else if (issue < SGX535_FS_MAX_VARYINGS && ir->guest[issue].component &&
-                         c == ir->guest[issue].component)
-                    value = bits(in.varying[lane][ir->guest[issue].location][0]);
+                else if (ir->guest[it->varying].component && c == ir->guest[it->varying].component)
+                    value = bits(in.varying[lane][ir->guest[it->varying].location][0]);
                 else
-                    value = bits(in.varying[lane][ir->varying_location[issue]]
-                                           [ir->varying_component[issue] + c]);
+                    value = bits(in.varying[lane][ir->varying_location[it->varying]]
+                                           [ir->varying_component[it->varying] + c]);
                 sim->pixel[lane].pa[it->pa + c] = value;
             }
         }
@@ -1125,7 +1117,7 @@ static void compile_pair(const char *directory, unsigned glsl_version, const cha
     if (!nir)
         std::fprintf(stderr, "%s: %s\n", fragment, why.c_str());
     assert(nir);
-    enum sgx535_fs_status status = sgx535_fs_from_nir(nir, &ir);
+    enum sgx535_fs_status status = sgx535_fs_from_nir(SGX_USE_SGX535, nir, &ir);
     if (status != SGX535_FS_OK)
         std::fprintf(stderr, "%s: the backend refused: %s\n", fragment, ir.reason);
     assert(status == SGX535_FS_OK);
@@ -1250,8 +1242,8 @@ static void check_three_component_slots_are_uvst()
                 continue;
             assert(slots < 4 && slots < body.iteration_count && v.components == c.want[slots]);
             const struct sgx535_fs_iteration &it = body.iteration[slots++];
-            assert(!it.texture && (it.douti >> 12 & 15u) == s &&
-                   (it.douti >> 22 & 3u) + 1u == v.components);
+            assert(!it.texture && it.source == SGX535_FS_FROM_TC + s && it.varying == s &&
+                   it.components == v.components);
             assert(it.dwords == v.components && it.pa == pa);
             flat += v.interp == SGX535_FS_FLAT;
             pa = (pa + v.components + 1u) & ~1u;
@@ -1332,11 +1324,12 @@ static void check_point_coord_is_tc0()
             assert(slots || ir.varying_location[0] == VARYING_SLOT_PNTC);
             if (c.texture)
                 assert(body.iteration_count == 1 && body.iteration[0].texture &&
-                       body.iteration[0].douti == 0x0c00f100u);
+                       sgx535_pixel_pds_douti(&body.iteration[0], false) == 0x0c00f100u);
             else {
                 const struct sgx535_fs_iteration &it = body.iteration[slots];
-                assert(slots < body.iteration_count && !it.texture && (it.douti >> 12 & 15u) == s &&
-                       (it.douti >> 22 & 3u) + 1u == v.components);
+                assert(slots < body.iteration_count && !it.texture &&
+                       it.source == SGX535_FS_FROM_TC + s && it.varying == s &&
+                       it.components == v.components);
                 assert(it.dwords == v.components && it.pa == pa);
             }
             slots++;
@@ -2587,7 +2580,8 @@ static void check_vertex_loop_trips()
         remove_pair(directory);
         assert(nir && vertex_stage);
         std::memset(&vp, 0, sizeof(vp));
-        const bool compiled = sgx535_nir_vertex_ir(vertex_stage, &vp) == SGX535_VERTEX_OK;
+        const bool compiled =
+            sgx535_nir_vertex_ir(SGX_USE_SGX535, vertex_stage, &vp) == SGX535_VERTEX_OK;
         const uint32_t ten = 10;
         if (!compiled || vp.trips.count != k.loops || vp.trips.known != !!k.tops ||
             (k.tops && sgx535_loop_tops(&vp.trips, &ten, 1) != k.tops)) {
@@ -2715,7 +2709,8 @@ static void check_packable_varyings()
         compile_pair(directory, set.version, vertex.c_str(), fragment.c_str(), ir, body);
         screen_varying_limits = want_vertex = false;
         std::memset(&vp, 0, sizeof(vp));
-        assert(vertex_stage && sgx535_nir_vertex_ir(vertex_stage, &vp) == SGX535_VERTEX_OK);
+        assert(vertex_stage &&
+               sgx535_nir_vertex_ir(SGX_USE_SGX535, vertex_stage, &vp) == SGX535_VERTEX_OK);
     }
     remove_pair(directory);
 }
@@ -2752,9 +2747,9 @@ static void check_spill_plan()
         std::memset(&ir, 0, sizeof(ir));
         std::memset(&vp, 0, sizeof(vp));
         if (vertex_case)
-            vs_status = sgx535_nir_vertex_ir(vertex_stage, &vp);
+            vs_status = sgx535_nir_vertex_ir(SGX_USE_SGX535, vertex_stage, &vp);
         else
-            fs_status = sgx535_fs_from_nir(nir, &ir);
+            fs_status = sgx535_fs_from_nir(SGX_USE_SGX535, nir, &ir);
     };
     auto chain = [](const char *v, unsigned n) {
         std::string body;
@@ -2907,7 +2902,8 @@ static void check_split_pairs()
     assert(body.iteration_count == 2);
     for (unsigned t = 0; t < 2; t++)
         assert(body.iteration[t].texture && body.iteration[t].sampler == t &&
-               body.iteration[t].douti == (0x0c00f100u | t) && body.iteration[t].pa == t);
+               sgx535_pixel_pds_douti(&body.iteration[t], false) == (0x0c00f100u | t) &&
+               body.iteration[t].pa == t);
     for (const auto &c : kept) {
         compile_pair(directory, c.version, c.vertex, c.fragment, ir, body);
         /* the precondition: the linker packed the pair into one four-component slot, so the
@@ -3006,7 +3002,7 @@ static int link_verdict(const char *name, nir_shader *fragment, nir_shader *vert
     bool failed = false;
     std::string line = std::string("LINK ") + name + ": fragment ";
     poulsback_nir_finalize_fragment(fragment);
-    struct poulsback_fragment *f = poulsback_fragment_create(fragment, &refusal);
+    struct poulsback_fragment *f = poulsback_fragment_create(SGX_USE_SGX535, fragment, &refusal);
     if (f) {
         line += "runs";
         poulsback_fragment_destroy(f);
@@ -3019,7 +3015,7 @@ static int link_verdict(const char *name, nir_shader *fragment, nir_shader *vert
     line += "; vertex ";
     refusal = nullptr;
     struct poulsback_vertex_shader *v =
-        vertex ? poulsback_vertex_shader_create(vertex, &refusal) : nullptr;
+        vertex ? poulsback_vertex_shader_create(SGX_USE_SGX535, vertex, &refusal) : nullptr;
     if (v && (refusal = poulsback_vertex_shader_trial(v))) {
         poulsback_vertex_shader_destroy(v);
         v = nullptr;
@@ -3138,12 +3134,12 @@ static bool load_vertex(struct sgx535_sim *sim, const struct poulsback_vertex_sh
         return false;
     for (uint32_t k = 0; k < p.constant_count; k++)
         if (p.constant[k].kind == SGX535_VERTEX_TEXTURE)
-            sim->sa[k] = 0x7e000000u | (p.constant[k].value >> 2) << 4;
+            sim->sa[k] = 0x7e000000u | (p.constant[k].value >> 2) << 4 | (p.constant[k].value & 3u);
         else if (p.constant[k].kind == SGX535_VERTEX_STATE &&
                  p.constant[k].value >> 16 == SGX535_FS_CONSTANT_TEXTURE)
             /* a plane's: the unit and the plane */
             sim->sa[k] =
-                0x7e000000u | (p.constant[k].value & 0xffffu & ~(SGX535_FS_TEXTURE_EXPLICIT | 3u));
+                0x7e000000u | (p.constant[k].value & 0xffffu & ~SGX535_FS_TEXTURE_EXPLICIT);
         else if (p.constant[k].kind == SGX535_VERTEX_STATE &&
                  p.constant[k].value >> 16 == SGX535_FS_CONSTANT_TEXSIZE)
             sim->sa[k] = bits(
@@ -3226,7 +3222,7 @@ static bool link_vertex(const nir_shader *taken, struct poulsback_vertex_shader 
     if (!own)
         return false;
     const uint32_t memory_words = poulsback_vertex_shader_memory_bytes(vs, 0) / 4u;
-    const enum sgx535_vertex_status made = sgx535_nir_vertex_ir(taken, &first);
+    const enum sgx535_vertex_status made = sgx535_nir_vertex_ir(SGX_USE_SGX535, taken, &first);
     const unsigned shorter = 2u * SGX535_VERTEX_STEP_UNPACK;
     for (unsigned k = 0; k < shorter + 6u; k++) {
         enum sgx535_vertex_status status = made;
@@ -3236,12 +3232,14 @@ static bool link_vertex(const nir_shader *taken, struct poulsback_vertex_shader 
         else if (k == shorter)
             *p = first;
         else if (k == shorter + 1u)
-            status = sgx535_nir_vertex_ir_scratch(taken, SGX535_VERTEX_SCRATCH_F32, p);
-        else if (k == shorter + 2u)
-            status = sgx535_nir_vertex_ir_scratch(taken, SGX535_VERTEX_SCRATCH_ALL, p);
-        else
             status =
-                sgx535_nir_vertex_ir_last(taken, (enum sgx535_vertex_scratch)(k - shorter - 3u), p);
+                sgx535_nir_vertex_ir_scratch(SGX_USE_SGX535, taken, SGX535_VERTEX_SCRATCH_F32, p);
+        else if (k == shorter + 2u)
+            status =
+                sgx535_nir_vertex_ir_scratch(SGX_USE_SGX535, taken, SGX535_VERTEX_SCRATCH_ALL, p);
+        else
+            status = sgx535_nir_vertex_ir_last(SGX_USE_SGX535, taken,
+                                               (enum sgx535_vertex_scratch)(k - shorter - 3u), p);
         if (status != SGX535_VERTEX_OK || p->memory_words != memory_words)
             continue;
         const auto same = [&](const struct sgx535_vertex_nir_program *q) {
@@ -3303,7 +3301,7 @@ static struct poulsback_vertex_shader *create_vertex(nir_shader *nir, nir_shader
     }
     nir_lower_uniforms_to_ubo(taken, true, false);
     gl_nir_opts(taken); /* the adapter needs st/mesa's folded offsets */
-    return poulsback_vertex_shader_create(taken, &refusal);
+    return poulsback_vertex_shader_create(SGX_USE_SGX535, taken, &refusal);
 }
 /* FRAGMENT as a vertex program: its coordinate an attribute, its colour a texture coordinate. */
 struct VertexTwin {
@@ -3790,8 +3788,8 @@ int main(int argc, char **argv)
         nir_print_shader(nir, stderr);
     static struct sgx535_fs_nir ir;
     static struct sgx535_fs_program body;
-    enum sgx535_fs_status status =
-        sgx535_fs_from_nir_reserved(nir, reserved > 0 ? (uint32_t)reserved : 0u, &ir);
+    enum sgx535_fs_status status = sgx535_fs_from_nir_reserved(
+        SGX_USE_SGX535, nir, reserved > 0 ? (uint32_t)reserved : 0u, &ir);
     if (status != SGX535_FS_OK) {
         std::printf("SHADER %s: REFUSED adapter: %s\n", name, ir.reason);
         return require_admitted ? 1 : 0;

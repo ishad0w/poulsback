@@ -10,9 +10,8 @@
  * must be the recorded one, and every address field must lead to the recorded bytes, recursively,
  * wherever the writer placed them. The rest of a GPU draw's entry (its programs, constants,
  * vertices and indices) is test_frame_gpu.c's. The records in test_frame_reference.h, one scene
- * for each draw, were taken from this driver's own output when its frame states still came from a
- * separate scene constructor, whose words that output was compared with; they are no capture of a
- * GPU. The writer is shared, so later frames reuse its state and templates. The first frame is also
+ * for each draw, are this driver's own output; they are no capture of a GPU. The writer is
+ * shared, so later frames reuse its frame states and kinds of draw. The first frame is also
  * compared after flipping, in turn, a vertex word, the first word of the pixel event the raster
  * table names and in each of the writer's code BOs that a record reaches (its code arenas' chunks,
  * the frame state's programs) the first word the walk compared; each flip must be found. The one
@@ -165,7 +164,7 @@ static bool compare_regs(const struct ref_reg *p, uint32_t recorded,
 }
 /* ---- the frames ---- */
 
-enum { FLAT = SGX535_VARYING_FLAT_REPLICATED, SMOOTH = SGX535_VARYING_SMOOTH, SOLID = 0 };
+enum { FLAT = POULSBACK_FRAME_FLAT, SMOOTH = POULSBACK_FRAME_SMOOTH, SOLID = 0 };
 #define DRAWS 3u
 /* SOLID is a CPU draw of a uniform colour (no inputs: its own secondary program and event USE, its
  * own vertex USE), FLAT and SMOOTH GPU draws with a colour. The last draw is culled as CULL says.
@@ -176,15 +175,15 @@ static const struct frame {
     bool no_depth;
     uint32_t width, height, draws, input[DRAWS], cull;
 } frames[] = {
-    {"mixed", false, 64, 64, 3, {FLAT, SOLID, SMOOTH}, SGX535_WINDOW_MESH_CULL_CW},
-    {"mixed, no depth", true, 64, 64, 3, {FLAT, SOLID, SMOOTH}, SGX535_WINDOW_MESH_CULL_CW},
+    {"mixed", false, 64, 64, 3, {FLAT, SOLID, SMOOTH}, POULSBACK_FRAME_CULL_CW},
+    {"mixed, no depth", true, 64, 64, 3, {FLAT, SOLID, SMOOTH}, POULSBACK_FRAME_CULL_CW},
     {"solid first", false, 64, 64, 3, {SOLID, FLAT, SMOOTH}, 0},
-    {"solid last", false, 64, 64, 2, {SMOOTH, SOLID}, SGX535_WINDOW_MESH_CULL_CCW},
+    {"solid last", false, 64, 64, 2, {SMOOTH, SOLID}, POULSBACK_FRAME_CULL_CCW},
     {"solid", false, 64, 64, 1, {SOLID}, 0},
-    {"flat", false, 64, 64, 1, {FLAT}, SGX535_WINDOW_MESH_CULL_CCW},
-    {"solid, clockwise", false, 64, 64, 1, {SOLID}, SGX535_WINDOW_MESH_CULL_CW},
-    {"flat, clockwise", false, 64, 64, 1, {FLAT}, SGX535_WINDOW_MESH_CULL_CW},
-    {"smooth", false, 64, 64, 1, {SMOOTH}, SGX535_WINDOW_MESH_CULL_CCW},
+    {"flat", false, 64, 64, 1, {FLAT}, POULSBACK_FRAME_CULL_CCW},
+    {"solid, clockwise", false, 64, 64, 1, {SOLID}, POULSBACK_FRAME_CULL_CW},
+    {"flat, clockwise", false, 64, 64, 1, {FLAT}, POULSBACK_FRAME_CULL_CW},
+    {"smooth", false, 64, 64, 1, {SMOOTH}, POULSBACK_FRAME_CULL_CCW},
     {"smooth, no depth", true, 64, 64, 1, {SMOOTH}, 0},
     {"solid 1x1", false, 1, 1, 1, {SOLID}, 0},
     {"smooth 63x17", false, 63, 17, 1, {SMOOTH}, 0},
@@ -200,15 +199,14 @@ static const struct frame {
 };
 #define FRAMES (sizeof(frames) / sizeof(frames[0]))
 
-static poulsback_frame_shape draws[DRAWS];
+static struct poulsback_frame_shape draws[DRAWS];
 static void make(const struct frame *s)
 {
     for (unsigned i = 0; i < s->draws; i++) {
-        struct sgx535_window_mesh_request *m = &draws[i].scene.foreground;
         draws[i] = shape(s->input[i]);
-        m->width = s->width;
-        m->height = s->height;
-        m->cull = i == s->draws - 1u ? s->cull : 0;
+        draws[i].width = s->width;
+        draws[i].height = s->height;
+        draws[i].cull = i == s->draws - 1u ? s->cull : 0;
         draws[i].no_depth = s->no_depth;
     }
 }
@@ -373,7 +371,7 @@ int main(void)
     struct poulsback_frame_bo pds[2], vertices[2];
     unsigned runs = 0;
     fake_reset();
-    CHECK(!poulsback_frame_writer_create(&ops, &w));
+    CHECK(!poulsback_frame_writer_create(&ops, SGX_USE_SGX535, &w));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, 4096, &source));
     for (unsigned i = 0; i < 2; i++) {
         CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_PDS, POULSBACK_FRAME_PDS_BYTES, &pds[i]));

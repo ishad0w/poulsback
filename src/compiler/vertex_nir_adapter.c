@@ -1417,17 +1417,18 @@ static bool jump(struct work *w, const nir_jump_instr *j)
     }
     return place(w, br, &at) && leave(w, at);
 }
-/* The SA registers of SAMPLER's three state words, appended together once (OUT: the first; sa0 in a
+/* The SA registers of SAMPLER's state words, appended together once (OUT: the first; sa0 in a
  * counting attempt). */
 static bool texture_words(struct work *w, uint32_t sampler, uint32_t *out)
 {
     const struct sgx535_vertex_nir_program *p = w->p;
+    const uint32_t words = sgx_use_target[p->core].sampler_words;
     struct sgx535_vertex_source word;
-    for (uint32_t k = 0; k < 3u; k++)
+    for (uint32_t k = 0; k < words; k++)
         if (!constant(w, SGX535_VERTEX_TEXTURE, sampler << 2 | k, &word))
             return false;
-    *out = word.index >= 2u && p->constant[word.index].kind == SGX535_VERTEX_TEXTURE
-               ? word.index - 2u
+    *out = word.index >= words - 1u && p->constant[word.index].kind == SGX535_VERTEX_TEXTURE
+               ? word.index - (words - 1u)
                : 0;
     return true;
 }
@@ -2140,6 +2141,7 @@ enum array_reads {
 /* STRIDES: selects take a loop's stride. LOCAL: the arrays in the scratch area.
  * LAST: every other program was refused, so this one may fill a page. */
 struct attempt {
+    uint8_t core;
     enum array_reads arrays;
     bool strides, last;
     enum sgx535_vertex_scratch local;
@@ -2169,6 +2171,7 @@ static enum sgx535_vertex_status vertex_ir(const struct nir_shader *source,
     if (!source || !out || source->info.stage != MESA_SHADER_VERTEX)
         return SGX535_VERTEX_INVALID;
     memset(out, 0, offsetof(struct sgx535_vertex_nir_program, instruction));
+    out->core = attempt.core;
     /* The MTE maps every position through the viewport, so a window-space one
      * (TGSI_PROPERTY_VS_WINDOW_SPACE_POSITION) goes to the draw module. */
     if (source->info.vs.window_space_position) {
@@ -2288,6 +2291,8 @@ static enum sgx535_vertex_status vertex_ir(const struct nir_shader *source,
     ok = read_vertex(&w, impl);
     if (ok && w.excess)
         ok = refuse(&w, constant_refusal);
+    if (ok && !sgx535_vertex_nir_attributes_fit(out))
+        ok = refuse(&w, "attributes on this GPU");
     ralloc_free(s);
     free(w.spill);
     account->excess = w.excess;
@@ -2342,11 +2347,11 @@ static enum sgx535_vertex_status retry_registers(enum sgx535_vertex_status statu
     return vertex_spill(source, out, true, attempt);
 }
 
-static enum sgx535_vertex_status vertex_attempts(const struct nir_shader *source,
+static enum sgx535_vertex_status vertex_attempts(uint8_t core, const struct nir_shader *source,
                                                  struct sgx535_vertex_nir_program *out,
                                                  enum sgx535_vertex_scratch local)
 {
-    struct attempt attempt = {ARRAYS_FETCHED, false, false, local};
+    struct attempt attempt = {core, ARRAYS_FETCHED, false, false, local};
     enum sgx535_vertex_status status = vertex_spill(source, out, false, attempt);
     /* a branch reads a memory word: the arrays become selects */
     const bool all_selects =
@@ -2376,29 +2381,32 @@ static bool has_array(const struct nir_shader *source, enum sgx535_vertex_scratc
         nir_var_shader_temp) if (scratch_adds(var->type, scratch)) return true;
     return false;
 }
-enum sgx535_vertex_status sgx535_nir_vertex_ir_scratch(const struct nir_shader *source,
+enum sgx535_vertex_status sgx535_nir_vertex_ir_scratch(uint8_t core,
+                                                       const struct nir_shader *source,
                                                        enum sgx535_vertex_scratch arrays,
                                                        struct sgx535_vertex_nir_program *out)
 {
     if (source && out && source->info.stage == MESA_SHADER_VERTEX && !has_array(source, arrays)) {
         memset(out, 0, offsetof(struct sgx535_vertex_nir_program, instruction));
+        out->core = core;
         out->refusal = "no array for scratch";
         return SGX535_VERTEX_UNSUPPORTED;
     }
-    return vertex_attempts(source, out, arrays);
+    return vertex_attempts(core, source, out, arrays);
 }
 
-enum sgx535_vertex_status sgx535_nir_vertex_ir(const struct nir_shader *source,
+enum sgx535_vertex_status sgx535_nir_vertex_ir(uint8_t core, const struct nir_shader *source,
                                                struct sgx535_vertex_nir_program *out)
 {
-    enum sgx535_vertex_status status = vertex_attempts(source, out, SGX535_VERTEX_SCRATCH_NONE);
+    enum sgx535_vertex_status status =
+        vertex_attempts(core, source, out, SGX535_VERTEX_SCRATCH_NONE);
     struct sgx535_vertex_nir_program *scratch;
     if (status != SGX535_VERTEX_UNSUPPORTED)
         return status;
     /* The trees were refused: the F32 arrays a non-constant index reaches in the instance's
      * scratch area. The trees' refusal stays unless this one is kept. */
     scratch = malloc(sizeof(*scratch));
-    if (scratch && sgx535_nir_vertex_ir_scratch(source, SGX535_VERTEX_SCRATCH_F32, scratch) ==
+    if (scratch && sgx535_nir_vertex_ir_scratch(core, source, SGX535_VERTEX_SCRATCH_F32, scratch) ==
                        SGX535_VERTEX_OK) {
         memcpy(out, scratch, sgx535_vertex_nir_bytes(scratch));
         status = SGX535_VERTEX_OK;
@@ -2437,7 +2445,8 @@ sgx535_nir_vertex_ir_shorter(const struct nir_shader *source,
                              const struct sgx535_vertex_nir_program *first, bool scratch,
                              enum sgx535_vertex_step step, struct sgx535_vertex_nir_program *out)
 {
-    struct attempt attempt = {first->all_selects ? ARRAYS_CONDITIONS : ARRAYS_FETCHED, true, false,
+    struct attempt attempt = {first->core, first->all_selects ? ARRAYS_CONDITIONS : ARRAYS_FETCHED,
+                              true, false,
                               scratch ? SGX535_VERTEX_SCRATCH_F32 : SGX535_VERTEX_SCRATCH_NONE};
     enum sgx535_vertex_status status;
     if (!first->all_selects && !first->unused_strides)
@@ -2455,10 +2464,10 @@ sgx535_nir_vertex_ir_shorter(const struct nir_shader *source,
     return status;
 }
 
-enum sgx535_vertex_status sgx535_nir_vertex_ir_last(const struct nir_shader *source,
+enum sgx535_vertex_status sgx535_nir_vertex_ir_last(uint8_t core, const struct nir_shader *source,
                                                     enum sgx535_vertex_scratch scratch,
                                                     struct sgx535_vertex_nir_program *out)
 {
-    const struct attempt attempt = {ARRAYS_FETCHED, true, true, scratch};
+    const struct attempt attempt = {core, ARRAYS_FETCHED, true, true, scratch};
     return retry_registers(vertex_spill(source, out, false, attempt), source, out, attempt);
 }

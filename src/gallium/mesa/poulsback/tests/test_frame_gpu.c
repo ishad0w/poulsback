@@ -9,8 +9,8 @@
  * draw's SECONDARY STATEs to its PDS, constant block and nop.end, its
  * INDEXLIST to the index buffer and vertex PDS, the vertex PDS to each
  * element's address and the vertex program's words; the BO list names every
- * buffer read. A GPU draw's STATE equals the CPU draw's (one template), the
- * flat draw's template iterates its colour at vertex 2, and a draw that would
+ * buffer read. A GPU draw's STATE equals the CPU draw's (one kind), the
+ * flat draw's kind iterates its colour at vertex 2, and a draw that would
  * overflow the BO list is refused without changing the frame.
  *
  * usage: poulsback-frame-gpu */
@@ -20,6 +20,7 @@
 #include "poulsback_selfcheck.h"
 #include "sgx535_mte_state.h"
 #include "sgx535_pds_use_link.h"
+#include "sgx535_pixel_event.h"
 #include "sgx535_pixel_pds.h"
 #include "sgx535_texture_words.h"
 #include "sgx535_vertex.h"
@@ -114,8 +115,9 @@ static struct sgx535_vertex_code many_temps(unsigned temps)
             .opcode = SGX535_VERTEX_MOV,
             .output = (int8_t)c,
             .source = {{SGX535_VERTEX_VALUE, 0, 0, (uint16_t)last}}};
-    CHECK(sgx535_vertex_encode_within(ir, count, 4, SGX535_VERTEX_TEMPS, SGX535_VERTEX_USUAL_CODE,
-                                      NULL, &encoded) == SGX535_VERTEX_OK &&
+    CHECK(sgx535_vertex_encode_within(SGX_USE_SGX535, ir, count, 4, SGX535_VERTEX_TEMPS,
+                                      SGX535_VERTEX_USUAL_CODE, NULL,
+                                      &encoded) == SGX535_VERTEX_OK &&
           encoded.temps == temps);
     return encoded;
 }
@@ -174,7 +176,6 @@ static void check_indexlist(const uint32_t *entry, uint32_t count, uint64_t inde
  * (DOUTU to the program's words, its iterations with the last marked) and
  * the SECONDARY program (CONSTANTS into sa0, then nop.end), with the DMS
  * word for them. */
-#define PDS_EXEC_BASE 0x20000000u
 static uint64_t state_task_va(const uint32_t *entry)
 {
     return (uint64_t)(entry[0] & 0x0fffffffu) << 4;
@@ -243,7 +244,7 @@ static void check_pixel_groups(const struct sgx535_mte_state *state,
         CHECK(!(f->isp_groups >> g & 1u) ||
               rec.words[sgx535_mte_group_offset((enum sgx535_mte_group)g)] == f->isp[g]);
     CHECK(sgx535_pixel_pds_dms(f->primary, f->temps, f->constant_count, &dms) && pds[1] == dms);
-    pixel = PDS_EXEC_BASE + ((uint64_t)(pds[2] & 0xffffffu) << 4);
+    pixel = SGX535_FRAME_PDS_EXEC_BASE + ((uint64_t)(pds[2] & 0xffffffu) << 4);
     CHECK(!(pixel & 31u));
     /* without a pixel program (no colour written): nop.end */
     if (!f->instruction_count)
@@ -257,8 +258,9 @@ static void check_pixel_groups(const struct sgx535_mte_state *state,
     if (f->texture_mask == 1u && f->iteration_count == 1u) {
         CHECK((f->iteration[0] >> 12 & 15u) == 15u);
         CHECK(word_at(pixel + 8) == (f->iteration[0] | 1u << 11));
-        CHECK(word_at(pixel + 16) == f->texture[0][0] && word_at(pixel + 20) == f->texture[0][1] &&
-              word_at(pixel + 48) == f->texture[0][2]);
+        CHECK(word_at(pixel + 16) == f->texture[0].word[0] &&
+              word_at(pixel + 20) == f->texture[0].word[1] &&
+              word_at(pixel + 48) == f->texture[0].word[2]);
     } else {
         for (uint32_t k = 0; k < f->iteration_count; k++) /* DS0 dword 2k + 2 */
             CHECK(word_at(pixel + 4u * (2u * k + 2u)) ==
@@ -268,7 +270,7 @@ static void check_pixel_groups(const struct sgx535_mte_state *state,
         CHECK(pds[0] == 0);
         return;
     }
-    sec = PDS_EXEC_BASE + ((uint64_t)(pds[0] & 0xffffffu) << 4);
+    sec = SGX535_FRAME_PDS_EXEC_BASE + ((uint64_t)(pds[0] & 0xffffffu) << 4);
     CHECK(!(sec & 31u));
     CHECK(!memcmp(fake_bytes(word_at(sec), f->constant_count * 4u), f->constants,
                   f->constant_count * 4u));
@@ -328,6 +330,15 @@ static const uint32_t *pbe_words(const struct poulsback_frame_bo *pds, uint64_t 
     CHECK(!"the PBE words");
     return NULL;
 }
+#define EVENT_BYTES (4u * SGX535_FRAME_EVENT_WORDS)
+/* Where the pixel event's PDS program of JOB lies in its PDS buffer. */
+static uint32_t event_at(const struct poulsback_frame_job *job)
+{
+    for (uint32_t i = 0; i < job->raster_count; i++)
+        if (job->raster[i].offset == 0xa5c)
+            return job->raster[i].bo_offset;
+    abort();
+}
 static const uint8_t *ta_stream(const struct poulsback_frame_job *job)
 {
     for (uint32_t i = 0; i < job->ta_count; i++)
@@ -357,9 +368,9 @@ static bool pds_holds(uint32_t value)
  * DOUTT the unit's words, the BO in the list, TC0 of two components. */
 static void load_program(void)
 {
-    struct poulsback_fragment *f = poulsback_fragment_create_load();
+    struct poulsback_fragment *f = poulsback_fragment_create_load(SGX_USE_SGX535);
     struct poulsback_fragment_texture t = {
-        .words = {0x11u, 0x22u, 0x33u}, .width = 8, .height = 4, .handle = 77};
+        .words = {{0x11u, 0x22u, 0x33u}}, .width = 8, .height = 4, .handle = 77};
     struct poulsback_fragment_state s = {.height = 4,
                                          .isp = {.front_ccw = 1, .colormask = 15},
                                          .key = {.colormask = 15},
@@ -375,8 +386,8 @@ static void load_program(void)
     CHECK(x && !refusal);
     for (uint32_t i = 0; x && i < x->iteration_count; i++)
         if (x->texture_mask >> i & 1u) {
-            CHECK(x->texture[i][0] == 0x11u && x->texture[i][1] == 0x22u &&
-                  x->texture[i][2] == 0x33u);
+            CHECK(x->texture[i].word[0] == 0x11u && x->texture[i].word[1] == 0x22u &&
+                  x->texture[i].word[2] == 0x33u);
             reads++;
         }
     CHECK(reads == 1 && x->texture_bo_count == 1 && x->texture_bo[0] == 77 && !x->has_viewport);
@@ -388,10 +399,10 @@ static void load_program(void)
         const uint32_t generation = x->generation;
         x = poulsback_fragment_draw(f, &s, &refusal);
         CHECK(x && x->generation == generation);
-        t.words[0] = 0x44u;
+        t.words.word[0] = 0x44u;
         x = poulsback_fragment_draw(f, &s, &refusal);
         CHECK(x && x->generation == generation + 1u);
-        t.words[0] = 0x11u;
+        t.words.word[0] = 0x11u;
         x = poulsback_fragment_draw(f, &s, &refusal);
         CHECK(x && x->generation == generation + 2u);
     }
@@ -414,13 +425,12 @@ static void sampled_load_frame(struct poulsback_frame_writer *w,
                                uint32_t pitch, uint32_t sampler_word, bool no_depth)
 {
     struct poulsback_frame_bo code_bo, object, cont_code, cont_object, target, depth;
-    poulsback_frame_shape s = shape(SGX535_WINDOW_MESH_NO_INPUT);
-    struct sgx535_window_mesh_request *m = &s.scene.foreground;
+    struct poulsback_frame_shape s = shape(POULSBACK_FRAME_SOLID);
     struct poulsback_frame_job job;
     uint8_t ta[28 + 44 + 12]; /* mask, one draw, terminate */
     uint32_t old_zls = 0, old_background = 0;
 
-    m->width = m->height = size;
+    s.width = s.height = size;
     s.no_depth = no_depth;
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_CODE, 4096, &code_bo));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_PARAMETER, 4096, &object));
@@ -506,27 +516,26 @@ static void mixed_height_frame(struct poulsback_frame_writer *w,
 {
     struct poulsback_frame_bo target, depth;
     struct poulsback_frame_job job;
-    poulsback_frame_shape s = shape(SGX535_WINDOW_MESH_NO_INPUT);
-    struct sgx535_window_mesh_request *m = &s.scene.foreground;
+    struct poulsback_frame_shape s = shape(POULSBACK_FRAME_SOLID);
     struct sgx535_engine121_scene scene;
     struct sgx535_texture_layout colour_layout;
     const struct sgx535_texture_sampler nearest = {
         .wrap = {SGX535_WRAP_CLAMP_TO_EDGE, SGX535_WRAP_CLAMP_TO_EDGE}};
     const struct sgx535_texture_view view = {0};
     uint32_t width, height, zls = 0, depth_refs = 0;
-    uint32_t doutt[3];
+    struct sgx_texture_words words;
     uint64_t depth_bytes;
-    m->width = 256;
-    m->height = 192;
+    s.width = 256;
+    s.height = 192;
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, 1024u * colour_height, &target));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_DEPTH, 1024u * depth_height, &depth));
     CHECK(sgx535_texture_layout_init(&colour_layout, SGX535_TEXTURE_2D, SGX535_TEXEL_B8G8R8A8_UNORM,
                                      256, colour_height, 1, 0, true) == SGX535_TEXTURE_OK);
     CHECK(colour_layout.level_pitch[0] == 1024 && colour_layout.size == 1024u * colour_height &&
           colour_layout.size <= target.size);
-    CHECK(sgx535_texture_words(&colour_layout, &nearest, &view, (uint32_t)target.gpu_va, doutt) ==
+    CHECK(sgx535_texture_words(&colour_layout, &nearest, &view, (uint32_t)target.gpu_va, &words) ==
           SGX535_TEXTURE_OK);
-    CHECK(doutt[1] == (colour_height == 256 ? 0x6c0ff0ffu : 0x6c0ff0bfu));
+    CHECK(words.word[1] == (colour_height == 256 ? 0x6c0ff0ffu : 0x6c0ff0bfu));
     begin_slot(w, pds, stream);
     poulsback_frame_load(w, NULL, NULL);
     CHECK(!prepared_draw_gpu(w, &s, draw));
@@ -555,7 +564,7 @@ static void mixed_height_frame(struct poulsback_frame_writer *w,
     fake_free(NULL, &target);
 }
 
-/* Both physical layouts reuse one 192x192 template, alternating with an
+/* Both physical layouts reuse one 192x192 frame state, alternating with an
  * equal-size control to detect a cached pitch being changed in place. */
 static void mixed_axes_frame(struct poulsback_frame_writer *w, const struct poulsback_frame_bo *pds,
                              const struct poulsback_frame_bo *stream,
@@ -568,10 +577,9 @@ static void mixed_axes_frame(struct poulsback_frame_writer *w, const struct poul
     static const unsigned order[] = {0, 1, 2, 0};
     struct poulsback_frame_bo colour[3], depth[3];
     struct poulsback_frame_job job;
-    poulsback_frame_shape s = shape(SGX535_WINDOW_MESH_NO_INPUT);
-    struct sgx535_window_mesh_request *m = &s.scene.foreground;
+    struct poulsback_frame_shape s = shape(POULSBACK_FRAME_SOLID);
     struct sgx535_engine121_scene scene;
-    m->width = m->height = 192;
+    s.width = s.height = 192;
     CHECK(sgx535_engine121_scene_build(192, 192, &scene) == SGX535_ENGINE121_OK);
     CHECK(scene.words[5] == 0x0000b00bu && scene.words[6] == 0x000bf0bfu);
     for (unsigned i = 0; i < 3; i++) {
@@ -579,16 +587,16 @@ static void mixed_axes_frame(struct poulsback_frame_writer *w, const struct poul
             .wrap = {SGX535_WRAP_CLAMP_TO_EDGE, SGX535_WRAP_CLAMP_TO_EDGE}};
         const struct sgx535_texture_view view = {0};
         struct sgx535_texture_layout layout;
-        uint32_t doutt[3];
+        struct sgx_texture_words words;
         CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, span[i], &colour[i]));
         CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_DEPTH, span[i], &depth[i]));
         CHECK(sgx535_texture_layout_init(&layout, SGX535_TEXTURE_2D, SGX535_TEXEL_B8G8R8A8_UNORM,
                                          pitch[i] / 4u, span[i] / pitch[i], 1, 0,
                                          true) == SGX535_TEXTURE_OK);
         CHECK(layout.level_pitch[0] == pitch[i] && layout.size == span[i]);
-        CHECK(sgx535_texture_words(&layout, &nearest, &view, (uint32_t)colour[i].gpu_va, doutt) ==
+        CHECK(sgx535_texture_words(&layout, &nearest, &view, (uint32_t)colour[i].gpu_va, &words) ==
               SGX535_TEXTURE_OK);
-        CHECK(doutt[1] == source[i]);
+        CHECK(words.word[1] == source[i]);
     }
     uint32_t built = 0;
     for (unsigned i = 0; i < sizeof(order) / sizeof(order[0]); i++) {
@@ -629,8 +637,8 @@ static void mixed_axes_frame(struct poulsback_frame_writer *w, const struct poul
     CHECK(poulsback_frame_end(w, &wide, &short_zs, &job) == -EINVAL);
     /* A different logical clip uses the same physical rows for both a
      * stored clear and a loaded render. */
-    m->width = 160;
-    m->height = 144;
+    s.width = 160;
+    s.height = 144;
     const struct poulsback_frame_buffer padded_zs = {depth[0].handle, 768, depth[0].gpu_va,
                                                      span[0]};
     for (unsigned load = 0; load < 2; load++) {
@@ -689,7 +697,7 @@ static const struct chain_role chain_roles[] = {
      * 0x640ff6; without stencil in S, SLOADEN gone, SSTOREEN stays: 0x640ff4 */
     {true, true, false, 0x00640ff6u, 0x00640ff4u, "ASASA", "ASAAA"},
 };
-/* The same sizes without a chain: the template's store (and, loading, the load), both
+/* The same sizes without a chain: the frame's store (and, loading, the load), both
  * formats the attachment's (0x50000): 0x4000d0 + 0xf00 + 0x50000 = 0x450fd0; + 0x200026. */
 static const uint32_t ordinary_word[2] = {0x00450fd0u, 0x00650ff6u};
 
@@ -704,7 +712,7 @@ static bool same_job(const struct poulsback_frame_job *a, const struct poulsback
 }
 /* One frame ended as a job: loading (the previous content) or not, in CHAIN or not. */
 static int chain_end(struct poulsback_frame_writer *w, const struct poulsback_frame_bo *pds,
-                     const struct poulsback_frame_bo *stream, const poulsback_frame_shape *s,
+                     const struct poulsback_frame_bo *stream, const struct poulsback_frame_shape *s,
                      const struct poulsback_frame_gpu_draw *draw, bool previous,
                      const struct poulsback_frame_depth_chain *chain,
                      const struct poulsback_frame_buffer *target,
@@ -791,10 +799,9 @@ static void depth_chain_frames(struct poulsback_frame_writer *w,
         const uint32_t pitch = g->depth_stride ? g->depth_stride / 4u : g->size;
         const uint32_t extent = pitch / 16u - 1u;
         struct poulsback_frame_bo colour, depth;
-        poulsback_frame_shape s = shape(SGX535_WINDOW_MESH_NO_INPUT);
-        struct sgx535_window_mesh_request *m = &s.scene.foreground;
+        struct poulsback_frame_shape s = shape(POULSBACK_FRAME_SOLID);
         struct poulsback_frame_job ref[2], job, other;
-        m->width = m->height = g->size;
+        s.width = s.height = g->size;
         CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, g->target_stride * g->size, &colour));
         CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_DEPTH,
                           poulsback_frame_scratch_bytes(pitch, g->size, false), &depth));
@@ -866,7 +873,7 @@ static void depth_chain_frames(struct poulsback_frame_writer *w,
                 const struct poulsback_frame_depth_chain good = {
                     scratch.handle, bytes, pitch, g->size, stencil, true, true};
                 struct poulsback_frame_depth_chain bad = good;
-                poulsback_frame_shape plain = s;
+                struct poulsback_frame_shape plain = s;
                 CHECK(!chain_end(w, pds, stream, &s, draw, true, &good, &target, &zs, &other));
                 /* a scratch that is loaded in a frame that does not load its colour (this
                  * keeps a job's load bits those of its frame: load_scratch adds none) */
@@ -912,18 +919,18 @@ static void depth_chain_frames(struct poulsback_frame_writer *w,
 /* ---- region frames: a part that drew only the window's corner (docs/internals/mesa/frames.md#region-frames) ---- */
 
 /* SHAPE resized: WIDTH x HEIGHT with that window's default viewport. */
-static poulsback_frame_shape sized(uint32_t interpolation, uint32_t width, uint32_t height)
+static struct poulsback_frame_shape sized(uint32_t interpolation, uint32_t width, uint32_t height)
 {
-    poulsback_frame_shape r = shape(interpolation);
-    struct sgx535_window_mesh_request *m = &r.scene.foreground;
-    m->width = width;
-    m->height = height;
+    struct poulsback_frame_shape r = shape(interpolation);
+    r.width = width;
+    r.height = height;
     return r;
 }
 /* One loading frame of the GPU draw and a CPU object (clip-space quad VERTICES, W from W) into
  * TARGET and DEPTH (CHAIN when given); the object's vertices as the writer left them in OUT. */
 static int region_end(struct poulsback_frame_writer *w, const struct poulsback_frame_bo *pds,
-                      const struct poulsback_frame_bo *stream, const poulsback_frame_shape *s,
+                      const struct poulsback_frame_bo *stream,
+                      const struct poulsback_frame_shape *s,
                       const struct poulsback_frame_gpu_draw *draw, const float vertices[6][4],
                       const struct poulsback_frame_buffer *target,
                       const struct poulsback_frame_buffer *depth,
@@ -966,8 +973,8 @@ static void region_frames(struct poulsback_frame_writer *w, const struct poulsba
                           const struct poulsback_frame_bo *stream,
                           const struct poulsback_frame_gpu_draw *draw)
 {
-    const poulsback_frame_shape window = sized(SGX535_WINDOW_MESH_NO_INPUT, 1280, 800),
-                                corner = sized(SGX535_WINDOW_MESH_NO_INPUT, 512, 512);
+    const struct poulsback_frame_shape window = sized(POULSBACK_FRAME_SOLID, 1280, 800),
+                                       corner = sized(POULSBACK_FRAME_SOLID, 512, 512);
     /* rect_object's quad of pixels [0, 512) x [0, 512): in the window's NDC, and the region's */
     const float x1 = 2.0f * 512.0f / 1280.0f - 1.0f, bottom = 1.0f - 2.0f * 512.0f / 800.0f;
     const float in_window[6][4] = {{-1, bottom, .5f, 1}, {x1, bottom, .5f, 1}, {x1, 1, .5f, 1},
@@ -1016,7 +1023,7 @@ static void region_frames(struct poulsback_frame_writer *w, const struct poulsba
      * a depthless frame built at 512 x 512 into the window's pitch (asked as a region of its own
      * size, which ends whole: only a region's depthless frame takes a wider pitch). */
     {
-        poulsback_frame_shape flat = window, flat_corner = corner;
+        struct poulsback_frame_shape flat = window, flat_corner = corner;
         flat.no_depth = flat_corner.no_depth = true;
         const struct poulsback_frame_buffer none = {scratch.handle, 0, scratch.gpu_va, scratch.size,
                                                     .no_depth_load = true};
@@ -1051,7 +1058,7 @@ static void region_frames(struct poulsback_frame_writer *w, const struct poulsba
         /* a sampled draw alone: raster-only at the whole extent, the TA path as a region */
         {
             struct poulsback_frame_gpu_draw sd = *draw;
-            const struct poulsback_frame_sample sample = {{0x1400u, 0x0c000000u, colour.gpu_va},
+            const struct poulsback_frame_sample sample = {{{0x1400u, 0x0c000000u, colour.gpu_va}},
                                                           {0.0f, 1.0f, 0.0f, 1.0f}};
             struct poulsback_frame_job one;
             sd.sample = &sample;
@@ -1133,7 +1140,7 @@ static void terminate_record(const struct poulsback_frame_job *job, uint32_t out
 static uint32_t job_zls(const struct poulsback_frame_job *job)
 {
     for (uint32_t i = 0; i < job->raster_count; i++)
-        if (job->raster[i].offset == ZLSCTL)
+        if (job->raster[i].offset == 0x480)
             return job->raster[i].value;
     CHECK(0);
     return 0;
@@ -1155,7 +1162,7 @@ static void region_offset_frames(struct poulsback_frame_writer *w,
                                  const struct poulsback_frame_bo *stream,
                                  const struct poulsback_frame_gpu_draw *draw)
 {
-    poulsback_frame_shape window = sized(SGX535_WINDOW_MESH_NO_INPUT, 640, 480);
+    struct poulsback_frame_shape window = sized(POULSBACK_FRAME_SOLID, 640, 480);
     /* LEFT, TOP: a depthless frame's first tile. The frame to the far corner splits its tiles
      * into macrotiles at (((tiles + 1) / 2 + 3) & ~3): 304 x 160 at 12 x 8, 640 x 480 at
      * 20 x 16, 496 x 384 at 16 x 12. */
@@ -1296,7 +1303,7 @@ static void region_sampled_frames(struct poulsback_frame_writer *w,
                                   const struct poulsback_frame_bo *stream,
                                   const struct poulsback_frame_gpu_draw *draw)
 {
-    const poulsback_frame_shape window = sized(SGX535_WINDOW_MESH_NO_INPUT, 640, 480);
+    const struct poulsback_frame_shape window = sized(POULSBACK_FRAME_SOLID, 640, 480);
     static const struct {
         uint32_t width, height, sampler, u, x, y;
     } cases[] = {
@@ -1346,7 +1353,7 @@ static void region_sampled_frames(struct poulsback_frame_writer *w,
         }
     /* W is the frame's logical width, never stride / 4: 300 x 300 at 1280 B samples 300 texels at
      * U 1.0 (stride / 4 would give 320 texels, U 0.9375) */
-    const poulsback_frame_shape small = sized(SGX535_WINDOW_MESH_NO_INPUT, 300, 300);
+    const struct poulsback_frame_shape small = sized(POULSBACK_FRAME_SOLID, 300, 300);
     const struct poulsback_frame_buffer narrow = {colour.handle, 1280, colour.gpu_va, colour.size};
     begin_slot(w, pds, stream);
     poulsback_frame_continuation(w, &cont_code, &cont_object);
@@ -1357,6 +1364,70 @@ static void region_sampled_frames(struct poulsback_frame_writer *w,
         UINT64_C(0x20000000) + ((uint64_t)(word_at(object.gpu_va + 8u) & 0xffffffu) << 4);
     CHECK(job.width == 300 && word_at(primary + 12u) == 0x6c12b12bu &&
           word_at(object.gpu_va + 0x14u) == 0x3f800000u);
+    /* A frame without depth is a box of wider rows. The load, or the continuation, samples the
+     * box's columns of the whole rows, so its texture ends at the target's last row at the latest;
+     * the pixel back end starts at the box and steps by the rows. One pixel less in the buffer, or
+     * a box past the rows' end: no background for a load, no continuation. */
+    static const struct {
+        uint32_t row, rows, x, y, width, height;
+    } boxes[] = {
+        {640, 480, 0, 0, 320, 480},
+        {640, 480, 128, 64, 320, 256},
+        {640, 480, 320, 224, 320, 256},
+        {1376, 768, 1344, 736, 22, 32}, /* the last columns of 1366 */
+        {1376, 768, 1344, 736, 1, 32},
+        {2048, 256, 2016, 224, 32, 32},
+        {2048, 256, 32, 0, 1984, 256},
+    };
+    struct poulsback_frame_bo wide;
+    CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, 1376u * 4u * 768u, &wide));
+    for (unsigned i = 0; i < sizeof(boxes) / sizeof(boxes[0]); i++)
+        for (unsigned k = 0; k < 6; k++) {
+            const bool load = k & 1u, fits = k < 2;
+            const uint32_t pitch = boxes[i].row * 4u, first = boxes[i].y * pitch + boxes[i].x * 4u,
+                           groups = (boxes[i].x + boxes[i].width + 31u) / 32u * 32u - boxes[i].x;
+            const struct poulsback_frame_buffer part = {
+                wide.handle, pitch, wide.gpu_va + first,
+                k == 2 || k == 3 ? (boxes[i].height - 1u) * pitch + (groups - 1u) * 4u
+                                 : boxes[i].rows * pitch - first,
+                .column = k > 3 ? boxes[i].row - boxes[i].width + 1u : boxes[i].x};
+            const uint64_t at = load ? object.gpu_va : cont_object.gpu_va;
+            struct poulsback_frame_shape box =
+                sized(POULSBACK_FRAME_SOLID, boxes[i].width, boxes[i].height);
+            box.no_depth = true;
+            /* the frame itself needs its pixels alone */
+            const bool whole = groups != boxes[i].width || fits || k > 3;
+            begin_slot(w, pds, stream);
+            poulsback_frame_continuation(w, &cont_code, &cont_object);
+            poulsback_frame_load(w, load ? &code_bo : NULL, load ? &object : NULL);
+            CHECK(!prepared_draw_gpu(w, &box, draw));
+            const int e = poulsback_frame_end(w, &part, &zs, &job);
+            CHECK(e == (!whole ? -EINVAL : load && !fits ? -EOPNOTSUPP : 0));
+            if (!fits) {
+                CHECK(e || !job.continuation);
+                continue;
+            }
+            CHECK(job.width == boxes[i].width && job.height == boxes[i].height &&
+                  (load || (job.continuation & 0xffu) == job.bo_count));
+            const uint64_t program =
+                UINT64_C(0x20000000) + ((uint64_t)(word_at(at + 8u) & 0xffffffu) << 4);
+            const uint32_t from = word_at(program + 40u);
+            float u[2];
+            const uint32_t left = word_at(at + 0x0cu), right = word_at(at + 0x14u);
+            memcpy(&u[0], &left, sizeof(u[0]));
+            memcpy(&u[1], &right, sizeof(u[1]));
+            CHECK(word_at(program + 12u) ==
+                      (0x6c000000u | (boxes[i].row - 1u) << 12 | (boxes[i].height - 1u)) &&
+                  from == wide.gpu_va + boxes[i].y * pitch &&
+                  from + boxes[i].height * pitch <= wide.gpu_va + boxes[i].rows * pitch);
+            CHECK(u[0] * (float)boxes[i].row == (float)boxes[i].x &&
+                  u[1] * (float)boxes[i].row == (float)(boxes[i].x + boxes[i].width) &&
+                  word_at(at + 0x34u) == ((boxes[i].width + 1024u) << 20 | 0x4000u) &&
+                  word_at(at + 0x3cu) == (0x40000000u | (boxes[i].height + 1024u) << 4));
+            const uint32_t *pbe = pbe_words(pds, part.gpu_va);
+            CHECK((pbe[0] >> 16 & 0x3ffu) == boxes[i].row / 2u - 1u);
+        }
+    fake_free(NULL, &wide);
     fake_free(NULL, &depth);
     fake_free(NULL, &colour);
     fake_free(NULL, &cont_object);
@@ -1374,7 +1445,7 @@ static int mixed_end(struct poulsback_frame_writer *w, const struct poulsback_fr
                      const struct poulsback_frame_buffer *depth, struct poulsback_frame_bo cont[2],
                      struct poulsback_frame_job *job, uint32_t *zls)
 {
-    const poulsback_frame_shape s = sized(SGX535_WINDOW_MESH_NO_INPUT, width, height);
+    const struct poulsback_frame_shape s = sized(POULSBACK_FRAME_SOLID, width, height);
     begin_slot(w, pds, stream);
     poulsback_frame_continuation(w, &cont[0], &cont[1]);
     poulsback_frame_load(w, NULL, NULL);
@@ -1601,7 +1672,7 @@ static void mixed_level_frames(struct poulsback_frame_writer *w,
      * declines ends whole at the target's wider pitch: it is no mixed frame, and has no
      * continuation (the sampled texture would be the frame's width at another pitch) */
     {
-        poulsback_frame_shape s = sized(SGX535_WINDOW_MESH_NO_INPUT, 100, 77);
+        struct poulsback_frame_shape s = sized(POULSBACK_FRAME_SOLID, 100, 77);
         s.no_depth = true;
         const struct poulsback_frame_buffer target = {colour.handle,      1024,
                                                       colour.gpu_va,      1024u * 77u,
@@ -1644,10 +1715,9 @@ static void depth_load_store_flags(struct poulsback_frame_writer *w,
     };
     enum { BYTES = TA_HEADER + TA_GPU_ENTRY + TA_TRAILER };
     struct poulsback_frame_bo colour, depth;
-    poulsback_frame_shape s = shape(SGX535_WINDOW_MESH_NO_INPUT);
-    struct sgx535_window_mesh_request *m = &s.scene.foreground;
+    struct poulsback_frame_shape s = shape(POULSBACK_FRAME_SOLID);
     uint8_t stream_of[6][BYTES];
-    m->width = m->height = 256u;
+    s.width = s.height = 256u;
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, 256u * 1024u, &colour));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_DEPTH,
                       poulsback_frame_scratch_bytes(256u, 256u, false), &depth));
@@ -1673,8 +1743,8 @@ static void depth_load_store_flags(struct poulsback_frame_writer *w,
         const uint8_t *ta = ta_stream(&job);
         memcpy(stream_of[c], ta, BYTES);
         memcpy(words, ta, sizeof(words));
-        memcpy(mask, w->fs->ta_mask, sizeof(mask));
-        memcpy(clear, w->fs->ta_clear, sizeof(clear));
+        memcpy(mask, w->fs->words.mask, sizeof(mask));
+        memcpy(clear, w->fs->words.clear, sizeof(clear));
         /* Both of the state's headers, word for word: STATE (its state program's address, then
          * 0x0c02a203), the list's word 0 with IDXPRES3 and six indices, the index address,
          * word 2, WRAPCOUNT, the vertex PDS address and word 5. They differ in the STATE's
@@ -1688,8 +1758,7 @@ static void depth_load_store_flags(struct poulsback_frame_writer *w,
         /* the frame's: the depth clear alone where it clears, else the mask entry */
         CHECK(!memcmp(words, cases[c].clear ? clear : mask, TA_HEADER));
         CHECK(memcmp(words, cases[c].clear ? mask : clear, TA_HEADER));
-        CHECK(!memcmp(ta + TA_HEADER + TA_GPU_ENTRY, &w->fs->scene.stream[SCENE_STREAM_END],
-                      TA_TRAILER));
+        CHECK(!memcmp(ta + TA_HEADER + TA_GPU_ENTRY, w->fs->words.end, TA_TRAILER));
         /* IPFMISC keeps PROCESSEMPTY clear: the opening entry covers every tile; BGOBJ's MASK
          * (8) sets the draw mask at the render's start, the only mask setup where the stream
          * opens with the depth clear */
@@ -1714,9 +1783,8 @@ static void zfree_frames(struct poulsback_frame_writer *w, const struct poulsbac
                          const struct poulsback_frame_gpu_draw *draw)
 {
     struct poulsback_frame_bo colour, depth, scratch;
-    poulsback_frame_shape s = shape(SGX535_WINDOW_MESH_NO_INPUT);
-    struct sgx535_window_mesh_request *m = &s.scene.foreground;
-    m->width = m->height = 256u;
+    struct poulsback_frame_shape s = shape(POULSBACK_FRAME_SOLID);
+    s.width = s.height = 256u;
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, 256u * 1024u, &colour));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_DEPTH, poulsback_frame_depth_bytes(256u, 256u),
                       &depth));
@@ -1774,10 +1842,9 @@ static void multi_context_depth_sharing(struct poulsback_frame_writer *w,
     bool zs_valid = false; /* never rendered into */
 
     struct poulsback_frame_bo colour, depth;
-    poulsback_frame_shape s = shape(SGX535_WINDOW_MESH_NO_INPUT);
-    struct sgx535_window_mesh_request *m = &s.scene.foreground;
+    struct poulsback_frame_shape s = shape(POULSBACK_FRAME_SOLID);
     uint8_t cleared_header[TA_HEADER];
-    m->width = m->height = 256u;
+    s.width = s.height = 256u;
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, 256u * 1024u, &colour));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_DEPTH,
                       poulsback_frame_scratch_bytes(256u, 256u, false), &depth));
@@ -1820,8 +1887,8 @@ static void multi_context_depth_sharing(struct poulsback_frame_writer *w,
 
     /* Context B opens with the mask entry, not the depth clear (preserves Context A's depth). */
     CHECK(memcmp(ta_stream(&job_b), cleared_header, sizeof(cleared_header)) != 0);
-    CHECK(!memcmp(ta_stream(&job_b), w->fs->ta_mask, TA_HEADER) &&
-          !memcmp(cleared_header, w->fs->ta_clear, TA_HEADER));
+    CHECK(!memcmp(ta_stream(&job_b), w->fs->words.mask, TA_HEADER) &&
+          !memcmp(cleared_header, w->fs->words.clear, TA_HEADER));
 
     /* Context B's raster ZLS bits enable both load and store (loads and preserves depth). */
     uint32_t zls_b = 0;
@@ -1868,7 +1935,7 @@ static void multi_context_depth_sharing(struct poulsback_frame_writer *w,
  * leaves the frame on the TA path. */
 static void
 check_raster_only(struct poulsback_frame_writer *w, const struct poulsback_frame_bo *pds,
-                  const struct poulsback_frame_bo *stream, const poulsback_frame_shape *s,
+                  const struct poulsback_frame_bo *stream, const struct poulsback_frame_shape *s,
                   const struct poulsback_frame_gpu_draw *draw,
                   const struct poulsback_frame_sample *sample,
                   const struct poulsback_frame_buffer *color,
@@ -1908,8 +1975,9 @@ check_raster_only(struct poulsback_frame_writer *w, const struct poulsback_frame
           job.bos[r->bo - 1u].handle == fakes[pds->handle - 1000u].background_object.handle);
     const uint64_t object = fakes[pds->handle - 1000u].background_object.gpu_va;
     const uint64_t primary = 0x20000000u + (uint64_t)(word_at(object + 8) & 0xffffffu) * 16u;
-    CHECK(word_at(primary + 8) == sample->words[0] && word_at(primary + 12) == sample->words[1] &&
-          word_at(primary + 40) == sample->words[2]);
+    CHECK(word_at(primary + 8) == sample->words.word[0] &&
+          word_at(primary + 12) == sample->words.word[1] &&
+          word_at(primary + 40) == sample->words.word[2]);
     CHECK(word_at(object + 0x0c) == uv[0] && word_at(object + 0x10) == uv[2] &&
           word_at(object + 0x14) == uv[1] && word_at(object + 0x18) == uv[2] &&
           word_at(object + 0x1c) == uv[0] && word_at(object + 0x20) == uv[3] &&
@@ -1928,7 +1996,7 @@ check_raster_only(struct poulsback_frame_writer *w, const struct poulsback_frame
     CHECK(!job.raster_only && job.ta_count);
     /* a frame with depth keeps its TA pass (a depth chain is one: chain_valid asks depth) */
     {
-        poulsback_frame_shape deep = *s;
+        struct poulsback_frame_shape deep = *s;
         deep.no_depth = false;
         begin_slot(w, pds, stream);
         CHECK(!prepared_draw_gpu(w, &deep, &d));
@@ -1948,7 +2016,7 @@ static void mip_chain_frame(struct poulsback_frame_writer *w, const struct pouls
     struct sgx535_vertex_code vs;
     struct sgx535_vertex_instruction in[6] = {0};
     const char *refusal = NULL;
-    struct poulsback_fragment *f = poulsback_fragment_create_load();
+    struct poulsback_fragment *f = poulsback_fragment_create_load(SGX_USE_SGX535);
     struct poulsback_frame_gpu_draw d = *draw;
     const struct sgx535_texture_sampler sampler = {
         .min_filter = SGX535_FILTER_LINEAR,
@@ -1985,8 +2053,7 @@ static void mip_chain_frame(struct poulsback_frame_writer *w, const struct pouls
         const uint32_t dst_offset = src_offset + read_bytes;
         const uint32_t last = (side - 1u) << 12 | (side - 1u);
         const struct sgx535_texture_view view = {i, i, 0};
-        poulsback_frame_shape s = shape(SGX535_WINDOW_MESH_NO_INPUT);
-        struct sgx535_window_mesh_request *m = &s.scene.foreground;
+        struct poulsback_frame_shape s = shape(POULSBACK_FRAME_SOLID);
         struct poulsback_fragment_texture t = {
             .width = side * 2, .height = side * 2, .handle = target.handle};
         struct poulsback_fragment_state st = {.height = side,
@@ -1999,17 +2066,17 @@ static void mip_chain_frame(struct poulsback_frame_writer *w, const struct pouls
         const struct poulsback_frame_buffer z = {depth.handle, 0, depth.gpu_va, depth.size};
         uint32_t entry[13];
         unsigned listings = 0;
-        CHECK(sgx535_texture_words(&texture, &sampler, &view, (uint32_t)target.gpu_va, t.words) ==
+        CHECK(sgx535_texture_words(&texture, &sampler, &view, (uint32_t)target.gpu_va, &t.words) ==
               SGX535_TEXTURE_OK);
-        CHECK((t.words[0] & 0x1e3c00) == 0x1400);
-        CHECK(t.words[1] == (0x0c000000u | (levels - i) << 16 | (levels - i)));
-        CHECK(t.words[2] == target.gpu_va + src_offset);
+        CHECK((t.words.word[0] & 0x1e3c00) == 0x1400);
+        CHECK(t.words.word[1] == (0x0c000000u | (levels - i) << 16 | (levels - i)));
+        CHECK(t.words.word[2] == target.gpu_va + src_offset);
         CHECK(texture.level_offset[i] == src_offset && texture.level_bytes[i] == read_bytes &&
               texture.level_offset[level] == dst_offset &&
               texture.level_bytes[level] == write_bytes);
         d.fragment = poulsback_fragment_draw(f, &st, &refusal);
         CHECK(d.fragment && !refusal);
-        m->width = m->height = side;
+        s.width = s.height = side;
         s.no_depth = true;
         begin_slot(w, pds, stream);
         CHECK(!prepared_draw_gpu(w, &s, &d));
@@ -2028,8 +2095,7 @@ static void mip_chain_frame(struct poulsback_frame_writer *w, const struct pouls
             }
         CHECK(listings == 1);
         {
-            const struct poulsback_frame_sample sample = {{t.words[0], t.words[1], t.words[2]},
-                                                          {0.0f, 1.0f, 0.0f, 1.0f}};
+            const struct poulsback_frame_sample sample = {t.words, {0.0f, 1.0f, 0.0f, 1.0f}};
             const struct poulsback_frame_job ta = job;
             check_raster_only(w, pds, stream, &s, &d, &sample, &color, &z, &ta);
         }
@@ -2048,8 +2114,8 @@ static void mip_chain_frame(struct poulsback_frame_writer *w, const struct pouls
             CHECK(small.level_bytes[0] == write_bytes && small.size >= write_bytes &&
                   !(color.gpu_va & 3u));
             CHECK(sgx535_texture_words(&small, &nearest, &whole, (uint32_t)color.gpu_va,
-                                       old.words) == SGX535_TEXTURE_OK);
-            CHECK(old.words[2] == color.gpu_va);
+                                       &old.words) == SGX535_TEXTURE_OK);
+            CHECK(old.words.word[2] == color.gpu_va);
             load_state.texture[0] = &old;
             load_draw.fragment = poulsback_fragment_draw(f, &load_state, &refusal);
             CHECK(load_draw.fragment && !refusal);
@@ -2126,9 +2192,8 @@ static void packed_tail_frames(struct poulsback_frame_writer *w,
             const struct poulsback_frame_buffer color = {
                 target.handle, 0, target.gpu_va + 512u, 2u * side * side, true, forms[form].format};
             const struct poulsback_frame_buffer z = {depth.handle, 0, depth.gpu_va, depth.size};
-            poulsback_frame_shape s = shape(SGX535_WINDOW_MESH_NO_INPUT);
-            struct sgx535_window_mesh_request *m = &s.scene.foreground;
-            m->width = m->height = side;
+            struct poulsback_frame_shape s = shape(POULSBACK_FRAME_SOLID);
+            s.width = s.height = side;
             s.no_depth = true;
             for (unsigned load = 0; load < 2; load++) {
                 struct poulsback_frame_job job;
@@ -2182,10 +2247,9 @@ static void clipped_stride_frames(struct poulsback_frame_writer *w,
         const struct poulsback_frame_buffer color = {target.handle, pitch, target.gpu_va + offset,
                                                      extent};
         const struct poulsback_frame_buffer z = {depth.handle, 0, depth.gpu_va, depth.size};
-        poulsback_frame_shape s = shape(SGX535_WINDOW_MESH_NO_INPUT);
-        struct sgx535_window_mesh_request *m = &s.scene.foreground;
-        m->width = width;
-        m->height = height;
+        struct poulsback_frame_shape s = shape(POULSBACK_FRAME_SOLID);
+        s.width = width;
+        s.height = height;
         s.no_depth = true;
         for (unsigned load = 0; load < 2; load++) {
             struct poulsback_frame_job job;
@@ -2205,7 +2269,7 @@ static void clipped_stride_frames(struct poulsback_frame_writer *w,
                 else if (invalid == 1)
                     bad.gpu_va++;
                 else
-                    bad.stride += 128u;
+                    bad.stride += 64u; /* wider rows, but no whole groups of 32 pixels */
                 begin_slot(w, pds, stream);
                 if (load)
                     poulsback_frame_load(w, NULL, NULL);
@@ -2216,6 +2280,201 @@ static void clipped_stride_frames(struct poulsback_frame_writer *w,
         }
     }
     fake_free(NULL, &depth);
+    fake_free(NULL, &target);
+}
+
+/* A register's buffer in JOB, 0 without one. */
+static uint32_t register_bo(const struct poulsback_frame_job *job,
+                            const struct poulsback_submit_reg *r)
+{
+    return r->bo ? job->bos[r->bo - 1u].handle : 0;
+}
+/* The pixels that a render writes by its target's words: the box from XMIN and YMIN to XMAX and YMAX
+ * in rows of the words' stride. */
+static void write_box(const uint32_t pbe[4], uint32_t base, uint8_t *pixels, uint32_t count)
+{
+    const uint32_t row = ((pbe[0] >> 16 & 0x3ffu) + 1u) * 2u;
+    for (uint32_t y = pbe[2] >> 12 & 0xfffu; y <= (pbe[3] >> 12 & 0xfffu); y++)
+        for (uint32_t x = pbe[2] & 0xfffu; x <= (pbe[3] & 0xfffu); x++) {
+            const uint32_t at = (pbe[1] - base) / 4u + y * row + x;
+            CHECK(at < count);
+            if (at < count)
+                pixels[at]++;
+        }
+}
+/* A copy to every column of 0 to 47 of a buffer's first row, beside its source in the same rows:
+ * each pixel of the rectangle is written once and no other one. From column 40 on the source's end
+ * right before it. The render starts at the multiple of 16 pixels at or before the rectangle. */
+static void copies_leave_the_rest(struct poulsback_frame_writer *w,
+                                  const struct poulsback_frame_bo *pds,
+                                  const struct poulsback_frame_bo *stream)
+{
+    enum { ROW = 128, ROWS = 5, WIDTH = 40 };
+    static uint8_t pixels[ROW * ROWS];
+    struct poulsback_frame_bo picture;
+    CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_2D, sizeof(pixels) * 4u, &picture));
+    const uint32_t base = (uint32_t)picture.gpu_va;
+    for (uint32_t x = 0; x < 48; x++) {
+        const uint32_t from = x < WIDTH ? x + WIDTH : x - WIDTH;
+        const struct poulsback_frame_copy copy = {
+            .sample = {{{0x1400u, 0x0c000000u, base}},
+                       {(float)from / ROW, (float)(from + WIDTH) / ROW, 0.0f, 1.0f}},
+            .source = picture.handle,
+            .width = WIDTH,
+            .height = ROWS};
+        const struct poulsback_frame_buffer to = {picture.handle, ROW * 4u, picture.gpu_va + x * 4u,
+                                                  picture.size - x * 4u};
+        struct poulsback_frame_job job;
+        uint32_t pbe[4];
+        begin_slot(w, pds, stream);
+        CHECK(!poulsback_frame_end_copy(w, &copy, &to, &job) && job.width == WIDTH + x % 16u);
+        memcpy(pbe, fake_handle(pds->handle)->bytes + 160, sizeof(pbe));
+        CHECK(pbe[1] == base + (x & ~15u) * 4u);
+        memset(pixels, 0, sizeof(pixels));
+        write_box(pbe, base, pixels, sizeof(pixels));
+        for (uint32_t i = 0; i < sizeof(pixels); i++)
+            CHECK(pixels[i] == (i % ROW >= x && i % ROW < x + WIDTH));
+    }
+    fake_free(NULL, &picture);
+}
+/* A copy without a draw is the raster-only job of the same frame with a sampled draw: the same
+ * registers but for the depth bases, which name no buffer, the same words for the target and the
+ * same background; and it lists its own buffers only, the target once and as written. It takes a
+ * target at any pixel of wider rows, builds one frame state for all sizes, and refuses a target past
+ * its buffer, off a pixel or in another form, and a frame that has a draw.
+ * One that begins inside 64 bytes is the frame of up to 15 columns more, in front, whose pixels the
+ * target's words leave out: at the start of the buffer they begin with its first byte, and beside a
+ * source in the same picture they are the source's last ones. */
+static void copies_without_a_draw(struct poulsback_frame_writer *w,
+                                  const struct poulsback_frame_bo *pds,
+                                  const struct poulsback_frame_bo *stream,
+                                  const struct poulsback_frame_gpu_draw *draw)
+{
+    static const struct {
+        uint32_t x, y, width, height;
+    } boxes[] = {{0, 0, 32, 32},  {1, 0, 1, 1},    {15, 0, 2033, 3},   {31, 5, 300, 300},
+                 {640, 3, 33, 7}, {648, 3, 24, 7}, {0, 2047, 2048, 1}, {2047, 0, 1, 2048}};
+    const uint32_t pitch = 8192;
+    struct poulsback_frame_bo target, source, depth;
+    CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_2D, (uint64_t)pitch * 2048, &target));
+    CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_DEPTH, poulsback_frame_depth_bytes(2048, 2048),
+                      &depth));
+    CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_2D, 65536, &source));
+    for (unsigned i = 0; i < sizeof(boxes) / sizeof(boxes[0]); i++) {
+        const uint32_t skip = boxes[i].y * pitch + boxes[i].x * 4u;
+        const struct poulsback_frame_buffer to = {target.handle, pitch, target.gpu_va + skip,
+                                                  target.size - skip};
+        const uint32_t left = boxes[i].x % 16u;
+        const struct poulsback_frame_buffer z = {depth.handle, 0, depth.gpu_va, depth.size};
+        const struct poulsback_frame_copy copy = {
+            .sample = {{{0x1400u, 0x0c000000u, (uint32_t)source.gpu_va}}, {.125f, .5f, .25f, .75f}},
+            .source = source.handle,
+            .width = boxes[i].width,
+            .height = boxes[i].height};
+        struct poulsback_frame_job drawn, job;
+        struct poulsback_frame_shape s = shape(POULSBACK_FRAME_SOLID);
+        struct poulsback_frame_gpu_draw d = *draw;
+        uint32_t pbe[4], object[17], program[16], *words;
+        struct poulsback_frame_buffer whole = to;
+        struct poulsback_frame_sample sample = copy.sample;
+        whole.gpu_va -= left * 4u;
+        whole.size += left * 4u;
+        sample.uv[0] -= (.5f - .125f) * (float)left / (float)copy.width;
+        s.width = copy.width + left;
+        s.height = copy.height;
+        s.no_depth = true;
+        d.sample = &sample;
+        begin_slot(w, pds, stream);
+        CHECK(!prepared_draw_gpu(w, &s, &d));
+        CHECK(!poulsback_frame_end(w, &whole, &z, &drawn) && drawn.raster_only);
+        memcpy(pbe, pbe_words(pds, whole.gpu_va), sizeof(pbe));
+        CHECK(!(whole.gpu_va & 63u) && whole.gpu_va >= target.gpu_va && !pbe[2]);
+        pbe[2] = left;
+        const uint64_t at = fakes[pds->handle - 1000u].background_object.gpu_va;
+        for (unsigned k = 0; k < 17; k++)
+            object[k] = word_at(at + 4u * k);
+        for (unsigned k = 0; k < 16; k++)
+            program[k] = word_at(0x20000000u + (uint64_t)(object[2] & 0xffffffu) * 16u + 4u * k);
+
+        uint32_t builds = poulsback_frame_state_builds(w);
+        begin_slot(w, pds, stream);
+        CHECK(!poulsback_frame_end_copy(w, &copy, &to, &job));
+        CHECK(!poulsback_frame_open(w));
+        CHECK(poulsback_frame_state_builds(w) - builds <= !i);
+        builds = poulsback_frame_state_builds(w);
+        CHECK(job.raster_only && !job.ta_count && !job.continuation && !job.stream_bytes &&
+              job.width == copy.width + left && job.height == copy.height);
+        CHECK(job.bo_count == 6 && listed(&job, source.handle) && listed(&job, target.handle));
+        for (unsigned k = 0; k < job.bo_count; k++)
+            CHECK(job.bos[k].flags ==
+                  (job.bos[k].handle == target.handle ? POULSBACK_SUBMIT_BO_WRITE : 0u));
+        CHECK(job.raster_count == drawn.raster_count);
+        for (unsigned k = 0; k < job.raster_count; k++) {
+            const struct poulsback_submit_reg *r = &job.raster[k], *q = &drawn.raster[k];
+            const bool depth = r->offset == 0xcb0 || (r->offset >= 0x484 && r->offset <= 0x490);
+            CHECK(r->offset == q->offset && r->value == q->value);
+            CHECK(depth ? !r->bo && !r->bo_offset : register_bo(&job, r) == register_bo(&drawn, q));
+            CHECK(r->offset == 0xa5c || r->bo_offset == q->bo_offset);
+        }
+        /* the event's data names the target's words, which are the drawn frame's */
+        words = (uint32_t *)(void *)(fake_handle(pds->handle)->bytes + 160);
+        CHECK(!memcmp(words, pbe, sizeof(pbe)) && pbe[1] == to.gpu_va - left * 4u);
+        CHECK(pbe[0] == (0x8000u | (pitch / 8u - 1u) << 16) &&
+              pbe[3] == ((copy.height - 1u) << 12 | (left + copy.width - 1u)));
+        for (unsigned k = 0; k < 17; k++)
+            CHECK(k == 0 || k == 2 || word_at(at + 4u * k) == object[k]);
+        for (unsigned k = 0; k < 16; k++)
+            CHECK(word_at(0x20000000u + (uint64_t)(word_at(at + 8) & 0xffffffu) * 16u + 4u * k) ==
+                  program[k]);
+
+        /* within one buffer, from the pixels right before the target's: listed once, and the
+         * source's are none of the box */
+        struct poulsback_frame_copy bad = copy;
+        bad.source = target.handle;
+        if (boxes[i].x >= copy.width)
+            bad.sample.words.word[2] = (uint32_t)to.gpu_va - copy.width * 4u;
+        begin_slot(w, pds, stream);
+        CHECK(!poulsback_frame_end_copy(w, &bad, &to, &job) && job.bo_count == 5 &&
+              job.bos[4].handle == target.handle && job.bos[4].flags == POULSBACK_SUBMIT_BO_WRITE);
+        CHECK(words[1] + words[2] * 4u == (uint32_t)to.gpu_va &&
+              (words[3] & 0xfffu) - words[2] + 1u == copy.width);
+        for (unsigned invalid = 0; invalid < 11; invalid++) {
+            struct poulsback_frame_buffer b = to;
+            bad = copy;
+            if (invalid == 0)
+                b.size = (uint64_t)pitch * (copy.height - 1u) + copy.width * 4u - 1u;
+            else if (invalid == 1)
+                b.gpu_va += 2;
+            else if (invalid == 2)
+                b.stride += 64;
+            else if (invalid == 3)
+                b.stride += 128;
+            else if (invalid == 4)
+                b.twiddled = true;
+            else if (invalid == 5)
+                b.format = POULSBACK_FRAME_TARGET_R5G6B5;
+            else if (invalid == 6)
+                bad.width = 0;
+            else if (invalid == 7)
+                bad.height = 2049;
+            else if (invalid == 8)
+                bad.source = 0;
+            else if (invalid == 9)
+                bad.width = 2049u - left;
+            else
+                b.handle = 0;
+            begin_slot(w, pds, stream);
+            CHECK(poulsback_frame_end_copy(w, &bad, &b, &job) == -EINVAL &&
+                  !poulsback_frame_open(w));
+        }
+        begin_slot(w, pds, stream);
+        CHECK(!prepared_draw_gpu(w, &s, &d));
+        CHECK(poulsback_frame_end_copy(w, &copy, &to, &job) == -EINVAL);
+        CHECK(poulsback_frame_end_copy(w, &copy, &to, &job) == -EINVAL); /* none is open */
+        CHECK(poulsback_frame_state_builds(w) == builds);
+    }
+    fake_free(NULL, &depth);
+    fake_free(NULL, &source);
     fake_free(NULL, &target);
 }
 
@@ -2238,13 +2497,12 @@ static void render_maximum_frames(struct poulsback_frame_writer *w,
         const bool refused = width > 2048 || height > 2048;
         const uint32_t pitch = (width * 4u + 127u) & ~127u;
         struct poulsback_frame_bo target, depth;
-        poulsback_frame_shape s = shape(SGX535_WINDOW_MESH_NO_INPUT);
-        struct sgx535_window_mesh_request *m = &s.scene.foreground;
+        struct poulsback_frame_shape s = shape(POULSBACK_FRAME_SOLID);
         CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, (uint64_t)pitch * height, &target));
         CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_DEPTH,
                           poulsback_frame_depth_bytes(width, height), &depth));
-        m->width = width;
-        m->height = height;
+        s.width = width;
+        s.height = height;
         s.no_depth = true;
         for (unsigned cpu = 0; cpu < 2; cpu++) {
             const struct poulsback_frame_buffer color = {target.handle, pitch, target.gpu_va,
@@ -2281,7 +2539,7 @@ static void isolated_mip_frames(void)
         struct poulsback_frame_writer *w;
         struct poulsback_frame_bo pds, stream, vbo, ibo;
         fake_reset();
-        CHECK(!poulsback_frame_writer_create(&ops, &w));
+        CHECK(!poulsback_frame_writer_create(&ops, SGX_USE_SGX535, &w));
         CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_PDS, POULSBACK_FRAME_PDS_BYTES, &pds));
         CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, POULSBACK_FRAME_VERTEX_BYTES, &stream));
         CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, 4096, &vbo));
@@ -2303,6 +2561,8 @@ static void isolated_mip_frames(void)
             clipped_stride_frames(w, &pds, &stream, &draw);
             packed_tail_frames(w, &pds, &stream, &draw);
             render_maximum_frames(w, &pds, &stream, &draw);
+            copies_without_a_draw(w, &pds, &stream, &draw);
+            copies_leave_the_rest(w, &pds, &stream);
         }
         poulsback_frame_writer_destroy(w);
     }
@@ -2319,7 +2579,7 @@ static void room_boundaries(struct poulsback_frame_writer *w, const struct pouls
                             const struct poulsback_frame_bo *depth)
 {
     /* objects without items at a frame object's charge of the TA window */
-    struct poulsback_frame_space s = {.objects = TA_WINDOW / WINDOW_CPU_DRAW};
+    struct poulsback_frame_space s = {.objects = TA_WINDOW / window_cpu_draw(&sgx535_frame_core)};
     begin_slot(w, pds, stream);
     struct poulsback_frame_writer before = *w;
     unsigned allocated = fake_count;
@@ -2334,7 +2594,7 @@ static void room_boundaries(struct poulsback_frame_writer *w, const struct pouls
     s.stream_bytes++;
     CHECK(!poulsback_frame_room(w, &s));
     const uint32_t constants[] = {0};
-    const poulsback_frame_shape solid = shape(SGX535_WINDOW_MESH_NO_INPUT);
+    const struct poulsback_frame_shape solid = shape(POULSBACK_FRAME_SOLID);
     /* draws of one BO each, a program of its own: draw I's is id 5000 + I */
     struct poulsback_frame_gpu_program large[5];
     struct poulsback_frame_gpu_draw large_draw[5];
@@ -2421,7 +2681,7 @@ static void room_boundaries(struct poulsback_frame_writer *w, const struct pouls
     /* no preparation reserved this draw, though the caches hold its group and programs */
     CHECK(poulsback_frame_draw_gpu(w, &solid, &d) == -EOPNOTSUPP && !poulsback_frame_draws(w));
     /* a draw that the last preparation has no item for voids the items it has */
-    const poulsback_frame_shape other = solid;
+    const struct poulsback_frame_shape other = solid;
     CHECK(!prepare_gpu(w, &solid, &d));
     CHECK(poulsback_frame_draw_gpu(w, &other, &d) == -EOPNOTSUPP);
     CHECK(poulsback_frame_draw_gpu(w, &solid, &d) == -EOPNOTSUPP && !poulsback_frame_draws(w));
@@ -2448,8 +2708,7 @@ static void room_boundaries(struct poulsback_frame_writer *w, const struct pouls
         &(struct poulsback_frame_buffer){depth->handle, 0, depth->gpu_va, depth->size}, &ready));
     const uint8_t *ta = ta_stream(&ready);
     CHECK(ta + TA_HEADER + n * TA_GPU_ENTRY + TA_TRAILER <= pds->map + POULSBACK_FRAME_GPU_PDS);
-    CHECK(!memcmp(ta + TA_HEADER + n * TA_GPU_ENTRY, &w->fs->scene.stream[SCENE_STREAM_END],
-                  TA_TRAILER));
+    CHECK(!memcmp(ta + TA_HEADER + n * TA_GPU_ENTRY, w->fs->words.end, TA_TRAILER));
     for (uint32_t i = 1; i < n; ++i)
         CHECK(!memcmp(ta + TA_HEADER + i * TA_GPU_ENTRY, ta + TA_HEADER, TA_STATE));
     void *cpu;
@@ -2520,10 +2779,10 @@ static void failed_state_build_frees(void)
     static const uint32_t vertices[3][4] = {{0xbf000000u, 0xbf000000u, 0, 0x3f800000u},
                                             {0x3f000000u, 0xbf000000u, 0, 0x3f800000u},
                                             {0, 0x3f000000u, 0, 0x3f800000u}};
-    const poulsback_frame_shape solid = shape(SGX535_WINDOW_MESH_NO_INPUT);
+    const struct poulsback_frame_shape solid = shape(POULSBACK_FRAME_SOLID);
     const struct poulsback_frame_prepare item = {.shape = &solid, .vertex_bytes = sizeof(vertices)};
     const struct poulsback_frame_space space = {.items = &item, .item_count = 1, .objects = 1};
-    CHECK(!poulsback_frame_writer_create(&ops, &w));
+    CHECK(!poulsback_frame_writer_create(&ops, SGX_USE_SGX535, &w));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_PDS, POULSBACK_FRAME_PDS_BYTES, &pds));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, POULSBACK_FRAME_VERTEX_BYTES, &stream));
     begin_slot(w, &pds, &stream);
@@ -2548,9 +2807,8 @@ static void prepare_height(struct poulsback_frame_writer *w, const struct poulsb
     static const uint32_t vertices[3][4] = {{0xbf000000u, 0xbf000000u, 0, 0x3f800000u},
                                             {0x3f000000u, 0xbf000000u, 0, 0x3f800000u},
                                             {0, 0x3f000000u, 0, 0x3f800000u}};
-    poulsback_frame_shape solid = shape(SGX535_WINDOW_MESH_NO_INPUT);
-    struct sgx535_window_mesh_request *m = &solid.scene.foreground;
-    m->height = height;
+    struct poulsback_frame_shape solid = shape(POULSBACK_FRAME_SOLID);
+    solid.height = height;
     const struct poulsback_frame_prepare item = {.shape = &solid, .vertex_bytes = sizeof(vertices)};
     const struct poulsback_frame_space space = {.items = &item, .item_count = 1, .objects = 1};
     begin_slot(w, pds, stream);
@@ -2586,12 +2844,12 @@ static void state_eviction_no_drain(void)
     const struct poulsback_frame_bo_ops ops = {NULL, fake_alloc, fake_free, fake_idle};
     struct poulsback_frame_writer *w;
     struct poulsback_frame_bo pds, stream;
-    CHECK(!poulsback_frame_writer_create(&ops, &w));
+    CHECK(!poulsback_frame_writer_create(&ops, SGX_USE_SGX535, &w));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_PDS, POULSBACK_FRAME_PDS_BYTES, &pds));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, POULSBACK_FRAME_VERTEX_BYTES, &stream));
     const unsigned idles = idle_calls;
     prepare_height(w, &pds, &stream, 32);
-    const uint32_t first_bo = state_of(w, 32)->bo[FS_USE_VERTEX].handle - 1000u;
+    const uint32_t first_bo = state_of(w, 32)->bo[SGX535_FRAME_VERTEX_CODE].handle - 1000u;
     for (uint32_t height = 64; height <= 32u * (STATES + 1u); height += 32)
         prepare_height(w, &pds, &stream, height);
     CHECK(idle_calls == idles && !fakes[first_bo].live && !state_of(w, 32));
@@ -2612,7 +2870,7 @@ static void state_code_budget_evicts(void)
     const struct poulsback_frame_bo_ops ops = {NULL, fake_alloc, fake_free, fake_idle};
     struct poulsback_frame_writer *w;
     struct poulsback_frame_bo pds, stream;
-    CHECK(!poulsback_frame_writer_create(&ops, &w));
+    CHECK(!poulsback_frame_writer_create(&ops, SGX_USE_SGX535, &w));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_PDS, POULSBACK_FRAME_PDS_BYTES, &pds));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, POULSBACK_FRAME_VERTEX_BYTES, &stream));
     for (uint32_t height = 32; height <= 128; height += 32) {
@@ -2621,10 +2879,12 @@ static void state_code_budget_evicts(void)
         CHECK(fs);
         fs->last_use = height; /* as if its frame had ended, in height order */
         /* a code arena's first chunk is one page */
-        for (unsigned which = ARENA_USE_VERTEX; which <= ARENA_USE_FRAGMENT; which++)
+        for (unsigned which = SGX535_FRAME_VERTEX_CODE; which <= SGX535_FRAME_FRAGMENT_CODE;
+             which++)
             CHECK(!fs->arena[which].count || fs->arena[which].bo[0].size == CODE_FIRST_CHUNK);
-        CHECK(fs->arena[ARENA_USE_FRAGMENT].count);
-        for (unsigned which = ARENA_USE_VERTEX; which <= ARENA_USE_FRAGMENT; which++)
+        CHECK(fs->arena[SGX535_FRAME_FRAGMENT_CODE].count);
+        for (unsigned which = SGX535_FRAME_VERTEX_CODE; which <= SGX535_FRAME_FRAGMENT_CODE;
+             which++)
             for (struct arena *a = &fs->arena[which]; a->count < ARENA_CHUNKS; a->count++) {
                 CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_CODE,
                                   code_chunk_bytes(a->count, ARENA_CODE_CHUNK), &a->bo[a->count]));
@@ -2633,7 +2893,7 @@ static void state_code_budget_evicts(void)
     }
     CHECK(w->state_code == state_code_live(w) && w->state_code > STATE_CODE_BYTES);
     const uint32_t made = fake_count;
-    const uint32_t oldest = state_of(w, 64)->bo[FS_USE_VERTEX].handle - 1000u;
+    const uint32_t oldest = state_of(w, 64)->bo[SGX535_FRAME_VERTEX_CODE].handle - 1000u;
     prepare_height(w, &pds, &stream, 32); /* cached: no BO */
     CHECK(fake_count == made);
     state_of(w, 32)->last_use = 256; /* its frame ended last */
@@ -2656,10 +2916,10 @@ static void group_errors_keep_origin(void)
     const struct poulsback_frame_bo_ops ops = {NULL, fake_alloc, fake_free, fake_idle};
     struct poulsback_frame_writer *w;
     struct poulsback_frame_bo pds, stream;
-    CHECK(!poulsback_frame_writer_create(&ops, &w));
+    CHECK(!poulsback_frame_writer_create(&ops, SGX_USE_SGX535, &w));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_PDS, POULSBACK_FRAME_PDS_BYTES, &pds));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, POULSBACK_FRAME_VERTEX_BYTES, &stream));
-    poulsback_frame_shape solid = shape(SGX535_WINDOW_MESH_NO_INPUT);
+    struct poulsback_frame_shape solid = shape(POULSBACK_FRAME_SOLID);
     const struct poulsback_frame_prepare item = {.shape = &solid, .vertex_bytes = 48};
     const struct poulsback_frame_space space = {.items = &item, .item_count = 1, .objects = 1};
     begin_slot(w, &pds, &stream);
@@ -2673,9 +2933,8 @@ static void group_errors_keep_origin(void)
         CHECK(fs->groups[i]);
     }
     fs->group_count = GROUPS;
-    poulsback_frame_shape other = shape(SGX535_WINDOW_MESH_NO_INPUT);
-    static const uint32_t other_uniforms[4] = {1, 2, 3, 4};
-    other.scene.foreground.uniforms = other_uniforms; /* another group */
+    struct poulsback_frame_shape other = shape(POULSBACK_FRAME_SOLID);
+    other.colour[0] ^= 1u; /* another group */
     const struct poulsback_frame_prepare next = {.shape = &other, .vertex_bytes = 48};
     const struct poulsback_frame_space nspace = {.items = &next, .item_count = 1, .objects = 1};
     begin_slot(w, &pds, &stream);
@@ -2683,9 +2942,6 @@ static void group_errors_keep_origin(void)
     CHECK(poulsback_frame_prepare(w, &nspace, &next, 1) == -EIO);
     CHECK(fs->group_count == GROUPS && !w->prepared);
     idle_error = 0;
-    other.scene.foreground.uniform_word_count = SGX535_FRAGMENT_UNIFORM_WORDS + 1u;
-    CHECK(poulsback_frame_prepare(w, &nspace, &next, 1) == -EINVAL);
-    other.scene.foreground.uniform_word_count = solid.scene.foreground.uniform_word_count;
     CHECK(!poulsback_frame_prepare(w, &nspace, &next, 1) && fs->group_count == 1);
     /* a draw open or the frame prepared: the emptying is not allowed, a capacity miss */
     for (uint32_t i = fs->group_count; i < GROUPS; i++) {
@@ -2697,8 +2953,7 @@ static void group_errors_keep_origin(void)
     poulsback_frame_abort(w);
     poulsback_frame_writer_destroy(w);
     checks++;
-    printf(
-        "group cache errors: an idle failure, an unusable shape and a full cache keep their origin PASS\n");
+    printf("group cache errors: an idle failure and a full cache keep their origin PASS\n");
 }
 
 /* One typed reservation covers an own-ISP CPU helper and a GPU draw with
@@ -2726,12 +2981,12 @@ static void region_state_starts_afresh(void)
     static const float corner[3][4] = {{-1, 1, .5f, 1}, {-.5f, 1, .5f, 1}, {-1, .5f, .5f, 1}};
     uint32_t words[3][4];
     memcpy(words, corner, sizeof(words));
-    CHECK(!poulsback_frame_writer_create(&ops, &w));
+    CHECK(!poulsback_frame_writer_create(&ops, SGX_USE_SGX535, &w));
     const unsigned idles = idle_calls;
     for (uint32_t k = 0; k <= GROUPS; k++) {
         const uint32_t colours[4] = {k, 0, 0, 0x3f800000u};
-        poulsback_frame_shape s = sized(SGX535_WINDOW_MESH_NO_INPUT, 256, 256);
-        s.scene.foreground.uniforms = colours;
+        struct poulsback_frame_shape s = sized(POULSBACK_FRAME_SOLID, 256, 256);
+        memcpy(s.colour, colours, sizeof(s.colour));
         begin_slot(w, &pds, &stream);
         CHECK(!prepared_draw(w, &s,
                              &(struct poulsback_frame_vertices){.count = 3, .clip = words[0]}));
@@ -2739,7 +2994,7 @@ static void region_state_starts_afresh(void)
         CHECK(job.width == 128 && job.height == 64);
         const struct state *fs = state_of(w, 64);
         CHECK(fs && fs == w->fs && fs->group_count == (k < GROUPS ? k + 1u : 1u));
-        CHECK(!memcmp(fs->groups[fs->group_count - 1u]->uniforms, colours, sizeof(colours)));
+        CHECK(!memcmp(fs->groups[fs->group_count - 1u]->shape.colour, colours, sizeof(colours)));
         CHECK(idle_calls == idles + (k == GROUPS));
         for (uint32_t i = 0; i < job.bo_count; i++)
             CHECK(fakes[job.bos[i].handle - 1000u].live);
@@ -2762,15 +3017,15 @@ static void prepared_mixed_frame(void)
     struct poulsback_frame_writer *w;
     struct poulsback_frame_bo pds, stream, vbo, ibo, target, depth;
     struct poulsback_frame_job job;
-    CHECK(!poulsback_frame_writer_create(&ops, &w));
+    CHECK(!poulsback_frame_writer_create(&ops, SGX_USE_SGX535, &w));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_PDS, POULSBACK_FRAME_PDS_BYTES, &pds));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, POULSBACK_FRAME_VERTEX_BYTES, &stream));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, 4096, &vbo));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, 4096, &ibo));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, 64u * 256u, &target));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_DEPTH, 64u * 256u, &depth));
-    const poulsback_frame_shape solid = shape(SGX535_WINDOW_MESH_NO_INPUT);
-    const poulsback_frame_shape smooth = shape(SGX535_VARYING_SMOOTH);
+    const struct poulsback_frame_shape solid = shape(POULSBACK_FRAME_SOLID);
+    const struct poulsback_frame_shape smooth = shape(POULSBACK_FRAME_SMOOTH);
     const struct poulsback_frame_gpu_program vs = program(true, 0xf401);
     static const uint32_t fs_words[4] = {0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
     const uint32_t fs_constants[3] = {0, 0x3f800000u, 0x3e800000u};
@@ -2855,7 +3110,8 @@ static void prepared_mixed_frame(void)
     check_indexlist(draw + 8, 3, gpu.index_address, 0, gpu.element, 2, &vs, 8);
     CHECK(listed(&job, vbo.handle) && listed(&job, ibo.handle) && listed(&job, stream.handle));
     const uint64_t primary =
-        PDS_EXEC_BASE + ((uint64_t)(word_at(w->background_object.gpu_va + 8u) & 0xffffffu) << 4);
+        SGX535_FRAME_PDS_EXEC_BASE +
+        ((uint64_t)(word_at(w->background_object.gpu_va + 8u) & 0xffffffu) << 4);
     CHECK(primary >= pds.gpu_va + draw_end && primary + 68u <= pds.gpu_va + pds.size);
     const uint32_t bg_at = (uint32_t)(primary - pds.gpu_va), pds_end = bg_at + 68u;
     CHECK(pds_end < pds.size && w->vertex_bytes < stream.size);
@@ -2879,14 +3135,14 @@ static void prepared_mixed_frame(void)
         CHECK(!poulsback_frame_draw_gpu(w, &smooth, &gpu));
         ++pairs;
     }
-    CHECK(pairs == (TA_WINDOW - WINDOW_CPU_DRAW - WINDOW_GPU_DRAW) / 152u + 1u &&
+    CHECK(pairs == (TA_WINDOW - window_cpu_draw(w->core) - WINDOW_GPU_DRAW) / 152u + 1u &&
           w->window_bytes == pairs * 152u);
     helpers = pairs;
-    while (w->window_bytes <= TA_WINDOW - WINDOW_CPU_DRAW) {
+    while (w->window_bytes <= TA_WINDOW - window_cpu_draw(w->core)) {
         CHECK(!prepared_draw(w, &solid, &helper));
         ++helpers;
     }
-    CHECK(helpers > pairs && TA_WINDOW - w->window_bytes < WINDOW_CPU_DRAW);
+    CHECK(helpers > pairs && TA_WINDOW - w->window_bytes < window_cpu_draw(w->core));
     struct poulsback_frame_writer *edge = malloc(sizeof(*edge));
     CHECK(edge);
     /* both draws prepared while the window had room */
@@ -2907,12 +3163,12 @@ static void prepared_mixed_frame(void)
         w, &(struct poulsback_frame_buffer){target.handle, 256, target.gpu_va, target.size},
         &(struct poulsback_frame_buffer){depth.handle, 0, depth.gpu_va, depth.size}, &job));
     const uint32_t ta_at = (uint32_t)(ta_stream(&job) - pds.map);
-    CHECK(job.raster[SCENE_RASTER_EVENT].bo_offset == helpers * VERTEX_PDS_DRAW &&
-          ta_at >= helpers * VERTEX_PDS_DRAW + sizeof(w->fs->scene.event_pds) + PBE_BYTES);
+    CHECK(event_at(&job) == helpers * VERTEX_PDS_DRAW &&
+          ta_at >= helpers * VERTEX_PDS_DRAW + EVENT_BYTES + PBE_BYTES);
     CHECK(ta_at + TA_HEADER + w->window_bytes - helpers * VERTEX_PDS_DRAW + TA_TRAILER <=
           POULSBACK_FRAME_GPU_PDS);
     CHECK(!memcmp(ta_stream(&job) + TA_HEADER + w->window_bytes - helpers * VERTEX_PDS_DRAW,
-                  &w->fs->scene.stream[SCENE_STREAM_END], TA_TRAILER));
+                  w->fs->words.end, TA_TRAILER));
     poulsback_frame_writer_destroy(w);
     fake_reset();
     puts(
@@ -2931,7 +3187,7 @@ static void vertex_texture_bos(void)
     struct poulsback_frame_writer *w;
     struct poulsback_frame_bo pds, stream, vbo, ibo, tex_a, tex_b, target, depth;
     struct poulsback_frame_job job;
-    CHECK(!poulsback_frame_writer_create(&ops, &w));
+    CHECK(!poulsback_frame_writer_create(&ops, SGX_USE_SGX535, &w));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_PDS, POULSBACK_FRAME_PDS_BYTES, &pds));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, POULSBACK_FRAME_VERTEX_BYTES, &stream));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, 4096, &vbo));
@@ -2940,7 +3196,7 @@ static void vertex_texture_bos(void)
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, 4096, &tex_b));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, 64u * 256u, &target));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_DEPTH, 64u * 256u, &depth));
-    const poulsback_frame_shape smooth = shape(SGX535_VARYING_SMOOTH);
+    const struct poulsback_frame_shape smooth = shape(POULSBACK_FRAME_SMOOTH);
     const struct poulsback_frame_gpu_program vs = program(true, 0xf402);
     static const uint32_t fs_words[4] = {0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
     const uint32_t fs_constants[3] = {0, 0x3f800000u, 0x3e800000u};
@@ -3094,15 +3350,15 @@ static void unsplit_rows_digest(void)
     struct poulsback_frame_writer *w;
     struct poulsback_frame_bo pds, stream, vbo, ibo, target, depth;
     struct poulsback_frame_job job;
-    CHECK(!poulsback_frame_writer_create(&ops, &w));
+    CHECK(!poulsback_frame_writer_create(&ops, SGX_USE_SGX535, &w));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_PDS, POULSBACK_FRAME_PDS_BYTES, &pds));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, POULSBACK_FRAME_VERTEX_BYTES, &stream));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, 4096, &vbo));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, 4096, &ibo));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, 64u * 256u, &target));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_DEPTH, 64u * 256u, &depth));
-    const poulsback_frame_shape solid = shape(SGX535_WINDOW_MESH_NO_INPUT);
-    const poulsback_frame_shape smooth = shape(SGX535_VARYING_SMOOTH);
+    const struct poulsback_frame_shape solid = shape(POULSBACK_FRAME_SOLID);
+    const struct poulsback_frame_shape smooth = shape(POULSBACK_FRAME_SMOOTH);
     const struct poulsback_frame_gpu_program vs = program(true, 0xf601);
     static const uint32_t fs_words[4] = {0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
     static const uint32_t range[6] = {0x41800000u, 0x41800000u, 0x41800000u,
@@ -3197,7 +3453,7 @@ static void long_program_placement(void)
     const struct poulsback_frame_bo_ops ops = {NULL, fake_alloc, fake_free, fake_idle};
     struct poulsback_frame_writer *w;
     static const uint32_t constants[1];
-    const poulsback_frame_shape solid = shape(SGX535_WINDOW_MESH_NO_INPUT);
+    const struct poulsback_frame_shape solid = shape(POULSBACK_FRAME_SOLID);
     struct poulsback_frame_gpu_program program[3];
     struct poulsback_frame_gpu_draw d[3];
     struct poulsback_frame_prepare items[3];
@@ -3218,7 +3474,7 @@ static void long_program_placement(void)
     program[0] = (struct poulsback_frame_gpu_program){9101, small, 1, 0};
     program[1] = (struct poulsback_frame_gpu_program){9102, first, LONG_INSTRUCTIONS, 0};
     program[2] = (struct poulsback_frame_gpu_program){9103, second, LONG_INSTRUCTIONS, 0};
-    CHECK(!poulsback_frame_writer_create(&ops, &w));
+    CHECK(!poulsback_frame_writer_create(&ops, SGX_USE_SGX535, &w));
     CHECK(poulsback_frame_space_plan(w, &s, &planned));
     CHECK(!poulsback_frame_programs_prepare(w, &planned));
     /* the nop program first, then the draws' */
@@ -3245,7 +3501,7 @@ static void long_program_placement(void)
     enum { MID_INSTRUCTIONS = 1024 };
     poulsback_frame_writer_destroy(w);
     fake_reset();
-    CHECK(!poulsback_frame_writer_create(&ops, &w));
+    CHECK(!poulsback_frame_writer_create(&ops, SGX_USE_SGX535, &w));
     s.objects = s.item_count = 2;
     program[0] = (struct poulsback_frame_gpu_program){9201, first, MID_INSTRUCTIONS, 0};
     program[1] = (struct poulsback_frame_gpu_program){9202, second, MID_INSTRUCTIONS, 0};
@@ -3272,7 +3528,7 @@ static void split_record_frames(void)
     struct poulsback_frame_writer *w;
     struct poulsback_frame_bo pds, stream, vbo, ibo, target, depth;
     struct poulsback_frame_job job;
-    CHECK(!poulsback_frame_writer_create(&ops, &w));
+    CHECK(!poulsback_frame_writer_create(&ops, SGX_USE_SGX535, &w));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_PDS, POULSBACK_FRAME_PDS_BYTES, &pds));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, POULSBACK_FRAME_VERTEX_BYTES, &stream));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, 4096, &vbo));
@@ -3281,7 +3537,7 @@ static void split_record_frames(void)
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_DEPTH, 64u * 256u, &depth));
     const struct poulsback_frame_buffer colour = {target.handle, 256, target.gpu_va, target.size};
     const struct poulsback_frame_buffer zs = {depth.handle, 0, depth.gpu_va, depth.size};
-    const poulsback_frame_shape smooth = shape(SGX535_VARYING_SMOOTH);
+    const struct poulsback_frame_shape smooth = shape(POULSBACK_FRAME_SMOOTH);
     const struct poulsback_frame_gpu_program vs = program(true, 0xf602);
     static const uint32_t fs_words[4] = {0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
     static const uint32_t range[6] = {0x41800000u, 0x41800000u, 0x41800000u,
@@ -3378,10 +3634,10 @@ static void split_record_frames(void)
     CHECK(!memcmp(e[2] + 2, e[0] + 2, 16) && !memcmp(e[3] + 2, e[0] + 2, 16));
     check_pixel_outputs(e[4] + 2, &sixteen, selects);
     CHECK(word_at(state_task_va(e[4] + 2) + 4) == 15u);
-    CHECK(!memcmp(ta + 284, &w->fs->scene.stream[SCENE_STREAM_END], TA_TRAILER));
+    CHECK(!memcmp(ta + 284, w->fs->words.end, TA_TRAILER));
     for (unsigned i = 0; i < 5; ++i) {
         const bool split = i == 0 || i == 2 || i == 3;
-        CHECK(!memcmp(e[i], e[0], 8)); /* the group's STATE first, one template */
+        CHECK(!memcmp(e[i], e[0], 8)); /* the group's STATE first, one kind */
         check_secondary(e[i] + (split ? 6 : 4), vs_constants, 5);
         check_indexlist(e[i] + (split ? 10 : 8), 3, d.index_address, 0, d.element, 2, &vs, 8);
     }
@@ -3403,7 +3659,7 @@ static void split_record_frames(void)
         check_indexlist(e[1] + 10, 3, d.index_address, 0, d.element, 2, &vs, 8);
     }
     check_pixel_split(e[0] + 2, &two, selects);
-    CHECK(!memcmp(ta + full * 60u, &w->fs->scene.stream[SCENE_STREAM_END], TA_TRAILER));
+    CHECK(!memcmp(ta + full * 60u, w->fs->words.end, TA_TRAILER));
     CHECK(ta + full * 60u + TA_TRAILER <= pds.map + POULSBACK_FRAME_GPU_PDS);
     /* AssaultCube-sized frames (699 and 906 draws) and 1024 draws, a new pixel
      * state every fourth draw: each is one job; the PDS area and the stream keep room. */
@@ -3424,8 +3680,8 @@ static void split_record_frames(void)
                                          (k < 2 ? 2u : 1u) &&
                   2u * w->vertex_bytes < POULSBACK_FRAME_VERTEX_BYTES);
             CHECK(!poulsback_frame_end(w, &colour, &zs, &job));
-            CHECK(!memcmp(ta_stream(&job) + w->window_bytes + TA_HEADER,
-                          &w->fs->scene.stream[SCENE_STREAM_END], TA_TRAILER));
+            CHECK(!memcmp(ta_stream(&job) + w->window_bytes + TA_HEADER, w->fs->words.end,
+                          TA_TRAILER));
         }
         d.fragment = &two;
     }
@@ -3589,7 +3845,7 @@ static uint32_t constant_payload(const struct poulsback_frame_job *job,
         }
     CHECK(found && listed(job, code->handle) && listed(job, object->handle));
     const uint64_t primary =
-        PDS_EXEC_BASE + ((uint64_t)(word_at(object->gpu_va + 8u) & 0xffffffu) << 4);
+        SGX535_FRAME_PDS_EXEC_BASE + ((uint64_t)(word_at(object->gpu_va + 8u) & 0xffffffu) << 4);
     CHECK(primary >= pds->gpu_va + POULSBACK_FRAME_GPU_PDS &&
           primary + 68u <= pds->gpu_va + pds->size);
     const uint64_t entry = code_va(word_at(primary), 1);
@@ -3598,7 +3854,7 @@ static uint32_t constant_payload(const struct poulsback_frame_job *job,
     CHECK(!(low & 0xffe00000u) && (high & ~0x0003f1f0u) == 0xfca40001u);
     return low | ((high >> 4 & 31u) << 21) | ((high >> 12 & 63u) << 26);
 }
-/* Two simulated in-flight slots share immutable templates, never their
+/* Two simulated in-flight slots share immutable frame states, never their
  * mutable payload owners. No fence success or physical execution is modeled. */
 static void payload_slot_isolation(void)
 {
@@ -3607,7 +3863,7 @@ static void payload_slot_isolation(void)
     struct poulsback_frame_writer *w;
     struct poulsback_frame_bo pds[2], stream[2], vbo, ibo, target, depth;
     struct poulsback_frame_job jobs[2];
-    CHECK(!poulsback_frame_writer_create(&ops, &w));
+    CHECK(!poulsback_frame_writer_create(&ops, SGX_USE_SGX535, &w));
     for (unsigned i = 0; i < 2; ++i) {
         CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_PDS, POULSBACK_FRAME_PDS_BYTES, &pds[i]));
         CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, POULSBACK_FRAME_VERTEX_BYTES,
@@ -3631,7 +3887,7 @@ static void payload_slot_isolation(void)
                                                   .index_handle = ibo.handle,
                                                   .index_address = ibo.gpu_va,
                                                   .count = 3};
-    poulsback_frame_shape s = shape(SGX535_WINDOW_MESH_NO_INPUT);
+    struct poulsback_frame_shape s = shape(POULSBACK_FRAME_SOLID);
     const uint32_t colors[2] = {0xff102030u, 0xffe01020u};
     struct fake *first = &fakes[pds[0].handle - 1000u];
     struct fake *second = &fakes[pds[1].handle - 1000u];
@@ -3641,7 +3897,7 @@ static void payload_slot_isolation(void)
     const void *state = NULL;
     unsigned allocated = 0;
     for (unsigned i = 0; i < 2; ++i) {
-        s.scene.packed_background_argb = colors[i];
+        s.clear_argb = colors[i];
         begin_slot(w, &pds[i], &stream[i]);
         CHECK(!prepared_draw_gpu(w, &s, &draw));
         CHECK(!poulsback_frame_end(
@@ -3669,7 +3925,7 @@ static void payload_slot_isolation(void)
     /* Colours that take turns in one slot: its code changes once for each. */
     uint8_t turns[4096];
     for (unsigned i = 0; i < 6; ++i) {
-        s.scene.packed_background_argb = colors[i & 1u];
+        s.clear_argb = colors[i & 1u];
         begin_slot(w, &pds[0], &stream[0]);
         CHECK(!prepared_draw_gpu(w, &s, &draw));
         CHECK(!poulsback_frame_end(
@@ -3684,7 +3940,7 @@ static void payload_slot_isolation(void)
     uint64_t places = 0;
     for (unsigned i = 0; i < 1024; ++i) {
         const uint32_t argb = i * 0x00010307u ^ 0xff000000u;
-        s.scene.packed_background_argb = argb;
+        s.clear_argb = argb;
         begin_slot(w, &pds[0], &stream[0]);
         CHECK(!prepared_draw_gpu(w, &s, &draw));
         CHECK(!poulsback_frame_end(
@@ -3736,12 +3992,12 @@ static void prepared_gpu_pair(void)
     const struct poulsback_frame_bo_ops ops = {NULL, fake_alloc, fake_free, fake_idle};
     struct poulsback_frame_writer *w;
     struct poulsback_frame_bo pds, stream, vbo, ibo;
-    CHECK(!poulsback_frame_writer_create(&ops, &w));
+    CHECK(!poulsback_frame_writer_create(&ops, SGX_USE_SGX535, &w));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_PDS, POULSBACK_FRAME_PDS_BYTES, &pds));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, POULSBACK_FRAME_VERTEX_BYTES, &stream));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, 4096, &vbo));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, 4096, &ibo));
-    const poulsback_frame_shape solid = shape(SGX535_WINDOW_MESH_NO_INPUT);
+    const struct poulsback_frame_shape solid = shape(POULSBACK_FRAME_SOLID);
     const struct poulsback_frame_gpu_program vs = program(false, 0xf600);
     const uint32_t constants[] = {0};
     struct poulsback_frame_gpu_draw d[2] = {{.program = &vs,
@@ -3754,9 +4010,9 @@ static void prepared_gpu_pair(void)
                                              .count = 3}};
     d[1] = d[0];
     d[1].index_address += 6;
-    poulsback_frame_shape other = solid;
-    other.scene.foreground.cull = SGX535_WINDOW_MESH_CULL_CW;
-    const poulsback_frame_shape *shapes[2] = {&solid, &other};
+    struct poulsback_frame_shape other = solid;
+    other.cull = POULSBACK_FRAME_CULL_CW;
+    const struct poulsback_frame_shape *shapes[2] = {&solid, &other};
     const struct poulsback_frame_prepare items[2] = {{.shape = shapes[0], .gpu = &d[0]},
                                                      {.shape = shapes[1], .gpu = &d[1]}};
     const struct poulsback_frame_space space = {.items = items, .item_count = 2, .objects = 2};
@@ -3773,8 +4029,8 @@ static void prepared_gpu_pair(void)
     CHECK(w->draw_count == 2 && w->draws[0].tail[5] == d[0].index_address &&
           w->draws[1].tail[5] == d[1].index_address && fake_count == allocated);
     CHECK(w->draws[0].g != w->draws[1].g);
-    CHECK(w->draws[0].g->shape.scene.foreground.cull == SGX535_WINDOW_MESH_CULL_NONE);
-    CHECK(w->draws[1].g->shape.scene.foreground.cull == SGX535_WINDOW_MESH_CULL_CW);
+    CHECK(w->draws[0].g->shape.cull == POULSBACK_FRAME_CULL_NONE);
+    CHECK(w->draws[1].g->shape.cull == POULSBACK_FRAME_CULL_CW);
     poulsback_frame_writer_destroy(w);
 }
 
@@ -3786,12 +4042,12 @@ static void named_constants_frame(void)
     const struct poulsback_frame_bo_ops ops = {NULL, fake_alloc, fake_free, fake_idle};
     struct poulsback_frame_writer *w;
     struct poulsback_frame_bo pds, stream, vbo, ibo;
-    CHECK(!poulsback_frame_writer_create(&ops, &w));
+    CHECK(!poulsback_frame_writer_create(&ops, SGX_USE_SGX535, &w));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_PDS, POULSBACK_FRAME_PDS_BYTES, &pds));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, POULSBACK_FRAME_VERTEX_BYTES, &stream));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, 4096, &vbo));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, 4096, &ibo));
-    const poulsback_frame_shape solid = shape(SGX535_WINDOW_MESH_NO_INPUT);
+    const struct poulsback_frame_shape solid = shape(POULSBACK_FRAME_SOLID);
     const struct poulsback_frame_gpu_program vs = program(false, 0xf600),
                                              other = program(false, 0xf601);
     const uint32_t constants[2][3] = {{0, 1, 2}, {0, 1, 3}};
@@ -3858,7 +4114,7 @@ static void frame_use_record(void)
     struct poulsback_frame_writer *w;
     struct poulsback_frame_bo pds, stream, vbo, ibo, target, depth;
     struct poulsback_frame_job job;
-    CHECK(!poulsback_frame_writer_create(&ops, &w));
+    CHECK(!poulsback_frame_writer_create(&ops, SGX_USE_SGX535, &w));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_PDS, POULSBACK_FRAME_PDS_BYTES, &pds));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, POULSBACK_FRAME_VERTEX_BYTES, &stream));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, 4096, &vbo));
@@ -3867,8 +4123,8 @@ static void frame_use_record(void)
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_DEPTH, 64u * 256u, &depth));
     const struct poulsback_frame_buffer colour = {target.handle, 256, target.gpu_va, target.size};
     const struct poulsback_frame_buffer zs = {depth.handle, 0, depth.gpu_va, depth.size};
-    const poulsback_frame_shape smooth = shape(SGX535_VARYING_SMOOTH),
-                                solid = shape(SGX535_WINDOW_MESH_NO_INPUT);
+    const struct poulsback_frame_shape smooth = shape(POULSBACK_FRAME_SMOOTH),
+                                       solid = shape(POULSBACK_FRAME_SOLID);
     const struct poulsback_frame_gpu_program vs = program(true, 0xf700);
     static const uint32_t fs_words[4] = {0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
     static const uint32_t range[6] = {0x41800000u, 0x41800000u, 0x41800000u,
@@ -3988,9 +4244,9 @@ static void frame_use_record(void)
     CHECK(!prepared_draw(w, &solid, &object));
     CHECK(use_is(w, false, true, 0, 0, 40, 24));
     /* a pair counts both faces; one refused at its second face ends its frame */
-    poulsback_frame_shape back = smooth;
-    back.scene.foreground.cull = SGX535_WINDOW_MESH_CULL_CW;
-    const poulsback_frame_shape *shapes[2] = {&smooth, &back};
+    struct poulsback_frame_shape back = smooth;
+    back.cull = POULSBACK_FRAME_CULL_CW;
+    const struct poulsback_frame_shape *shapes[2] = {&smooth, &back};
     struct poulsback_frame_gpu_draw faces[2] = {d, d};
     faces[0].fragment = &free_ranged, faces[0].tc_count = 1, faces[0].cover = &corner;
     faces[1].fragment = &tested, faces[1].tc_count = 1, faces[1].cover = &strip;
@@ -4025,9 +4281,9 @@ int main(void)
     static struct poulsback_frame_job job;
     struct poulsback_frame_writer *w;
     struct poulsback_frame_bo pds, stream, vbo, ibo, target, depth, many[FRAME_BO_POOL];
-    poulsback_frame_shape smooth = shape(SGX535_VARYING_SMOOTH);
-    poulsback_frame_shape flat = shape(SGX535_VARYING_FLAT_REPLICATED);
-    poulsback_frame_shape solid = shape(SGX535_WINDOW_MESH_NO_INPUT);
+    struct poulsback_frame_shape smooth = shape(POULSBACK_FRAME_SMOOTH);
+    struct poulsback_frame_shape flat = shape(POULSBACK_FRAME_FLAT);
+    struct poulsback_frame_shape solid = shape(POULSBACK_FRAME_SOLID);
     struct poulsback_frame_gpu_program colour = program(true, 7), position = program(false, 8);
     const uint32_t constants[5] = {0, 0, 0x3f800000u, 0x3f400000u, 0x12345678u};
     const uint16_t indices[6] = {0, 1, 2, 2, 1, 3};
@@ -4036,7 +4292,7 @@ int main(void)
     struct poulsback_frame_gpu_draw d;
     const uint8_t *ta;
     uint32_t entry[16], smooth_state[2], cpu[2][7];
-    CHECK(!poulsback_frame_writer_create(&ops, &w));
+    CHECK(!poulsback_frame_writer_create(&ops, SGX_USE_SGX535, &w));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_PDS, POULSBACK_FRAME_PDS_BYTES, &pds));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, POULSBACK_FRAME_VERTEX_BYTES, &stream));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, 4096, &vbo));
@@ -4103,20 +4359,21 @@ int main(void)
     /* A BO list that would overflow: refused, the frame unchanged. */
     const unsigned limit = frame_extra_limit(w);
     CHECK(limit > POULSBACK_FRAME_EXTRA_BOS + 1u && limit <= FRAME_BO_POOL);
-    CHECK(limit + w->fs->arena[ARENA_PDS].count + w->fs->arena[ARENA_USE_VERTEX].count +
-              w->fs->arena[ARENA_USE_FRAGMENT].count ==
+    CHECK(limit + w->fs->arena[SGX535_FRAME_PDS].count +
+              w->fs->arena[SGX535_FRAME_VERTEX_CODE].count +
+              w->fs->arena[SGX535_FRAME_FRAGMENT_CODE].count ==
           FRAME_BO_POOL);
     for (unsigned i = 0; i < limit; i++) {
         if (w->extra_count == POULSBACK_FRAME_EXTRA_BOS + 1u || w->extra_count == limit) {
-            /* A new template cannot grow an arena into a borrowed BO place, even
+            /* A new kind cannot grow an arena into a borrowed BO place, even
              * when the draw's own buffers and programs are already present. */
-            poulsback_frame_shape other = solid;
+            struct poulsback_frame_shape other = solid;
             const uint32_t colour_words[4] = {7, 3, 19, 37};
             const uint32_t draws = w->draw_count, bos = w->extra_count;
-            other.scene.foreground.uniforms = colour_words;
+            memcpy(other.colour, colour_words, sizeof(other.colour));
             CHECK(prepare_gpu(w, &other, &d) == POULSBACK_PREPARE_NO_FIT);
             CHECK(w->draw_count == draws && w->extra_count == bos && frame_extra_limit(w) == limit);
-            CHECK(w->fs->last_group && !w->fs->last_group->t.built);
+            CHECK(w->fs->last_group && !w->fs->last_group->built);
         }
         /* prepared with a listed BO: the plan would refuse the new one before the draw does */
         CHECK(!prepare_gpu(w, &solid, &d));
@@ -4139,8 +4396,8 @@ int main(void)
     CHECK(header_words[0] >> 30 == 1 && header_words[2] == 0x81c00006u && header_words[4] == 0 &&
           header_words[5] == 0x003fffffu && header_words[6] >> 30 == 0 &&
           header_words[7] == 0x02000103u);
-    CHECK(!memcmp(header_words, w->fs->ta_clear, TA_HEADER) &&
-          memcmp(header_words, w->fs->ta_mask, TA_HEADER));
+    CHECK(!memcmp(header_words, w->fs->words.clear, TA_HEADER) &&
+          memcmp(header_words, w->fs->words.mask, TA_HEADER));
     ta = ta_stream(&job) + TA_HEADER;
     memcpy(entry, ta, 44);
     memcpy(smooth_state, ta, 8);
@@ -4159,20 +4416,20 @@ int main(void)
                                                            {vbo.handle, vbo.gpu_va + 32, 4, 32}},
                     2, &colour, 8);
     memcpy(entry, ta + 44 + 28, 44);
-    CHECK(memcmp(entry, smooth_state, 8)); /* the flat template */
+    CHECK(memcmp(entry, smooth_state, 8)); /* the flat kind */
     check_secondary(entry + 2, constants, 5);
     check_indexlist(entry + 6, 3, seq + 20, 2u << 25,
                     (struct poulsback_frame_gpu_element[]){{vbo.handle, vbo.gpu_va + 16, 4, 32},
                                                            {vbo.handle, vbo.gpu_va + 32, 3, 32}},
                     2, &colour, 8);
     memcpy(entry, ta + 44 + 28 + 44, 44);
-    CHECK(!memcmp(entry, cpu[0], 8)); /* one template for the CPU's and the GPU's draws */
+    CHECK(!memcmp(entry, cpu[0], 8)); /* one kind for the CPU's and the GPU's draws */
     check_secondary(entry + 2, constants, 3);
     check_indexlist(entry + 6, 3, ibo.gpu_va + 128, 1u << 24,
                     (struct poulsback_frame_gpu_element[]){{vbo.handle, vbo.gpu_va, 3, 0}}, 1,
                     &position, 4);
     /* A backend program in two draws of one shape with other
-     * uniforms: one template, each draw its own pixel state after it. */
+     * uniforms: one kind, each draw its own pixel state after it. */
     {
         static const uint32_t fs_words[4] = {0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
         const uint32_t u1[3] = {0, 0x3f800000u, 0x3e800000u}, u2[3] = {0, 0x3f000000u, 0};
@@ -4223,7 +4480,7 @@ int main(void)
         /* the same program, iterations, constants and ISP words: the first
          * draw's state task, built once */
         CHECK(!memcmp(first, fourth, 16));
-        CHECK(!memcmp(first, second, 8) && !memcmp(first, third, 8)); /* one template */
+        CHECK(!memcmp(first, second, 8) && !memcmp(first, third, 8)); /* one kind */
         check_pixel(first + 2, &f);
         check_pixel(second + 2, &g);
         check_pixel(third + 2, &h);
@@ -4285,9 +4542,8 @@ int main(void)
         /* A tiny raw volume level: the aliased texture and target name one
          * WRITE BO, with a clipped four-byte PBE span rather than a padded row. */
         {
-            poulsback_frame_shape tiny = smooth;
-            struct sgx535_window_mesh_request *m = &tiny.scene.foreground;
-            m->width = m->height = 1;
+            struct poulsback_frame_shape tiny = smooth;
+            tiny.width = tiny.height = 1;
             struct poulsback_frame_bo continuation_code, continuation_object;
             CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_CODE, 4096, &continuation_code));
             CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_PARAMETER, 4096, &continuation_object));
@@ -4412,11 +4668,8 @@ int main(void)
                 words = pbe_words(&pds, target.gpu_va + 16384);
                 CHECK(words[0] >> 28 == 8u && (words[0] >> 16 & 0x3ffu) == 31u &&
                       words[2] == stride_words[2]);
-                /* the PIXELBE pair behind the solid or the colour program */
-                const uint32_t pair_at = w->fs->scene.colour ? 176u : 48u;
                 uint8_t a8_event[EVENT_BYTES];
-                memcpy(a8_event, pds.map + job.raster[SCENE_RASTER_EVENT].bo_offset,
-                       sizeof(w->fs->scene.event_pds));
+                memcpy(a8_event, pds.map + event_at(&job), EVENT_BYTES);
                 /* R8 (MONO8, rows of 64 bytes) and R8G8 (MONO16, rows of 128): PACKMODE 8 and 7,
                  * LINESTRIDE 31; their final emit selects SRCSEL 1 through the event's one link to
                  * a copy of its PIXELBE pair, so the event differs from A8's in that word only */
@@ -4437,46 +4690,26 @@ int main(void)
                     words = pbe_words(&pds, target.gpu_va + 16384);
                     CHECK(words[0] >> 28 == (k ? 7u : 8u) && (words[0] >> 16 & 0x3ffu) == 31u &&
                           words[2] == stride_words[2]);
-                    /* the link, exactly: A8's event with the link to the first copy (SRCSEL 1, both
-                     * forms) */
-                    const uint8_t *event = pds.map + job.raster[SCENE_RASTER_EVENT].bo_offset;
-                    const struct poulsback_frame_bo *use = &w->fs->bo[FS_USE_FRAGMENT];
-                    uint8_t want[EVENT_BYTES];
-                    memcpy(want, a8_event, sizeof(w->fs->scene.event_pds));
-                    /* one DOUTU word: A8's link names the program's own pair, the others the
-                     * first copy at 1584 */
-                    for (unsigned c = 0; c < 2; c++) {
-                        struct sgx535_pds_use_link_projection link;
-                        const struct sgx535_use_code_bank_input at = {
-                            (uint32_t)use->gpu_va, (uint32_t)use->size,
-                            (uint32_t)use->gpu_va + (c ? 1584u : pair_at),
-                            code_bank(use->gpu_va, 1), 1};
-                        uint32_t word;
-                        CHECK(sgx535_pds_use_link_project(&at, &link) == SGX535_PDS_USE_LINK_OK);
-                        memcpy(&word, want + 16, 4);
-                        if (!c)
-                            CHECK((word & 0x7ffffu) ==
-                                  (link.bank_selector_fields | link.address_fields));
-                        word = (word & ~0x7ffffu) | link.bank_selector_fields | link.address_fields;
-                        memcpy(want + 16, &word, 4);
-                    }
-                    CHECK(!memcmp(event, want, sizeof(w->fs->scene.event_pds)) &&
-                          memcmp(event, a8_event, sizeof(w->fs->scene.event_pds)));
+                    /* A8's event names the program's own pair, the others the copy */
+                    uint32_t want[EVENT_BYTES / 4u];
+                    memcpy(want, a8_event, sizeof(want));
+                    CHECK(want[4] == (1u << 21 | w->fs->words.tile_out[0]));
+                    want[4] = 1u << 21 | w->fs->words.tile_out[1];
+                    CHECK(w->fs->words.tile_out[0] != w->fs->words.tile_out[1] &&
+                          !memcmp(pds.map + event_at(&job), want, sizeof(want)));
                 }
-                /* the three copies: the program's own pair (where A8's link points), only the
-                 * final emit's SRCSEL (its high word's bits 5:3) set to 1, 2 and 3 */
+                /* the copy, in the page of the state's programs: the event's own pair, only the
+                 * final emit's SRCSEL (its high word's bits 5:3) set to 1 */
                 {
-                    const uint8_t *use = w->fs->bo[FS_USE_FRAGMENT].map;
-                    const uint8_t *pair = use + pair_at, *copy = use + 1584;
-                    /* the copies share the page of the state's programs */
-                    CHECK(w->fs->bo[FS_USE_FRAGMENT].size == 4096u);
-                    for (uint32_t k = 0; k < EVENT_SRCSELS; k++) {
-                        uint32_t high, own;
-                        memcpy(&high, copy + k * 16u + 12u, 4);
-                        memcpy(&own, pair + 12, 4);
-                        CHECK(!memcmp(copy + k * 16u, pair, 12) && !(own & 0x38u) &&
-                              high == (own | (k + 1u) << 3));
-                    }
+                    const uint32_t *pair = sgx535_pixel_event.use_words + 4;
+                    const uint64_t at = code_va(w->fs->words.tile_out[1], 1);
+                    const struct poulsback_frame_bo *use = &w->fs->bo[SGX535_FRAME_FRAGMENT_CODE];
+                    uint32_t copy[4];
+                    CHECK(use->size == 4096u && at >= use->gpu_va &&
+                          at + sizeof(copy) <= use->gpu_va + use->size);
+                    memcpy(copy, use->map + (at - use->gpu_va), sizeof(copy));
+                    CHECK(!memcmp(copy, pair, 12) && !(pair[3] & 0x38u) &&
+                          copy[3] == (pair[3] | 1u << 3));
                 }
                 /* LINESTRIDE reaches 2048 pixels: 2048 is accepted and 2050 refused for R8 and
                  * R8G8 alike; twiddled R8 and R8G8 targets are refused */
@@ -4799,8 +5032,8 @@ int main(void)
             t.iteration_count = 2;
             t.iteration[1] = 0x0c00f100u; /* TEXISSUE TC0, TEXPROJ RHW, no USE issue */
             t.texture_mask = 2;
-            t.texture[1][0] = 0x5a5a0001u, t.texture[1][1] = 0x5a5a0002u,
-            t.texture[1][2] = 0x5a5a0003u;
+            t.texture[1].word[0] = 0x5a5a0001u, t.texture[1].word[1] = 0x5a5a0002u,
+            t.texture[1].word[2] = 0x5a5a0003u;
             t.texture_bo_count = 1;
             t.texture_bo[0] = tex.handle;
             begin_slot(w, &pds, &stream);
@@ -4809,7 +5042,7 @@ int main(void)
             d.tc[0] = 2;
             CHECK(!prepared_draw_gpu(w, &smooth, &d));
             poulsback_frame_load(w, NULL, NULL); /* the render loads its depth and stencil */
-            t.texture[1][2] = 0x5a5a0004u;
+            t.texture[1].word[2] = 0x5a5a0004u;
             t.generation++; /* its words changed */
             CHECK(!prepared_draw_gpu(w, &smooth, &d));
             t.texture_mask = 4;
@@ -4822,7 +5055,7 @@ int main(void)
                 w, &(struct poulsback_frame_buffer){target.handle, 256, target.gpu_va, target.size},
                 &(struct poulsback_frame_buffer){depth.handle, 0, depth.gpu_va, depth.size}, &job));
             CHECK(listed(&job, tex.handle));
-            /* ZLSCTL: the template's store, and the load (SLOADEN, ZLOADEN,
+            /* ZLSCTL: the frame's store, and the load (SLOADEN, ZLOADEN,
              * FORCEZLOAD, LOADMASK) */
             for (uint32_t i = 0; i < job.raster_count; i++)
                 if (job.raster[i].offset == 0x480)
@@ -4835,7 +5068,7 @@ int main(void)
             {
                 uint32_t mask_entry[TA_HEADER / 4u];
                 memcpy(mask_entry, ta_stream(&job), sizeof(mask_entry));
-                CHECK(!memcmp(mask_entry, w->fs->ta_mask, TA_HEADER) &&
+                CHECK(!memcmp(mask_entry, w->fs->words.mask, TA_HEADER) &&
                       memcmp(mask_entry, header_words, TA_HEADER));
                 CHECK(mask_entry[1] == header_words[1] && mask_entry[2] == header_words[2] &&
                       mask_entry[5] == header_words[5] && mask_entry[0] != header_words[0]);
@@ -4876,8 +5109,8 @@ int main(void)
             t.iteration_count = POULSBACK_FRAME_FRAGMENT_ITERATIONS;
             for (uint32_t k = 0; k < t.iteration_count; k++) {
                 t.iteration[k] = k ? 0x0c00f100u : 0x0dc0a00fu; /* TEXISSUE TC0, no USE issue */
-                t.texture[k][0] = 0x5b5b0000u + k, t.texture[k][1] = 0x5c5c0000u + k,
-                t.texture[k][2] = 0x5d5d0000u + k;
+                t.texture[k].word[0] = 0x5b5b0000u + k, t.texture[k].word[1] = 0x5c5c0000u + k,
+                t.texture[k].word[2] = 0x5d5d0000u + k;
             }
             t.texture_mask = 0xffeu;
             t.texture_bo_count = 1;

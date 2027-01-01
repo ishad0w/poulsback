@@ -119,6 +119,13 @@ int __wrap_poulsback_ws_render_destroy(struct poulsback_ws_render *r)
     assert(!r);
     return teardown_error;
 }
+static bool has_2d = true; /* the GPU's 2D core */
+bool __wrap_poulsback_ws_render_has_2d(const struct poulsback_ws_render *r);
+bool __wrap_poulsback_ws_render_has_2d(const struct poulsback_ws_render *r)
+{
+    assert(!r);
+    return has_2d;
+}
 int __wrap_poulsback_resource_texture(struct pipe_resource *r, struct sgx535_texture_layout *out);
 int __wrap_poulsback_resource_texture(struct pipe_resource *r, struct sgx535_texture_layout *out)
 {
@@ -734,8 +741,15 @@ static void wide_dispatch(struct pipe_screen *screen)
     /* its frame is the 3840-wide drawable, refused (as "a drawable over 2048 pixels") */
     assert(!c->error && !c->wide.active && c->fb.width == 3840 &&
            !poulsback_context_target_supported(c));
-    framebuffer(&c->base, &input);
     padded = NULL;
+    /* without a 2D core no window over 2048 takes a stage */
+    has_2d = false;
+    framebuffer(&c->base, &input);
+    assert(!c->error && !c->wide.active && c->fb.width == 3840 &&
+           !poulsback_context_target_supported(c));
+    has_2d = true;
+    framebuffer(&c->base, &input);
+    assert(!c->error && c->wide.active);
     pipe_resource_reference(&import, NULL);
     /* a resize under 2048: the window system drops the drawable (and the depth went before); the
      * next binding, a small one, releases them with the stage and the planes at once */

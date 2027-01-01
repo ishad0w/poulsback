@@ -10,8 +10,8 @@
  *   pixmap is kept for the next frame of that size. A window wider than 2048 is drawn in tiles
  *   of at most 2048, each into a staging pixmap of its own, and copied to its place only once
  *   every tile is drawn: a refused tile leaves the drawable as it was.
- * - NV12 (the overlay adaptor's fallback port) goes to the GPU as it is: Y and the interleaved
- *   chroma as two 8-bit pixmaps, the chroma half as tall, the NV12 source.
+ * - NV12 (this adaptor's ports and the overlay adaptor's fallback port) goes to the GPU as it is: Y
+ *   and the interleaved chroma as two 8-bit pixmaps, the chroma half as tall, the NV12 source.
  * - A draw the GPU refuses is BadAlloc and counted, staged or not.
  * CPU only. */
 #include <stdarg.h>
@@ -339,8 +339,8 @@ static void test_tiles(void)
     CHECK(copies[1].w == 952 && copies[1].sx == 0 && copies[1].dy == 50 && damaged == 1);
 }
 
-/* NV12 on the fallback port: Y and the interleaved chroma as two 8-bit pixmaps, the GPU's NV12
- * source, the chroma rows copied as they are. */
+/* NV12 on the fallback port and on one of the adaptor's: Y and the interleaved chroma as two 8-bit
+ * pixmaps, the GPU's NV12 source, the chroma rows copied as they are. */
 static void test_nv12(void)
 {
     const struct poulsback_video_put p = {0, 0, 640, 360, 100, 100, 640, 360};
@@ -359,6 +359,10 @@ static void test_nv12(void)
     CHECK(!memcmp(chroma, frame + 640 * 360, 640));
     CHECK(!memcmp(chroma + uv->devKind * 179, frame + 640 * 360 + 640 * 179, 640));
     CHECK(calls[0].quad[0].tc[1][0] == 640.0f && calls[0].quad[0].tc[1][1] == 360.0f);
+    /* a player's own NV12 image on a port of the adaptor */
+    screen_of(1920, 1080);
+    CHECK(put_on(ports[0].ptr, FOURCC_NV12, 640, 360, 100, 100, 640, 360, FALSE) == Success);
+    CHECK(call_count == 1 && calls[0].source == SGX535_RENDER_YUV_NV12 && !calls[0].planes[2]);
 }
 
 /* A BT.709 frame on the fallback port (the overlay's read-back of a BT.709 VA surface) keeps its
@@ -498,7 +502,8 @@ static void test_refused(void)
 int main(void)
 {
     poulsback_video_screen_init(&model_screen, &model_pb);
-    CHECK(model_pb.video && adaptor.nPorts == 2 && adaptor.nImages == 4);
+    CHECK(model_pb.video && adaptor.nPorts == 2 && adaptor.nImages == 5 &&
+          adaptor.pImages[4].id == FOURCC_NV12);
     test_direct();
     test_staged();
     test_tiles();

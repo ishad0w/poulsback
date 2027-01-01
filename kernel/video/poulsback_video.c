@@ -8,9 +8,12 @@
 #include "poulsback_compat.h"
 #include "poulsback_errsite.h"
 #include "poulsback_file.h"
+#include "poulsback_gpu.h"
 #include "poulsback_msvdx_hw.h"
+#include "poulsback_msvdx_platform.h"
 #include "poulsback_msvdx_regs.h"
 #include "poulsback_sched_compat.h"
+#include "poulsback_sched_resv.h"
 #include "poulsback_video_uapi.h"
 #include "poulsback_vm.h"
 #include "poulsback_vm_layout.h"
@@ -207,6 +210,8 @@ struct poulsback_video {
 	/* The last job ended in CMD_FAILED (or an MMU fault), its HW_PANIC has not come and none
 	 * was fed since. */
 	bool last_failed;
+	/* The fence of the last picture's CMD_FAILED; 0: none so far. */
+	u32 failed_fence;
 	/* An MMU fault ended the last job; cleared by the next reload. */
 	bool fault_reset;
 	/* The fault bits (requesters) that fault raised so far. */
@@ -306,12 +311,44 @@ static void video_fail_job_fences(struct poulsback_video_job *job, int err)
 	}
 }
 
+static const char *video_codec_name(u32 codec)
+{
+	switch (codec) {
+	case MSVDX_VALIDATE_CODEC_H264:
+		return "h264";
+	case MSVDX_VALIDATE_CODEC_VC1:
+		return "vc1";
+	case MSVDX_VALIDATE_CODEC_MPEG2:
+		return "mpeg2";
+	case MSVDX_VALIDATE_CODEC_MPEG4:
+		return "mpeg4";
+	}
+	return "unknown";
+}
+
+/* The picture a failure's line names: the one the unit has, or else the one that waits for its
+ * resubmit. */
+static const struct poulsback_video_job *video_named_job(const struct poulsback_video *v)
+{
+	return v->active_job ? v->active_job : v->retry_job;
+}
+
+/* The codec for a line that may come without a job. */
+static const char *video_job_codec(const struct poulsback_video_job *job)
+{
+	return job ? video_codec_name(job->codec) : "none";
+}
+
 /* HOLD, for an unknown MSVDX outcome: holds the spaces its directory may name, pins the module, and
  * keeps the active job and a picture awaiting its resubmit, whose fences fail so that callers
  * unblock. The VM layer is not frozen: SGX and every other file's BO creation keep working. */
 static void video_wedge_locked(struct poulsback_video *v, int err)
 {
 	struct poulsback_video_job *job = v->active_job;
+	const struct poulsback_video_job *named = video_named_job(v);
+	const u32 fence = named ? named->fence_val : 0;
+	const char *codec = video_job_codec(named);
+
 	if (v->state == VIDEO_WEDGED)
 		return;
 	v->state = VIDEO_WEDGED;
@@ -322,8 +359,8 @@ static void video_wedge_locked(struct poulsback_video *v, int err)
 		poulsback_vm_hold(v->pd_vm);
 	if (v->pd_vm_old)
 		poulsback_vm_hold(v->pd_vm_old);
-	/* A powered-off island (Oak Trail APM) takes no MMIO. */
-	if (v->hw.mapped && v->hw.power_on) {
+	/* A powered-off island (Oak Trail APM) takes no MMIO, nor does a unit that is gone. */
+	if (v->hw.mapped && v->hw.power_on && !v->hw.gone) {
 		writel(0, v->hw.regs + MSVDX_HOST_INTERRUPT_ENABLE);
 		(void)readl(v->hw.regs + MSVDX_HOST_INTERRUPT_ENABLE);
 	}
@@ -340,7 +377,9 @@ static void video_wedge_locked(struct poulsback_video *v, int err)
 		video_fail_job_fences(job, -EIO);
 	}
 	drm_err(v->dev,
-		"MSVDX entered HOLD (%d); hardware and video buffers retained until reboot\n", err);
+		"MSVDX entered HOLD (%d); hardware and video buffers retained until reboot "
+		"(fence=0x%08x codec=%s)\n",
+		err, fence, codec);
 }
 
 static void video_wedge(struct poulsback_video *v, int err)
@@ -587,31 +626,18 @@ static int video_suspend_locked(struct poulsback_video *v)
  * save it between two slices of a picture (fw/context.s ctx_save), which costs time. */
 static int video_feed_locked(struct poulsback_video *v, struct poulsback_video_job *job)
 {
-	u8 tmp[MSVDX_RENDER_BYTES];
-
 	while (job->msg_cursor < job->msg_count &&
 	       job->msg_cursor < job->acked + VIDEO_FEED_WINDOW) {
 		const u8 *src = job->msgs + (size_t)job->msg_cursor * MSVDX_RENDER_BYTES;
-		u32 remaining = job->msg_count - job->msg_cursor;
-		bool force_irq = remaining > 1U &&
-				 job->msg_cursor % VIDEO_FEED_BURST == VIDEO_FEED_BURST - 1U;
-		int ret;
+		int ret = poulsback_msvdx_hw_send_msg(&v->hw, src, MSVDX_RENDER_BYTES);
 
-		memcpy(tmp, src, MSVDX_RENDER_BYTES);
-		if (force_irq) {
-			u32 flags = get_unaligned_le32(tmp + MSVDX_RENDER_OFFSET_FLAGS);
-			flags = (flags & ~MSVDX_RENDER_FLAG_NO_RESPONSE) |
-				MSVDX_RENDER_FLAG_HOST_INT;
-			put_unaligned_le32(flags, tmp + MSVDX_RENDER_OFFSET_FLAGS);
-		}
-		ret = poulsback_msvdx_hw_send_msg(&v->hw, tmp, MSVDX_RENDER_BYTES);
 		if (ret == -EAGAIN)
 			return POULSBACK_ERRSITE(-EIO);
 		if (ret)
 			return ret;
+		job->irq_pending +=
+			msvdx_render_interim(job->msg_cursor, job->msg_count, VIDEO_FEED_BURST);
 		job->msg_cursor++;
-		if (force_irq)
-			job->irq_pending++;
 	}
 	return 0;
 }
@@ -631,21 +657,6 @@ static void video_put_old_pd(struct poulsback_video *v)
 	spin_unlock_irqrestore(&v->irq_lock, flags);
 	if (old && !wedged)
 		poulsback_vm_put(old);
-}
-
-static const char *video_codec_name(u32 codec)
-{
-	switch (codec) {
-	case MSVDX_VALIDATE_CODEC_H264:
-		return "h264";
-	case MSVDX_VALIDATE_CODEC_VC1:
-		return "vc1";
-	case MSVDX_VALIDATE_CODEC_MPEG2:
-		return "mpeg2";
-	case MSVDX_VALIDATE_CODEC_MPEG4:
-		return "mpeg4";
-	}
-	return "unknown";
 }
 
 /* A resubmitted picture's end: its cost, from its last CMD_FAILED to now and to the replay's feed,
@@ -765,7 +776,7 @@ static int video_launch_job(struct poulsback_video *v, struct poulsback_video_jo
 	if (need_reset || need_switch) {
 		bool powered = false;
 
-		if (v->hw.chip == MSVDX_FW_CHIP_LINCROFT && !gma_display_get(v->dev)) {
+		if (v->hw.platform->power_islands && !gma_display_get(v->dev)) {
 			powered = gma_power_begin(v->dev, false);
 			if (!powered)
 				gma_display_put(v->dev);
@@ -855,7 +866,8 @@ static int video_launch_job(struct poulsback_video *v, struct poulsback_video_jo
 	job->acked = 0;
 	v->active_job = job;
 	v->busy_start_ns = ktime_get_ns();
-	msvdx_proto_stamp_renders(job->msgs, job->msg_count, pd, v->hw_ctx_tag, fence_val);
+	msvdx_proto_stamp_renders(job->msgs, job->msg_count, pd, v->hw_ctx_tag, fence_val,
+				  VIDEO_FEED_BURST);
 	ret = poulsback_msvdx_hw_bind_prepared(&v->hw);
 	if (!ret)
 		ret = video_feed_locked(v, job);
@@ -979,8 +991,29 @@ static void video_read_host_words(const struct poulsback_msvdx_hw *hw, u32 rd, u
 		h[i] = readl(hw->regs + MSVDX_TO_HOST_RING + ((rd + i) % MSVDX_TO_HOST_WORDS) * 4U);
 }
 
-/* On Lincroft the display controller's registers answer only with the display and video decoder
- * islands powered. */
+/* The unit at a failed picture, after the state check, which has switched every clock on: the
+ * clocks, the MMU's status, the memory requests in flight and the MTX's enable word. A word not
+ * read stays all ones: nothing is read behind the first all ones, and the MTX's word only with
+ * every clock on. */
+static void video_read_unit_words(const struct poulsback_msvdx_hw *hw, u32 words[4])
+{
+	static const u16 regs[4] = {MSVDX_MAN_CLK_ENABLE, MSVDX_MMU_STATUS, MSVDX_MMU_MEM_REQ,
+				    MSVDX_MTX_ENABLE};
+	u32 i;
+
+	for (i = 0; i < ARRAY_SIZE(regs); i++)
+		words[i] = U32_MAX;
+	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+		if (regs[i] == MSVDX_MTX_ENABLE && words[0] != MSVDX_CLK_ALL)
+			return;
+		words[i] = readl(hw->regs + regs[i]);
+		if (words[i] == U32_MAX)
+			return;
+	}
+}
+
+/* On a chip with power islands the display controller's registers answer only with the display and
+ * video decoder islands powered. */
 static bool video_vdc_readable(const struct poulsback_video *v)
 {
 	struct drm_psb_private *dev_priv = to_drm_psb_private(v->dev);
@@ -988,7 +1021,7 @@ static bool video_vdc_readable(const struct poulsback_video *v)
 
 	if (!dev_priv->vdc_reg || !v->hw.mapped || !v->hw.power_on)
 		return false;
-	if (v->hw.chip != MSVDX_FW_CHIP_LINCROFT)
+	if (!v->hw.platform->power_islands)
 		return true;
 	if (!dev_priv->ospm_base || !dev_priv->apm_base)
 		return false;
@@ -998,11 +1031,11 @@ static bool video_vdc_readable(const struct poulsback_video *v)
 	       !(decoder & PSB_PWRGT_VID_DEC_MASK);
 }
 
-static bool video_read_oaktrail_vdc(const struct poulsback_video *v, u32 *cg, u32 *lp)
+static bool video_read_vdc_clocks(const struct poulsback_video *v, u32 *cg, u32 *lp)
 {
 	struct drm_psb_private *dev_priv = to_drm_psb_private(v->dev);
 
-	if (v->hw.chip == MSVDX_FW_CHIP_POULSBO || !video_vdc_readable(v))
+	if (!v->hw.platform->vdc_clock_gate || !video_vdc_readable(v))
 		return false;
 	if (cg)
 		*cg = PSB_RVDC32(PSB_MSVDX_CLOCKGATING);
@@ -1043,6 +1076,7 @@ static void video_log_timeout_state(const struct poulsback_video *v, u32 host_rd
 
 static void video_dump_timeout_locked(struct poulsback_video *v)
 {
+	const struct poulsback_video_job *named = video_named_job(v);
 	u32 r[4], pc0, pc1, pc2, sr;
 	u32 cg = U32_MAX, lp = U32_MAX;
 
@@ -1056,12 +1090,12 @@ static void video_dump_timeout_locked(struct poulsback_video *v)
 	udelay(20);
 	pc2 = poulsback_msvdx_hw_read_pc(&v->hw);
 	sr = readl(v->hw.regs + MSVDX_VEC_SHIFTREG_CONTROL);
-	(void)video_read_oaktrail_vdc(v, &cg, &lp);
+	(void)video_read_vdc_clocks(v, &cg, &lp);
 	drm_err(v->dev,
 		"MSVDX job timeout: irq=0x%08x mmu=0x%08x clk=0x%08x fw_stat=0x%08x "
 		"cnt=%u mtx=%u/%u host=%u/%u en=0x%08x st=0x%08x fault=0x%08x "
 		"pc=0x%08x/0x%08x/0x%08x mreq=0x%08x dmac=0x%08x rnd=0x%08x "
-		"scr=0x%08x sr=0x%08x cg=0x%08x lp=0x%08x\n",
+		"scr=0x%08x sr=0x%08x cg=0x%08x lp=0x%08x fence=0x%08x codec=%s\n",
 		readl(v->hw.regs + MSVDX_INTERRUPT_STATUS), readl(v->hw.regs + MSVDX_MMU_STATUS),
 		readl(v->hw.regs + MSVDX_MAN_CLK_ENABLE), readl(v->hw.regs + MSVDX_COMMS_FW_STATUS),
 		readl(v->hw.regs + MSVDX_COMMS_MSG_COUNTER), r[0], r[1], r[2], r[3],
@@ -1069,7 +1103,7 @@ static void video_dump_timeout_locked(struct poulsback_video *v)
 		readl(v->hw.regs + MSVDX_MTX_FAULT0), pc0, pc1, pc2,
 		readl(v->hw.regs + MSVDX_MMU_MEM_REQ), readl(v->hw.regs + MSVDX_DMAC_COUNT_CH0),
 		readl(v->hw.regs + MSVDX_RENDEC_STATUS), readl(v->hw.regs + MSVDX_COMMS_SCRATCH),
-		sr, cg, lp);
+		sr, cg, lp, named ? named->fence_val : 0, video_job_codec(named));
 	video_log_timeout_state(v, r[2]);
 }
 
@@ -1150,6 +1184,7 @@ static const struct drm_sched_backend_ops video_sched_ops = {
 static bool video_log_mmu_fault_locked(struct drm_device *dev, struct poulsback_video *v, u32 stat)
 {
 	struct poulsback_video_job *job = v->active_job;
+	const struct poulsback_video_job *named = video_named_job(v);
 	u32 mmu_stat = readl(v->hw.regs + MSVDX_MMU_STATUS);
 	u32 ctrl0 = readl(v->hw.regs + MSVDX_MMU_CONTROL0);
 	u32 bank = readl(v->hw.regs + MSVDX_MMU_BANK_INDEX);
@@ -1174,9 +1209,10 @@ static bool video_log_mmu_fault_locked(struct drm_device *dev, struct poulsback_
 	drm_err(dev,
 		"MSVDX MMU fault: irq=0x%08x mmu=0x%08x ctrl0=0x%08x bank=0x%08x "
 		"dir=%08x/%08x/%08x/%08x pd=0x%08x pde=0x%08x pte=0x%08x "
-		"msg=%u/%u mtx=%u/%u host=%u/%u h=%08x/%08x/%08x\n",
+		"msg=%u/%u mtx=%u/%u host=%u/%u h=%08x/%08x/%08x fence=0x%08x codec=%s\n",
 		stat, mmu_stat, ctrl0, bank, d0, d1, d2, d3, v->hw.msvdx_pd_phys, pde, pte, cur,
-		cnt, r[0], r[1], r[2], r[3], h[0], h[1], h[2]);
+		cnt, r[0], r[1], r[2], r[3], h[0], h[1], h[2], named ? named->fence_val : 0,
+		video_job_codec(named));
 	return mapped;
 }
 
@@ -1388,6 +1424,19 @@ static bool video_retry_confirmed_locked(struct poulsback_video *v, const struct
 	return false;
 }
 
+/* Says once how many more messages of a picture failed after it had already failed, with the bits
+ * of all their statuses, and starts the next count. */
+static void video_log_more_failed(struct poulsback_video *v, u32 *more, u32 *status)
+{
+	if (*more)
+		dev_warn_ratelimited(v->dev->dev,
+				     "MSVDX CMD_FAILED fence=0x%08x irq=0x%08x, "
+				     "%u more of this picture\n",
+				     v->failed_fence, *status, *more);
+	*more = 0;
+	*status = 0;
+}
+
 /* The interrupt service, under irq_lock: from the handler, a reload's admission with the route
  * closed, the route's opening, the post-reset watch and a job timeout. A powered-off island (Oak
  * Trail APM) takes no MMIO and raises nothing. */
@@ -1414,11 +1463,14 @@ static void video_service_locked(struct drm_device *dev, struct poulsback_video 
 	}
 	if (stat & MSVDX_IRQ_MTX) {
 		struct msvdx_reply r;
+		u32 more = 0, more_status = 0;
 		int popped;
 
 		while ((popped = poulsback_msvdx_hw_pop_reply(dev, &v->hw, &r)) > 0) {
 			/* A reply: the unit answers; the post-reset watch ends. */
 			v->watch_left = 0;
+			if (r.kind != MSVDX_REPLY_FAILED)
+				video_log_more_failed(v, &more, &more_status);
 			switch (r.kind) {
 			case MSVDX_REPLY_COMPLETED:
 				if (v->active_job && r.fence_value == v->active_job->fence_val) {
@@ -1462,22 +1514,25 @@ static void video_service_locked(struct drm_device *dev, struct poulsback_video 
 				struct poulsback_video_job *job = v->active_job;
 
 				if (job && r.fence_value == job->fence_val) {
-					u32 rings[4];
+					u32 rings[4], unit[4];
 
 					if (!video_state_ok_locked(v, stat, false))
 						return;
 
 					video_read_rings(&v->hw, rings);
+					video_read_unit_words(&v->hw, unit);
 					dev_warn_ratelimited(
 						dev->dev,
 						"MSVDX CMD_FAILED fence=0x%08x irq=0x%08x "
-						"msg=%u/%u mtx=%u/%u host=%u/%u\n",
+						"msg=%u/%u mtx=%u/%u host=%u/%u clk=0x%08x "
+						"mmu=0x%08x mreq=0x%08x en=0x%08x\n",
 						r.fence_value, r.status_flags, job->msg_cursor,
 						job->msg_count, rings[0], rings[1], rings[2],
-						rings[3]);
+						rings[3], unit[0], unit[1], unit[2], unit[3]);
 					if (r.status_flags & MSVDX_IRQ_WDT_CM0)
 						video_log_wdt_locked(v);
 					v->last_failed = true;
+					v->failed_fence = r.fence_value;
 					/* Off the unit before the HW_PANIC behind it pops:
 					 * panic_action takes an active job for HOLD. */
 					if (video_retry_eligible_locked(v, job, r.status_flags)) {
@@ -1492,6 +1547,13 @@ static void video_service_locked(struct drm_device *dev, struct poulsback_video 
 						return;
 					break;
 				}
+				/* The messages behind the one that ended their picture. */
+				if (!job && r.fence_value && r.fence_value == v->failed_fence) {
+					more++;
+					more_status |= r.status_flags;
+					break;
+				}
+				video_log_more_failed(v, &more, &more_status);
 				dev_warn_ratelimited(dev->dev,
 						     "MSVDX CMD_FAILED fence=0x%08x irq=0x%08x\n",
 						     r.fence_value, r.status_flags);
@@ -1516,7 +1578,7 @@ static void video_service_locked(struct drm_device *dev, struct poulsback_video 
 				v->last_failed = false;
 				v->needs_reset = true;
 				if (video_retry_confirmed_locked(v, &r)) {
-					char tail[64];
+					char tail[72];
 
 					snprintf(
 						tail, sizeof(tail),
@@ -1539,6 +1601,7 @@ static void video_service_locked(struct drm_device *dev, struct poulsback_video 
 				return;
 			}
 		}
+		video_log_more_failed(v, &more, &more_status);
 		if (popped < 0) {
 			video_wedge_locked(v, popped);
 			return;
@@ -1580,20 +1643,20 @@ static void video_free_device(struct poulsback_video *v)
 
 /* Under video_lock. POWERED: the caller owns the display gate and an active runtime-PM
  * reference. */
-static void video_note_oaktrail_clock_gate(struct poulsback_video *v, bool powered)
+static void video_note_vdc_clock_gate(struct poulsback_video *v, bool powered)
 {
 	u32 value = U32_MAX;
 
 	if (powered && v->hw.fw_ready)
-		(void)video_read_oaktrail_vdc(v, &value, NULL);
+		(void)video_read_vdc_clocks(v, &value, NULL);
 	if (value == U32_MAX)
 		drm_info(v->dev, "MSVDX Oak Trail VDC clock gating unavailable\n");
 	else
 		drm_info(v->dev, "MSVDX Oak Trail VDC clock gating 0x%08x\n", value);
 }
 
-static struct poulsback_video *video_ensure_init(struct drm_device *dev, bool note_oaktrail,
-						 bool oaktrail_powered)
+static struct poulsback_video *video_ensure_init(struct drm_device *dev, bool note_vdc,
+						 bool vdc_powered)
 {
 	struct poulsback_video *v;
 	int ret;
@@ -1640,7 +1703,7 @@ static struct poulsback_video *video_ensure_init(struct drm_device *dev, bool no
 			}
 			v->sched_ready = true;
 		}
-		ret = poulsback_msvdx_hw_reload_fw(dev, &v->hw, oaktrail_powered);
+		ret = poulsback_msvdx_hw_reload_fw(dev, &v->hw, vdc_powered);
 		if (!ret) {
 			unsigned long flags;
 
@@ -1648,8 +1711,8 @@ static struct poulsback_video *video_ensure_init(struct drm_device *dev, bool no
 				dev,
 				"MSVDX poulsback firmware (built in) verified & booted (bank=%u B)\n",
 				v->hw.ram_bank_bytes);
-			if (note_oaktrail)
-				video_note_oaktrail_clock_gate(v, oaktrail_powered);
+			if (note_vdc)
+				video_note_vdc_clock_gate(v, vdc_powered);
 			spin_lock_irqsave(&v->irq_lock, flags);
 			v->boot_epoch++;
 			v->first_job_logged = false;
@@ -1669,16 +1732,18 @@ static int video_ioctl_enter(struct drm_device *dev, int *idx, struct poulsback_
 			     bool info)
 {
 	struct poulsback_video *v;
-	bool note_oaktrail, pin_vdc, powered = false;
+	const struct poulsback_msvdx_platform *platform = to_drm_psb_private(dev)->ops->msvdx;
+	bool note_vdc, pin_vdc, powered = false;
 
+	if (!platform)
+		return POULSBACK_REFUSE(-ENODEV);
 	if (!drm_dev_enter(dev, idx))
 		return POULSBACK_ERRSITE(-ENODEV);
-	/* Pins power that is already on, before video_lock, for Oak Trail's first load and INFO's
-	 * sample. */
-	note_oaktrail =
-		info && sgx535_debug_on(SGX535_DEBUG_DMESG) && oaktrail_sleep_supported(dev);
-	pin_vdc = note_oaktrail;
-	if (!pin_vdc && IS_MRST(dev)) {
+	/* Pins power that is already on, before video_lock, for the first load behind the clock gate
+	 * and INFO's sample. */
+	note_vdc = info && platform->power_islands && sgx535_debug_on(SGX535_DEBUG_DMESG);
+	pin_vdc = note_vdc;
+	if (!pin_vdc && platform->vdc_clock_gate) {
 		rcu_read_lock();
 		v = rcu_dereference(video);
 		pin_vdc = !v || READ_ONCE(v->state) == VIDEO_PRESENT;
@@ -1689,7 +1754,7 @@ static int video_ioctl_enter(struct drm_device *dev, int *idx, struct poulsback_
 		if (!powered)
 			gma_display_put(dev);
 	}
-	v = video_ensure_init(dev, note_oaktrail, powered);
+	v = video_ensure_init(dev, note_vdc, powered);
 	if (powered) {
 		gma_power_end(dev);
 		gma_display_put(dev);
@@ -1717,7 +1782,7 @@ int poulsback_video_info_ioctl(struct drm_device *dev, void *data, struct drm_fi
 	ret = video_ioctl_enter(dev, &idx, &v, true);
 	if (ret)
 		return ret;
-	if (v->hw.chip == MSVDX_FW_CHIP_LINCROFT)
+	if (v->hw.platform->stride_mask & POULSBACK_VIDEO_STRIDE_1280)
 		caps |= POULSBACK_VIDEO_CAP_STRIDE_1280;
 	spin_lock_irqsave(&v->irq_lock, flags);
 	if (v->state == VIDEO_READY && v->hw.fw_ready)
@@ -1734,7 +1799,7 @@ int poulsback_video_info_ioctl(struct drm_device *dev, void *data, struct drm_fi
 		v->hw.chip_id,
 		v->hw.core_id,
 		v->hw.core_rev,
-		v->hw.stride_mask,
+		v->hw.platform->stride_mask,
 		v->failed_count,
 		v->busy_ns,
 		v->reset_gen,
@@ -1808,7 +1873,7 @@ static int video_job_state(struct poulsback_video_file *vf, struct poulsback_vid
 
 	mutex_lock(&vf->push_lock);
 	if (!*slot) {
-		*slot = alloc_page(GFP_KERNEL | __GFP_DMA32 | __GFP_ZERO);
+		*slot = alloc_page(POULSBACK_VM_GFP | __GFP_ZERO);
 		if (*slot)
 			clflush_cache_range(page_address(*slot), PAGE_SIZE);
 	}
@@ -1927,8 +1992,8 @@ static int video_attach_deps(struct poulsback_video_job *job, struct drm_file *f
 	for (i = 0; i < job->bo_count; i++) {
 		ret = dma_resv_reserve_fences(job->bos[i]->resv, 1);
 		if (!ret)
-			ret = drm_sched_job_add_implicit_dependencies(&job->base, job->bos[i],
-								      job->bo_info[i].write);
+			ret = poulsback_sched_job_add_resv(&job->base, job->bos[i]->resv,
+							   job->bo_info[i].write);
 		if (ret) {
 			drm_gem_unlock_reservations(job->bos, job->bo_count, acquire);
 			return ret;
@@ -1989,8 +2054,24 @@ static bool video_bo_seen(struct drm_gem_object *const *bos, u32 n, struct drm_g
 	return false;
 }
 
-static int video_resolve_bos(struct poulsback_video_job *job, struct drm_file *file,
-			     const struct poulsback_video_submit *args,
+/* MSVDX's private directory copies each listed BO's whole 4 MiB PDE windows, so a BO must lie where
+ * every window holds BOs of its file alone: the general class, and the range of images and depth
+ * buffers on a core without a 2D core. With one, the file's scratch page shares the first window
+ * of the images. */
+static bool video_span_ok(struct drm_device *dev, u64 va, u64 size)
+{
+	const struct poulsback_gpu *gpu = poulsback_sgx_gpu(dev);
+
+	if (va > U32_MAX || size > U32_MAX - va)
+		return false;
+	if (poulsback_vm_span_ok(POULSBACK_VM_GENERAL, va, size))
+		return true;
+	return !gpu->twod && va >= gpu->layout->images.start &&
+	       va + size <= gpu->layout->images.end;
+}
+
+static int video_resolve_bos(struct drm_device *dev, struct poulsback_video_job *job,
+			     struct drm_file *file, const struct poulsback_video_submit *args,
 			     struct drm_gem_object **cmd_obj, u64 *cmd_va, u64 *cmd_size)
 {
 	struct poulsback_video_bo *ubos = kvmalloc_array(args->bo_count, sizeof(*ubos), GFP_KERNEL);
@@ -2013,11 +2094,7 @@ static int video_resolve_bos(struct poulsback_video_job *job, struct drm_file *f
 		ret = poulsback_bo_resolve(file, ubos[i].handle, &obj, &va, &sz);
 		if (ret)
 			goto out;
-		/* MSVDX's private directory copies each listed BO's whole 4 MiB PDE
-		 * windows: only GENERAL-class BOs, whose windows hold no device range
-		 * (poulsback_vm_layout.c), so a window exposes only this file's pages. */
-		if (va > U32_MAX || sz > U32_MAX || sz > (u64)U32_MAX - va ||
-		    !poulsback_vm_span_ok(POULSBACK_VM_GENERAL, va, sz)) {
+		if (!video_span_ok(dev, va, sz)) {
 			poulsback_bo_release(obj, job->vm);
 			ret = POULSBACK_REFUSE(-EINVAL);
 			goto out;
@@ -2090,8 +2167,7 @@ static int video_validate_and_repack(struct poulsback_video *v, struct poulsback
 	ret = poulsback_bo_read(cmd_obj, 0, v->val_raw, (size_t)cmd_size);
 	if (!ret) {
 		vin = (struct msvdx_validate_in){
-			.chip = v->hw.chip,
-			.stride_mask = v->hw.stride_mask,
+			.stride_mask = v->hw.platform->stride_mask,
 			.cmd_data = v->val_raw,
 			.cmd_va = (u32)cmd_va,
 			.cmd_size = (u32)cmd_size,
@@ -2185,7 +2261,7 @@ int poulsback_video_submit_ioctl(struct drm_device *dev, void *data, struct drm_
 	}
 	job->file_id = vf->file_id;
 	job->context_id = args->context_id;
-	ret = video_resolve_bos(job, file, args, &cmd_obj, &cmd_va, &cmd_size);
+	ret = video_resolve_bos(dev, job, file, args, &cmd_obj, &cmd_va, &cmd_size);
 	if (!ret)
 		ret = video_job_state(vf, job);
 	if (!ret)
@@ -2550,9 +2626,9 @@ static int video_show(struct seq_file *m, void *unused)
 		   "completed: %u\nfailed: %u\nresets: %u\nswitch_reloads: %u\n"
 		   "s3_reread_recovered: %u\nbusy_ns: %llu\n",
 		   video_state_name(snap.state), v->hw.chip_id, v->hw.pci_rev, v->hw.core_id,
-		   v->hw.core_rev, (unsigned)snap.fw_ready, v->hw.stride_mask, MSVDX_TO_MTX_WORDS,
-		   MSVDX_TO_HOST_WORDS, snap.completed, snap.failed, snap.resets,
-		   snap.switch_reloads, snap.s3_reread_recovered, snap.busy_ns);
+		   v->hw.core_rev, (unsigned)snap.fw_ready, v->hw.platform->stride_mask,
+		   MSVDX_TO_MTX_WORDS, MSVDX_TO_HOST_WORDS, snap.completed, snap.failed,
+		   snap.resets, snap.switch_reloads, snap.s3_reread_recovered, snap.busy_ns);
 	seq_printf(m,
 		   "retries: %u\nretry_ok: %u\nretry_failed: %u\nretry_storms: %u\n"
 		   "retry_us_max: %u\nretry_us_sum: %llu\nretry_again: %u\n",

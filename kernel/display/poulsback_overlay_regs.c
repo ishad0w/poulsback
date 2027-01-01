@@ -30,7 +30,7 @@
 /* Unity contrast and saturation, no offset. */
 #define OCLRC0_RGB 0x01000000u
 #define OCLRC1_RGB 0x80u
-/* Oak Trail's 8-bit colour output and IEP bypass. */
+/* Oak Trail's 8-bit colour output and IEP bypass. On Cedarview both bits are reserved. */
 #define OCONFIG_OAKTRAIL ((1u << 3) | (1u << 27))
 /* Bit 31 enables the compare, set low bits are ignored. */
 #define DCLRKM_ENABLE 0x80000000u
@@ -41,6 +41,13 @@
 static void put(struct poulsback_overlay_image *image, u32 offset, u32 value)
 {
 	image->word[offset / 4] = value;
+}
+
+/* Oak Trail and Cedarview: always two line buffers, with the scales, phases, tables and colours that
+ * go with them. */
+static bool two_lines(enum poulsback_overlay_chip chip)
+{
+	return chip == POULSBACK_OVERLAY_OAKTRAIL || chip == POULSBACK_OVERLAY_CEDARVIEW;
 }
 
 static bool packed(enum poulsback_overlay_format format)
@@ -71,15 +78,23 @@ static u32 chroma_shift_y(enum poulsback_overlay_format format)
 }
 
 /* Poulsbo and Tunnel Creek: three line buffers up to 1024 planar, 1280 packed or 640 RGB pixels
- * wide and 1080 lines, else two up to 1920x1088 (960x1080 RGB; EMGD's table). Oak Trail: always
- * two. */
+ * wide and 1080 lines, else two up to 1920x1088 (960x1080 RGB; EMGD's table). */
 static bool three_lines(enum poulsback_overlay_chip chip, const struct poulsback_overlay_source *s)
 {
 	u32 max = packed(s->format) ? 1280u : 1024u; /* HW-OVL-002 */
 
 	if (poulsback_overlay_rgb(s->format))
 		max = 640u; /* HW-OVL-006 */
-	return chip != POULSBACK_OVERLAY_OAKTRAIL && s->height <= 1080 && s->width <= max;
+	return !two_lines(chip) && s->height <= 1080 && s->width <= max;
+}
+
+/* 90 % of the display clock; a code that is not known counts as the slowest. */
+u32 poulsback_overlay_max_clock(u32 display_clock)
+{
+	static const u16 mhz[] = {160, 200, 267, 320, 356, 400};
+	u32 code = (display_clock >> 4) & 0xf;
+
+	return mhz[code < sizeof(mhz) / sizeof(mhz[0]) ? code : 0] * 900u;
 }
 
 enum poulsback_overlay_refusal poulsback_overlay_check(const struct poulsback_overlay_source *s,
@@ -123,8 +138,9 @@ struct scales {
 	u32 x, y, x_uv, y_uv; /* 4.12 source pixels per destination pixel */
 };
 
-/* Oak Trail: (src - 1) << 12 / dst unless both axes are unscaled, luma rounded to twice the chroma
- * step (psb_video). */
+/* Oak Trail and Cedarview: (src - 1) << 12 / dst unless both axes are unscaled, which keeps the last
+ * pixel shown inside the source. The luma step is exactly twice a halved chroma step, so that the two
+ * stay together up to the right edge. */
 static struct scales scales(enum poulsback_overlay_chip chip,
 			    const struct poulsback_overlay_source *s,
 			    const struct poulsback_overlay_dest *d)
@@ -132,7 +148,7 @@ static struct scales scales(enum poulsback_overlay_chip chip,
 	u32 shift_y = chroma_shift_y(s->format);
 	struct scales c;
 
-	if (chip != POULSBACK_OVERLAY_OAKTRAIL) {
+	if (!two_lines(chip)) {
 		c.x = (s->width << 12) / d->width;
 		c.y = (s->height << 12) / d->height;
 	} else if (s->width == d->width && s->height == d->height) {
@@ -143,7 +159,7 @@ static struct scales scales(enum poulsback_overlay_chip chip,
 	}
 	c.x_uv = c.x >> chroma_shift_x(s->format);
 	c.y_uv = c.y >> shift_y;
-	if (chip == POULSBACK_OVERLAY_OAKTRAIL) {
+	if (two_lines(chip)) {
 		c.x = c.x_uv << chroma_shift_x(s->format);
 		c.y = c.y_uv << shift_y;
 	}
@@ -155,14 +171,14 @@ static u32 scale_word(u32 x, u32 y)
 	return (y & 0xfff) << 20 | ((x >> 12) & 0x3) << 16 | (x & 0xfff) << 3;
 }
 
-/* Poulsbo's and Tunnel Creek's initial phases for an even origin (EMGD): 4:2:0 chroma sits a
- * quarter line off its luma; two line buffers start half a line in. Oak Trail
- * leaves them zero (psb_video). */
+/* Poulsbo's and Tunnel Creek's initial phases for an even origin: 4:2:0 chroma sits a quarter line
+ * off its luma; two line buffers start half a line in. Oak Trail and Cedarview start every
+ * plane at zero. */
 static void phases(struct poulsback_overlay_image *image, enum poulsback_overlay_chip chip,
 		   const struct poulsback_overlay_source *s, bool three)
 {
 	/* RGB: EMGD's phase update has no RGB case; all zero. */
-	if (chip == POULSBACK_OVERLAY_OAKTRAIL || poulsback_overlay_rgb(s->format))
+	if (two_lines(chip) || poulsback_overlay_rgb(s->format))
 		return;
 	if (packed(s->format)) {
 		if (!three) {
@@ -202,7 +218,7 @@ void poulsback_overlay_build_off(struct poulsback_overlay_image *image,
 void poulsback_overlay_default_colour(enum poulsback_overlay_chip chip,
 				      struct poulsback_overlay_colour *colour)
 {
-	if (chip == POULSBACK_OVERLAY_OAKTRAIL)
+	if (two_lines(chip))
 		/* psb_video's unity: brightness 0, contrast 0x40, saturation 0x80 */
 		*colour = (struct poulsback_overlay_colour){0, 0x40, 0x80};
 	else if (chip == POULSBACK_OVERLAY_TUNNEL_CREEK)
@@ -483,7 +499,7 @@ bool poulsback_overlay_build_coefficients(struct poulsback_overlay_image *image,
 	bool ok;
 
 	memset(y_v, 0, POULSBACK_OVL_IMAGE_BYTES - POULSBACK_OVL_Y_VCOEFS);
-	if (chip == POULSBACK_OVERLAY_OAKTRAIL) {
+	if (two_lines(chip)) {
 		/* psb_video: the full horizontal ratio, clamped to 1.0..3.0;
 		 * no vertical tables (two line buffers). */
 		u32 x = ((yrgb >> 3) & 0xfff) | xi << 12, x_uv = ((uv >> 3) & 0xfff) | xi_uv << 12;

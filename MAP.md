@@ -20,6 +20,7 @@ owns that contract, and you update it in the same commit.
 | --- | --- |
 | Stack and component paths | [Documentation home](docs/index.md), [architecture](docs/architecture/index.md) |
 | Ownership across admission, completion and release | [Resource lifetime](docs/architecture/lifetime.md) |
+| What differs between SGX535 and SGX545 | [GPU cores](docs/architecture/gpu-cores.md) |
 
 ## Kernel module
 
@@ -27,7 +28,7 @@ owns that contract, and you update it in the same commit.
 | --- | --- |
 | Engine scheduling, jobs and `kernel/engine/`, system sleep (`kernel/integration/poulsback_sleep.c`) | [GPU engine](docs/internals/kernel/engine.md), [execution, sleep, loss and UAPI](docs/internals/kernel/execution.md) |
 | `kernel/gem/`, `kernel/memory/` and `kernel/source/` | [Buffer ownership, translation and source epochs](docs/internals/kernel/memory.md) |
-| `kernel/display/`, integration and scanout lifetime | [Kernel display](docs/internals/kernel/display.md), [overlay plane](docs/internals/kernel/overlay.md) |
+| `kernel/gma500/`, `kernel/display/`, integration and scanout lifetime | [Kernel display](docs/internals/kernel/display.md), [overlay plane](docs/internals/kernel/overlay.md) |
 | `kernel/linux/`, `kernel/compat/` and the kernel series | [Kernel series](docs/development/building.md#kernel-series) |
 | `kernel/debug/`, engine debugfs and error sites | [Kernel diagnostics](docs/internals/kernel/diagnostics.md) |
 | `kernel/engine/mk/` and `poulsback_mk*` | [SGX microkernel](docs/hardware/microkernel.md), [its assembly](docs/hardware/microkernel-isa.md) |
@@ -42,7 +43,7 @@ owns that contract, and you update it in the same commit.
 | `src/compiler/` | [Shader compiler](docs/internals/compiler/index.md), [vertex programs](docs/internals/compiler/vertex.md), [fragment backend](docs/internals/compiler/fragment.md) |
 | `src/xorg/` and its DDX admission and rendering routes | [Xorg and XLibre](docs/internals/xorg.md) |
 | `src/raster/` 2D | [Native 2D and its command grammar](docs/hardware/2d.md) |
-| `src/raster/` 3D | [Native 3D and scene construction](docs/hardware/3d.md) |
+| `src/raster/` 3D | [Native 3D and its frame words](docs/hardware/3d.md) |
 | `src/video/`, `kernel/video/` and `src/va/` | [Decode and presentation](docs/internals/video/va-driver.md), [MSVDX protocol](docs/internals/video/protocol.md) |
 
 ## Hardware
@@ -60,7 +61,7 @@ owns that contract, and you update it in the same commit.
 
 | Source or subject | Owner |
 | --- | --- |
-| Hardware claim IDs, scope and evidence classes | [Hardware claim register](docs/re/register.md) |
+| Hardware claim IDs, scope and evidence classes | [Hardware claim register](docs/re/register.md), [SGX545 and Cedarview](docs/re/register-sgx545.md) |
 | Study, review and publication of evidence | [Methods](docs/re/methods.md), [independent implementation and publication](docs/re/publication.md), [source profiles](docs/re/sources.md) |
 | SGX535 fragment and vertex evidence | [Fragment state and textures](docs/re/findings/fragment-state-and-textures.md), [vertex fetch and output](docs/re/findings/vertex-fetch-and-output.md) |
 | Depth, interpolation and instruction evidence | [Depth and storage](docs/re/findings/depth-contract.md), [interpolation and packing](docs/re/findings/interpolation-pack-contract.md), [USSE contracts](docs/re/findings/usse-instruction-contracts.md) |

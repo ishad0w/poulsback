@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-/* Actual entry functions of a series' gma500.patch, extracted by check-display-gtt.py. */
+/* Actual entry functions of kernel/gma500 (psb_intel_sdvo.c, psb_intel_lvds.c), extracted by check-display-gtt.py. */
 #include <assert.h>
 #include <errno.h>
 #include <limits.h>
@@ -10,7 +10,7 @@
 #include <stdint.h>
 #include <stdio.h>
 
-typedef uint64_t u64;
+typedef unsigned long long u64;
 typedef uint32_t u32;
 typedef uint16_t u16;
 #define READ_ONCE(x) (x)

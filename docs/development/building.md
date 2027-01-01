@@ -21,13 +21,13 @@ These recipes require no particular host path or physical device.
 The [standalone kernel build](#kernel-dependencies) produces the payload for
 the kernel image and headers packages. On Debian i386, run the repository's
 package recipe with that payload (release, package version, payload, output
-directory and the userspace API level from `packages.json`). The release must be the one the payload
+directory, the userspace API level from `packages.json` and Debian's architecture). The release must be the one the payload
 holds under `modules/`, the Linux version of the [source lock](../../kernel/linux/6.1/sources.lock.json) with `-poulsback`:
 
 ```sh
 version=$(python3 -I -B -c 'import json; print(json.load(open("kernel/linux/6.1/sources.lock.json"))["version"])')
 sh packaging/targets/debian/package-kernel.sh "$version-poulsback" "$version-1~ID" \
-  ../kernel-build/payload ../bookworm-kernel-debs 1
+  ../kernel-build/payload ../bookworm-kernel-debs 1 i386
 ```
 
 Each target uses its distro's stock kernel layout and hooks, so the stock boot
@@ -103,9 +103,9 @@ until the administrator configures and enables them.
 ### Signed release candidates
 
 The [kernel package builder](../../packaging/build.py) uses the signed Linux archive
-of the packaged [series](#kernel-series), 6.1, and that series' `gma500.patch`. The
-[source lock](../../kernel/linux/6.1/sources.lock.json) records the archive, signing key, config and
-patch.
+of the packaged [series](#kernel-series), 6.1. The
+[source lock](../../kernel/linux/6.1/sources.lock.json) records the archive, signing key and
+config.
 
 The [package lock](../../packaging/release.lock.json) names the locally loaded i386 build image by
 digest. Those images exist only where they were built: elsewhere, build them first and add
@@ -117,6 +117,9 @@ The command takes a directory containing the locked Linux tarball and its detach
 python3 -I -B packaging/build.py --target debian-12-i386 --series 6.1 \
   --inputs ../kernel-inputs --output ../bookworm-kernel --kernel-only
 ```
+
+A target that the lock disables is in no `--matrix`, no release and no GitHub run; it builds only by
+its name (`--target`).
 
 The checkout must be clean. Preparation verifies the upstream signature and
 patch application. Compilation runs with the container network disabled.
@@ -152,10 +155,13 @@ Build options:
 - `--build-epoch` fixes the shared UTC timestamp.
 - `--prepare-only` stops after input verification and source preparation.
 - `--ccache DIR` compiles the kernel through [ccache](#kernel-compiler-cache).
+- `--arch` is for `--stage kernel` alone, a job of the [packages workflow](#packages-on-github):
+  `x86_64` instead of `i686`.
 
 Use `--matrix` in place of `--target` and `--series` to run the enabled targets and kernel series
-with one UTC build timestamp. The runner compiles each series' kernel once and passes a read-only
-kernel payload to every target adapter. Native headers include host tools compatible with the target
+with one UTC build timestamp. The runner compiles each series' kernel once for each architecture
+(`linux-<series>` for i686, `linux-x86_64-<series>`) and passes a read-only kernel payload to every
+target adapter of it. Native headers include host tools compatible with the target
 libc. The matrix currently uses Linux 6.1.
 
 The runner also writes `release-linux-<series>.json` with the one release id and the manifest digest
@@ -241,8 +247,9 @@ changes start no run.
 
 A run is the same build as `--matrix`, split into jobs:
 
-1. The kernel once per series in the Debian 12 image, and each target's userspace stack in parallel
-   with it.
+1. The kernel once per series and architecture in that architecture's Debian 12 image, and each
+   target's userspace stack in parallel with it. The next step waits for all kernels. Where one failed,
+   the targets of the other architecture are still packaged, and the run fails.
 2. Then, per target:
 
     - the packages;
@@ -258,7 +265,7 @@ One build epoch, the merge commit's time, gives every job the same versions; a r
 commit gives the same versions.
 
 The jobs cache the release inputs (`build/inputs`, keyed by the locks) and the kernel job its
-[compiler cache](#kernel-compiler-cache). Each kernel job restores the newest cache of its series,
+[compiler cache](#kernel-compiler-cache). Each kernel job restores its kernel's newest cache,
 builds with `--ccache build/ccache` and a 1 GB limit (`max_size` in the directory's `ccache.conf`),
 prints the statistics and saves its cache under the run's own key. GitHub keeps 10 GB per
 repository and evicts the least recently used caches past that, so the inputs and the newest kernel
@@ -303,7 +310,8 @@ python3 -I -B packaging/images/images.py build --registry localhost/poulsback
 ```
 
 To build for one target, give `build` and `refs` the options `--target TARGET --target
-debian-12-i386` (the Debian 12 image builds the kernel), and give `build.py` `--target TARGET
+debian-12-i386` (the Debian 12 image builds the kernel; for
+[amd64](#debian-12-amd64) it is the target's own), and give `build.py` `--target TARGET
 --series 6.1` in place of `--matrix`.
 
 Write their references to a file:
@@ -338,8 +346,8 @@ removed from the registry.
 
 `--ccache DIR` compiles the kernel (the kernel stage or a build with `--target`/`--matrix`) through
 ccache with its cache in `DIR`, created when missing and mounted into the build container. It needs
-`--images` with the Debian 12 images: their kernel image holds ccache, the release lock's local
-images do not. Without the option no compiler cache is used.
+`--images` with the Debian 12 images of the architectures it builds: their kernel image holds ccache,
+the release lock's local images do not. Without the option no compiler cache is used.
 
 ```sh
 python3 -I -B packaging/images/images.py build --registry localhost/poulsback --target debian-12-i386
@@ -366,7 +374,7 @@ it. The commit is in the packaged kernel's release (`uname -r`).
 `tools/build-kernel.py`, run by hand in a Git checkout, gives the module the version `git-<commit>`
 (the commit's first eight digits), for example `git-0123abcd`, so that a report about it names its
 source. `-changed` follows when a file that goes into the build differs from that commit: a module
-source, the series' patch or configuration, or the builder itself. The build report records it as
+source, the series' configuration, or the builder itself. The build report records it as
 `module_version`. `--no-module-version` leaves it out, to compare the modules of two commits.
 
 Any other module has no version: one built outside a Git checkout, as in the
@@ -532,15 +540,22 @@ builds. `--build-target host` selects ordinary host CPU checks. The kernel
 builder uses the checked-in i686 PAE configuration for the project kernel.
 The Mesa/DDX build route is described [below](#mesa).
 
+The module's sources are also built and checked for x86_64, which Tunnel Creek's Atom E640 and the
+Cedar Trail processors can run: [`make check-series ARCH=x86_64`](tests.md#other-kernel-series).
+Of the packages, those for [Debian 12 amd64](#debian-12-amd64) are x86_64. `ARCHITECTURES` in `build_targets.py` is the one list of what the builds, checks
+and packages have to know of an architecture: its ELF class, machine and relocations, the CPU flags
+and library directory of the user space, the size of a kernel stack, the container platform and
+Debian's name.
+
 The common compiler, raster, UAPI and renderer are shared across targets.
-`kernel/integration/` owns Linux API/KMS integration, and `kernel/linux/<series>/` its
-patch and Linux inputs; the existing
+`kernel/gma500/` and `kernel/integration/` own Linux API/KMS integration, and
+`kernel/linux/<series>/` the Linux inputs; the existing
 Mesa overlay owns the matched Gallium integration. One i686 kernel ABI and its shared
 build inputs serve the distro-specific package adapters.
 
 The kernel builder records the hash of every project source, recipe file and licence text before it
-creates the output directory. It verifies and extracts the locked Linux archive, applies the lock's
-patch and copies the project sources beside the patched gma500 files. After the build it compares
+creates the output directory. It verifies and extracts the locked Linux archive and puts the module's
+sources in the place of its `drivers/gpu/drm/gma500`. After the build it compares
 each input and each staged source with its recorded hash and fails when one has changed.
 
 Two different records have different purposes:
@@ -550,27 +565,28 @@ Two different records have different purposes:
 | Reference lock | [Linux](../../kernel/linux/6.1/sources.lock.json) and [graphics](../../src/gallium/graphics.lock.json) locks own exact external versions, bytes and hashes. |
 | Build receipt | The CPU builder records the selected target (`id`, the i686 `cpu_flags` and `scope`), the compiler and host identity, actual commands and outputs; the kernel builder records the source, recipe and toolchain identities, actual commands and outputs. Dirty source files must be identified by their actual bytes; HEAD alone is insufficient. |
 
-The [build_targets.py](../../tools/build_targets.py) helper holds the one i686 CPU
-baseline (`cpu-flags` and `libdir` print it for shell scripts), the loop flags of
+The [build_targets.py](../../tools/build_targets.py) helper holds the CPU baseline of each
+architecture (`cpu-flags` and `libdir` print it for shell scripts), the loop flags of
 the [Mesa build](#mesa) (`mesa-loop-flags`), the ELF/ABI checks
-and the compiler guard (`check-c` and `check-c++` for shell scripts). There is no
-manifest, ID registry, fallback target or inheritance. Package dependencies and
-install hooks stay in the packaging recipes.
+and the compiler guard (`check-c` and `check-c++` for shell scripts). The user-space builds take
+their architecture from the environment variable `POULSBACK_ARCH`, which `build.py` sets to the
+target's; without it they build i686. Package dependencies and install hooks stay in the
+packaging recipes.
 
 The first portability boundary preserves the following guarantees:
 
 | Existing assumption | Current treatment |
 | --- | --- |
-| Locked kernel source, configuration and integration patch | Retained exactly; the build generates `Module.symvers` and the headers from them. Different headers require a compatible source base, patch and API/ownership review, followed by their own checks. |
+| Locked kernel source and configuration | Retained exactly; the build generates `Module.symvers` and the headers from them. Different headers require a compatible source base and API/ownership review, followed by their own checks. |
 | Kernel source and configuration | The signed upstream Linux archive and the repository configuration determine the module ABI. Kernel build dependencies are standard system packages. |
-| Native i686 kernel build | Still required. `ARCH=x86`, baseline flags, final ELF32/EM_386 and the existing stack/warning gates are enforced. Cross-kernel builds are not qualified. |
+| Native i686 kernel build | Still required for the kernel that is released. `ARCH=x86`, baseline flags, final ELF32/EM_386 and the existing stack/warning gates are enforced. Cross-kernel builds are not qualified. |
 | Compilation environment | Compile eligibility uses actual 32-bit native userspace and C/C++ ABI/ELF probes. Runtime fixture isolation and device qualification are separate test scopes. |
 | Mesa and Xorg inputs | The graphics lock records the Mesa release source. The i686 quality checks build Mesa and its generated headers and compile against the declared Xorg development package. |
-| Cross/sysroot Mesa builds | Not supported: Mesa builds natively in an i386 environment. Changing `pkg-config` paths alone would not isolate headers, linker inputs and runtime libraries. |
+| Cross/sysroot Mesa builds | Not supported: Mesa builds natively in an environment of the target's architecture. Changing `pkg-config` paths alone would not isolate headers, linker inputs and runtime libraries. |
 | Non-GLVND Mesa runtime | Only for a distribution without libglvnd: the `system` layout of `build-mesa.sh` replaces the system Mesa (Alpine). |
 
-The source lock owns the stack policy and its source basis. The selected
-configuration binds the build. The builder checks the resulting x86_32 module
+The source lock owns the stack policy of each architecture and its source basis. The selected
+configuration binds the build. The builder checks the resulting module
 and preserves per-function and aggregate stack limits.
 
 Validation fixtures run in designated isolated environments under their own
@@ -582,10 +598,12 @@ manifest does not qualify another executing kernel or GPU.
 [build_targets.py](../../tools/build_targets.py) defines the CPU flags
 `-march=bonnell -mtune=bonnell -mfpmath=sse -mstackrealign
 -mmemcpy-strategy=unrolled_loop:64:align,libcall:-1:noalign` and the multiarch library directory
-`lib/i386-linux-gnu`. The CPU, Mesa, graphics and package builds read these settings.
+`lib/i386-linux-gnu`. The CPU, Mesa, graphics and package builds read these settings. For x86_64 the
+flags are the same without `-mfpmath=sse` and `-mstackrealign`, which its ABI makes needless, and the
+directory is `lib/x86_64-linux-gnu`.
 
-The minimum CPU is the first Atom core (Bonnell: SSE2, SSE3, SSSE3 and MOVBE), as in every board
-this driver targets (Z5xx, Z6xx and E6xx).
+The minimum CPU is the first Atom core (Bonnell: SSE2, SSE3, SSSE3 and MOVBE), that of the Z5xx, Z6xx
+and E6xx. Cedar Trail's N2000 and D2000 have the next one, Saltwell.
 
 Floating point uses SSE, not x87, and `-mstackrealign` keeps SSE code safe on callers' stacks
 without 16-byte alignment (the X server loads the DDX, any VA-API application the VA driver).
@@ -603,8 +621,10 @@ later Core processors have.
 The same helper's guard compiles a probe with each product build's compiler command (the CPU build's
 i686 target, Mesa's C and C++ flags, the DDX and the VA driver) and stops the build unless it:
 
-- targets Linux i386 (any libc) with SSSE3, MOVBE and SSE floating point;
-- compiles a variable-size copy at `-O2` to a `memcpy` call rather than `rep movs`.
+- targets Linux i386 (any libc), or x86_64 for that architecture, with SSSE3, MOVBE and SSE floating
+  point;
+- compiles a variable-size copy at `-O2` to a `memcpy` call rather than `rep movs`, as GCC does for
+  x86_64 without the copy strategy, too.
 
 So a build that loses the flags fails instead of shipping x87 code or inlined copies.
 
@@ -620,8 +640,8 @@ Alpine it only warns: apk 3 prints the failure, installs the package and ends wi
 
 The package tests' QEMU guests run the `n270` CPU model, which has both.
 
-No distributed artifact uses `-march=native`. ELF32/EM_386 and ILP32 are checked; x32 and x86_64 are
-not accepted as substitutes.
+No distributed artifact uses `-march=native`. ELF32/EM_386 and ILP32 are checked for all i386 ones,
+ELF64/EM_X86_64 and LP64 for those of amd64; x32 is accepted for neither.
 
 A 64-bit build machine may run the explicitly selected CPU-only suites with a working multilib
 compiler, for example:
@@ -644,14 +664,57 @@ runtime and package tests, then separate device qualification before extending t
 
 Report BUILD, CPU TESTED, KERNEL RUNTIME TESTED, HARDWARE and PRESENTATION separately.
 
+### Debian 12 amd64
+
+The target `debian-12-amd64` builds the kernel, Mesa, the VA driver, the DDX modules and their
+packages for Debian 12 amd64. The 64-bit boards are those with GMA 3600 and GMA 3650
+([Cedar Trail](../using/limits.md#cedar-trail)) and Tunnel Creek's Atom
+E640. A Fujitsu STYLISTIC Q552 has run the kernel, Mesa and the DDX module for Xorg from these packages;
+no other board has run any of them. The [release lock](../../packaging/release.lock.json)
+names no images of the target, so a build of it, and with it `--matrix`, needs `--images`. With Docker
+and the [release inputs](#packages-on-github) in `../inputs`, this builds the images and all packages;
+`--kernel-only` in place of `--meson` leaves out the user space:
+
+```sh
+python3 -I -B packaging/images/images.py build --registry localhost/poulsback --target debian-12-amd64
+python3 -I -B packaging/images/images.py refs --registry localhost/poulsback \
+  --target debian-12-amd64 > ../images-amd64.json
+python3 -I -B packaging/build.py --target debian-12-amd64 --series 6.1 \
+  --images ../images-amd64.json --inputs ../inputs --meson ../inputs/meson/mesonbuild \
+  --output ../bookworm-amd64
+```
+
+The build is the i686 one with `x86_64` as the architecture in the target's lock entry: the same
+scripts, sources, checks and maintainer scripts. It differs in these points:
+
+- The user space has the [x86_64 CPU flags](#build-targets-and-compatibility) and lies in
+  `/usr/lib/x86_64-linux-gnu`. libglvnd's entrypoints are not patched, as that patch is i386 code.
+- The [configuration](#kernel-configuration) is Debian's amd64 one with the project's fragments. The
+  kernel is built for the same Bonnell core and needs MOVBE as well.
+- A [patch](#kernel-configuration) offers the drivers of Tunnel Creek's companion chip, the EG20T.
+- The headers package also has `objtool`, which an external module's build runs on x86_64.
+- There is no `poulsback-xfwm4`: that [patched application](#patched-mpv-xfwm4-and-labwc-opt-in) is
+  built for i386 alone.
+
+Mesa and the VA driver of both architectures can be installed side by side, for i386 programs on an
+amd64 system. `multi_arch` in the lock's two Debian 12 targets makes `poulsback-mesa` and
+`poulsback-vaapi` `Multi-Arch: same` and `poulsback-initramfs` `Multi-Arch: foreign`. Debian also
+wants the same version of both, so they come from one release: the same commit and `--build-epoch`.
+
+The kernel package has the name of the i386 one, `linux-image-<release>`, so a system holds one of
+the two.
+
+`check-candidate.py` and `package-check.py` check the packages of either architecture. The upgrade tests
+in a virtual machine ([release-path.py](#packages-on-github)) know i386 only.
+
 ### Adding a build target
 
 Use the same build entry points and preserve existing locked kernel inputs when adding a target.
 
 1. **Define the first scope:** userspace compilation/tests, a kernel integration, or a complete
    installed system. Record build-machine architecture, target ABI/CPU minimum, executing kernel and
-   intended device separately. A successful i386 application on amd64 does not qualify the current
-   x86_32 module there.
+   intended device separately. A successful i386 application on amd64 does not qualify the module
+   there.
 2. **Prepare a disposable real userspace** from trusted repository inputs. Record its package/tool
    identities and check actual C/C++ headers, linker inputs, ELF and runtime dependencies.
 
@@ -661,10 +724,9 @@ Use the same build entry points and preserve existing locked kernel inputs when 
 3. **Select compatible inputs.** Reuse an existing lock and patch when their exact source/API scope
    is intended.
 
-    New Linux inputs need a separately checked lock, matching source base, integration patch and
-    configuration; the build generates their headers and `Module.symvers`. Review the overlay,
-    patches and internal ABI for new Mesa inputs. Record exact source versions and hashes in the
-    locks.
+    New Linux inputs need a separately checked lock, matching source base and configuration; the
+    build generates their headers and `Module.symvers`. Review the overlay, patches and internal ABI
+    for new Mesa inputs. Record exact source versions and hashes in the locks.
 
 4. **For a package target,** add the target ID, output format, kernel-series selection and build
    image identity to the [release lock](../../packaging/release.lock.json).
@@ -690,7 +752,7 @@ Use the same build entry points and preserve existing locked kernel inputs when 
     tests on cache hits. Record unsupported scopes explicitly.
 
 7. **Accept runtime separately:** isolated library loading first, the applicable
-   [CPU checks on patched Linux bodies](tests.md#kernel-runtime), then device and presentation
+   [CPU checks on the kernel sources](tests.md#kernel-runtime), then device and presentation
    qualification.
 
     There is no detached kernel fixture module. Package lifecycle and CI are not implied by a build
@@ -736,7 +798,7 @@ stock kernel needs its own integration and ABI checks.
 ### Display server metapackages (Xorg, XLibre, Wayland)
 
 Package metadata for every target (`debian-12-i386`, `debian-13-i386`, `void-i686`,
-`alpine-x86`, `gentoo-i686`) is rendered from one shared description in
+`debian-12-amd64`, `alpine-x86`, `gentoo-i686`) is rendered from one shared description in
 [packaging/packages.json](../../packaging/packages.json) by
 [packaging/tools/render-packages.py](../../packaging/tools/render-packages.py).
 
@@ -785,9 +847,9 @@ table shows where each target's XLibre server comes from.
 
 | Target | Where the XLibre server comes from |
 | --- | --- |
-| Debian 12 / 13 i386 | XLibre 25.2.3 (package version `2:25.2.3-1~pb2` with the suite suffix `~deb12` or `~deb13`: epoch 2, as Debian's X servers and antiX's XLibre carry) and its libinput driver 25.0.1, built from pinned sources and included in the APT candidate output. `xlibre-debian` ships only amd64/arm64 Trixie. |
-| Void i686 | XLibre 25.2.3 (with Void's suid `Xorg.wrap`) and its libinput driver 25.0.1, built from pinned sources in the Void SDK (`packaging/tools/build-xlibre.sh`) and signed into the XBPS candidate as `xlibre-xserver` 25.2.3_2 and `xlibre-xf86-input-libinput` 25.0.1_2 (the lock's `xlibre.void_versions`). Void packages no XLibre. |
-| Alpine x86 | XLibre 25.2.3 and its libinput driver 25.0.1, built from pinned sources in the Alpine SDK (`packaging/tools/build-xlibre.sh`) and signed into the APK candidate index as `xlibre-xserver` and `xlibre-xf86-input-libinput` (both version 25.2.3-r1, the lock's `xlibre.alpine_version`). Alpine has no upstream XLibre port. Like Debian's `xserver-xlibre-core` with `xserver-common`, the server depends on `xorg-server-common` for `/usr/lib/xorg/protocol.txt` (Xwayland keeps it installed; Xorg's copy adds only the removed DMX extension's names). |
+| Debian 12 and 13 i386, Debian 12 amd64 | XLibre 25.2.3 (package version `2:25.2.3-1~pb3` with the suite suffix `~deb12` or `~deb13`: epoch 2, as Debian's X servers and antiX's XLibre carry) and its libinput driver 25.0.1, built from pinned sources and included in the APT candidate output. `xlibre-debian` ships only amd64/arm64 Trixie. |
+| Void i686 | XLibre 25.2.3 (with Void's suid `Xorg.wrap`) and its libinput driver 25.0.1, built from pinned sources in the Void SDK (`packaging/tools/build-xlibre.sh`) and signed into the XBPS candidate as `xlibre-xserver` 25.2.3_3 and `xlibre-xf86-input-libinput` 25.0.1_3 (the lock's `xlibre.void_versions`). Void packages no XLibre. |
+| Alpine x86 | XLibre 25.2.3 and its libinput driver 25.0.1, built from pinned sources in the Alpine SDK (`packaging/tools/build-xlibre.sh`) and signed into the APK candidate index as `xlibre-xserver` and `xlibre-xf86-input-libinput` (both version 25.2.3-r2, the lock's `xlibre.alpine_version`). Alpine has no upstream XLibre port. Like Debian's `xserver-xlibre-core` with `xserver-common`, the server depends on `xorg-server-common` for `/usr/lib/xorg/protocol.txt` (Xwayland keeps it installed; Xorg's copy adds only the removed DMX extension's names). |
 | Gentoo i686 | The `X11Libre/ports-gentoo` overlay: `x11-base/xlibre-server`, `x11-drivers/xlibre-drivers`. |
 
 #### Graphics packages
@@ -895,8 +957,8 @@ builds unchanged. Each patch file starts with its rationale.
 
 | Target | mpv | xfwm4 | labwc | How it replaces the system package |
 | --- | --- | --- | --- | --- |
-| Debian 12 | none (its mpv 0.35 is the reference) | 4.18.0 | none | Diverts `/usr/bin/xfwm4`; the system package stays installed. |
-| Debian 13 | 0.40.0 | 4.20.0 | none | Diverts `/usr/bin/mpv` or `/usr/bin/xfwm4`; the system package stays installed. |
+| Debian 12 i386 | none (its mpv 0.35 is the reference) | 4.18.0 | none | Diverts `/usr/bin/xfwm4`; the system package stays installed. |
+| Debian 13 i386 | 0.40.0 | 4.20.0 | none | Diverts `/usr/bin/mpv` or `/usr/bin/xfwm4`; the system package stays installed. |
 | Void | 0.42.0 | 4.20.0 | 0.20.3 | Replaces the system package and provides its name and version. |
 | Alpine | 0.42.0 | 4.20.0 | none | Provides the system package's name and version; `apk add` swaps them. |
 | Gentoo | 0.41.0 | 4.20.0 | none | The same atom with a `_p<release>` suffix, masked in the overlay. |
@@ -1019,6 +1081,12 @@ sudo apt-get install build-essential ca-certificates git python3 pkg-config \
 
 On a 64-bit host also install `gcc-multilib`: a project test compiles with `-m32`.
 
+The tests of the packages' scripts change into a [root of their own](tests.md#script-roots): with
+`chroot` as root, which a default Docker container allows, else with util-linux's `unshare` as a user
+who may create user namespaces. A host may refuse those (Ubuntu's
+`kernel.apparmor_restrict_unprivileged_userns`, Docker's default seccomp profile); the tests then
+fail and say so.
+
 To compile and run the standalone C suites directly, use:
 
 ```sh
@@ -1062,6 +1130,8 @@ Read these reports under the selected `BUILD_DIR`; all must pass:
 
 The [quality gates](tests.md#quality-gates) build the module, Mesa archive and DDX from the
 checkout. Run `make test` and `make check` in a native i386 development environment.
+`make check-userspace` also runs on x86_64: the suites have to pass at both pointer sizes, because
+the [module is built for both](#build-targets-and-compatibility).
 
 On Debian 12 i386, install the [kernel build dependencies](#kernel-dependencies) and the additional
 development packages:
@@ -1155,14 +1225,14 @@ release: its archive, detached signature and signing key. The build uses the hea
 symbols generated from that source and the [configuration](#kernel-configuration).
 
 Each Linux series has one input directory, `kernel/linux/<series>/`: its source lock, the
-configuration files and [gma500.patch](../../kernel/linux/6.1/gma500.patch), the project's changes
-to that series' gma500 driver. What the series share, the kernel.org signing key, the Debian base
+configuration files and the [EG20T patch](#kernel-configuration) for x86_64. What the series share,
+the kernel.org signing key, the Debian base
 configuration and the common fragment, is in 6.1's directory, and every lock names it there.
 
 Only the source lock names the exact release, so the tree always names one release per series and
 an upgrade to another point release changes no path. The upgrade edits the source lock (version,
-archive and signature names, URLs, sizes and hashes, and `linux_source_files`), refreshes
-`gma500.patch` if it no longer applies without fuzz or offset, and replaces the
+archive and signature names, URLs, sizes and hashes), refreshes the EG20T patch if it no longer
+applies without fuzz or offset, and replaces the
 [resolved configuration](#kernel-configuration) with the build's, whose header names the new
 release. [Kernel series](#kernel-series) lists the series and how to add one.
 
@@ -1192,7 +1262,7 @@ The `physical/` link exposes the compiler outputs and stack evidence. The module
 matching kernel's DRM, KMS, scheduler, video and I²C bit-banging modules. The package includes the
 kernel module tree and its dependency metadata.
 
-The locked i386 build records compiler stack usage and retains every warning. Before accepting a
+The build records compiler stack usage and retains every warning. Before accepting a
 module, its mandatory gate checks every ordinary C object. These refuse publication:
 
 - missing or malformed records;
@@ -1200,7 +1270,7 @@ module, its mandatory gate checks every ordinary C object. These refuse publicat
 - a per-function frame of 4096 bytes or more.
 
 Empty records are accepted only for objects whose ELF symbols prove they contain no functions. The
-kernel's 1024-byte warning threshold stays enabled.
+kernel's warning threshold stays enabled: 1024 bytes on i686, 2048 on x86_64.
 
 The module also has a cumulative gate. For every function the compiler emitted, called or only named
 by a pointer, it sums the GCC frames along the deepest chain of direct calls inside the module, plus
@@ -1208,8 +1278,9 @@ the IRQ route's executor callback; a missing record never implies zero use. Recu
 except a self-call that `STACK_RECURSION` in the tool bounds: its frame counts for each call.
 `kernel-stack.json` lists the deepest chains.
 
-The limit is 6144 bytes: the qualified 8192-byte i386 stack less an explicit 2048-byte kernel
-reserve policy for indirect calls and kernel frames, which is not a measurement.
+The limit is three quarters of the kernel stack: 6144 of 8192 bytes on i686, 12288 of 16384 on
+x86_64. The other quarter is an explicit reserve for indirect calls and kernel frames, a policy and
+not a measurement.
 
 Missing, ambiguous or unbounded evidence refuses publication. The build retains the object
 identities, call paths, stack sums and failure diagnostics.
@@ -1231,40 +1302,31 @@ module or experiment profiles. The only compile-time selector is `POULSBACK_SELF
 
 The sources under `kernel/` are the same for every series and use the newest series' interfaces.
 Two headers give those to the older series: `kernel/compat/poulsback_compat.h` and, for the GPU
-scheduler, `kernel/compat/poulsback_sched_compat.h`. Only these headers compare kernel versions.
-gma500's own files do not call them, because each series has its own patch.
+scheduler, `kernel/compat/poulsback_sched_compat.h`. Outside them, a source compares kernel versions
+only where the driver itself must do something else on a series (the next table).
+`kernel/gma500/fbdev_6_1.c` is 6.1's console and `fbdev.c` that of the other series;
+`kernel/Kbuild` chooses.
 
 What the driver does differently where the kernel does:
 
 | Series | Difference from 6.1 |
 | --- | --- |
-| 6.6 and later | The DRM core would start the poll of a VGA output by itself, which holds up page flips, so the driver does not mark the output for it; Tunnel Creek's HDMI is polled on every series, and on 6.1 the driver starts that poll itself ([SDVO detection](../internals/kernel/display.md#sdvo-detection)). The console is a DRM client of the module's own ([the console](../internals/kernel/display.md#xs-death-lastclose-sleep-and-legacy-changes)). A GPU scheduler starts the oldest waiting job of all contexts first; `gpu_sched.sched_policy=0` on the kernel command line gives 6.1's round robin between contexts |
+| 6.6 and later | The DRM core would start the poll of a VGA output by itself, which holds up page flips, so the driver does not mark the output for it; Tunnel Creek's HDMI is polled on every series, and on 6.1 the driver starts that poll itself ([SDVO detection](../internals/kernel/display.md#sdvo-detection)). The console is a DRM client of the module's own ([the console](../internals/kernel/display.md#xs-death-lastclose-sleep-and-legacy-changes)). One that fits stolen memory only without the cursors' pages is made at 16 bpp, not refused ([cursor memory](../internals/kernel/display.md#cursor-memory)). A GPU scheduler starts the oldest waiting job of all contexts first; `gpu_sched.sched_policy=0` on the kernel command line gives 6.1's round robin between contexts |
 | 6.12 and later | The GPU scheduler runs on a work queue of high priority, not on a thread with a real-time policy, and its timer starts over at every job start ([deciding the loss](../internals/kernel/execution.md#deciding-the-loss)). Its bound is fixed, so the 2D scheduler keeps its four credits ([scheduler credits](../internals/kernel/engine.md#overlapping-passes)) |
 | 6.18 and later | Blanking the console no longer reaches the backlight devices in this configuration (`CONFIG_FB_BACKLIGHT` is off). The panel still goes dark by DPMS; only an Oak Trail board whose light `poulsback-acpi` drives without a `_DSM` no longer dims that light |
 | 6.18 | `set_pages_array_wc` and `set_pages_array_wb` flush the TLB as if the pages were contiguous, so up to 33 pages change one at a time. 7.3 flushes them right |
-| 7.3 | x86 offers no voluntary preemption: the configuration selects lazy preemption. A console that fits stolen memory only without the cursors' pages is made at 16 bpp, not refused ([cursor memory](../internals/kernel/display.md#cursor-memory)). SysRq+V goes through the console's restore callback. Hibernation's prepare, which parks the driver, runs before the kernel reclaims memory for the image, not after. The primary and cursor planes have a `pixel blend mode` property, which 7.3 wants on each plane with an alpha format |
+| 7.3 | x86 offers no voluntary preemption: the configuration selects lazy preemption. SysRq+V goes through the console's restore callback. Hibernation's prepare, which parks the driver, runs before the kernel reclaims memory for the image, not after. The primary and cursor planes have a `pixel blend mode` property, which 7.3 wants on each plane with an alpha format |
 
 [`make check-series`](tests.md#other-kernel-series) checks the module on every series.
-
-A change to `gma500.patch` is made in the patch of every series. In a scratch Git repository, for
-each series commit the locked release's `drivers/gpu/drm/gma500`, then the patched one on a branch.
-Commit the change on one branch and `git cherry-pick` it to the others: a conflict shows where a
-series differs. Each patch is then its old header and the `git diff` of its two commits, without the
-lines `diff --git`, `index` and `new file mode`. `make check` applies 6.1's with no fuzz or offset,
-`make check-series` every one.
 
 To add a series:
 
 1. Add its directory with a source lock of a signed release and copies of the previous series' two
-   configuration files. `make fetch-series SERIES=<series>` downloads the release. Take
-   `linux_source_files` from the series before it, with the new release's sizes and hashes.
-2. Carry `gma500.patch` over in a scratch Git repository: commit the previous series'
-   `drivers/gpu/drm/gma500`, commit the new release's over it on one branch and the patched
-   previous one on another, and rebase the patch onto the new release (a three-way merge). Read
-   every upstream commit to the directory in between. A conflict shows only what both sides
-   changed: also look for what upstream deleted or moved that the patch or `kernel/` uses, and for
-   new files and entry points.
-3. Resolve the copied [configuration](#kernel-configuration) in the patched Linux tree with
+   configuration files. `make fetch-series SERIES=<series>` downloads the release. Carry
+   `x86_64-eg20t.patch` over, too, unless the release offers these drivers itself.
+2. Read every upstream commit to `drivers/gpu/drm/gma500` between the two releases and carry the
+   fixes that apply into `kernel/gma500/`, for every series.
+3. Resolve the copied [configuration](#kernel-configuration) in the kernel build's Linux tree with
    `kernel_config.py` and compare the result with the previous series' `i686-pae.config`: each
    option that went away, was renamed or has a new default is either right as it is or set in the
    series' own fragment. A common setting the release does not have moves to the own fragments of the
@@ -1290,10 +1352,10 @@ the [packages workflow](../../.github/workflows/packages.yml)'s paths; these kno
 
 ### Kernel configuration
 
-The configuration is Debian 12's 686-pae kernel configuration, unchanged
+The packaged configuration is Debian 12's 686-pae kernel configuration, unchanged
 ([base](../../kernel/linux/6.1/config/debian-6.1.0-54-686-pae.config)), with two fragments over it:
 the [common one](../../kernel/linux/6.1/config/common.fragment), which has the settings that are the
-same in every series, and the series' own
+same in every series and on both architectures, and the series' own
 ([6.1's](../../kernel/linux/6.1/config/i686-pae.fragment)). Every series has the same base, so all
 of them keep the same choices.
 
@@ -1311,11 +1373,28 @@ The kernel build ([build-kernel.sh](../../packaging/tools/build-kernel.sh)) and 
 - when a kept hardening option is not set in a fragment;
 - when a symbol is set twice, in one fragment or in both.
 
-The kernel build, whose tree carries the integration patch, also stops when the result, without its
+The kernel build, whose tree has the module's `Kconfig`, also stops when the result, without its
 local version, differs from the checked-in
 [resolved configuration](../../kernel/linux/6.1/config/i686-pae.config).
 
-That file is generated: after a fragment change, replace it with the `.config.resolved` the failed
+For x86_64 the base is Debian 12's amd64 configuration of the same kernel package, unchanged
+([base](../../kernel/linux/6.1/config/debian-6.1.0-54-amd64.config)), with the common fragment and an
+`x86_64.fragment`: [one](../../kernel/linux/6.1/config/x86_64.fragment) for 6.1 and 6.6, whose names
+of the hardening options differ from [that of 6.12 and
+later](../../kernel/linux/6.12/config/x86_64.fragment). It is named under `x86_64` in the source lock
+and resolved with the same stops; the last, the comparison with a checked-in
+[resolved file](../../kernel/linux/6.1/config/x86_64.config), is there for 6.1, the only series with
+[amd64 packages](#debian-12-amd64). A setting that only 32-bit x86 has goes into each series'
+`i686-pae.fragment`, not into the common one. The fragment of 6.1 and 6.6 also selects the i686
+kernel's core (`MATOM`); the later series keep Debian's generic x86_64.
+
+Linux offers the drivers of the EG20T, the companion chip of Tunnel Creek with its Ethernet, serial
+ports, GPIO, I2C, SPI and DMA, on 32-bit x86 only. A small patch for each series
+([6.1's](../../kernel/linux/6.1/x86_64-eg20t.patch), `linux_patch` in the source lock) lets their
+Kconfig entries be chosen on x86_64, too; the drivers' code is as it was. Only an x86_64 build applies
+it, so the i686 tree does not know it. No board has run these drivers on x86_64.
+
+The resolved files are generated: after a fragment change, replace each with the `.config.resolved` the failed
 build leaves in the Linux tree, so the change's whole effect is in the diff. A change to the common
 fragment does this in every [series](#kernel-series): only `tools/build-kernel.py --series <series>`
 compares the file, `make check-series` does not.
@@ -1327,7 +1406,7 @@ The kernel image package installs the resolved configuration with the local vers
 
 `make check` builds the kernel host suites; the
 [kernel host tests](../../tests/kernel/README.md) list them with the separate
-checks on the patched Linux bodies. The [kernel runtime procedure](tests.md#kernel-runtime)
+checks on the kernel sources. The [kernel runtime procedure](tests.md#kernel-runtime)
 owns module verification.
 
 ## Mesa
@@ -1339,7 +1418,7 @@ Xorg server version; the [graphics component](../internals/mesa/index.md) owns t
 A driver built for another Mesa internal ABI is not a supported substitute.
 
 [packaging/tools/build-mesa.sh](../../packaging/tools/build-mesa.sh) builds the runtime in the
-pinned i386 image from the staged source ([mesa.py](../../packaging/tools/mesa.py)): the locked
+pinned image of the target from the staged source ([mesa.py](../../packaging/tools/mesa.py)): the locked
 archive with every patch in `src/gallium/mesa/patches/` applied in the order of its
 [series](../../src/gallium/mesa/patches/series) file, then the overlay.
 
@@ -1790,7 +1869,7 @@ buffer import).
 The `make check` quality gate builds the libglvnd Mesa configuration and uses its linker flags, with
 `--buildtype=debugoptimized`, `-Db_ndebug=false`, `-Dtools=glsl` and the driver
 [file by file](#the-driver-as-one-piece). The libglvnd package build uses
-release settings with `-Db_ndebug=true` and runs `poulsback-glvnd-patch` and
+release settings with `-Db_ndebug=true` and runs `poulsback-glvnd-patch` (i686 only) and
 `poulsback-loader-refusal` on the product.
 
 Alpine's system Mesa release branch runs `poulsback-loader-refusal` and checks the system library
@@ -1799,8 +1878,8 @@ sonames and DRI modules.
 Fixtures that use `assert()` can undefine `NDEBUG` to keep those checks active.
 
 `build-mesa.sh` takes these environment variables for direct runs of the script, such as a debug
-or self-check build of the driver. A release build sets none of them: the
-[package builder](../../packaging/build.py) passes none into the Mesa container. Any other value
+or self-check build of the driver. Of these the [package builder](../../packaging/build.py) passes
+only `POULSBACK_ARCH`, the target's, into the Mesa container. Any other value
 of a `true`/`false` variable stops the build:
 
 | Variable | Default | Effect |
@@ -1809,6 +1888,7 @@ of a `true`/`false` variable stops the build:
 | `POULSBACK_MESA_SELFCHECK` | `false` | `-Dpoulsback-selfcheck`; `true` builds the driver and its fixtures with `POULSBACK_SELFCHECK=1` (the driver re-verifies its own data) |
 | `POULSBACK_MESA_BUILD_TESTS` | `false` | Mesa's `-Dbuild-tests`; `true` also builds the driver's other host fixtures, which `meson test -C mesa-build --suite poulsback` runs, and compiles [the driver file by file](#the-driver-as-one-piece) |
 | `POULSBACK_MESA_TARGETS` | unset | space-separated ninja targets, for example the driver's static library in Mesa's build tree; of the product only they are built, after the counts, and the script ends before the fixtures and the staging |
+| `POULSBACK_ARCH` | `i686` | the architecture whose CPU flags and compiler check apply, `i686` or `x86_64` |
 | `POULSBACK_BUILD_TARGETS` | `../../tools/build_targets.py` beside the script | the `build_targets.py` that checks the compilers, for a script run outside its tree |
 
 The loader fixture's capability dump checks the `pipe_caps` and `pipe_shader_caps` layouts.
@@ -1918,7 +1998,7 @@ Clone the repository in the guest and select the commit being checked. Create a 
 parent, then follow the [CPU](#cpu-libraries), [kernel](#kernel-dependencies) and [Mesa](#mesa)
 recipes.
 
-The [separate checks on patched Linux bodies](tests.md#kernel-runtime) need their selected inputs;
+The [separate checks on the display sources](tests.md#kernel-runtime) need their selected inputs;
 no kernel fixture module is loaded. The guest has no SGX535, so those results have CPU scope.
 
 ### Resources and reproducibility

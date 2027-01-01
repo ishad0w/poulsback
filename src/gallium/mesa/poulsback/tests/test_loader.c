@@ -4,6 +4,7 @@
 /* Deterministic read-only ioctl fixture; no DRM node or GL context is opened. */
 /* The release build sets NDEBUG (b_ndebug=true); this test checks with assert() and keeps it. */
 #undef NDEBUG
+#include "poulsback_exec_uapi.h"
 #include "poulsback_public.h"
 #include "poulsback_bo_uapi.h"
 #include "poulsback_context.h"
@@ -216,13 +217,30 @@ int poulsback_ws_render_local(struct poulsback_ws_render *render, enum poulsback
     return -ENODEV;
 }
 
-/* The kernel's answer to the one request a new screen makes: its limit and the room, or a refusal by
- * a kernel without the query. */
+/* GPU_INFO's answer; gpu_error: the errno of a refusal */
+static struct poulsback_gpu_info gpu_fixture = {
+    .core_id = POULSBACK_GPU_CORE_SGX535, .caps = POULSBACK_GPU_CAP_ENGINE | POULSBACK_GPU_CAP_2D};
+static int gpu_error, gpu_queries;
+static int gpu_info(void *arg)
+{
+    const struct poulsback_gpu_info query = {.abi = POULSBACK_GPU_INFO_ABI};
+    assert(!memcmp(arg, &query, sizeof(query)));
+    gpu_queries++;
+    errno = gpu_error;
+    if (gpu_error)
+        return -1;
+    memcpy(arg, &gpu_fixture, sizeof(gpu_fixture));
+    return 0;
+}
+/* The kernel's answer to the one other request a new screen makes: its limit and the room, or a
+ * refusal by a kernel without the query. */
 static uint64_t budget_bytes, budget_free_bytes;
 static unsigned budget_queries;
 int drmIoctl(int fd, unsigned long request, void *arg)
 {
     struct poulsback_bo_budget *budget = arg;
+    if (request == DRM_IOCTL_PB_GPU_INFO && fd == 7)
+        return gpu_info(arg);
     assert(fd == 7 && request == DRM_IOCTL_PB_BO_BUDGET && budget->abi == POULSBACK_BO_ABI);
     assert(!budget->ordinary_bytes && !budget->ordinary_free_bytes && !budget->reserved[0] &&
            !budget->reserved[1] && !budget->reserved[2]);
@@ -298,10 +316,10 @@ static unsigned caps_layouts(struct pipe_screen *screen)
                 if (!(!t.last_level &&
                       (t.target == PIPE_TEXTURE_2D || t.target == PIPE_TEXTURE_RECT) &&
                       (f == PIPE_FORMAT_B8G8R8A8_UNORM || f == PIPE_FORMAT_B8G8R8X8_UNORM))) {
-                    if (!poulsback_texture_layout(&t, &l))
+                    if (!poulsback_texture_layout(SGX_USE_SGX535, &t, &l))
                         fprintf(stderr, "caps: %s target %u bind 0x%x last %u has no layout\n",
                                 util_format_name(t.format), t.target, t.bind, t.last_level);
-                    assert(poulsback_texture_layout(&t, &l));
+                    assert(poulsback_texture_layout(SGX_USE_SGX535, &t, &l));
                     n++;
                 }
         }
@@ -473,7 +491,8 @@ static bool st_created(enum pipe_format format, enum pipe_texture_target target,
     struct poulsback_ws_layout image;
     if (util_format_has_depth(util_format_description(format)))
         return poulsback_texture_depth_capture(&t, &depth);
-    return poulsback_texture_layout(&t, &layout) || poulsback_texture_linear_layout(&t, 0, &image);
+    return poulsback_texture_layout(SGX_USE_SGX535, &t, &layout) ||
+           poulsback_texture_linear_layout(&t, 0, &image);
 }
 
 /* Every row on every target Mesa asks for has a pick that the texture layer
@@ -592,11 +611,27 @@ int main(void)
     fixture.name_len = 8;
     assert(poulsback_drm_identify(7) == POULSBACK_DRM_OTHER_DRIVER);
     fixture.name_len = 9;
+    assert(!gpu_queries); /* another driver's ioctl 59 is never called */
     assert(poulsback_drm_identify(7) == POULSBACK_DRM_NATIVE_UNQUALIFIED);
+    /* SGX535 is the core of a kernel without the query */
+    gpu_error = EINVAL;
+    assert(poulsback_drm_identify(7) == POULSBACK_DRM_NATIVE_UNQUALIFIED);
+    gpu_error = EACCES;
+    assert(poulsback_drm_identify(7) == POULSBACK_DRM_QUERY_FAILED);
+    gpu_error = 0;
+    /* no screen on a core without an engine; one on either core that has it */
+    gpu_fixture.caps = 0;
+    assert(poulsback_drm_identify(7) == POULSBACK_DRM_OTHER_CORE);
+    assert(!poulsback_drm_screen_create(7, NULL) && !domain_creates);
+    gpu_fixture.caps = POULSBACK_GPU_CAP_ENGINE;
+    gpu_fixture.core_id = POULSBACK_GPU_CORE_SGX545;
+    assert(poulsback_drm_identify(7) == POULSBACK_DRM_NATIVE_UNQUALIFIED);
+    gpu_fixture.core_id = POULSBACK_GPU_CORE_SGX535;
+    assert(gpu_queries == 6);
     domain_fails = true;
     assert(!poulsback_drm_screen_create(7, NULL));
     assert(domain_creates == 1 && !domain_destroys && !domain_screen);
-    assert(query_count == 8 && free_count == 7);
+    assert(query_count == 13 && free_count == 12);
     domain_fails = false;
     struct pipe_screen *screen = poulsback_drm_screen_create(7, NULL);
     assert(screen && screen == domain_screen && domain_creates == 2);
@@ -622,6 +657,8 @@ int main(void)
         {0x8086, 0x4100, "Intel(R) GMA 600 (PowerVR SGX535) Poulsback"},
         {0x8086, 0x4107, "Intel(R) GMA 600 (PowerVR SGX535) Poulsback"},
         {0x8086, 0x4108, "Intel(R) GMA 600 (PowerVR SGX535) Poulsback"},
+        {0x8086, 0x0be0, "Intel(R) GMA 3600/3650 (PowerVR SGX545) Poulsback"},
+        {0x8086, 0x0bef, "Intel(R) GMA 3600/3650 (PowerVR SGX545) Poulsback"},
         {0x8086, 0x4109, "poulsback"},
         {0xffff, 0x8108, "poulsback"},
     };
@@ -971,15 +1008,15 @@ int main(void)
             .wrap = {SGX535_WRAP_REPEAT, SGX535_WRAP_REPEAT, SGX535_WRAP_REPEAT},
             .mip_filter = SGX535_MIP_NEAREST};
         const struct sgx535_texture_view view = {0, 6, 0};
-        uint32_t words[3];
+        struct sgx_texture_words words;
         assert(max >= 2.0f);
         assert(sgx535_texture_layout_init(&layout, SGX535_TEXTURE_2D, SGX535_TEXEL_R8G8B8A8_UNORM,
                                           64, 64, 1, 6, false) == SGX535_TEXTURE_OK);
         for (unsigned k = 0; k < ARRAY_SIZE(bias); k++) {
             sampler.lod_bias = bias[k];
-            assert(sgx535_texture_words(&layout, &sampler, &view, 0x60340000, words) ==
+            assert(sgx535_texture_words(&layout, &sampler, &view, 0x60340000, &words) ==
                        SGX535_TEXTURE_OK &&
-                   (words[0] >> 21 & 63u) == field[k]);
+                   (words.word[0] >> 21 & 63u) == field[k]);
         }
     }
     /* every advertised texture has a layout (the cross-check) */
@@ -1057,7 +1094,7 @@ int main(void)
     assert(screen->fence_reference && screen->fence_finish && screen->fence_get_fd);
     ledger_dump(screen);
     screen->destroy(screen);
-    assert(!domain_screen && domain_destroys == 1 && query_count == 9 && free_count == 8);
+    assert(!domain_screen && domain_destroys == 1 && query_count == 14 && free_count == 13);
     /* An fd that names no PCI device (another bus, or none) leaves the ids at
      * Mesa's 0xffffffff, unknown; the GPU stays a UMA one. */
     for (unsigned k = 0; k < 2; k++) {

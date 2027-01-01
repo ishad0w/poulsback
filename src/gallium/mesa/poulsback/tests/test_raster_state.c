@@ -194,7 +194,8 @@ static struct poulsback_vertex_shader *edge_flag_program(unsigned edge)
     }
     nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
     const char *refusal = NULL;
-    struct poulsback_vertex_shader *vs = poulsback_vertex_shader_create(b.shader, &refusal);
+    struct poulsback_vertex_shader *vs =
+        poulsback_vertex_shader_create(SGX_USE_SGX535, b.shader, &refusal);
     if (!vs)
         fprintf(stderr, "edge flag program refused: %s\n", refusal ? refusal : "?");
     ralloc_free(b.shader);
@@ -338,7 +339,7 @@ int main(void)
         polygon_offset_isp(r, MESA_PRIM_TRIANGLES, &isp);
         CHECK(isp.offset && isp.offset_units == -1.0f);
         struct sgx535_isp_words words;
-        CHECK(sgx535_isp_words(&isp, &words));
+        CHECK(sgx535_isp_words(SGX_USE_SGX535, &isp, &words));
         CHECK(((words.ispa >> 15) & 15u) == isp.object);
         CHECK((words.ispb & (31u << 15)) == (31u << 15));
         r->offset_clamp = 1.0f;
@@ -465,11 +466,11 @@ int main(void)
                     struct sgx535_isp_state isp = {.front_ccw = !cw, .colormask = 15};
                     struct sgx535_isp_words words;
                     polygon_mode_isp(r, &isp);
-                    CHECK(sgx535_isp_words(&isp, &words));
+                    CHECK(sgx535_isp_words(SGX_USE_SGX535, &isp, &words));
                     CHECK(words.ispa == (point ? 0x31d30200u : 0x01d28200u));
                     CHECK(!words.two_sided);
                     CHECK(mte_cull(r->cull_face, r->front_ccw) ==
-                          (side != cw ? SGX535_WINDOW_MESH_CULL_CW : SGX535_WINDOW_MESH_CULL_CCW));
+                          (side != cw ? POULSBACK_FRAME_CULL_CW : POULSBACK_FRAME_CULL_CCW));
                     /* The window, then a bottom-up FBO, where st inverts GL's front_ccw: the
                      * word is that of the window's other front face. Each without stencil,
                      * one-sided, then two-sided (GL's back face its own ISPC), built by the
@@ -482,8 +483,7 @@ int main(void)
                         r->front_ccw = ccw;
                         c->viewport.scale[1] = fbo ? 32 : -32;
                         CHECK(mte_cull(r->cull_face, r->front_ccw) ==
-                              (cull == 1u ? SGX535_WINDOW_MESH_CULL_CW
-                                          : SGX535_WINDOW_MESH_CULL_CCW));
+                              (cull == 1u ? POULSBACK_FRAME_CULL_CW : POULSBACK_FRAME_CULL_CCW));
                         for (unsigned sides = 0; sides <= 2; ++sides) {
                             struct pipe_depth_stencil_alpha_state *z = &states[DEPTH].u.depth;
                             memset(z->stencil, 0, sizeof(z->stencil));
@@ -502,7 +502,7 @@ int main(void)
                             struct sgx535_isp_state zs = packed->isp;
                             struct sgx535_isp_words zw;
                             polygon_mode_isp(r, &zs);
-                            CHECK(sgx535_isp_words(&zs, &zw));
+                            CHECK(sgx535_isp_words(SGX_USE_SGX535, &zs, &zw));
                             CHECK(zw.has_ispc == (sides > 0) && zw.two_sided == (sides == 2));
                             CHECK((zw.ispa & 0xf0078000u) == (words.ispa & 0xf0078000u));
                             if (sides == 2) {
@@ -613,7 +613,7 @@ int main(void)
                 struct sgx535_isp_state isp = {.front_ccw = true, .colormask = 15};
                 struct sgx535_isp_words words;
                 polygon_mode_isp(r, &isp);
-                CHECK(sgx535_isp_words(&isp, &words) && words.two_sided);
+                CHECK(sgx535_isp_words(SGX_USE_SGX535, &isp, &words) && words.two_sided);
                 CHECK(words.ispa == mixes[i].ispa && words.bf_ispa == mixes[i].bf_ispa &&
                       words.ispb == 0xf0u && words.bf_ispb == 0xf0u &&
                       words.bf_ispc == 0x0e000000u);
@@ -725,7 +725,7 @@ int main(void)
         struct sgx535_isp_words words;
         r->line_width = 1;
         polygon_mode_isp(r, &isp);
-        CHECK(sgx535_isp_words(&isp, &words));
+        CHECK(sgx535_isp_words(SGX_USE_SGX535, &isp, &words));
         CHECK(words.ispa == 0x01d28a00u && words.bf_ispa == 0x01d00b00u);
         CHECK(words.ispb == 0xf0u && words.bf_ispb == 0xf0u && words.bf_ispc == 0x0e000000u &&
               words.two_sided);

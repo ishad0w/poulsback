@@ -40,12 +40,14 @@ static const char *title = "setup";
 
 /* the hardware draws and the skipped ones */
 static unsigned drawn, skipped;
-int __real_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *, const poulsback_frame_shape *,
+int __real_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *,
+                                        const struct poulsback_frame_shape *,
                                         const struct poulsback_frame_gpu_draw *);
-int __wrap_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *, const poulsback_frame_shape *,
+int __wrap_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *,
+                                        const struct poulsback_frame_shape *,
                                         const struct poulsback_frame_gpu_draw *);
 int __wrap_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *r,
-                                        const poulsback_frame_shape *shape,
+                                        const struct poulsback_frame_shape *shape,
                                         const struct poulsback_frame_gpu_draw *g)
 {
     drawn++;

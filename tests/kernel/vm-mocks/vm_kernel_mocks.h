@@ -4,8 +4,9 @@
 /* CPU substitutes for the kernel interfaces kernel/memory/poulsback_vm.c and
  * kernel/engine/poulsback_scene.c use, for the `vm` and `scene` host suites.
  * Every kernel header the files include names this one. Pages carry a fake
- * physical address below 4 GiB and count their allocations, which can fail
- * on demand; drm_mm is a first-fit list. Nothing here models a device. */
+ * physical address, below 4 GiB only with __GFP_DMA32 as on a 64-bit kernel
+ * with that much memory, and count their allocations, which can fail on
+ * demand; drm_mm is a first-fit list. Nothing here models a device. */
 #ifndef VM_KERNEL_MOCKS_H
 #define VM_KERNEL_MOCKS_H
 
@@ -21,7 +22,7 @@ typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
 typedef int32_t s32;
-typedef uint64_t u64;
+typedef unsigned long long u64;
 typedef unsigned int gfp_t;
 /* Normal VM/scene suites use the product's default disabled diagnostics
  * (mock_debug_mask 0); a suite sets a category to reach its prints. Actual
@@ -60,9 +61,11 @@ int poulsback_video_vm_unmapped(struct poulsback_vm *vm)
 typedef uint8_t __u8;
 typedef uint16_t __u16;
 typedef uint32_t __u32;
-typedef uint64_t __u64;
+typedef unsigned long long __u64;
 typedef int32_t __s32;
-typedef int64_t __s64;
+typedef long long __s64;
+/* linux/types.h: uint64_t is u64, where C99 has `long` on x86_64. */
+#define uint64_t u64
 typedef size_t __kernel_size_t;
 
 #define PAGE_SHIFT 12
@@ -75,6 +78,7 @@ typedef size_t __kernel_size_t;
 #define container_of(ptr, type, member) ((type *)(void *)((char *)(ptr) - offsetof(type, member)))
 #define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
 #define READ_ONCE(x) (x)
+#define cmpxchg(ptr, old, new) __sync_val_compare_and_swap(ptr, old, new)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define smp_store_release(p, v) (*(p) = (v))
 #define smp_load_acquire(p) (*(p))
@@ -153,6 +157,8 @@ static struct page *alloc_page(unsigned gfp)
         abort();
     mock_fill(page->data, PAGE_SIZE, gfp);
     page->phys = 0x10000000ULL + (u64)++mock_page_serial * PAGE_SIZE;
+    if (!(gfp & __GFP_DMA32))
+        page->phys += 1ULL << 32;
     page->gfp = gfp;
     mock_pages_live++;
     return page;
@@ -291,9 +297,11 @@ typedef struct {
     long long counter;
 } atomic64_t;
 #define ATOMIC64_INIT(i) {(i)}
-static long long atomic64_inc_return(atomic64_t *v)
+static unsigned atomic64_sets;
+static inline void atomic64_set(atomic64_t *v, long long i)
 {
-    return ++v->counter;
+    v->counter = i;
+    atomic64_sets++;
 }
 
 struct kref {

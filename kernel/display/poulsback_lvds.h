@@ -25,6 +25,8 @@ bool psb_intel_lvds_dpms_on(struct drm_device *dev);
 /* Full aspect: ADJUSTED, the panel's timings, shrinks to MODE's picture. */
 void psb_intel_lvds_keep_aspect(const struct drm_display_mode *mode,
 				struct drm_display_mode *adjusted);
+/* Center: ADJUSTED, the panel's timings, shrinks to MODE itself. */
+void psb_intel_lvds_center(const struct drm_display_mode *mode, struct drm_display_mode *adjusted);
 /* The connector's callbacks, Oak Trail's panel included. */
 int psb_intel_lvds_connector_atomic_check(struct drm_connector *connector,
 					  struct drm_atomic_state *state);

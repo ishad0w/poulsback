@@ -1,10 +1,10 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: Linux with the Poulsback GMA500 driver
 Source: https://github.com/ishad0w/poulsback
-Comment: Built from the upstream Linux release archive with the Poulsback
- integration patch (gma500.patch in the directory of the Linux series below
- kernel/linux/), the Poulsback driver sources, the kernel configuration and
- the build scripts of the same Poulsback source revision.
+Comment: Built from the upstream Linux release archive, whose gma500 directory
+ the Poulsback driver sources replace, with the kernel configuration and the
+ build scripts of the same Poulsback source revision. For x86_64 a Linux patch of
+ that revision (x86_64-eg20t.patch) also changes a few Kconfig entries.
  .
  The module contains the project's own MSVDX video firmware and SGX microkernel.
  They are under the MIT licence; their sources (kernel/video/fw,
@@ -15,8 +15,8 @@ Comment: Built from the upstream Linux release archive with the Poulsback
  any third party, for a charge no more than the cost of physically performing
  source distribution, a complete machine-readable copy of the corresponding
  source code of this package (the upstream Linux release archive, the Poulsback
- integration patch, the Poulsback driver sources, the kernel configuration and
- the build scripts it was built with), to be distributed under the terms of
+ driver sources and Linux patch, the kernel configuration and the build scripts
+ it was built with), to be distributed under the terms of
  sections 1 and 2 of that licence, on a medium customarily used for software
  interchange. Write to Alex <alex@kmn.io> and name the package and its version.
  .
@@ -253,6 +253,98 @@ License: GPL-2.0-only
  version 2 can be found in /usr/share/common-licenses/GPL-2.
  On other systems, it is in the file GPL-2 beside this copyright file.
 
+Files: kernel/gma500/*
+Copyright: (2005-2007) Imagination Technologies Limited.
+           2006 Intel Corporation
+           2006-2007 Intel Corporation
+           2006-2009 Intel Corporation
+           2006-2011 Intel Corporation
+           2007 Intel Corporation
+           2007, Intel Corporation.
+           2007-2008, Intel Corporation.
+           2007-2011, Intel Corporation.
+           2008, Tungsten Graphics, Inc. Cedar Park, TX., USA.
+           2008-2011, Intel Corporation
+           2009 Intel Corporation
+           2009, Intel Corporation.
+           2009-2011, Intel Corporation.
+           2011 Intel Corporation
+           2011, Intel Corporation.
+           2013 Patrik Jakobsson
+           2014 Patrik Jakobsson
+Comment: A copy of the upstream gma500 driver, changed in 2026 by ishad0w
+ and the poulsback contributors. Each file keeps its own notice.
+License: GPL-2.0-only
+ This program is free software; you can redistribute it and/or modify it
+ under the terms of the GNU General Public License version 2 as published by
+ the Free Software Foundation.
+ .
+ On Debian systems, the complete text of the GNU General Public License
+ version 2 can be found in /usr/share/common-licenses/GPL-2.
+ On other systems, it is in the file GPL-2 beside this copyright file.
+
+Files: kernel/gma500/cdv_intel_crt.c
+       kernel/gma500/cdv_intel_hdmi.c
+       kernel/gma500/intel_gmbus.c
+       kernel/gma500/opregion.c
+       kernel/gma500/opregion.h
+       kernel/gma500/power.c
+       kernel/gma500/power.h
+       kernel/gma500/psb_intel_sdvo.c
+       kernel/gma500/psb_intel_sdvo_regs.h
+Copyright: 2006 Dave Airlie <airlied@linux.ie>
+           2006-2007 Intel Corporation
+           2006-2008,2010 Intel Corporation
+           2006-2011 Intel Corporation
+           2009-2011, Intel Corporation.
+           2011 Intel Corporation
+           2012 Intel Corporation
+Comment: A copy of the upstream gma500 driver, changed in 2026 by ishad0w
+ and the poulsback contributors. Each file keeps its own notice.
+License: MIT-next-paragraph
+ Permission is hereby granted, free of charge, to any person obtaining a
+ copy of this software and associated documentation files (the "Software"),
+ to deal in the Software without restriction, including without limitation
+ the rights to use, copy, modify, merge, publish, distribute, sublicense,
+ and/or sell copies of the Software, and to permit persons to whom the
+ Software is furnished to do so, subject to the following conditions:
+ .
+ The above copyright notice and this permission notice (including the next
+ paragraph) shall be included in all copies or substantial portions of the
+ Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+ THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+ DEALINGS IN THE SOFTWARE.
+
+Files: kernel/gma500/oaktrail_lvds_i2c.c
+Copyright: 2002-2010, Intel Corporation.
+           2014 ATRON electronic GmbH
+Comment: A copy of the upstream gma500 driver, changed in 2026 by ishad0w
+ and the poulsback contributors. Each file keeps its own notice.
+License: MIT
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
+ .
+ The above copyright notice and this permission notice shall be included in
+ all copies or substantial portions of the Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ THE SOFTWARE.
+
 Files: kernel/integration/poulsback_chip_power.c
 Copyright: 2011, Intel Corporation.
            2026 ishad0w and the poulsback contributors
@@ -272,6 +364,21 @@ Copyright: 2011, Intel Corporation.
            2026 ishad0w and the poulsback contributors
 Comment: Follows the upstream gma500 driver's oaktrail_device.c and keeps its
  notice and licence.
+License: GPL-2.0-only
+ This program is free software; you can redistribute it and/or modify it
+ under the terms of the GNU General Public License version 2 as published by
+ the Free Software Foundation.
+ .
+ On Debian systems, the complete text of the GNU General Public License
+ version 2 can be found in /usr/share/common-licenses/GPL-2.
+ On other systems, it is in the file GPL-2 beside this copyright file.
+
+Files: kernel/engine/poulsback_sgx.c
+Copyright: 2007-2011, Intel Corporation.
+           2008, Tungsten Graphics, Inc. Cedar Park, TX., USA.
+           2026 ishad0w and the poulsback contributors
+Comment: Follows the upstream gma500 driver's psb_drv.c and psb_irq.c and
+ keeps their notice and licence.
 License: GPL-2.0-only
  This program is free software; you can redistribute it and/or modify it
  under the terms of the GNU General Public License version 2 as published by

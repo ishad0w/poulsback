@@ -317,7 +317,7 @@ static struct page **drm_gem_get_pages(struct drm_gem_object *obj)
     if (!pages)
         return ERR_PTR(-ENOMEM);
     for (size_t i = 0; i < n; i++) {
-        pages[i] = alloc_page(GFP_KERNEL);
+        pages[i] = alloc_page(GFP_KERNEL | __GFP_DMA32);
         if (!pages[i]) {
             while (i--)
                 __free_page(pages[i]);

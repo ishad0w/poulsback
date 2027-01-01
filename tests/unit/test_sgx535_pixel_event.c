@@ -31,24 +31,13 @@ static void serialize(const struct sgx535_pixel_event_program *program, uint8_t 
         write_word(use + i * 4u, program->use_words[i]);
 }
 
-static void variant(enum sgx535_pixel_event_variant selection)
+static void words(void)
 {
-    const struct sgx535_pixel_event_program *program = sgx535_pixel_event(selection);
     uint8_t pds[148], use[32], actual[256], expected[256];
-    uint32_t initial = selection == SGX535_PIXEL_EVENT_PTOFF_PBE;
-    uint32_t pds_count = initial ? 37u : 32u;
-    uint32_t use_count = initial ? 8u : 4u;
-    uint32_t state_index = initial ? 2u : 0u, pbe_index = initial ? 4u : 2u;
-    CHECK(program->pds_data_words == 16);
-    CHECK(program->pds_word_count == pds_count);
-    CHECK(program->use_word_count == use_count);
-    for (uint32_t i = pds_count; i < 37; ++i)
-        CHECK(!program->pds_words[i]);
-    for (uint32_t i = use_count; i < 8; ++i)
-        CHECK(!program->use_words[i]);
-    serialize(program, pds, use);
-    CHECK(sgx535_pixel_event_reference_check(pds, pds_count * 4u, use, use_count * 4u, (int)initial,
-                                             0, 0, 1u << 21));
+    const uint32_t pds_count = 37, use_count = 8, state_index = 2, pbe_index = 4;
+    serialize(&sgx535_pixel_event, pds, use);
+    CHECK(sgx535_pixel_event_reference_check(pds, pds_count * 4u, use, use_count * 4u, 0, 0,
+                                             1u << 21));
 
     /* Coverage: all16 data words, every instruction/fixed/unused field, all
      * emitted USE bits and padding. No single serialized-bit change is ignored. */
@@ -56,59 +45,52 @@ static void variant(enum sgx535_pixel_event_variant selection)
         for (uint32_t bit = 0; bit < 8; ++bit) {
             int valid;
             pds[byte] ^= (uint8_t)(1u << bit);
-            valid = sgx535_pixel_event_reference_check(pds, pds_count * 4u, use, use_count * 4u,
-                                                       (int)initial, 0, 0, 1u << 21);
+            valid = sgx535_pixel_event_reference_check(pds, pds_count * 4u, use, use_count * 4u, 0,
+                                                       0, 1u << 21);
             if (valid)
-                fprintf(stderr, "unobserved PDS bit: variant%u byte%u bit%u\n", initial, byte, bit);
+                fprintf(stderr, "unobserved PDS bit: byte%u bit%u\n", byte, bit);
             CHECK(!valid);
             pds[byte] ^= (uint8_t)(1u << bit);
         }
     for (uint32_t byte = 0; byte < use_count * 4u; ++byte)
         for (uint32_t bit = 0; bit < 8; ++bit) {
             use[byte] ^= (uint8_t)(1u << bit);
-            CHECK(!sgx535_pixel_event_reference_check(pds, pds_count * 4u, use, use_count * 4u,
-                                                      (int)initial, 0, 0, 1u << 21));
+            CHECK(!sgx535_pixel_event_reference_check(pds, pds_count * 4u, use, use_count * 4u, 0,
+                                                      0, 1u << 21));
             use[byte] ^= (uint8_t)(1u << bit);
         }
-    CHECK(!sgx535_pixel_event_reference_check(NULL, pds_count * 4u, use, use_count * 4u,
-                                              (int)initial, 0, 0, 1u << 21));
-    CHECK(!sgx535_pixel_event_reference_check(pds, pds_count * 4u, NULL, use_count * 4u,
-                                              (int)initial, 0, 0, 1u << 21));
-    CHECK(!sgx535_pixel_event_reference_check(pds, pds_count * 4u - 1u, use, use_count * 4u,
-                                              (int)initial, 0, 0, 1u << 21));
-    CHECK(!sgx535_pixel_event_reference_check(pds, pds_count * 4u, use, use_count * 4u - 1u,
-                                              (int)initial, 0, 0, 1u << 21));
-    CHECK(!sgx535_pixel_event_reference_check(pds, pds_count * 4u, use, use_count * 4u, 2, 0, 0,
+    CHECK(!sgx535_pixel_event_reference_check(NULL, pds_count * 4u, use, use_count * 4u, 0, 0,
+                                              1u << 21));
+    CHECK(!sgx535_pixel_event_reference_check(pds, pds_count * 4u, NULL, use_count * 4u, 0, 0,
+                                              1u << 21));
+    CHECK(!sgx535_pixel_event_reference_check(pds, pds_count * 4u - 1u, use, use_count * 4u, 0, 0,
+                                              1u << 21));
+    CHECK(!sgx535_pixel_event_reference_check(pds, pds_count * 4u, use, use_count * 4u - 1u, 0, 0,
                                               1u << 21));
 
     /* Relocated links are explicit independent fixture inputs, never inferred
      * from actual bytes. They do not change instruction or data-hole checks. */
     write_word(pds + state_index * 4u, 0x34560000u);
     write_word(pds + pbe_index * 4u, 0x0025a683u);
-    if (initial)
-        write_word(pds, 0x0001b492u);
-    CHECK(sgx535_pixel_event_reference_check(pds, pds_count * 4u, use, use_count * 4u, (int)initial,
-                                             0x34560000u, initial ? 0x0001b492u : 0u, 0x0025a683u));
+    write_word(pds, 0x0001b492u);
+    CHECK(sgx535_pixel_event_reference_check(pds, pds_count * 4u, use, use_count * 4u, 0x34560000u,
+                                             0x0001b492u, 0x0025a683u));
     memset(actual, 0x5a, sizeof(actual));
     memset(expected, 0x5a, sizeof(expected));
     memcpy(actual + 16, pds, pds_count * 4u);
     memcpy(actual + 176, use, use_count * 4u);
     CHECK(sgx535_pixel_event_reference_packet(actual, expected, sizeof(actual), 16, 176,
-                                              (int)initial, 0x34560000u, initial ? 0x0001b492u : 0u,
-                                              0x0025a683u));
+                                              0x34560000u, 0x0001b492u, 0x0025a683u));
     for (uint32_t byte = 0; byte < sizeof(actual); ++byte) {
         actual[byte] ^= 1;
         CHECK(!sgx535_pixel_event_reference_packet(actual, expected, sizeof(actual), 16, 176,
-                                                   (int)initial, 0x34560000u,
-                                                   initial ? 0x0001b492u : 0u, 0x0025a683u));
+                                                   0x34560000u, 0x0001b492u, 0x0025a683u));
         actual[byte] ^= 1;
     }
     CHECK(!sgx535_pixel_event_reference_packet(actual, expected, sizeof(actual), 16, 16,
-                                               (int)initial, 0x34560000u,
-                                               initial ? 0x0001b492u : 0u, 0x0025a683u));
+                                               0x34560000u, 0x0001b492u, 0x0025a683u));
     CHECK(!sgx535_pixel_event_reference_packet(actual, expected, sizeof(actual), UINT32_MAX, 176,
-                                               (int)initial, 0x34560000u,
-                                               initial ? 0x0001b492u : 0u, 0x0025a683u));
+                                               0x34560000u, 0x0001b492u, 0x0025a683u));
 }
 
 int main(void)
@@ -116,8 +98,7 @@ int main(void)
     struct pixel_event_ref_op loop[2] = {{0}};
     struct pixel_event_ref_trace trace;
     uint32_t data[16] = {0};
-    variant(SGX535_PIXEL_EVENT_PBE_ONLY);
-    variant(SGX535_PIXEL_EVENT_PTOFF_PBE);
+    words();
     /* The model itself remains bounded on malformed code, independently of the
      * selected-profile structural rejection performed by the public helper. */
     loop[0].group = 2;

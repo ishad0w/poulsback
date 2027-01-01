@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 /* tools/check-display-gtt.py compiles the power bodies of
- * poulsback_chip_power.c and the patched oaktrail_device.c with PCI, port,
+ * poulsback_chip_power.c and oaktrail_device.c with PCI, port,
  * MMIO and panel models. */
 #include <assert.h>
 #include <errno.h>
@@ -15,9 +15,8 @@
 #include "psb_intel_reg.h"
 #include "psb_reg.h"
 #include "oaktrail-bases.current.inc"
-#include "poulsback_teardown.h"
 
-typedef uint64_t u64;
+typedef unsigned long long u64;
 typedef uint32_t u32;
 typedef uint16_t u16;
 typedef uint8_t u8;
@@ -32,9 +31,11 @@ typedef uint8_t u8;
 #define SZ_8M 0x800000
 #define SZ_256M 0x10000000
 #define PSB_MMIO_RESOURCE 0
+#define PSB_AUX_RESOURCE 0
 #define PSB_GATT_RESOURCE 2
 #define PSB_GTT_RESOURCE 3
 #define pci_resource_len(pci, bar) ((pci)->bar_bytes[bar])
+#define pci_resource_start(pci, bar) ((pci)->bar_start[bar])
 #define PCI_VENDOR_ID_INTEL 0x8086
 #define PCI_DEVFN(slot, function) (((slot) << 3) | (function))
 #define POULSBACK_ERRSITE(error) (error)
@@ -42,7 +43,6 @@ typedef uint8_t u8;
 #define FIELD(reg) mmio[(reg) / sizeof(u32)]
 #define BACKLIGHT_ON_EVENT 0xffff0000U
 #define BACKLIGHT_OFF_EVENT 0xffff0004U
-#define IS_MRST(dev) ((void)(dev), true)
 #define IS_TNC(dev) ((void)(dev), gfx.device == 0x4108)
 #define VIDEO (PSB_PWRGT_VID_DEC_MASK | PSB_PWRGT_VID_ENC_MASK)
 #define APM_ISLANDS (PSB_PWRGT_GFX_MASK | VIDEO)
@@ -59,7 +59,7 @@ struct pci_dev {
     u8 revision;
     struct pci_bus *bus;
     struct device dev;
-    unsigned long bar_bytes[4];
+    unsigned long bar_bytes[4], bar_start[4];
 };
 struct drm_device {
     struct device *dev;
@@ -72,8 +72,8 @@ struct mutex {
 struct drm_psb_private {
     struct drm_device dev;
     struct psb_save_area regs;
-    u32 apm_reg, ospm_base, apm_sts_load;
-    u16 apm_base;
+    u32 apm_sts_load;
+    u16 apm_base, ospm_base;
     u32 stolen_base;
     unsigned long vram_stolen_size;
     void *backlight_device;
@@ -101,18 +101,23 @@ static void mutex_unlock(struct mutex *m)
     checks++;
 }
 static struct pci_bus bus;
-static struct pci_dev gfx, host_bridge;
+static struct pci_dev gfx, host_bridge, device3;
 static u32 mmio[0x80000 / sizeof(u32)], order[512];
 static unsigned int steps;
 static bool model_unknown;
+/* poulsback_sleep.c's: this kernel loads a hibernation image. */
+static bool loading_image;
+static bool gma_loading_image(void)
+{
+    return loading_image;
+}
 static struct {
     u32 apm_base, ospm_base, selector, fuse;
-    unsigned int bios_calls, gmbus_setups;
-    int gmbus_error;
+    unsigned int bios_calls, gmbus_setups, device3_puts;
+    int gmbus_error, aux_error;
     u32 apm_cmd, apm_status, ospm_cmd, ospm_status;
     unsigned int config_ops, port_reads, port_writes, clock_writes, panel_steps, infos, warns;
     /* the SGX registers the island power-up writes and its posted read */
-    u32 clock_offset, clock_value, clock_read;
     unsigned int pipe_b_stops;
     bool backlight_lit, config_error, cfg_locked, stall_port, stall_panel, dsm_fail;
     bool pipe_b_stuck;
@@ -162,8 +167,8 @@ static int pci_domain_nr(const struct pci_bus *pci_bus)
 static struct pci_dev *pci_get_domain_bus_and_slot(int domain, unsigned int number,
                                                    unsigned int slot)
 {
-    CHECK(domain == bus.domain && !number && !slot);
-    return &host_bridge;
+    CHECK(domain == bus.domain && !number && (!slot || slot == PCI_DEVFN(3, 0)));
+    return !slot ? &host_bridge : device3.vendor ? &device3 : NULL;
 }
 
 static void pci_cfg_access_lock(struct pci_dev *pci)
@@ -180,7 +185,8 @@ static void pci_cfg_access_unlock(struct pci_dev *pci)
 
 static void pci_dev_put(struct pci_dev *pci)
 {
-    CHECK(pci == &host_bridge && !model.cfg_locked);
+    CHECK((pci == &host_bridge || pci == &device3) && !model.cfg_locked);
+    model.device3_puts += pci == &device3;
 }
 
 static int pci_write_config_dword(struct pci_dev *pci, unsigned int offset, u32 value)
@@ -292,21 +298,11 @@ static bool gma_acpi_backlight_power(struct drm_device *dev, bool on)
     return true;
 }
 
-/* The SGX register file, reached only with the graphics island on. */
-static void sgx_write(struct drm_psb_private *dev_priv, u32 value, u32 offset)
+/* poulsback_sgx.c's clock gating, reached only with the graphics island on. */
+static void poulsback_sgx_clocks(struct drm_device *dev, bool override)
 {
-    CHECK(dev_priv == &owner && !(model.apm_status & PSB_PWRGT_GFX_MASK));
+    CHECK(dev == &owner.dev && !override && !(model.apm_status & PSB_PWRGT_GFX_MASK));
     model.clock_writes++;
-    model.clock_offset = offset;
-    model.clock_value = value;
-}
-
-static u32 sgx_read(struct drm_psb_private *dev_priv, u32 offset)
-{
-    CHECK(dev_priv == &owner && !(model.apm_status & PSB_PWRGT_GFX_MASK));
-    CHECK(model.clock_writes && offset == PSB_CR_CLKGATECTL);
-    model.clock_read++;
-    return model.clock_value;
 }
 
 static void drm_err(struct drm_device *dev, const char *format, ...)
@@ -355,8 +351,8 @@ static void udelay(unsigned int us)
 static void poulsback_hdmi_pipe_stop(struct drm_device *dev)
 {
     CHECK(dev == &owner.dev && (FIELD(PIPEBCONF) & PIPEBCONF_ENABLE));
-    /* Pipe A is down before pipe B. */
-    CHECK(!(FIELD(PIPEACONF) & PIPEACONF_ENABLE));
+    /* The blank has pipe A down before pipe B; the loader of an image stops B at the save. */
+    CHECK(loading_image || !(FIELD(PIPEACONF) & PIPEACONF_ENABLE));
     model.pipe_b_stops++;
     if (!model.pipe_b_stuck)
         FIELD(PIPEBCONF) &= ~PIPEBCONF_ENABLE;
@@ -374,6 +370,14 @@ static void psb_intel_init_bios(struct drm_device *dev)
     CHECK(dev == &owner.dev);
     model.bios_calls++;
 }
+/* Oak Trail's step for the second display function (test_probe_takeover.c runs its body): before
+ * the host bridge's message port and the BIOS readers. */
+int oaktrail_aux_setup(struct drm_device *dev, struct pci_dev *aux)
+{
+    CHECK(dev == &owner.dev && !model.config_ops && !model.bios_calls);
+    owner.aux_pdev = aux;
+    return model.aux_error;
+}
 /* HW-TNC-008: device 3's GMBUS, counted. */
 static int gma_intel_setup_gmbus(struct drm_device *dev)
 {
@@ -384,8 +388,6 @@ static int gma_intel_setup_gmbus(struct drm_device *dev)
 
 #define PSB_RVDC32(reg) vdc_read(dev_priv, (reg))
 #define PSB_WVDC32(value, reg) vdc_write(dev_priv, (value), (reg))
-#define PSB_RSGX32(reg) sgx_read(dev_priv, (reg))
-#define PSB_WSGX32(value, reg) sgx_write(dev_priv, (value), (reg))
 /* backlight.c's PWM switch, and the two teardowns that end the chip's. */
 static void gma_backlight_enable(struct drm_device *dev)
 {
@@ -449,6 +451,8 @@ static void reset(bool panel)
         .dev = {.pci = &gfx},
         .bar_bytes = {SZ_1M, 8, SZ_256M, SZ_256K},
     };
+    device3 = (struct pci_dev){0};
+    model.device3_puts = 0;
     host_bridge = (struct pci_dev){.vendor = 0x8086, .device = 0x4110, .revision = 4};
     owner = (struct drm_psb_private){
         .dev = {.dev = &gfx.dev},
@@ -463,8 +467,7 @@ static void reset(bool panel)
     model.apm_cmd = 0x70;
     model.ospm_cmd = 0x40;
     model.selector = model.apm_status = model.ospm_status = 0;
-    model.config_ops = model.port_reads = model.port_writes = model.clock_writes =
-        model.clock_read = 0;
+    model.config_ops = model.port_reads = model.port_writes = model.clock_writes = 0;
     model.panel_steps = model.infos = model.warns = 0;
     model.line[0] = 0;
     model.pipe_b_stops = 0;
@@ -519,7 +522,7 @@ static void load(void)
 static void refused(const char *reason)
 {
     oaktrail_power_bases(&owner.dev);
-    CHECK(!owner.apm_base && !owner.ospm_base && !owner.apm_reg);
+    CHECK(!owner.apm_base && !owner.ospm_base);
     CHECK(model.warns == 1 && strstr(model.line, reason) && strstr(model.line, "sleep off"));
     CHECK(!oaktrail_sleep_supported(&owner.dev) && !model.port_writes && !steps);
     model.warns = 0;
@@ -705,8 +708,6 @@ static void ports_after_resume(void)
     const unsigned int writes = model.port_writes;
     CHECK(oaktrail_sleep_ports(&owner.dev, true, &unknown) == -EIO && unknown);
     CHECK(model.port_writes == writes && !steps && !model.clock_writes);
-    oaktrail_sleep_islands_note(&owner.dev);
-    CHECK(model.port_reads && model.infos == 5 && model.port_writes == writes);
 }
 
 /* What a system sleep has to bring back for pipe A and its panel, besides the palette. */
@@ -874,7 +875,7 @@ static void other_board_cycle(bool lvds, bool pipe_a_lit)
     CHECK(model.port_reads == 2 && !model.port_writes);
     CHECK(!oaktrail_save_display_registers(&owner.dev) && !steps);
     CHECK(!oaktrail_power_down(&owner.dev) && model.ospm_cmd == PSB_PWRGT_DISPLAY_MASK);
-    oaktrail_sleep_islands_note(&owner.dev);
+    CHECK(strstr(model.line, "System sleep: Oak Trail islands APM_STS"));
     CHECK(!oaktrail_power_up(&owner.dev) && !model.ospm_cmd);
     CHECK(!oaktrail_sleep_ports(&owner.dev, true, &unknown) && !unknown);
     if (lvds) {
@@ -915,6 +916,13 @@ static void save_unreadable(void)
     reset(true);
     FIELD(PIPEBCONF) = (u32)PIPEBCONF_ENABLE;
     CHECK(oaktrail_save_display_registers(&owner.dev) == -EOPNOTSUPP && !steps);
+    /* The loader of an image stops it instead, and refuses one that stays lit. */
+    loading_image = true;
+    CHECK(!oaktrail_save_display_registers(&owner.dev) && model.pipe_b_stops == 1 && !steps);
+    FIELD(PIPEBCONF) = (u32)PIPEBCONF_ENABLE;
+    model.pipe_b_stuck = true;
+    CHECK(oaktrail_save_display_registers(&owner.dev) == -EOPNOTSUPP && !steps);
+    loading_image = false;
 }
 
 /* Every wait is bounded and an all-ones status is unknown, not a state. The
@@ -945,8 +953,6 @@ static void power_failures(void)
     CHECK(!oaktrail_sgx_power(&owner.dev, true) && model.clock_writes == 1);
     /* Poulsbo's power-on CLKGATECTL, every unit's clock on, then its posted read;
      * CLKGATECTLOVR keeps what the firmware left. */
-    CHECK(model.clock_offset == PSB_CR_CLKGATECTL && model.clock_value == 0x00111111U &&
-          model.clock_read == 1);
     CHECK(owner.poulsback_island_lock.taken == taken + 1 && !owner.poulsback_island_lock.held);
     CHECK(!(model.apm_status & PSB_PWRGT_GFX_MASK));
     model.ospm_status = U32_MAX;
@@ -993,7 +999,7 @@ static void islands_load_to_teardown(void)
         model.apm_cmd = 0x700 | loads[i];
         oaktrail_init_pm(&owner.dev);
         CHECK(owner.apm_sts_load == loads[i] && model.apm_status == VIDEO && !model.warns);
-        CHECK(model.clock_writes == 1 && model.clock_offset == PSB_CR_CLKGATECTL);
+        CHECK(model.clock_writes == 1);
         model.apm_status |= PSB_PWRGT_GFX_MASK;
         model.apm_cmd |= PSB_PWRGT_GFX_MASK;
         model.teardowns = 0;
@@ -1197,24 +1203,58 @@ static void tnc_lvds_port_word(void)
         CHECK(tnc_lvds_port(cases[i].firmware, cases[i].flags, cases[i].bpc) == cases[i].port);
 }
 
+/* HW-TNC-004: device 3 is the second display function only as 8086:8182 with its registers
+ * assigned; any other goes back. Its setup's error ends the chip's. */
+static void tnc_second_function(void)
+{
+    static const struct {
+        u16 vendor, device;
+        unsigned long start, bytes;
+        bool taken;
+    } cases[] = {
+        {0x8086, 0x8182, 0xd0000000UL, SZ_1M, true},  {0x8086, 0x8183, 0xd0000000UL, SZ_1M, false},
+        {0x1022, 0x8182, 0xd0000000UL, SZ_1M, false}, {0x8086, 0x8182, 0, SZ_1M, false},
+        {0x8086, 0x8182, 0xd0000000UL, 0, false},     {0, 0, 0, 0, false},
+    };
+    for (unsigned int i = 0; i < ARRAY_SIZE(cases); i++) {
+        reset(false);
+        gfx.device = 0x4108;
+        host_bridge.device = 0x4114;
+        device3 = (struct pci_dev){.vendor = cases[i].vendor,
+                                   .device = cases[i].device,
+                                   .bar_start = {cases[i].start},
+                                   .bar_bytes = {cases[i].bytes}};
+        model.fuse = 0x00300000U;
+        model.bios_calls = model.gmbus_setups = 0;
+        CHECK(tnc_chip_setup(&owner.dev) == 0);
+        CHECK(owner.aux_pdev == (cases[i].taken ? &device3 : NULL));
+        CHECK(model.gmbus_setups == cases[i].taken);
+        CHECK(model.device3_puts == (cases[i].vendor && !cases[i].taken));
+    }
+    reset(false);
+    model.bios_calls = 0;
+    model.aux_error = -ENOMEM;
+    CHECK(tnc_chip_setup(&owner.dev) == -ENOMEM && !model.config_ops && !model.bios_calls);
+    model.aux_error = 0;
+}
+
 /* HW-TNC-008: with device 3 mapped, its GMBUS after the BIOS readers; a failure warns and still
  * binds. */
 static void tnc_gmbus_setup(void)
 {
-    static int aux;
     int error;
     for (error = 0; error >= -12; error -= 12) {
         reset(false);
         gfx.device = 0x4108;
         host_bridge.device = 0x4114;
-        owner.aux_pdev = &aux;
+        device3 = (struct pci_dev){
+            .vendor = 0x8086, .device = 0x8182, .bar_start = {0xd0000000UL}, .bar_bytes = {SZ_1M}};
         model.fuse = 0x00300000U;
         model.bios_calls = model.gmbus_setups = model.warns = 0;
         model.gmbus_error = error;
         CHECK(tnc_chip_setup(&owner.dev) == 0 && owner.core_freq == 200);
         CHECK(model.gmbus_setups == 1);
         CHECK(model.warns == (error ? 1U : 0U));
-        owner.aux_pdev = NULL;
         model.gmbus_error = 0;
     }
 }
@@ -1222,6 +1262,7 @@ static void tnc_gmbus_setup(void)
 int main(void)
 {
     tnc_fuse_core_clock();
+    tnc_second_function();
     tnc_gmbus_setup();
     tnc_lvds_port_word();
     admission();

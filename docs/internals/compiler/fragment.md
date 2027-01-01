@@ -375,6 +375,27 @@ How to check:
   [fs-array-const-nest-selects.frag](../../../tests/compiler/fs-array-const-nest-selects.frag) and
   [fs-array-const-nest-fetch.frag](../../../tests/compiler/fs-array-const-nest-fetch.frag) beside an indexed uniform.
 
+An array of integers or Booleans keeps its trees in the first form. Where that leaves such an array
+that memory can take (`integer_tables`), the program is made once more with these arrays in memory
+too, each word the value as F32 (`INTEGER_TABLES`), and takes that form where the first does not
+compile, or where both have rounds known as above and memory has the lower price. It is not made for
+an array that is written in a loop, whose every index has folded, or that only the counters of loops
+index in a program that has no loop left. With `COUNTED_TREES` a program has three forms at most:
+beside a table of floats that asked for that variable, it is not tried again for the integers.
+Every compile of a program goes this way, also that of a variant for its uniforms' values, which a
+draw starts.
+
+The words become F32 only once the reads whose index folds are literals (`integers_to_f32`), also where
+the index is computed from another such read (`memory_literals`): these are the integers themselves,
+also 16777217 and the largest one, which F32 does not hold.
+
+A table of 64 integers and one of 16 Booleans take 35 instructions in memory, two of them fetches,
+and 167 as trees ([fs-array-integers-const.frag](../../../tests/compiler/fs-array-integers-const.frag)).
+With 400 elements each
+([fs-array-integers-large.frag](../../../tests/compiler/fs-array-integers-large.frag)) only memory
+compiles. [fs-array-integers-exact.frag](../../../tests/compiler/fs-array-integers-exact.frag) has a loop
+that reads such long integers beside the pixel's own index. None is measured on a board.
+
 Other indexed temporaries become if-else trees of direct accesses, which the screen's
 `indirect_temp_addr` leaves to this front end.
 
@@ -737,7 +758,7 @@ colour/depth/kill operands.
 
 A program with [per-pixel flow](#uniform-and-per-pixel-control-flow) computes in the invalid lanes
 too and uses relative branches with SYNCEND clear. `per_instance` goes through the linked variant and
-the frame writer to bit 26 of the pixel task's DOUTU1, beside bit 24 when the epilogue has a second
+the frame writer to bit 26 of the pixel task's DOUTU1 (SGX545: bit 1 of its second word), beside bit 24 when the epilogue has a second
 phase ([the two together](../../re/findings/vertex-fetch-and-output.md#per-instance-mode-with-a-second-phase)).
 Nothing makes the pixels of a quad meet again, so a program with a derivative takes no such loop.
 
@@ -968,9 +989,9 @@ The three IR operations `LOCAL_INDEX`, `LOCAL_LOAD` and `LOCAL_STORE`
 - The area's SA word is a `LOCAL` constant the draw fills with the
   area's address (never sa0, one at most).
 
-The base is that word plus 64 strides on the second USE pipe, three
-instructions. g17 is the USE pipe-number register in every task type; SGX535 has
-two USE pipes per ISP, striped in X.
+The base is that word plus 64 strides for each USE pipe before the program's own,
+three instructions. g17 is the USE pipe-number register in every task type; SGX535
+has two USE pipes per ISP, striped in X, and SGX545 four.
 
 Inferred, not observed: a pixel task's instance number is 0 to 63 within its
 pipe and unique among the program's live instances, so the per-pipe base gives
@@ -1063,7 +1084,8 @@ encoder's choice, below the limit of seven that was not measured
 The epilogue is the output stage linked after the fragment body. Packed
 B8G8R8A8 colour, blending, colour masks, logic ops, alpha/discard and
 depth feedback are linked to the fragment body. Visibility and colour
-can run in two phases; the pixel PDS names phase 2 through EXE1.
+can run in two phases; the pixel PDS names phase 2 through EXE1, or on SGX545 the
+program's first instruction ([Phases](index.md#phases)).
 
 #### Punch-through layout
 
@@ -1125,6 +1147,10 @@ pass types have no other depth-output type.
 - A pixel whose `depthf` predicate is false is killed.
 - This link has no `pcoeff` or ZABS issue.
 
+On SGX545 a line or point with a discard or an alpha test takes this pass type too, as
+only a triangle has the other one there. It feeds back the depth it has: z of the position,
+iterated by the body or by the link.
+
 Measured on GMA 500 for an opaque object, then a discarding or alpha-tested
 depth writer over it in the same tile, with and without blend, and with a logic
 op or colour mask: killed pixels keep the earlier object's colour and depth.
@@ -1137,7 +1163,8 @@ none: a constant, the program's own clamp, a choice between such values. Nor doe
 (`info.internal`), which copies a texel of a depth texture. `gl_FragCoord.z` is cut, because a
 polygon offset can move it out of the range.
 
-Not measured: that a back face takes its own operations under two-sided stencil.
+Under two-sided stencil the `depthf` takes the [option for two
+faces](#stencil-operations-of-two-faces).
 
 The draw's alpha reference and ISP feedback words are SA data, rather
 than shader variants. The GPU draw integration links these variants
@@ -1175,6 +1202,29 @@ opaque object counted exactly
 other key ignores the bit. Existing combined-feedback refusals remain in
 force.
 
+#### Stencil operations of two faces
+
+The feedback words of a visibility test hold one stencil reference, value mask and write mask, and
+the function and operations of both faces. The instruction that hands them to the ISP, `atst8` or
+`depthf`, has a two-sided option (bit 5 of its second word). The link sets it for a program that
+discards, tests alpha or writes depth under the key's `two_sided`: the faces' functions or
+operations differ, their reference and masks do not. Without the option a passing pixel of either
+face takes the operation of the first face in the words, the same under a discard, an alpha test and
+a written depth. With it each face takes its own, by `atst8` and by `depthf`.
+
+- The first face is GL's counter-clockwise one in a texture target and its clockwise one in a window,
+  whichever of them is front (`sgx535_isp_main_face`).
+- Points and lines have no face to choose by. The draw gives them the front face's state for both, so
+  they never have the bit.
+- The option changes this one bit: no instruction, constant or temporary more, and equal faces keep
+  their words.
+- A program without a visibility test ignores the bit, and the draw takes it out of such a program's
+  key, so that it has one variant for equal and different faces.
+- An `atst8` without feedback, which gives an alpha test's verdict to a predicate, never has it.
+
+Measured for triangles in a texture target and in a window, without culling and with either face
+culled. Hypothesis: the function and the operations of a pixel that fails go by the same face.
+
 #### Stencil workaround (`stencil_pt`)
 
 The key's `stencil_pt` selects the driver's workaround for a draw that
@@ -1191,7 +1241,8 @@ The link emits the alpha test's words without the test:
 
 It uses pass type 4, or 2 for blending, a logic op and a key that writes
 no colour, whose second phase is the masked write of mask 0 (o0 keeps
-what the pass loaded). This `atst8` carries the two-sided option.
+what the pass loaded). This `atst8` has the [two-sided option](#stencil-operations-of-two-faces) on
+every draw, also of equal faces.
 
 A body with a discard, an alpha test or a depth output ignores the bit and keeps its link;
 `sgx535_fs_variant.stencil_pt` says whether it applied. The GPU draw
@@ -1211,8 +1262,8 @@ all twelve iterations the draw takes the body that keeps one free.
 nothing without an applied `stencil_pt`.
 
 Not measured: whether a clipped two-sided draw updates only covered pixels and
-applies each face's stencil state. Points and lines also take this route when
-the face states differ, not measured either.
+applies each face's stencil state. Points and lines have the front face's state
+alone and never set `two_face`.
 
 #### Blend rounding
 
@@ -1274,6 +1325,14 @@ there; never before the second multiplies the third source in):
 
 The first's rounding doubles twice: within two steps of the F32 program and of
 GL. The forms of fewer `sop2`s are tried first.
+
+#### Exchanged red and blue
+
+Under key `swap_rb` the R and B outputs trade places before the program is analysed, so every colour
+form has them exchanged at no instruction. An R8G8 target needs it: its store reads red from the
+colour word's first byte, where B8G8R8A8 has blue
+([R8 and R8G8 targets](../mesa/index.md#r8-and-r8g8-textures-and-targets)). A fogged colour then
+takes the F32 fog.
 
 #### Dead alpha
 
@@ -1986,7 +2045,9 @@ They start at a whole level (`words_min_lod`):
   magnification filter beside NEAREST stays in them, though GL magnifies
   nothing there. Beside GL's blend of levels 0 and 1, level 0 filtered is nearer
   than its nearest texel on noise, about as near on hard edges, and further off
-  on a smooth ramp.
+  on a smooth ramp. RGBA32F keeps NEAREST, as the unit does not filter it, and so does
+  compressed sRGB on an SGX535, where USE
+  [decodes it texel by texel](../mesa/resources.md#gamma-and-dxt-decoding).
 - A fractional MAX_LOD under linear mip filtering is its whole part.
 - Under `NEAREST_MIPMAP_*` the view ends at the level GL's nearest rule
   reaches for MAX_LOD (1.5: level 1; 1.6: level 2).
@@ -2023,7 +2084,7 @@ and NPOT wrapping. DOUTT words come from `sgx535_texture_words`.
 - A D24S8 result is a depth plane's word read as U8X4. Its depth is
   rebuilt from bytes 0-2 by multiply-adds, so such a read is nearest.
 - Current shadow forms compare normalized depth and clamp the reference
-  to [0,1] first. F32 describes storage of normalized depth24, not a
+  to [0,1] first. F32 is normalized depth stored as a float, as the SGX545 keeps it, not a
   floating-depth API format; floating-depth formats remain unadvertised.
 
 #### Filtering in USE

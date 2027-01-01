@@ -13,12 +13,14 @@
  * bytes of the BOs and of the contexts' scenes (captable_budget, captable_scene), and jobs run
  * until something waits for them (captable_jobs_run) or fail (captable_jobs_lost). SUBMIT refuses,
  * as the kernel, a job that lists a closed BO, and one that cuts the draw mask and could split (it
- * has a continuation and depth planes with their bases) but names no mask scratch. */
+ * has a continuation and depth planes with their bases) but names no mask scratch. On an SGX545 a job
+ * that names one is refused, and one that cuts the mask without the depth's plane bit. */
 #include "test_captable.h"
 #include "test_code_write_model.h"
 #include "poulsback_bo_uapi.h"
 #include "poulsback_exec_uapi.h"
 #include "sgx535_zls.h"
+#include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -56,12 +58,16 @@ static uint32_t syncobjs;
 static unsigned jobs, jobs_ended, syncobj_job[SYNCOBJS], fd_job[FDS];
 static unsigned jobs_lost = UINT_MAX; /* the first job that fails */
 static bool jobs_run;
-/* By handle: a context that had its first job, and the bytes of its scene. */
+/* By handle: a context that had its first job, the bytes of its scene, and what CONTEXT_STATUS tells
+ * of it once context_status has COUNTED the jobs that ended (JOB_CONTEXT, by job number). */
 #define CONTEXTS 65536
 static struct {
-    uint32_t scene;
+    uint32_t scene, done, copies;
+    int error;
     bool drawn;
 } contexts[CONTEXTS];
+static uint32_t *job_context;
+static unsigned counted;
 static uint32_t contexts_made, scene_bytes;
 static int memory = -1;
 /* What a descriptor exports (a dma-buf): a copy of the exported handle's BO as it was, whose
@@ -81,7 +87,8 @@ struct ranges {
     } r[RANGES];
 };
 /* The classes as kernel/memory/poulsback_vm_layout.c lays them out (start, end past the guard
- * page, the largest BO): PDS ends at the 3D request base, CODE is six 512 KiB banks. */
+ * page, the largest BO): PDS ends at the 3D request base, CODE is six 512 KiB banks and PARAMETER ends
+ * a megabyte below it. */
 static const struct {
     uint64_t start, end, max_bytes;
 } classes[6] = {
@@ -90,7 +97,7 @@ static const struct {
     [POULSBACK_BO_CLASS_CODE] = {0x40000000u, 0x40000000u + 6u * 0x80000u, 0x80000u},
     [POULSBACK_BO_CLASS_DEPTH] = {0x50000000u, 0x60000000u - 4096u, POULSBACK_BO_DEPTH_MAX_BYTES},
     [POULSBACK_BO_CLASS_2D] = {0xD0001000u, 0xE0000000u - 4096u, 64u << 20},
-    [POULSBACK_BO_CLASS_PARAMETER] = {0x34000000u, 0x40000000u - 4096u, 1u << 20},
+    [POULSBACK_BO_CLASS_PARAMETER] = {0x34000000u, 0x40000000u - (1u << 20), 1u << 20},
 };
 static struct ranges va_free[6], memory_free;
 static uint64_t memory_size, bytes_held, budget;
@@ -175,6 +182,12 @@ static drmPciBusInfo device_pci = {.domain = 0, .bus = 0, .dev = 2, .func = 0};
 static drmPciDeviceInfo device_info = {.vendor_id = 0x8086, .device_id = 0x8108};
 static drmDevice device_fixture = {
     .bustype = DRM_BUS_PCI, .businfo.pci = &device_pci, .deviceinfo.pci = &device_info};
+static struct poulsback_gpu_info gpu_info = {
+    .core_id = POULSBACK_GPU_CORE_SGX535, .caps = POULSBACK_GPU_CAP_ENGINE | POULSBACK_GPU_CAP_2D};
+void captable_core(uint32_t core_id, uint32_t caps)
+{
+    gpu_info.core_id = core_id, gpu_info.caps = caps;
+}
 void captable_device_id(uint16_t id)
 {
     device_info.device_id = id;
@@ -370,6 +383,32 @@ static bool job_planes(const struct poulsback_submit *job)
     const uint32_t need = stencil ? 0xfu : 0x3u;
     return load != 3u && store != 3u && (bound & need) == need;
 }
+/* The last job's raster registers. */
+static struct poulsback_submit_reg raster[POULSBACK_SUBMIT_MAX_REGS];
+static uint32_t raster_count;
+uint32_t captable_raster(uint32_t offset)
+{
+    for (uint32_t i = 0; i < raster_count; i++)
+        if (raster[i].offset == offset)
+            return raster[i].value;
+    return 0;
+}
+static int context_status(struct poulsback_context_status *s)
+{
+    while (counted < jobs_ended) {
+        const uint32_t context = job_context[++counted];
+        if (context >= CONTEXTS)
+            continue;
+        contexts[context].done++;
+        if (counted >= jobs_lost)
+            contexts[context].error = -EIO;
+    }
+    if (s->context >= CONTEXTS)
+        abort();
+    s->done_3d = contexts[s->context].done, s->done_2d = contexts[s->context].copies;
+    s->error = contexts[s->context].error;
+    return 0;
+}
 static int submit(const struct poulsback_submit *job)
 {
     if (refuse_jobs) {
@@ -383,9 +422,21 @@ static int submit(const struct poulsback_submit *job)
             errno = ENOENT;
             return -1;
         }
-    if ((job->flags & POULSBACK_SUBMIT_DRAW_MASK_CUT) && job->continuation && job_planes(job) &&
-        !job->mask_bo)
+    raster_count = job->raster_reg_count;
+    assert(raster_count <= POULSBACK_SUBMIT_MAX_REGS);
+    memcpy(raster, (const void *)(uintptr_t)job->raster_regs, raster_count * sizeof(raster[0]));
+    captable_kernel.mask_cut = job->flags & POULSBACK_SUBMIT_DRAW_MASK_CUT;
+    if (gpu_info.core_id == POULSBACK_GPU_CORE_SGX545) {
+        /* its stored depth has the mask, given the word's plane bit */
+        if (job->mask_bo) {
+            errno = EINVAL;
+            return -1;
+        }
+        if (captable_kernel.mask_cut && !(captable_raster(0x480) >> 20 & 1u))
+            return no_room(&captable_kernel.refused_submits);
+    } else if (captable_kernel.mask_cut && job->continuation && job_planes(job) && !job->mask_bo) {
         return no_room(&captable_kernel.refused_submits);
+    }
     if (job->context < CONTEXTS && !contexts[job->context].drawn) {
         if (budget && scene_bytes && bytes_held + scene_bytes > budget)
             return no_room(&captable_kernel.refused_submits);
@@ -393,7 +444,13 @@ static int submit(const struct poulsback_submit *job)
         bytes_held += contexts[job->context].scene = scene_bytes;
     }
     captable_kernel.submits++;
-    jobs++;
+    captable_kernel.counted += job->query_bo && job->query_mask;
+    if (!(jobs++ & 4095)) {
+        job_context = realloc(job_context, (jobs + 4096u) * sizeof(*job_context));
+        if (!job_context)
+            abort();
+    }
+    job_context[jobs] = job->context;
     if (!jobs_run)
         jobs_ended = jobs;
     if (job->out_syncobj < SYNCOBJS)
@@ -420,7 +477,7 @@ static int kernel(int fd, unsigned long request, void *arg)
         bo->bo_class = bos[bo->handle].bo_class;
         bo->flags = bos[bo->handle].flags;
         bo->features = POULSBACK_BO_FEATURE_NOSTORE_SPLIT | POULSBACK_BO_FEATURE_2D_VIEW |
-                       POULSBACK_BO_FEATURE_CODE_WRITE;
+                       POULSBACK_BO_FEATURE_CODE_WRITE | POULSBACK_BO_FEATURE_CONTEXT_STATUS;
         return 0;
     }
     case DRM_IOCTL_PB_BO_CODE_WRITE: {
@@ -430,7 +487,10 @@ static int kernel(int fd, unsigned long request, void *arg)
             errno = ENOENT;
             return -1;
         }
-        if (code_write_model(w, NULL, bos[w->handle].bytes))
+        /* the kernel's check has no form for the SGX545's phases yet */
+        if (code_write_model(gpu_info.core_id == POULSBACK_GPU_CORE_SGX535 ? &poulsback_code_sgx535
+                                                                           : NULL,
+                             w, NULL, bos[w->handle].bytes))
             return -1;
         return pwrite(memory, (const void *)(uintptr_t)w->data, (size_t)w->size,
                       (off_t)(bos[w->handle].offset + w->offset)) == (ssize_t)w->size
@@ -445,6 +505,11 @@ static int kernel(int fd, unsigned long request, void *arg)
         }
         bos[close_bo->handle].live = false;
         storage_put(bos[close_bo->handle].base);
+        return 0;
+    }
+    case DRM_IOCTL_PB_GPU_INFO: {
+        struct poulsback_gpu_info *gpu = arg;
+        *gpu = gpu_info;
         return 0;
     }
     case DRM_IOCTL_PB_DISPLAY_INFO:
@@ -496,9 +561,15 @@ static int kernel(int fd, unsigned long request, void *arg)
     }
     case DRM_IOCTL_PB_SUBMIT:
         return submit(arg);
-    case DRM_IOCTL_PB_SUBMIT_2D:
+    case DRM_IOCTL_PB_SUBMIT_2D: {
+        const uint32_t context = ((const struct poulsback_submit_2d *)arg)->context;
         captable_kernel.submits_2d++;
+        if (context < CONTEXTS)
+            contexts[context].copies++;
         return 0;
+    }
+    case DRM_IOCTL_PB_CONTEXT_STATUS:
+        return context_status(arg);
     case SYNC_IOC_FILE_INFO: {
         struct sync_file_info *info = arg;
         info->status = fd < 0 || fd >= FDS || job_wait(fd_job[fd], false);

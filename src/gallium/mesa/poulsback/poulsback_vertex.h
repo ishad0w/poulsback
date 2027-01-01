@@ -31,7 +31,8 @@ struct poulsback_context;
 struct poulsback_fragment_texture;
 /* NULL when the backend refuses the shader (*REFUSAL names the construct) or
  * memory runs out (*REFUSAL "memory"). The NIR is only read. */
-struct poulsback_vertex_shader *poulsback_vertex_shader_create(const struct nir_shader *,
+struct poulsback_vertex_shader *poulsback_vertex_shader_create(enum sgx_use_core core,
+                                                               const struct nir_shader *,
                                                                const char **refusal);
 void poulsback_vertex_shader_destroy(struct poulsback_vertex_shader *);
 /* No layout of more than OUTPUTS dwords a vertex links from here on (SGX535_VERTEX_OUTPUTS without
@@ -134,7 +135,8 @@ bool poulsback_vertex_forms_expand(
 bool poulsback_vertex_shader_textures(const struct poulsback_vertex_shader *,
                                       const struct poulsback_fragment_texture *t, uint32_t *out);
 /* False, *LOCAL unchanged: a stride the encoder refuses, a second area, or the reserved sa0. */
-bool poulsback_local_area_add(struct poulsback_local_area *local, uint32_t slot, uint32_t stride);
+bool poulsback_local_area_add(struct poulsback_local_area *local, uint8_t core, uint32_t slot,
+                              uint32_t stride);
 /* The captured textures' BOs, once each, into OUT, which the frame holds for the job; their
  * count. */
 uint32_t poulsback_vertex_texture_bos(uint32_t samplers, const struct poulsback_fragment_texture *t,

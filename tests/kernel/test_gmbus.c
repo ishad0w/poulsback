@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
-/* Executes gmbus_xfer_body and gma_intel_teardown_gmbus from a series'
- * gma500.patch: messages of any length, zero included (I2C_RDWR passes one from
+/* Executes gmbus_xfer_body and gma_intel_teardown_gmbus from
+ * kernel/gma500/intel_gmbus.c: messages of any length, zero included (I2C_RDWR passes one from
  * user space), move exactly their bytes; the teardown deletes each port's adapter
  * before the bit-banging one it calls, and none after a PCI shutdown. On Tunnel
  * Creek (HW-TNC-008) a controller that never gets ready is an error, with the

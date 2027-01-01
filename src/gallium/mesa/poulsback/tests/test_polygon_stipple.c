@@ -237,7 +237,7 @@ static unsigned intrinsics_of(const nir_shader *nir, nir_intrinsic_op op)
 static void backend_of(const nir_shader *nir, unsigned *reads, unsigned *kills, uint32_t *units)
 {
     struct sgx535_fs_nir *ir = calloc(1, sizeof(*ir));
-    CHECK(ir && sgx535_fs_from_nir(nir, ir) == SGX535_FS_OK);
+    CHECK(ir && sgx535_fs_from_nir(SGX_USE_SGX535, nir, ir) == SGX535_FS_OK);
     *reads = *kills = 0;
     for (uint32_t i = 0; i < ir->count; i++) {
         *reads += ir->ir[i].op == SGX535_FS_TEX;
@@ -274,7 +274,7 @@ static void bind_units(uint32_t units, struct poulsback_fragment_texture *textur
             .handle = 100 + unit,
             .width = 32,
             .height = 32};
-        CHECK(sgx535_texture_words(&layout, &repeat, &view, 0x50000000, texture[unit].words) ==
+        CHECK(sgx535_texture_words(&layout, &repeat, &view, 0x50000000, &texture[unit].words) ==
               SGX535_TEXTURE_OK);
         state->texture[unit] = &texture[unit];
     }
@@ -495,8 +495,9 @@ static void costs(void)
         nir_shader *nir = program(read[i], loop ? LOOP : NOTHING);
         const unsigned unit = poulsback_nir_stipple_unit(nir, POULSBACK_FRAME_FRAGMENT_TEXTURES);
         nir_shader *lowered = poulsback_nir_stipple_fragment(nir, unit, false);
-        struct poulsback_fragment *base = poulsback_fragment_create(nir, &why);
-        struct poulsback_fragment *stippled = poulsback_fragment_create(lowered, &why);
+        struct poulsback_fragment *base = poulsback_fragment_create(SGX_USE_SGX535, nir, &why);
+        struct poulsback_fragment *stippled =
+            poulsback_fragment_create(SGX_USE_SGX535, lowered, &why);
         unsigned base_temps, stipple_temps;
         CHECK(base && stippled);
         const unsigned base_words = draw_cost(base, read[i], &base_temps);
@@ -527,7 +528,7 @@ static void every_unit(void)
     const struct poulsback_frame_fragment *bound;
     const char *why = NULL;
     nir_shader *nir = program(0xffff, NOTHING);
-    struct poulsback_fragment *f = poulsback_fragment_create(nir, &why);
+    struct poulsback_fragment *f = poulsback_fragment_create(SGX_USE_SGX535, nir, &why);
     unsigned temps;
     CHECK(f && !why);
     printf("sixteen textures: %u USE instructions, ", draw_cost(f, 0xffff, &temps));
@@ -1160,8 +1161,8 @@ static void unproj_texcoords(void)
     CHECK(poulsback_nir_proj_tex_mask(unproj) == 0u);
 
     const char *why = NULL;
-    struct poulsback_fragment *f_proj = poulsback_fragment_create(kept, &why);
-    struct poulsback_fragment *f_unproj = poulsback_fragment_create(unproj, &why);
+    struct poulsback_fragment *f_proj = poulsback_fragment_create(SGX_USE_SGX535, kept, &why);
+    struct poulsback_fragment *f_unproj = poulsback_fragment_create(SGX_USE_SGX535, unproj, &why);
     CHECK(f_proj && f_unproj && !why);
 
     unsigned proj_temps = 0, unproj_temps = 0;
@@ -1202,7 +1203,8 @@ static struct poulsback_vertex_shader *texcoord_program(bool own_w)
     nir_store_var(&b, out[0], position, 0xf);
     nir_store_var(&b, out[1],
                   own_w ? nir_vector_insert_imm(&b, tc, nir_channel(&b, position, 3), 3) : tc, 0xf);
-    struct poulsback_vertex_shader *vs = poulsback_vertex_shader_create(b.shader, &refusal);
+    struct poulsback_vertex_shader *vs =
+        poulsback_vertex_shader_create(SGX_USE_SGX535, b.shader, &refusal);
     CHECK(vs && !refusal);
     ralloc_free(b.shader);
     return vs;

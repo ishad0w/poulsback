@@ -8,6 +8,7 @@
 #include "poulsback_exec_uapi.h"
 #include "poulsback_job.h"
 #include "poulsback_file.h"
+#include "poulsback_gpu.h"
 #include "poulsback_vm.h"
 
 #include <drm/drm_device.h>
@@ -48,6 +49,7 @@ struct poulsback_exec_ctx {
 	struct list_head snapshot_jobs;
 	struct dma_fence *snapshot_error;
 	size_t snapshot_count;
+	u64 tracked[2]; /* the jobs pushed so far, 3D and 2D */
 	struct drm_sched_entity entity, entity2d;
 	struct poulsback_scene *scene;
 	struct rcu_head rcu;
@@ -55,8 +57,9 @@ struct poulsback_exec_ctx {
 
 /* The scene is built on the first 3D submit outside exec->lock (the budget may wait for released
  * jobs) and published under it; of two racing builds the first published is the context's. */
-int poulsback_exec_context(struct drm_file *file, u32 handle, struct poulsback_exec_ctx **held,
-			   struct drm_sched_entity **entity, struct poulsback_scene **scene)
+int poulsback_exec_context(struct drm_device *dev, struct drm_file *file, u32 handle,
+			   struct poulsback_exec_ctx **held, struct drm_sched_entity **entity,
+			   struct poulsback_scene **scene)
 {
 	struct poulsback_exec_file *exec = poulsback_file_exec(file);
 	struct poulsback_scene *built = NULL;
@@ -69,7 +72,8 @@ int poulsback_exec_context(struct drm_file *file, u32 handle, struct poulsback_e
 		kref_get(&ctx->ref);
 	if (ctx && scene && !ctx->scene) {
 		mutex_unlock(&exec->lock);
-		built = poulsback_scene_create(poulsback_file_vm(file));
+		built = poulsback_scene_create(poulsback_file_vm(file),
+					       poulsback_sgx_gpu(dev)->programs);
 		if (IS_ERR(built)) {
 			poulsback_exec_ctx_put(ctx);
 			return PTR_ERR(built);
@@ -181,6 +185,7 @@ void poulsback_exec_ctx_track(struct poulsback_job *job, struct dma_fence *fence
 
 	job->snapshot_fence = dma_fence_get(fence);
 	spin_lock_irqsave(&ctx->snapshot_lock, flags);
+	job->number = ++ctx->tracked[job->twod];
 	list_add_tail(&job->snapshot_link, &ctx->snapshot_jobs);
 	ctx->snapshot_count++;
 	spin_unlock_irqrestore(&ctx->snapshot_lock, flags);
@@ -270,7 +275,7 @@ int poulsback_context_fence_ioctl(struct drm_device *dev, void *data, struct drm
 	out = drm_syncobj_find(file, args->out_syncobj);
 	if (!out)
 		return POULSBACK_REFUSE(-ENOENT);
-	ret = poulsback_exec_context(file, args->context, &ctx, &entity, NULL);
+	ret = poulsback_exec_context(dev, file, args->context, &ctx, &entity, NULL);
 	if (ret)
 		goto out;
 	fence = context_snapshot(ctx);
@@ -284,6 +289,48 @@ int poulsback_context_fence_ioctl(struct drm_device *dev, void *data, struct drm
 out:
 	drm_syncobj_put(out);
 	return ret;
+}
+
+/* A fence is marked signalled before its callback takes the job off the list, so a client whose wait
+ * has just returned may find the job here: each fence is looked at. Only its bit is, since
+ * snapshot_done takes snapshot_lock under the fence's lock. */
+int poulsback_context_status_ioctl(struct drm_device *dev, void *data, struct drm_file *file)
+{
+	struct poulsback_context_status *args = data;
+	struct poulsback_exec_ctx *ctx;
+	struct drm_sched_entity *entity;
+	struct poulsback_job *job;
+	bool running[2] = {false, false};
+	unsigned long flags;
+	u64 done[2];
+	int ret;
+
+	if (args->abi != POULSBACK_EXEC_ABI || args->error || args->reserved || args->done_3d ||
+	    args->done_2d)
+		return POULSBACK_REFUSE(-EINVAL);
+	ret = poulsback_exec_context(dev, file, args->context, &ctx, &entity, NULL);
+	if (ret)
+		return ret;
+	spin_lock_irqsave(&ctx->snapshot_lock, flags);
+	args->error = ctx->snapshot_error ? ctx->snapshot_error->error : 0;
+	done[0] = ctx->tracked[0];
+	done[1] = ctx->tracked[1];
+	list_for_each_entry(job, &ctx->snapshot_jobs, snapshot_link)
+	{
+		if (test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &job->snapshot_fence->flags)) {
+			smp_rmb(); /* the error is set before the bit */
+			if (!args->error)
+				args->error = job->snapshot_fence->error;
+		} else if (!running[job->twod]) {
+			running[job->twod] = true;
+			done[job->twod] = job->number - 1;
+		}
+	}
+	spin_unlock_irqrestore(&ctx->snapshot_lock, flags);
+	args->done_3d = done[0];
+	args->done_2d = done[1];
+	poulsback_exec_ctx_put(ctx);
+	return 0;
 }
 
 void poulsback_exec_file_queued(struct poulsback_exec_file *exec, u32 *queued3d, u32 *queued2d)

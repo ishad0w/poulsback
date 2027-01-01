@@ -94,8 +94,8 @@ static inline int poulsback_hdmi_pipe_htotal_fits(uint32_t htotal, uint32_t cloc
 	       POULSBACK_HDMI_DIV64((uint64_t)(htotal - 1) * 200000u, clock_khz) <= 0x1fff;
 }
 
-/* A data island slot: the 3 header bytes in dword 0, the checksum and payload from dword 1,
- * little-endian. frame is the packed InfoFrame of len bytes. */
+/* A data island slot, Oak Trail's and Cedarview's: the 3 header bytes in dword 0, the checksum and
+ * payload from dword 1, little-endian. frame is the packed InfoFrame of len bytes. */
 #define POULSBACK_HDMI_DIP_DWORDS 8u
 
 static inline bool poulsback_hdmi_dip_pack(const uint8_t *frame, unsigned int len,

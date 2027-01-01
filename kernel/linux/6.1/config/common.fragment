@@ -1,10 +1,12 @@
 # SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 # SPDX-License-Identifier: MIT
 #
-# Poulsback's i686 kernel configuration: what every series changes in the
-# Debian base. What a series changes besides is in its own i686-pae.fragment.
+# Poulsback's kernel configuration: what every series changes in the Debian
+# base, on i686 and on x86_64. What a series changes besides, and what only
+# 32-bit x86 has, is in its own i686-pae.fragment; x86_64.fragment has what
+# x86_64 needs besides.
 #
-# The build merges this fragment and then the series' own over
+# The i686 build merges this fragment and then the series' own over
 # debian-6.1.0-54-686-pae.config with scripts/kconfig/merge_config.sh -m, runs
 # olddefconfig and stops unless every value of both is in the result and one of
 # them sets every kept hardening option (tools/kernel_config.py); the result,
@@ -13,7 +15,7 @@
 # change in a fragment, replace i686-pae.config with the build's resolved
 # configuration (docs/development/building.md#kernel-configuration).
 #
-# The base is Debian 12's 686-pae configuration, byte for byte: .config of
+# The i686 base is Debian 12's 686-pae configuration, byte for byte: .config of
 # linux-headers-6.1.0-54-686-pae 6.1.190-1, SHA-256
 # d6c8d07967e514cde2c70b0f16ae861472b1d7afb3647fbe070d27c63a4c9612.
 # Its symbols that a series' release lacks (Debian's own patches, options of
@@ -31,14 +33,6 @@
 # --- Build identity: ours, not Debian's ---
 CONFIG_BUILD_SALT=""
 CONFIG_MODULE_SIG_KEY="certs/signing_key.pem"
-
-# --- CPU: Bonnell code generation ---
-# MATOM compiles with -march=atom (GCC's bonnell), which also sets the tuning.
-# X86_GENERIC would override that with -mtune=generic, so it is off too. The
-# kernel then needs MOVBE and refuses to boot without it (the minimum CPU:
-# docs/development/building.md#build-targets-and-compatibility).
-CONFIG_MATOM=y
-# CONFIG_X86_GENERIC is not set
 
 # --- Timer and idle ---
 # Debian asks for full dynticks, which needs context tracking (x86-64 only),
@@ -65,7 +59,6 @@ CONFIG_CPU_IDLE_GOV_TEO=y
 # CONFIG_X86_P4_CLOCKMOD is not set
 # CONFIG_CRYPTO_AES_NI_INTEL is not set
 # CONFIG_CRYPTO_DEV_PADLOCK is not set
-# CONFIG_CRYPTO_DEV_GEODE is not set
 # CONFIG_CRYPTO_DEV_CCP is not set
 # CONFIG_CRYPTO_DEV_CHELSIO is not set
 

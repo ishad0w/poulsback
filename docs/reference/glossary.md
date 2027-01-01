@@ -78,6 +78,8 @@ Gallium's interface to DRM buffers, device identity and synchronization.
 | Term | Meaning | See |
 | --- | --- | --- |
 | BIF | The SGX bus interface through which graphics requesters access translated memory. | [Address translation](../hardware/memory.md) |
+| Cedarview | The display controller of Cedar Trail (GMA 3600/3650). | [Kernel display](../internals/kernel/display.md#cedarview) |
+| Core profile | The driver's record of what differs between its SGX cores. Code asks it for a value, never which core it runs on. | [GPU cores](../architecture/gpu-cores.md#the-core-profile) |
 | CRTC | A KMS display controller with a mode and timing to which planes contribute images. | [Kernel display](../internals/kernel/display.md) |
 | DDX | The X server's device-dependent display driver. | [Xorg internals](../internals/xorg.md) |
 | DPM | The SGX parameter memory manager used by tiled rendering. | [Native 3D](../hardware/3d.md) |
@@ -88,10 +90,12 @@ Gallium's interface to DRM buffers, device identity and synchronization.
 | MSVDX | The hardware video decoder used by Poulsback's VA-API implementation. | [Video](../internals/video/va-driver.md) |
 | MTX | The processor that runs the firmware inside MSVDX. | [Video firmware](../hardware/video-firmware.md) |
 | PDS | The programmable data sequencer that delivers inputs and launches shader work. | [Shader hardware](../hardware/shaders.md) |
+| Phase | A part of an SGX545 shader program, which is a chain of them; each says what it waits for. | [Shader compiler](../internals/compiler/index.md#phases) |
 | PRIME | The DRM interface for sharing buffer storage across file or driver boundaries using dma-buf. | [Kernel memory](../internals/kernel/memory.md) |
 | Scanout | Reading an image for display as the output is refreshed. | [Display hardware](../hardware/display.md) |
-| SGX535 | The graphics core used by the driver's 3D pipeline. | [Native 3D](../hardware/3d.md) |
+| SGX535 | The graphics core of GMA 500 and GMA 600. The driver's 3D and 2D jobs run on it. | [Native 3D](../hardware/3d.md) |
+| SGX545 | The graphics core of Cedar Trail (GMA 3600/3650), with [limits of its own](../using/limits.md#cedar-trail). | [GPU cores](../architecture/gpu-cores.md) |
 | Sync object | A DRM object through which a client passes a fence between operations. | [Userspace ABI](uapi.md) |
 | TA | The tile accelerator, which prepares geometry for rasterization in tiles. | [Native 3D](../hardware/3d.md) |
-| USE | The shader execution engine in SGX535. | [Shader hardware](../hardware/shaders.md) |
+| USE | The shader execution engine of the SGX cores. | [Shader hardware](../hardware/shaders.md) |
 | VLD | Variable-length decoding, the VA entry point used for compressed picture data. | [Video](../internals/video/va-driver.md) |

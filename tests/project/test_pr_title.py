@@ -40,14 +40,11 @@ class Areas(unittest.TestCase):
             self.assertRegex(entry["color"], r"^[0-9a-f]{6}$", area)
             self.assertLessEqual(len(entry["description"]), 100, area)  # GitHub's limit
 
-    def test_the_longest_entry_wins_and_the_linux_patch_is_shared(self):
+    def test_the_longest_entry_wins_and_gma500_is_shared(self):
         for path, areas in {
             "kernel/engine/poulsback_engine.c": {"kernel"},
             "kernel/display/poulsback_hdmi.c": {"display"},
-            **{
-                path.relative_to(ROOT).as_posix(): {"kernel", "display"}
-                for path in (ROOT / "kernel/linux").glob("*/gma500.patch")
-            },
+            "kernel/gma500/gem.c": {"kernel", "display"},
             "kernel/video/poulsback_video.c": {"video"},
             "include/poulsback/poulsback_pbs1.h": {"xorg", "video"},
             "docs/devices/netbooks/dell-inspiron-1210.md": {"devices"},

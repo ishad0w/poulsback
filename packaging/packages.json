@@ -60,7 +60,7 @@
   "packages": {
     "poulsback-mesa": {
       "description": "Poulsback OpenGL/EGL vendor for libglvnd",
-      "long_description": "The Mesa build with the Poulsback Gallium driver for the PowerVR SGX535 GPU\nof Intel GMA 500 and GMA 600, as the libglvnd vendor\n\"poulsback\": EGL and GLX vendor libraries, a GBM backend that the system\nlibgbm loads by DRM driver name, and the DRI stub for the X server's GLX.\nThe system Mesa stays installed and serves every other GPU.",
+      "long_description": "The Mesa build with the Poulsback Gallium driver for the PowerVR SGX535 GPU\nof Intel GMA 500 and GMA 600 and the SGX545 of GMA 3600 and GMA 3650,\nas the libglvnd vendor\n\"poulsback\": EGL and GLX vendor libraries, a GBM backend that the system\nlibgbm loads by DRM driver name, and the DRI stub for the X server's GLX.\nThe system Mesa stays installed and serves every other GPU.",
       "uses_kernel_uapi": true,
       "files": [
         ["mesa/libEGL_poulsback.so.0", "@LIBDIR@/libEGL_poulsback.so.0"],
@@ -73,6 +73,7 @@
         ]
       ],
       "private_libdir": "@LIBDIR@/poulsback",
+      "deb_multi_arch": "same",
       "removes": ["poulsback-desktop"],
       "depends": {
         "deb": ["libegl1", "libglx0", "libgbm1 (>= 22.3)", "libwayland-server0"],
@@ -94,13 +95,14 @@
     },
     "poulsback-vaapi": {
       "description": "Poulsback VA-API video driver",
-      "long_description": "Hardware video decoding through VA-API on the GMA 500/600 video engine,\nfor players that use libva. Its poulsback-env tool sets the session\nenvironment GStreamer players need to use it (the gstreamer-va set, on by\ndefault; poulsback-env disable gstreamer-va turns it off). The gtk3-gles set,\noff by default, lets GTK 3 programs use the GPU under Wayland.",
+      "long_description": "Hardware video decoding through VA-API on the video engine of GMA 500,\nGMA 600 and GMA 3600/3650, for players that use libva. Its poulsback-env\ntool sets the session environment GStreamer players need to use it (the\ngstreamer-va set, on by default; poulsback-env disable gstreamer-va turns it\noff). The gtk3-gles set, off by default, lets GTK 3 programs use the GPU under\nWayland.",
       "uses_kernel_uapi": true,
       "depends": {
         "apk": ["libva", "libdrm", "libx11", "libxcb"]
       },
       "files": [["va/poulsback_drv_video.so", "@LIBDIR@/dri/poulsback_drv_video.so"]],
-      "symlinks": [["@LIBDIR@/dri/poulsback_glx_drv_video.so", "poulsback_drv_video.so"]]
+      "symlinks": [["@LIBDIR@/dri/poulsback_glx_drv_video.so", "poulsback_drv_video.so"]],
+      "deb_multi_arch": "same"
     },
     "poulsback-desktop": {
       "description": "transitional package (can be removed)",
@@ -132,7 +134,7 @@
       "files": [["src/xorg/10-poulsback.conf", "usr/share/X11/xorg.conf.d/10-poulsback.conf"]]
     },
     "poulsback": {
-      "description": "Kernel and graphics stack for Intel GMA 500/600 (common part)",
+      "description": "Kernel and graphics stack for Intel GMA 500/600/3600/3650 (common part)",
       "long_description": "Pulls the Poulsback kernel, its headers and the common graphics packages.\nInstall poulsback-xorg, poulsback-xlibre or poulsback-wayland to choose the\ndisplay server.",
       "common_components": {
         "deb": [

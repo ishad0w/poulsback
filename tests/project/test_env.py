@@ -1,63 +1,41 @@
 # SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 # SPDX-License-Identifier: MIT
 """poulsback-env (packaging/files/env), the resolver every session hook calls, on a staged
-package root and a stand-in /etc: a default set is on; `disable` masks it and `enable` undoes
-that; an administrator's own set adds variables or replaces the package's set of that name; a
-variable the session already has is never replaced; a missing /etc or share directory is no
-error; the profile, X session and systemd generator hooks export the same; every family's VA
-package installs it."""
+package root: a default set is on; `disable` masks it and `enable` undoes that; an administrator's
+own set adds variables or replaces the package's set of that name; a variable the session already
+has is never replaced; a missing /etc or share directory is no error; the profile, X session and
+systemd generator hooks export the same; every family's VA package installs it."""
 
 from pathlib import Path
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 
-from test_packages import commands, script_under
+from test_packages import commands
 
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/project"))
+from script_root import ScriptRoot  # noqa: E402
+
 ENV = ROOT / "packaging/files/env"
 
 
-class Root:
+class Root(ScriptRoot):
     def __init__(self, work, family="debian"):
-        self.work = Path(work)
-        self.root = self.work / "root"
-        subprocess.run(["sh", str(ENV / "install.sh"), str(self.root), family], check=True)
-        self.share = self.root / "usr/share/poulsback/env"
-        self.etc = self.work / "etc/poulsback/env.d"
-        places = {
-            "share=/usr/share/poulsback/env\n": f"share={self.share}\n",
-            "etc=/etc/poulsback/env.d\n": f"etc={self.etc}\n",
-        }
-        text = (self.root / "usr/bin/poulsback-env").read_text()
-        self.tool = script_under(text, places, self.work / "poulsback-env")
-        (self.work / "bin").mkdir()
-        self.path = f"{self.work / 'bin'}:{os.environ['PATH']}"
-        self.user(0)
+        super().__init__(work, ("sh", "env", "id", "ln", "mkdir", "readlink", "rm", "sed", "sort"))
+        subprocess.run(["sh", str(ENV / "install.sh"), work, family], check=True)
+        self.share = self.path("/usr/share/poulsback/env")
+        self.etc = self.path("/etc/poulsback/env.d")
 
-    def user(self, uid):
-        """The user the tool sees: a stand-in `id`."""
-        script = self.work / "bin/id"
-        script.write_text(f'#!/bin/sh\ntest "$*" = -u && echo {uid}\n')
-        script.chmod(0o755)
+    def env(self, *args, env=None, check=True):
+        return self.run("/usr/bin/poulsback-env", *args, env=env, check=check)
 
-    def run(self, *args, env=None, check=True):
-        base = {"PATH": self.path}
-        base.update(env or {})
-        return subprocess.run(
-            [str(self.tool), *args], env=base, capture_output=True, text=True, check=check
-        )
-
-    def exported(self, env=None):
-        """What a POSIX shell has after eval "$(poulsback-env export)"."""
-        script = f'eval "$({self.tool} export)"; env'
-        base = {"PATH": self.path}
-        base.update(env or {})
-        out = subprocess.run(
-            ["sh", "-c", script], env=base, capture_output=True, text=True, check=True
-        )
+    def exported(self, env=None, hook='eval "$(/usr/bin/poulsback-env export)"'):
+        """What a POSIX shell has after HOOK."""
+        out = self.run("sh", "-c", f"{hook}; env", env=env, check=True)
         return dict(line.split("=", 1) for line in out.stdout.splitlines() if "=" in line)
 
 
@@ -72,24 +50,24 @@ class TestPoulsbackEnv(unittest.TestCase):
     def test_default_set_is_on(self):
         self.assertEqual(self.r.exported().get("GST_VA_ALL_DRIVERS"), "1")
         self.assertRegex(
-            self.r.run("list").stdout, r"gstreamer-va +on .*gstreamer-va\.env \(default\)"
+            self.r.env("list").stdout, r"gstreamer-va +on .*gstreamer-va\.env \(default\)"
         )
         self.assertEqual(
-            self.r.run("environment").stdout,
+            self.r.env("environment").stdout,
             "GST_VA_ALL_DRIVERS=1\nGST_PLUGIN_FEATURE_RANK=vah264dec:MAX\n",
         )
 
     def test_missing_etc_is_no_error(self):
         self.assertFalse(self.r.etc.exists())
-        self.assertEqual(self.r.run("export").returncode, 0)
+        self.assertEqual(self.r.env("export").returncode, 0)
 
     def test_disable_masks_and_enable_restores(self):
-        out = self.r.run("disable", "gstreamer-va").stdout
+        out = self.r.env("disable", "gstreamer-va").stdout
         self.assertIn("off", out)
         self.assertEqual(os.readlink(self.r.etc / "gstreamer-va"), "/dev/null")
         self.assertNotIn("GST_VA_ALL_DRIVERS", self.r.exported())
-        self.assertEqual(self.r.run("environment").stdout, "")
-        self.r.run("enable", "gstreamer-va")
+        self.assertEqual(self.r.env("environment").stdout, "")
+        self.r.env("enable", "gstreamer-va")
         self.assertFalse(os.path.lexists(self.r.etc / "gstreamer-va"))
         # A default set needs no link of its own once unmasked.
         self.assertFalse(os.path.lexists(self.r.etc / "gstreamer-va.env"))
@@ -98,12 +76,13 @@ class TestPoulsbackEnv(unittest.TestCase):
     def test_enable_a_set_that_is_off_by_default(self):
         (self.r.share / "default/gstreamer-va").unlink()
         self.assertNotIn("GST_VA_ALL_DRIVERS", self.r.exported())
-        self.r.run("enable", "gstreamer-va")
+        self.r.env("enable", "gstreamer-va")
         self.assertEqual(
-            os.readlink(self.r.etc / "gstreamer-va.env"), str(self.r.share / "gstreamer-va.env")
+            os.readlink(self.r.etc / "gstreamer-va.env"),
+            "/usr/share/poulsback/env/gstreamer-va.env",
         )
         self.assertEqual(self.r.exported().get("GST_VA_ALL_DRIVERS"), "1")
-        self.r.run("disable", "gstreamer-va")
+        self.r.env("disable", "gstreamer-va")
         self.assertFalse(os.path.lexists(self.r.etc / "gstreamer-va.env"))
         self.assertFalse(os.path.lexists(self.r.etc / "gstreamer-va"))
         self.assertNotIn("GST_VA_ALL_DRIVERS", self.r.exported())
@@ -117,7 +96,7 @@ class TestPoulsbackEnv(unittest.TestCase):
         self.assertEqual(env.get("GST_VA_ALL_DRIVERS"), "yes")
         self.assertNotIn("1BAD", env)
         # Disabling masks the administrator's own set and keeps its file.
-        self.r.run("disable", "gstreamer-va")
+        self.r.env("disable", "gstreamer-va")
         self.assertTrue((self.r.etc / "gstreamer-va.env").is_file())
         self.assertNotIn("GST_VA_ALL_DRIVERS", self.r.exported())
 
@@ -126,7 +105,7 @@ class TestPoulsbackEnv(unittest.TestCase):
             self.r.exported({"GST_VA_ALL_DRIVERS": "0"}).get("GST_VA_ALL_DRIVERS"), "0"
         )
         self.assertEqual(
-            self.r.run("environment", env={"GST_VA_ALL_DRIVERS": "x"}).stdout,
+            self.r.env("environment", env={"GST_VA_ALL_DRIVERS": "x"}).stdout,
             "GST_PLUGIN_FEATURE_RANK=vah264dec:MAX\n",
         )
 
@@ -140,79 +119,72 @@ class TestPoulsbackEnv(unittest.TestCase):
         self.assertEqual(self.r.exported(own)["GST_PLUGIN_FEATURE_RANK"], "vah264dec:NONE")
 
     def test_gtk3_set_is_off_until_enabled(self):
-        self.assertRegex(self.r.run("list").stdout, r"gtk3-gles +off .*\(not enabled\)")
+        self.assertRegex(self.r.env("list").stdout, r"gtk3-gles +off .*\(not enabled\)")
         self.assertNotIn("GDK_GL", self.r.exported())
-        self.r.run("enable", "gtk3-gles")
+        self.r.env("enable", "gtk3-gles")
         # Without "legacy" GTK 3 aborts a program that asks for OpenGL 3.
         self.assertEqual(self.r.exported().get("GDK_GL"), "gles:legacy")
-        self.assertIn("GDK_GL=gles:legacy\n", self.r.run("environment").stdout)
+        self.assertIn("GDK_GL=gles:legacy\n", self.r.env("environment").stdout)
         self.assertEqual(self.r.exported({"GDK_GL": "disable"})["GDK_GL"], "disable")
-        self.r.run("disable", "gtk3-gles")
+        self.r.env("disable", "gtk3-gles")
         self.assertNotIn("GDK_GL", self.r.exported())
 
     def test_root_own_choice_is_not_everyones(self):
         (self.r.share / "default/gstreamer-va").unlink()
-        home = Path(self.tmp.name) / "root-home"
-        home.mkdir()
-        env = {"HOME": str(home)}
-        self.r.run("enable", "--user", "gstreamer-va", env=env)
-        self.r.run("enable", "gstreamer-va", env=env)
+        env = {"HOME": "/root"}
+        self.r.env("enable", "--user", "gstreamer-va", env=env)
+        self.r.env("enable", "gstreamer-va", env=env)
         self.assertEqual(
-            os.readlink(self.r.etc / "gstreamer-va.env"), str(self.r.share / "gstreamer-va.env")
+            os.readlink(self.r.etc / "gstreamer-va.env"),
+            "/usr/share/poulsback/env/gstreamer-va.env",
         )
-        self.r.run("disable", "gstreamer-va", env=env)
+        self.r.env("disable", "gstreamer-va", env=env)
         self.assertFalse(os.path.lexists(self.r.etc / "gstreamer-va.env"))
         self.assertFalse(os.path.lexists(self.r.etc / "gstreamer-va"))
         self.assertEqual(self.r.exported(env).get("GST_VA_ALL_DRIVERS"), "1")
 
     def test_a_user_opts_out_for_themselves(self):
-        home = Path(self.tmp.name) / "home"
-        home.mkdir()
-        user = {"HOME": str(home)}
-        out = self.r.run("disable", "--user", "gstreamer-va", env=user).stdout
+        user = {"HOME": "/user-home"}
+        out = self.r.env("disable", "--user", "gstreamer-va", env=user).stdout
         self.assertIn("off", out)
-        mask = home / ".config/poulsback/env.d/gstreamer-va"
+        mask = self.r.path("/user-home/.config/poulsback/env.d/gstreamer-va")
         self.assertEqual(os.readlink(mask), "/dev/null")
         self.assertNotIn("GST_VA_ALL_DRIVERS", self.r.exported(user))
         # Other users, and sessions without a home, keep the default.
         self.assertEqual(self.r.exported().get("GST_VA_ALL_DRIVERS"), "1")
-        self.r.run("enable", "--user", "gstreamer-va", env=user)
+        self.r.env("enable", "--user", "gstreamer-va", env=user)
         self.assertFalse(os.path.lexists(mask))
         self.assertEqual(self.r.exported(user).get("GST_VA_ALL_DRIVERS"), "1")
         # A user can turn on what the administrator turned off.
-        self.r.run("disable", "gstreamer-va")
+        self.r.env("disable", "gstreamer-va")
         self.assertNotIn("GST_VA_ALL_DRIVERS", self.r.exported(user))
-        self.r.run("enable", "--user", "gstreamer-va", env=user)
+        self.r.env("enable", "--user", "gstreamer-va", env=user)
         self.assertEqual(self.r.exported(user).get("GST_VA_ALL_DRIVERS"), "1")
         self.assertNotIn("GST_VA_ALL_DRIVERS", self.r.exported())
-        self.assertEqual(self.r.run("enable", "--user", "x", check=False).returncode, 1)
+        self.assertEqual(self.r.env("enable", "--user", "x", check=False).returncode, 1)
 
     def test_only_root_changes_everyones_sets(self):
-        self.r.user(1000)
+        self.r.tool("id", 'test "$*" = -u && echo 1000')
         for verb, name in (("enable", "gtk3-gles"), ("disable", "gstreamer-va")):
-            done = self.r.run(verb, name, check=False)
+            done = self.r.env(verb, name, check=False)
             self.assertEqual(done.returncode, 1, verb)
             self.assertEqual(done.stderr, f"poulsback-env: {verb} needs root\n")
         self.assertFalse(self.r.etc.exists())
-        home = {"HOME": str(Path(self.tmp.name) / "home")}
-        self.r.run("disable", "--user", "gstreamer-va", env=home)
+        home = {"HOME": "/user-home"}
+        self.r.env("disable", "--user", "gstreamer-va", env=home)
         self.assertNotIn("GST_VA_ALL_DRIVERS", self.r.exported(home))
 
     def test_unknown_names_are_refused(self):
-        self.assertEqual(self.r.run("enable", "nothing", check=False).returncode, 1)
-        self.assertEqual(self.r.run("enable", "../x", check=False).returncode, 2)
-        self.assertEqual(self.r.run("bogus", check=False).returncode, 2)
+        self.assertEqual(self.r.env("enable", "nothing", check=False).returncode, 1)
+        self.assertEqual(self.r.env("enable", "../x", check=False).returncode, 2)
+        self.assertEqual(self.r.env("bogus", check=False).returncode, 2)
 
     def test_hooks_call_the_installed_tool(self):
-        for hook in (
-            "etc/profile.d/poulsback-env.sh",
-            "etc/X11/Xsession.d/60poulsback-env",
-        ):
-            text = (self.r.root / hook).read_text()
-            self.assertIn('eval "$(/usr/bin/poulsback-env export)"', text, hook)
-        generator = self.r.root / "usr/lib/systemd/user-environment-generators/20-poulsback-env"
-        self.assertIn("exec /usr/bin/poulsback-env environment", generator.read_text())
-        self.assertTrue(os.access(generator, os.X_OK))
+        for hook in ("/etc/profile.d/poulsback-env.sh", "/etc/X11/Xsession.d/60poulsback-env"):
+            exported = self.r.exported(hook=f". {hook}")
+            self.assertEqual(exported.get("GST_VA_ALL_DRIVERS"), "1", hook)
+        generator = "/usr/lib/systemd/user-environment-generators/20-poulsback-env"
+        self.assertEqual(self.r.run(generator, check=True).stdout, self.r.env("environment").stdout)
         # Sourced files, not programs.
         self.assertFalse(os.access(self.r.root / "etc/profile.d/poulsback-env.sh", os.X_OK))
 

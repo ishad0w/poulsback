@@ -18,7 +18,9 @@ export POULSBACK_CPU_TIME_SCALE := $(CPU_TIME_SCALE)
 # module against the locked Linux tree after modules_prepare, cached in BUILD_DIR), no skips it.
 # Only check-kernel and the kernel packaging build build the full kernel.
 KERNEL ?= auto
-# The kernel series of check-series: every one with an input directory.
+# The architecture (i686 or x86_64, with a native compiler for it) and the kernel series of
+# check-series: every one with an input directory.
+ARCH = i686
 SERIES ?= $(notdir $(patsubst %/sources.lock.json,%,$(wildcard kernel/linux/*/sources.lock.json)))
 # Git exports its repository to what it runs (a hook, `rebase --exec`, `bisect run`). The gates
 # read the checkout by path (`git -C`), which GIT_DIR would override.
@@ -112,8 +114,8 @@ check-kernel: check-format-tools
 	$(PYTHON) -I -B tools/quality.py check $(CHECK_INPUTS) --jobs $(JOBS) --kernel full
 
 # On each kernel series of SERIES (all by default), whose sources fetch-series downloads: the
-# module built as the module gate builds it, and the patch and display checks. make check covers
-# the packaged series only.
+# module built as the module gate builds it, and the display fixtures. make check builds the module on
+# the packaged series only and runs the display fixtures on every one.
 fetch-series: $(addprefix fetch-series-,$(SERIES))
 check-series: $(addprefix check-series-,$(SERIES))
 
@@ -121,25 +123,23 @@ fetch-series-%:
 	$(PYTHON) -I -B tools/check-inputs.py fetch --series $* $(CHECK_INPUTS)
 
 check-series-%:
-	$(PYTHON) -I -B tools/quality.py series --series $* $(CHECK_INPUTS) --jobs $(JOBS)
-	@source=$$($(PYTHON) -I -B tools/check-inputs.py linux-source --series $* $(CHECK_INPUTS)) && \
-		POULSBACK_CHECK_LINUX_SOURCE="$$source" \
-		$(PYTHON) -I -B tests/project/test_kernel_patch.py
+	$(PYTHON) -I -B tools/quality.py series --series $* --arch $(ARCH) $(CHECK_INPUTS) --jobs $(JOBS)
+	POULSBACK_CHECK_SERIES=$* $(PYTHON) -I -B tests/project/test_kernel_display.py
 
 # Slow reachability gates use the module gate's build and the Mesa and DDX links.
 check-reach: check-format-tools
 	$(PYTHON) -I -B tools/quality.py reach $(CHECK_INPUTS) --jobs $(JOBS)
 
 # The display path's register log against tests/kernel/display-modeset.golden
-# (docs/development/tests.md); the project tests also run it when the locked source is prepared.
-# LINUX_SOURCE: the locked Linux source; OUTPUT: a new directory.
+# (docs/development/tests.md); the project tests run it on every kernel series.
+# OUTPUT: a new directory; FIXTURE_SERIES: one series, the packaged one by default.
 check-display-modeset:
-	$(PYTHON) -I -B tools/check-display-modeset.py --linux-source $(LINUX_SOURCE) --output $(OUTPUT)
+	$(PYTHON) -I -B tools/check-display-modeset.py --output $(OUTPUT) $(FIXTURE_SERIES:%=--series %)
 
-# The patched display GTT and resume bodies on RAM edges (tests/kernel/test_display_gtt.c);
-# LINUX_SOURCE: the locked Linux source; OUTPUT: a new directory; I386=--i386 for the 32-bit build.
+# The display GTT and resume bodies on RAM edges (tests/kernel/test_display_gtt.c); OUTPUT and
+# FIXTURE_SERIES as above; I386=--i386 for the 32-bit build.
 check-display-gtt:
-	$(PYTHON) -I -B tools/check-display-gtt.py --linux-source $(LINUX_SOURCE) --output $(OUTPUT) $(I386)
+	$(PYTHON) -I -B tools/check-display-gtt.py --output $(OUTPUT) $(FIXTURE_SERIES:%=--series %) $(I386)
 
 # The compiled GEM entrypoint bodies under CPU policy models (tests/kernel/test_legacy_gem.c), in
 # a native i386 environment; KERNEL_BUILD: a fresh tools/build-kernel.py output; OUTPUT: a new directory.
@@ -161,28 +161,27 @@ check-project:
 	$(PYTHON) -I -B tools/check-project.py check
 
 check-project-tests: check-format-tools
-	@source=$$($(PYTHON) -I -B tools/check-inputs.py linux-source $(CHECK_INPUTS)) && \
-		POULSBACK_CHECK_LINUX_SOURCE="$$source" $(PYTHON) -I -B -m unittest discover -s tests/project -p 'test_*.py'
+	$(PYTHON) -I -B -m unittest discover -s tests/project -p 'test_*.py'
 
 check-tool-tests: check-format-tools
 	$(PYTHON) -I -B -m unittest discover -s tests/unit -p 'test_*.py'
 
-# The host suites and the Gallium fixtures under gcov and, with LINUX_SOURCE, the display
-# fixtures; the reach gates run in the same build.
+# The host suites, the Gallium fixtures and the display fixtures under gcov; the reach gates run in
+# the same build.
 coverage: check-format-tools
-	$(PYTHON) -I -B tools/coverage.py check $(CHECK_INPUTS) --jobs $(JOBS) $(if $(LINUX_SOURCE),--linux-source $(LINUX_SOURCE))
+	$(PYTHON) -I -B tools/coverage.py check $(CHECK_INPUTS) --jobs $(JOBS)
 
 help:
 	@echo 'make lint / format / format-check: FILES="path ..." or staged sources; developer tools only'
 	@echo 'make check: host tests, documentation, source formatting, ShellCheck and product quality gates;'
 	@echo '  KERNEL=auto (default) adds the module gate when the change touches a kernel path (tools/kernel_paths.py); KERNEL=yes|no overrides'
-	@echo 'make test: Python, locked Linux display fixtures, strict/UBSAN host CPU suites, microkernel and MSVDX firmware image checks and the Gallium fixtures'
+	@echo 'make test: Python, display fixtures, strict/UBSAN host CPU suites, microkernel and MSVDX firmware image checks and the Gallium fixtures'
 	@echo 'make fetch-check-inputs: download locked archives and tooling wheels to INPUTS (default build/inputs)'
 	@echo 'make check-kernel: the quality gates with the full kernel built; make check, the pre-commit hook and check-reach build only the module'
 	@echo 'make check-fs-backend-asan: the fragment compiler suite under AddressSanitizer, which make check leaves out'
 	@echo 'make check-reach: product-link reachability and LTO gates; make coverage: those plus per-function coverage'
-	@echo 'make fetch-series / check-series [SERIES="6.6 6.12"]: the kernel series (all by default) downloaded; the module and the display checks on each'
-	@echo 'make check-display-modeset LINUX_SOURCE=<locked Linux source> OUTPUT=<new dir>: the display register log against its golden file'
-	@echo 'make check-display-gtt LINUX_SOURCE=<locked Linux source> OUTPUT=<new dir> [I386=--i386]: the patched display GTT on RAM edges'
+	@echo 'make fetch-series / check-series [SERIES="6.6 6.12"] [ARCH=x86_64]: the kernel series (all by default) downloaded; the module and the display checks on each'
+	@echo 'make check-display-modeset OUTPUT=<new dir> [FIXTURE_SERIES=6.1]: the display register log against its golden file'
+	@echo 'make check-display-gtt OUTPUT=<new dir> [FIXTURE_SERIES=6.1] [I386=--i386]: the display GTT on RAM edges'
 	@echo 'make check-gem-policy KERNEL_BUILD=<build-kernel output> OUTPUT=<new dir>: the compiled GEM bodies, native i386 only'
 	@echo 'Kernel, Mesa and DDX build routes are described in docs/development/building.md'

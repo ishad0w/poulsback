@@ -315,7 +315,7 @@ A texture request reaches the USE in one of two ways:
   and uses a separate wait.
 
 [Pixel PDS construction](../../src/raster/sgx535_pixel_pds.c),
-[scene fixture](../../tests/unit/test_sgx535_scene.c) and
+[its test](../../tests/unit/test_sgx535_pixel_pds.c) and
 [interpolation boundary](../re/findings/interpolation-pack-contract.md)
 
 ### Coordinate sizes
@@ -376,7 +376,8 @@ for cubes whose side is not a power of two (NPOT), and padded volumes.
 The project layout rounds each larger mipmapped face chain up to 2048
 bytes above 8×8 for its admitted uncompressed formats, or above 16×16
 for its one-byte formats. Single-level cubes and the smaller chains
-pack their faces.
+pack their faces; in [an SGX545's chain](3d.md#texture-memory-of-the-sgx545) they start
+at a multiple of 4 bytes.
 
 - A 32×32 RGBA8 chain has 5460 bytes per face and a 6144-byte step.
   On one Poulsbo machine the packed form read wrong faces and the aligned form
@@ -485,6 +486,59 @@ row minus one; the ten bits reach 2048 pixels. The driver writes the MONO forms 
 rows. RGB565, RGBA4 and RGB5_A1 target images confirmed those three
 conversions on Poulsbo.
 
+## Declared temporaries
+
+The task that starts a program declares how many temporaries a pixel gets. This number changes the
+speed of a program that uses only a few of them. A full-screen program of multiply-adds, each of the
+result before it and two uniforms, took these times over that of its best number, alike within 0.03
+on three machines with a GMA 500 and two with a GMA 600 (T,
+[HW-SHADER-021](../re/register.md#hw-shader-021--declared-temporaries)):
+
+| Declared | Time |
+| --- | --- |
+| 49, 63 | 1.00 |
+| 3 to 5, 7, 10, 12 to 15, 19 to 21, 23, 26, 28 to 31, 35 to 37, 39, 47 | 1.04 to 1.07 |
+| 2, 6, 8, 9, 11, 18, 22, 24, 25, 34, 38, 40 | 1.18 to 1.25 |
+| 17, 27, 33 | 1.27 to 1.31 |
+| 16, 32, 48 | 1.79 to 1.88 |
+| 64 | 1.30 |
+
+With other temporaries and uniforms other numbers are slow, but always the multiples of 16. When the
+pixels of a block run one after the other, all numbers are equal. One rule fits all these times but
+those at 49 and 64 (H: the banks themselves were not seen). At N declared temporaries, rR of pixel P
+(0 to 3) of a block is register P x N + R. Registers and constants lie in 16 banks by their number
+modulo 16, and an instruction that reads a temporary and a constant of the same bank costs that pixel
+one cycle more. At a multiple of 16 all four pixels have a temporary in the same bank.
+
+The rule was written down before five more programs ran with 6 to 24 declared on a GMA 500, and it
+named their slow and fast numbers (T). With uniforms eight numbers further on, 8 and 24 took 1.43
+times as long, 12 and 20 1.21 times, and 6, 11 and 22, slow above, no longer than the best. What it
+does not explain:
+
+- 49 is among the fastest, though it places the registers in the same banks as 17 and 33.
+- 64 takes 1.30 times as long, not 1.79 and more as the other multiples of 16.
+- Multiply-adds of temporaries alone take 1.06 times as long at 15 and 17.
+- With an input in place of the uniforms, 8 and 24 take 1.19 times as long.
+- Two uniforms of one bank cost about as much as one.
+
+On SGX545, which counts in fours, a program of 64 multiply-adds without uniforms takes 176 ms for a
+picture of 2048 x 2048 at every number up to 60 but the multiples of 16, and 345 to 346 ms at 16,
+32, 48 and 64 (T). With a uniform in each of them the same rule holds (T):
+
+| The uniform's number less the temporary's | 8 or 24 declared | 12 or 20 declared |
+| --- | --- | --- |
+| 0, 8 | 281 ms, two pixels of four wait | 218 ms, one waits |
+| 4, 12 | 176 ms | 218 ms, one waits |
+| 1 | 176 ms | 176 ms |
+
+The fragment link declares the number with the fewest such waits among the one that the program needs
+and the seven above it, counted from the program's multiply-adds. A task has to run as many blocks
+together as before: on SGX535 four up to 12 temporaries, three up to 16, two up to 24 and one above,
+on SGX545 four up to 16, three up to 32, two up to 48 and one above. Only 16, 32 and 48 are left for
+fewer blocks, too: on SGX545 whatever the program computes, on SGX535 if it has a multiply-add of a
+temporary and a constant. The link never declares more than 64, so a program that needs 64 keeps it.
+A program whose pixels run one after the other and a vertex program declare what they need.
+
 ## A LOD of a half
 
 Under a nearest mipmap filter the texture unit of a GMA 500 rounds a LOD of exactly k + 1/2, given
@@ -555,6 +609,10 @@ Still open: the native consumer's use of the vertex's fourth component
 weights and exact LOD ([NPOT cube model](#npot-cube-model)).
 
 ## How we know this
+
+The instruction layouts were mostly learned from programs captured on our boards and from the study of
+vendor material. Most of the forms that the driver emits for the SGX535 were then tested on the chip,
+one by one.
 
 [Bank and PDS fields](../re/register.md#use-banks-and-pds-addressing),
 [vertex execution](../re/register.md#hw-shader-011--vertex-execution),

@@ -4,15 +4,15 @@ This page is the starting point for anyone who asks where Poulsback comes from:
 contributors, distributors, reviewers and lawyers. Poulsback is project-authored
 source under the root MIT licence, except the GPL-2.0-only kernel files listed in
 [NOTICES](NOTICES.md#source-and-build-boundaries), together with upstream material
-that keeps its own notices: the Linux integration patch, external Linux and Mesa
+that keeps its own notices: the fork of Linux's gma500 driver, external Linux and Mesa
 sources, an X server piece and third-party benchmark programs. The resident SGX microkernel and the
 MSVDX video firmware are
 the project's own, assembled from sources in this repository by project tools.
-What the project knows about the hardware comes from three places: the author's
-own lab, machines with GMA 500 and GMA 600 graphics, observed and re-tested many
-times; public documentation and open source; and the study of vendor drivers
-([how it was learned](#how-the-hardware-was-learned)). A
-recorded hardware fact has a claim ID in the [register](docs/re/register.md), an evidence
+What the project knows about the hardware comes mainly from the author's own lab,
+machines with GMA 500, GMA 600 and GMA 3600 graphics, observed and re-tested many
+times, from public documentation and open source, and from the study of vendor
+drivers ([how it was learned](#how-the-hardware-was-learned)). Each
+main hardware fact has a claim ID in the [register](docs/re/register.md), an evidence
 class and an owner page that explains it, and publication follows the
 [publication rules](docs/re/publication.md). This page summarizes; the linked pages
 own the details and win on any difference.
@@ -33,10 +33,11 @@ own the details and win on any difference.
 | Material | Origin | Owner page |
 | --- | --- | --- |
 | Kernel components, Gallium driver, compiler, raster and video libraries, Xorg DDX | Project-authored source with SPDX headers; the kernel files NOTICES lists are GPL-2.0-only, the other kernel components MIT | [MAP](MAP.md), [Notices](NOTICES.md#source-and-build-boundaries) |
-| Linux kernel and its gma500 display driver | Upstream Linux, fetched as the signed upstream archive and modified by the project's integration patch for its series (`gma500.patch` in [`kernel/linux/`](kernel/linux/)); the module inherits gma500's pipes, planes and connectors | [Building](docs/development/building.md#kernel-dependencies), [kernel display](docs/internals/kernel/display.md) |
-| Kernel configuration | Debian's `linux` 686-pae configuration, unchanged, and each kernel series' resolved configuration, derived from it with the project's fragments | [Notices](NOTICES.md#source-and-build-boundaries) |
+| Linux kernel and its gma500 display driver | Upstream Linux, fetched as the signed upstream archive and built unchanged except for its gma500 directory, which the module's sources replace, and, for x86_64, the Kconfig entries of Tunnel Creek's companion chip. `kernel/gma500/` is a modified copy of that driver: its pipes, planes and connectors | [Building](docs/development/building.md#kernel-dependencies), [kernel display](docs/internals/kernel/display.md) |
+| Kernel configuration | Debian's `linux` 686-pae and amd64 configurations, unchanged, and each kernel series' resolved configurations, derived from them with the project's fragments | [Notices](NOTICES.md#source-and-build-boundaries) |
 | Mesa | The locked Mesa release; the project's driver is an overlay that builds inside that tree, with the Mesa patches in `src/gallium/mesa/patches/` (a series; driver-agnostic fixes marked as upstream candidates, a backport with its author and commit) | [Building](docs/development/building.md#mesa) |
 | X server pieces | `src/xorg/poulsback_display.c` follows parts of xf86-video-modesetting's `drmmode_display.c` and keeps its Red Hat and NVIDIA notice | [Notices](NOTICES.md#source-and-build-boundaries) |
+| SGX reset | `kernel/engine/poulsback_sgx.c` follows the reset and event acknowledge of Linux gma500's `psb_drv.c` and `psb_irq.c` and keeps the Intel and Tungsten Graphics copyright | [Notices](NOTICES.md#source-and-build-boundaries) |
 | Oak Trail HDMI | `kernel/display/poulsback_hdmi.c` follows parts of Linux gma500's `oaktrail_hdmi.c` (pipe B's HDMI power sequence and SCU IPC writes) and keeps its Intel notice | [Notices](NOTICES.md#source-and-build-boundaries) |
 | Display gate and system sleep | `kernel/display/poulsback_display_gate.c` and `kernel/integration/poulsback_sleep.c` follow Linux gma500's `power.c` and keep its Intel notice | [Notices](NOTICES.md#source-and-build-boundaries) |
 | Atomic commit and planes | `kernel/display/poulsback_atomic.c` and its header follow Linux gma500's `psb_intel_display.c` and `gma_display.c` and keep their Intel notice and GPL-2.0-only | [Notices](NOTICES.md#source-and-build-boundaries) |
@@ -55,6 +56,7 @@ own the details and win on any difference.
 | XLibre server and its libinput driver | Unpatched upstream releases, built and shipped by `packaging/` for Debian, Void and Alpine | [Notices](NOTICES.md#xlibre-packages) |
 | Benchmark programs | Selected glmark2, Mesa demos, rendercheck and x11perf sources with their original notices, plus project-authored tools | [Notices](NOTICES.md#benchmark-tools) |
 | Logo | Project artwork generated from data in `assets/logo/` | [Logo](assets/logo/README.md#assets-and-generation) |
+| Case files in `tests/vectors/video-decode/` | Pictures that a program of ours draws, encoded with FFmpeg, x264 and our own VC-1 generator; the checksums are those of FFmpeg's software decoder | [Their page](tests/vectors/video-decode/README.md) |
 
 ### Firmware images
 
@@ -93,13 +95,14 @@ The [tools index](docs/development/tools.md) links every Python file under `tool
 
 ## How the hardware was learned
 
-More than half of the claims in the [register](docs/re/register.md) rest first on
+More than half of the claims in the [register](docs/re/register.md) rest on
 measurements on the author's own lab machines
 ([Devices](docs/devices/index.md)): [Sony VAIO P](docs/devices/umpc/sony-vaio-p-gen-2.md)
 netbooks, a [Dell Inspiron 1210](docs/devices/netbooks/dell-inspiron-1210.md) and a
 [Fujitsu LOOX U/C50N](docs/devices/umpc/fujitsu-loox-u-c50n.md) with GMA 500
-(Poulsbo), and a [Fujitsu STYLISTIC Q550](docs/devices/tablets/fujitsu-stylistic-q550.md) tablet with
-GMA 600 (Oak Trail). Most of the hardware behaviour the driver relies on was
+(Poulsbo), a [Fujitsu STYLISTIC Q550](docs/devices/tablets/fujitsu-stylistic-q550.md) tablet with
+GMA 600 (Oak Trail), and two Fujitsu STYLISTIC Q552 tablets with GMA 3600 (Cedar Trail).
+Most of the hardware behaviour the driver relies on was
 checked on these devices — PCI and MMIO activity, register changes, rendered
 images, decoded frames and timing — and tested again, often many times and on
 more than one board. Where a fact rests on public source or on another driver's behaviour alone, its
@@ -115,6 +118,7 @@ with its licence, are listed in the [open reference sources](docs/re/sources.md#
 | Linux gma500, pinned Mesa, X.Org, libva, the OpenGL registry | Read as independently inspectable source and specification | S |
 | PSB 4.41 kernel source | Read to follow normal-success resource lifetime | S |
 | AOSP `psb_video` source and Intel's GPL kernel drivers for later Atom platforms | MSVDX command fields and reset sequences, and the VA-API codecs' register packing and command order, kept distinct from our validation | S |
+| Intel's GPL kernel driver for Cedar Trail | SGX545 register names, errata and reset order; display, power and MSVDX sequences | S |
 | Datasheets, standards and manuals ([public documents](docs/reference/public-documents.md)), among them the Meta HTP GP instruction set manual | Chipset facts, codec tables and the MiniM encodings for the MSVDX firmware | S |
 
 The behaviour of other drivers for the same chips was studied as well, in their
@@ -136,6 +140,7 @@ licence and use in [other vendor material](docs/re/sources.md#other-vendor-mater
 | --- | --- | --- | --- |
 | Intel EMGD for Linux 1.8, 1.13 and 1.18 | Kernel source MIT (some files dual MIT/GPL); userspace binaries proprietary | Source reading; reverse engineering and runtime traces of 1.8 on our Poulsbo boards | S, B |
 | Intel Windows GMA 500 and GMA 600 drivers (EMGD, retail, Fujitsu's Q550 package) | Proprietary | Static analysis and comparison; we did not run the drivers (for the firmware inside them see the Intel MSVDX firmware row) | B |
+| Intel's closed GMA 3600 drivers for Windows 7 and Linux | Proprietary | Static analysis and comparison; we did not run the drivers | B |
 | The Ubuntu 10.04 PSB stack | Kernel source GPL-2.0-only; userspace and firmware proprietary | Source reading; runtime traces on our Poulsbo boards | S, B |
 | Android system images of the Cisco Cius and one other tablet | Proprietary | Static analysis of the Lincroft graphics driver; we did not run them | B |
 | Intel MSVDX firmware (from the Windows drivers; earlier the PSB firmware package) | Proprietary | Static analysis, to learn the behaviour the decoder and the host need; run under Poulsback on our machines for comparison through a developer option, since removed ([vendor MSVDX firmware](docs/re/sources.md#vendor-msvdx-firmware)) | B |
@@ -155,6 +160,7 @@ state:
   `kernel/display/poulsback_display_gate.c` and
   `kernel/integration/poulsback_sleep.c` (Linux gma500), and the VA-API
   driver's `src/va/codec_*.c` and `src/video/msvdx_cmd.c` (AOSP `psb_video`), as [NOTICES](NOTICES.md#source-and-build-boundaries) lists.
+  `kernel/engine/poulsback_sgx.c` (`psb_drv.c`, `psb_irq.c`),
   `kernel/display/poulsback_atomic.c` (`psb_intel_display.c`, `gma_display.c`),
   `kernel/display/poulsback_lvds.c` (`psb_intel_lvds.c`),
   `kernel/display/poulsback_acpi_backlight.c` (`backlight.c`),
@@ -167,9 +173,9 @@ state:
   `kernel/integration/poulsback_tunnel_creek.c` (`oaktrail_crtc.c`,
   `oaktrail_device.c`, `gtt.c`), each with
   its header, follow the Linux gma500 files named beside them, keep their
-  notices and stay GPL-2.0-only. The kernel integration patch and the changes
-  to Mesa and other upstream programs stay under the licences of the files they
-  change.
+  notices and stay GPL-2.0-only. The changed copy of
+  gma500 in `kernel/gma500/` and the changes to Mesa and other upstream programs
+  stay under the licences of their upstream files.
 - Closed comparison material stays outside the build and the public tree, and
   no Poulsback package contains any of it. Normal builds and tests never run vendor binaries
   ([boundaries](AGENTS.md#boundaries)), and ordinary CPU builds need no vendor
@@ -181,9 +187,10 @@ state:
 
 ## How a hardware fact is recorded
 
-Each recorded hardware fact has a stable claim ID, such as `HW-ADDR-001`, in the
-[hardware register](docs/re/register.md). The register row carries the ID, an
-anchor, one primary evidence class and a link to the owner page that explains
+Each main hardware fact has a stable claim ID, such as `HW-ADDR-001`, in the
+[hardware register](docs/re/register.md), which has
+[a second page](docs/re/register-sgx545.md) for the SGX545 and Cedarview. The register row
+carries the ID, an anchor, its evidence classes and a link to the owner page that explains
 the conditions, units and limits.
 
 | Class | Meaning ([methods](docs/re/methods.md#evidence-classes)) |
@@ -217,10 +224,11 @@ When code or a contract changes, its owner page changes in the same commit
 
 ## Independent implementation and publication
 
-Poulsback has one author, working with AI coding assistants; the same author
-studied the hardware and other drivers and wrote the implementation. The project
-therefore does not claim a clean room in the sense of two separated teams. As a
-rule it works in two steps instead: the project records the observable behaviour,
+Most of Poulsback was written by its [project author](AUTHORS.md#project-contributors),
+who also studied the hardware and other drivers and works with AI coding
+assistants. Other parts were written by or together with contributors, among them
+the joint driver for the SGX535 and the SGX545. The project therefore does not claim a clean room in the sense
+of two separated teams. As a rule it works in two steps instead: the project records the observable behaviour,
 its scope and the evidence behind it as a contract in the
 [register](docs/re/register.md) or on its owner page, and a hypothesis names what
 would test it; the implementation is written to that contract, in the project's
@@ -273,7 +281,7 @@ not replace a licence text that its terms require.
 
 Combined binaries:
 
-- The Linux integration patch and combined kernel modules keep the applicable
+- The gma500-derived files and combined kernel modules keep the applicable
   GPL conditions; separable MIT files keep their grants.
   `MODULE_LICENSE("GPL")` is kernel metadata, not a source licence.
 - The raster and video static libraries are MIT only. An executable's conditions
@@ -303,11 +311,12 @@ submitter is responsible for the change and its verification.
   The project copyright notice names "ishad0w and the poulsback contributors".
 - **Acknowledgements:** upstream authors and researchers are credited in
   [NOTICES](NOTICES.md#research-acknowledgements) and the affected files.
-- **AI assistance:** the author developed Poulsback with AI coding assistants,
+- **AI assistance:** the project author works with AI coding assistants,
   OpenAI Codex and Anthropic Claude, under the author's direction and review
   ([AI disclosure](README.md#ai-disclosure)). They helped write code, tests and
-  documentation and analyse traces; the design, the hardware experiments and
-  every merge are the author's. A pull request describes material AI assistance.
+  documentation and analyse traces; the direction of the project and every merge
+  are the author's. Contributors describe material AI assistance in their pull
+  requests.
 
 Missing credit or suspected notice removal can be reported to the maintainer
 as described in [NOTICES](NOTICES.md#authorship-and-redistribution).

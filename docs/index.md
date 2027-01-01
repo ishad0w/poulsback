@@ -1,10 +1,10 @@
 # Poulsback
 
-Poulsback is an experimental open Linux driver for Intel GMA 500 (Poulsbo) and GMA 600 (Oak Trail and,
-experimentally, Tunnel Creek).
+Poulsback is an experimental open Linux driver for Intel GMA 500 (Poulsbo), GMA 600 (Oak Trail and
+Tunnel Creek) and GMA 3600/3650 (Cedar Trail).
 
-It contains a DRM/KMS kernel module, a Mesa Gallium driver for SGX535, an Xorg DDX and libraries that
-prepare MSVDX video decode commands.
+It contains a DRM/KMS kernel module, a Mesa Gallium driver for SGX535 and SGX545, an Xorg DDX and
+libraries that prepare MSVDX video decode commands.
 
 The [resident SGX microkernel](hardware/microkernel.md) and
 [built-in MSVDX firmware](hardware/video-firmware.md) are assembled from sources in this repository.

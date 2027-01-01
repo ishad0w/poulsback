@@ -157,9 +157,8 @@ format needs corresponding viewport and storage evidence.
 
 The selected PSB DRI profile uses two bytes per D16 element and four per D24S8
 element, with width and height rounded up to 32 pixels (B). The current driver
-encodes depth pitch in groups of 16 pixels minus one for its bounded surface
-constructor (S). A requester-relative relocation has to select the intended
-attachment and address family.
+encodes depth pitch in groups of 16 pixels minus one (S). A requester-relative
+relocation has to select the intended attachment and address family.
 
 The selected PSB clear supplies the clear value as Z and one as W (B).
 Window-space clear geometry already carries its viewport convention. Match the
@@ -167,7 +166,8 @@ clear value, extent and format with the bound ZLS surface before interpreting
 the storage. To distinguish depth rounding, compare the active depth plane
 against independently chosen inputs, and check stencil and padding separately.
 
-[Scene fixture](../../../tests/unit/test_sgx535_scene.c).
+The [frame golden test](../../../tests/unit/test_poulsback_frame_golden.c) pins the driver's depth
+clear words (S).
 
 The raw raster request and effective sample count also have separate owners.
 For example, a raw minimum-sample or attachment count of zero can accompany an

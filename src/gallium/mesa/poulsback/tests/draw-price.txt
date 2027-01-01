@@ -1,11 +1,11 @@
 # Instructions of a plain draw of each kind (test_draw_price.c) in Mesa and the driver, counted by
 # tools/draw_price.py in make check-gallium, for the GCC version of tools/ci/check-image.sh.
 gcc 12.2.0
-arrays 29195
-begin 22017
-joined 2267
-plain 12299
-pointruns 2216
-smoothruns 15927
-texture 17819
-uniform 18115
+arrays 28753
+begin 21527
+joined 2253
+plain 11785
+pointruns 2202
+smoothruns 15440
+texture 17335
+uniform 17740

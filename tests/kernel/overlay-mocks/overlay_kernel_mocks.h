@@ -30,8 +30,8 @@
 typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
-typedef uint64_t u64;
-typedef int64_t s64;
+typedef unsigned long long u64;
+typedef long long s64;
 typedef uint64_t resource_size_t;
 typedef uint64_t phys_addr_t;
 
@@ -40,6 +40,7 @@ typedef uint64_t phys_addr_t;
 #define GENMASK(h, l) (((~0u) >> (31 - (h))) & ~((1u << (l)) - 1))
 #define U32_MAX UINT32_MAX
 #define PAGE_SIZE 4096u
+#define PAGE_SHIFT 12
 #define SZ_64K 0x10000u
 #define SZ_256K 0x40000u
 #define SZ_32M 0x2000000u
@@ -47,7 +48,7 @@ typedef uint64_t phys_addr_t;
 #define container_of(p, type, member) ((type *)((char *)(p) - offsetof(type, member)))
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
-#define wmb() ((void)0)
+#define wmb() mock_wmb()
 #define GFP_KERNEL 0
 #define __GFP_DMA32 0
 #define __GFP_ZERO 0
@@ -58,11 +59,18 @@ static int mock_warnings;
 
 /* Error and warning lines are counted, debug lines dropped (their arguments still evaluated). */
 static int mock_errors, mock_warn_lines, mock_info_lines;
+static char mock_logged[1024]; /* the last counted line */
 static inline void mock_log(const void *dev, int *count, const char *fmt, ...)
 {
-    (void)dev, (void)fmt;
-    if (count)
-        (*count)++;
+    va_list args;
+
+    (void)dev;
+    if (!count)
+        return;
+    (*count)++;
+    va_start(args, fmt);
+    vsnprintf(mock_logged, sizeof(mock_logged), fmt, args);
+    va_end(args);
 }
 #define drm_err(dev, ...) mock_log(dev, &mock_errors, __VA_ARGS__)
 #define drm_warn(dev, ...) mock_log(dev, &mock_warn_lines, __VA_ARGS__)
@@ -128,11 +136,14 @@ static inline void mutex_unlock(struct mutex *m)
 struct resource {
     resource_size_t start, end;
     const char *name;
+    struct resource *parent;
 };
 static int mock_released;
 static inline int release_resource(struct resource *r)
 {
-    (void)r;
+    if (!r->parent)
+        mock_unbalanced++;
+    r->parent = NULL;
     mock_released++;
     return 0;
 }
@@ -188,11 +199,12 @@ struct page {
     bool uc;
 };
 static int mock_pages;
+#define MOCK_PAGE_PHYS 0x1f3a5000u
 static inline struct page *alloc_page(int gfp)
 {
     struct page *p = kzalloc(sizeof(*p), gfp);
     if (p) {
-        p->phys = 0x1f3a5000;
+        p->phys = MOCK_PAGE_PHYS;
         mock_pages++;
     }
     return p;
@@ -206,6 +218,7 @@ static inline void *page_address(struct page *p)
 {
     return p->bytes;
 }
+#define page_to_pfn(p) ((u32)(page_to_phys(p) >> 12))
 static inline phys_addr_t page_to_phys(struct page *p)
 {
     return p->phys;
@@ -262,8 +275,26 @@ static inline void usleep_range(unsigned long min, unsigned long max)
 #define MOCK_OVADD 0x30000u
 #define MOCK_DOVSTA 0x30008u
 static u32 mock_regs[0x71100 / 4];
+/* The GTT's entries stand in the same block, where no register is used. Set: OVADD holds a GTT
+ * offset; a write that names an entry without the register page is counted, and so is an entry
+ * taken away while a load is pending. */
+#define MOCK_GTT 0x40000u
+static bool mock_ovadd_in_gtt;
+static unsigned mock_ovadd_unmapped;
 static struct page *mock_page;
 static unsigned char mock_loaded[0x700];
+/* The register page as of the last write barrier: an OVADD write or a load that finds another one met
+ * a page not yet written, or one that changes under a pending load. */
+static unsigned char mock_ordered[0x700];
+static unsigned mock_page_unordered;
+static inline void mock_wmb(void)
+{
+    memcpy(mock_ordered, mock_page->bytes, sizeof(mock_ordered));
+}
+static inline void mock_check_page(void)
+{
+    mock_page_unordered += memcmp(mock_ordered, mock_page->bytes, sizeof(mock_ordered)) != 0;
+}
 static bool mock_pending, mock_load_stuck, mock_write_lost;
 /* OVADD writes still to be lost: their load never latches (the next write's may). */
 static unsigned mock_lost_writes;
@@ -297,6 +328,7 @@ static inline void mock_vblank(void)
     if (!mock_pipe_running[latch])
         return;
     mock_pending = false;
+    mock_check_page();
     memcpy(mock_loaded, mock_page->bytes, sizeof(mock_loaded));
     mock_bound_pipe = mock_image_pipe(mock_loaded);
     if (mock_loads < 64) {
@@ -336,6 +368,11 @@ static inline void iowrite32(u32 value, void *addr)
     mock_regs[off / 4] = value;
     if (off == MOCK_OVADD) {
         mock_ovadd_writes++;
+        mock_check_page();
+        if (mock_ovadd_in_gtt &&
+            ((value & 0xfffe) ||
+             mock_regs[(MOCK_GTT + (value >> 12) * 4) / 4] != (MOCK_PAGE_PHYS | 9)))
+            mock_ovadd_unmapped++;
         mock_pending = true;
         mock_write_lost = mock_lost_writes > 0;
         mock_lost_writes -= mock_write_lost;
@@ -645,7 +682,7 @@ struct drm_device {
     struct drm_dentry_owner *primary;
     struct drm_plane *planes[4];
     unsigned nplanes;
-    bool psb, mrst, tnc, plane_init_fail;
+    bool plane_init_fail;
     /* The current master (NULL: none) under its mutex. */
     void *master;
     struct mutex master_mutex;
@@ -1041,8 +1078,11 @@ static inline struct gma_crtc *to_gma_crtc(struct drm_crtc *crtc)
 {
     return container_of(crtc, struct gma_crtc, base);
 }
-/* The chip ops the island cycle uses, each the case's. */
+/* The overlay's kind and the chip ops the island cycle uses, each the case's. */
+#include "poulsback_overlay_regs.h"
 struct psb_ops {
+    enum poulsback_overlay_chip overlay;
+    u32 max_vblank_count;
     int (*save_regs)(struct drm_device *);
     int (*restore_regs)(struct drm_device *);
     int (*power_down)(struct drm_device *);
@@ -1054,6 +1094,7 @@ struct drm_psb_private {
     struct workqueue_struct *poulsback_display_wq;
     struct drm_crtc *pipe_to_crtc_mapping[2];
     struct resource *gtt_mem;
+    u32 *gtt_map;
     const struct psb_ops *ops;
     u32 vdc_irq_mask, pipestat[2];
     struct spinlock irqmask_lock;
@@ -1070,9 +1111,6 @@ static inline struct drm_psb_private *to_drm_psb_private(struct drm_device *dev)
 {
     return container_of(dev, struct drm_psb_private, dev);
 }
-#define IS_PSB(dev) ((dev)->psb)
-#define IS_MRST(dev) ((dev)->mrst)
-#define IS_TNC(dev) ((dev)->tnc)
 
 /* Display users and power references are counted; each can be refused. The gate is poulsback_display_gate.c's
  * gma_display_get, a file that no host suite compiles whole: closed for system sleep
@@ -1119,28 +1157,40 @@ static inline int psb_gtt_allocate_resource(struct drm_psb_private *p, struct re
     (void)stolen;
     if (mock_gtt_alloc_err)
         return mock_gtt_alloc_err;
-    res->start = p->gtt_mem->start + 0x2a0000;
+    res->start = p->gtt_mem->start + ((0x291000 + align - 1) & ~(align - 1));
+    res->parent = p->gtt_mem;
     res->end = res->start + size - 1;
     res->name = name;
     *offset = (u32)(res->start - p->gtt_mem->start);
     mock_gtt_slots++;
-    (void)align;
     return 0;
 }
 /* poulsback_display_gtt_store (poulsback_display.c): the register page's one
  * word, refused (-ESTALE, nothing stored) when the case's source loss arrives
  * in its gated group. */
 static int mock_gtt_store_err;
+/* Bits an entry reads back wrong. */
+static u32 mock_gtt_flip;
+#define PSB_MMU_CACHED_MEMORY 1
+static inline u32 psb_gtt_mask_pte(u32 pfn, int type)
+{
+    return pfn << 12 | 1 | (type & PSB_MMU_CACHED_MEMORY ? 8 : 0);
+}
 static inline int poulsback_display_gtt_store(struct drm_device *dev, u64 epoch, u32 tolerated,
                                               const struct resource *res, struct page **pages,
                                               u32 *stored)
 {
-    (void)dev, (void)epoch, (void)tolerated, (void)res;
+    struct drm_psb_private *p = to_drm_psb_private(dev);
+    (void)epoch, (void)tolerated;
     if (stored)
         *stored = 0;
     if (mock_gtt_store_err)
         return mock_gtt_store_err;
-    mock_gtt_inserted += pages ? 1 : -1;
+    /* Stored again, a page is still one. */
+    mock_gtt_inserted += !!pages - !!p->gtt_map[(res->start - p->gtt_mem->start) >> 12];
+    mock_ovadd_unmapped += !pages && mock_pending;
+    p->gtt_map[(res->start - p->gtt_mem->start) >> 12] =
+        pages ? psb_gtt_mask_pte(page_to_pfn(*pages), PSB_MMU_CACHED_MEMORY) ^ mock_gtt_flip : 0;
     if (stored)
         *stored = 1;
     return 0;
@@ -1230,7 +1280,7 @@ static int oaktrail_sleep_blank(struct drm_device *dev);
 static int oaktrail_display_island(struct drm_device *dev, bool on);
 /* Counted when the islands' lock is not held: the graphics island may be off. */
 static int mock_service_unlocked;
-static inline void gma_sgx_service(struct drm_device *dev)
+static inline void poulsback_sgx_service(struct drm_device *dev)
 {
     mock_cycle_note('v');
     if (!to_drm_psb_private(dev)->poulsback_island_lock.held)

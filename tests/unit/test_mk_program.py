@@ -9,11 +9,16 @@ registers a task writes, what it leaves in the scratch page and where it fences 
 what a fence or the hardware does."""
 
 from collections import defaultdict
+import importlib.util
 from pathlib import Path
 import re
 import unittest
 
-SOURCE = Path(__file__).resolve().parents[2] / "kernel/engine/mk/resident-main.use"
+ROOT = Path(__file__).resolve().parents[2]
+SOURCE = ROOT / "kernel/engine/mk/resident-main.use"
+spec = importlib.util.spec_from_file_location("check_mk", ROOT / "tools/check-mk.py")
+check_mk = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(check_mk)
 MASK = 0xFFFFFFFF
 RING, SLOTS, SCRATCH = 0xE0400100, 0xE0400200, 0xE0401000
 TA_NOTIFY_SEQ = RING + 64
@@ -21,8 +26,8 @@ TWOD, ACTIONS = 0xE0404000, 0xE0408000
 IR0_TWOD = 0x4000
 IR1_KICK, IR1_TA_FINISHED, IR1_3D = 0x100, 0x200, 0x400010
 # struct poulsback_mk_scratch_page, word indices
-COMPLETED, KICKS_SERVED, TA3D_JOBS, ACT_ABORT = 0, 1, 9, 10
-PENDING_COUNT, PENDING_VA, R3D_DONE_SEQ, CHAIN_LATE = 18, 19, 21, 75
+COMPLETED, KICKS_SERVED, UNKNOWN, TA3D_JOBS, ACT_ABORT = 0, 1, 7, 9, 10
+PENDING_COUNT, PENDING_VA, R3D_EVENTS, R3D_DONE_SEQ, CHAIN_LATE = 18, 19, 20, 21, 75
 # registers
 EVENT_STATUS, HOST_CLEAR, SW_EVENT_REG = 0x12C, 0x134, 75 * 4
 TWOD_STATUS, TWOD_ROOM, TWOD_PORT = 0xE04, 0xE18, 0x4000
@@ -34,9 +39,9 @@ NOP = 0x80000000
 FENCE = None
 
 
-def load():
+def load(core):
     program, labels, budget = [], {}, False
-    for line in SOURCE.read_text().splitlines():
+    for line in check_mk.for_core(core, SOURCE.read_text()).splitlines():
         budget = budget or line.startswith("; Budget 0x40000 iterations")
         text = line.split(";")[0].strip()
         if text.endswith(":"):
@@ -58,7 +63,11 @@ def wait(reg, mask, value):
 
 
 class Model:
-    PROGRAM, LABELS = load()
+    PROGRAM, LABELS = load(check_mk.SGX535)
+    # instructions that do nothing here, by the number of the next one
+    START = ()
+    # what the core loads for a task
+    ATTRIBUTES = dict(sa1=RING, sa2=SLOTS, sa3=SCRATCH, sa6=TWOD, sa7=ACTIONS)
 
     def __init__(self):
         self.memory = defaultdict(int)
@@ -90,7 +99,7 @@ class Model:
     def task(self, ir0=0, ir1=0):
         """One event task; returns the registers it wrote, in order."""
         first = len(self.writes)
-        reg = dict(pa0=ir0, pa1=ir1, sa1=RING, sa2=SLOTS, sa3=SCRATCH, sa6=TWOD, sa7=ACTIONS)
+        reg = dict(self.ATTRIBUTES, pa0=ir0, pa1=ir1)
         # a loaded register may be read only after the next wdf
         reg["loading"] = {}
         # the task's USE slot
@@ -135,8 +144,10 @@ class Model:
                 fence = False
             elif op == "idf" and args[-1] == "st":
                 fence = True
+            elif (pc, text) in self.START or text == "release #0":
+                pass
             else:
-                # a plain nop too: the source has them only where no task gets
+                # a plain nop elsewhere, too: the source has them only where no task gets
                 raise ValueError(f"unknown instruction: {text}")
         raise AssertionError("the task does not end")
 
@@ -191,6 +202,12 @@ class Model:
             reg["loading"][f"r{int(data[1:]) + i}"] = self.memory[address + 4 * i]
 
 
+class Sgx545Model(Model):
+    PROGRAM, LABELS = load(check_mk.SGX545)
+    START = ((1, "phas.wait7 #0, #0"), (2, "nop"), (3, "lock #0"))
+    ATTRIBUTES = {}
+
+
 class FullPort(defaultdict):
     """Registers whose 2D port has room for 16 words at every third look only."""
 
@@ -203,23 +220,32 @@ class FullPort(defaultdict):
         return 0 if self.looks % 3 else 16
 
 
-class MkProgramTests(unittest.TestCase):
-    def test_a_2d_feed_holds_the_commands_behind_it(self):
-        # why no host wait may depend on a command sent while a 2D job is fed
-        mk = Model()
-        mk.registers = FullPort(int)
-        mk.quads(TWOD, [(i, i + 1, i + 2, i + 3) for i in range(0, 1024, 4)])
-        mk.quads(ACTIONS, [write(R3D_KICK, 1)])
-        mk.command(4, 0, 2, 1024)
-        mk.command(5, 0, 1, 1)
-        writes = mk.task(ir1=IR1_KICK)
-        self.assertEqual(writes[:1024], [(TWOD_PORT, i) for i in range(1024)])
-        self.assertIn((R3D_KICK, 1), writes[1024:])
-        self.assertEqual(mk.registers.looks, 3 * 64)
-        self.assertEqual(mk.memory[RING + 4], 2)
+class CommonTests:
+    """What both cores' images do."""
+
+    def test_a_scene_from_the_kick_to_the_raster_s_end(self):
+        mk = self.MODEL()
+        ta = [write(0x604, 5, 0x630, 0), write(EVENT_PDS_ENABLE, PDS_TA3D, TA_KICK, 1)]
+        flush = [write(HOST_CLEAR, 0x2000, 0x224, 0x40000000), wait(EVENT_STATUS, 0x400, 0x400)]
+        raster = [write(R3D_KICK, 1, EVENT_PDS_ENABLE, PDS_BASE)]
+        mk.quads(ACTIONS, ta + flush + raster)
+        mk.command(7, 0, len(ta), len(flush + raster))
+        wanted = [(0x604, 5), (0x630, 0), (EVENT_PDS_ENABLE, PDS_TA3D), (TA_KICK, 1)]
+        self.assertEqual(mk.task(ir1=IR1_KICK), wanted)
+        self.assertEqual((mk.memory[RING + 4], mk.scratch(PENDING_COUNT)), (1, 3))
+        mk.registers[EVENT_STATUS] = 0x400
+        wanted = [(HOST_CLEAR, 0x2000), (0x224, 0x40000000), (R3D_KICK, 1)]
+        wanted.append((EVENT_PDS_ENABLE, PDS_BASE))
+        self.assertEqual(mk.task(ir1=IR1_TA_FINISHED), wanted)
+        self.assertEqual((mk.scratch(TA3D_JOBS), mk.scratch(PENDING_COUNT)), (1, 0))
+        # the raster's two events in two tasks: one interrupt, with the second
+        self.assertEqual(mk.task(ir1=0x10), [(HOST_CLEAR, 0x40000)])
+        self.assertEqual(mk.scratch(R3D_DONE_SEQ), 0)
+        self.assertEqual(mk.task(ir1=0x400000), [(HOST_CLEAR, 1), (SW_EVENT_REG, 0x4000)])
+        self.assertEqual(mk.scratch(R3D_DONE_SEQ), 1)
 
     def test_no_register_write_after_an_abort(self):
-        mk = Model()
+        mk = self.MODEL()
         # TA finished of a job whose Phase 2 waits for an event that never comes
         mk.registers[EVENT_PDS_ENABLE] = PDS_TA3D
         mk.quads(ACTIONS, [wait(EVENT_STATUS, 0x400, 0x400), write(R3D_KICK, 1)])
@@ -244,6 +270,87 @@ class MkProgramTests(unittest.TestCase):
         self.assertIn((TA_KICK, 1), mk.task(ir1=IR1_KICK))
         self.assertEqual(mk.memory[RING + 4], 1)
 
+    def test_a_command_that_aborts_is_retired_and_nothing_behind_it_runs(self):
+        # The host waits for read_idx, then looks at act_abort: the word is stored and fenced first.
+        for opcode, args in ((5, (0, 2)), (7, (2, 1)), (8, (1, 1))):
+            with self.subTest(opcode=opcode):
+                mk = self.MODEL()
+                mk.quads(ACTIONS, [wait(EVENT_STATUS, 0x400, 0x400), write(R3D_KICK, 1)])
+                mk.command(opcode, 1, *args)
+                mk.command(5, 1, 0, 2)
+                writes = mk.task(ir1=IR1_KICK)
+                self.assertEqual(writes, [(EVENT_PDS_ENABLE, 0), (SW_EVENT_REG, 0x4000)])
+                self.assertEqual(mk.scratch(ACT_ABORT), 0xDEAD0001)
+                self.assertEqual((mk.memory[RING + 4], mk.scratch(COMPLETED)), (1, 0))
+                abort, index = ("store", SCRATCH + 4 * ACT_ABORT), ("store", RING + 4)
+                self.assertEqual(mk.order_of(abort, index), [abort, FENCE, index])
+
+    def test_a_hand_off_is_counted_and_fenced_before_the_doorbell_is_read(self):
+        # The host does the reverse: it writes ta_notify_seq, then reads ta3d_jobs.
+        for wanted, last in ((1, [(SW_EVENT_REG, 0x4000)]), (2, [])):
+            with self.subTest(wanted=wanted):
+                mk = self.MODEL()
+                mk.registers[EVENT_PDS_ENABLE] = PDS_TA3D
+                mk.set_scratch(PENDING_COUNT, 1)
+                mk.set_scratch(PENDING_VA, ACTIONS)
+                mk.quads(ACTIONS, [write(R3D_KICK, 1)])
+                mk.memory[TA_NOTIFY_SEQ] = wanted
+                self.assertEqual(mk.task(ir1=IR1_TA_FINISHED), [(R3D_KICK, 1), *last])
+                jobs, doorbell = ("store", SCRATCH + 4 * TA3D_JOBS), ("load", TA_NOTIFY_SEQ)
+                self.assertEqual(mk.scratch(TA3D_JOBS), 1)
+                self.assertEqual(mk.order_of(jobs, doorbell), [jobs, FENCE, doorbell])
+
+    def test_only_an_event_of_a_raster_writes_the_raster_events(self):
+        # The host writes the word for the next raster once no task runs: a task that starts later,
+        # for anything but that raster, must leave it. Every task fences its stores before its end.
+        events = ("store", SCRATCH + 4 * R3D_EVENTS)
+        for ir0, ir1, writes in (
+            (0, 0x10, True),
+            (0, 0x400000, True),
+            (0, IR1_3D, True),
+            (IR0_TWOD, 0, False),
+            (0, IR1_TA_FINISHED, False),
+            (IR0_TWOD, IR1_KICK | IR1_TA_FINISHED, False),
+        ):
+            with self.subTest(ir0=ir0, ir1=ir1):
+                mk = self.MODEL()
+                mk.registers[EVENT_PDS_ENABLE] = PDS_TA3D
+                mk.quads(ACTIONS, [write(R3D_KICK, 1)])
+                mk.set_scratch(PENDING_COUNT, 1)
+                mk.set_scratch(PENDING_VA, ACTIONS)
+                mk.command(5, 0, 1, 1)
+                mk.task(ir0, ir1)
+                self.assertEqual(events in mk.order, writes)
+                self.assertEqual(mk.order[-1], FENCE)
+
+    def test_arm_next_3d_runs_one_quad(self):
+        # Phase 2 stands right behind it, for the end of the raster and the TA
+        mk = self.MODEL()
+        kick = write(EVENT_PDS_ENABLE, PDS_TA3D, TA_KICK, 1)
+        mk.quads(ACTIONS, [kick, write(R3D_KICK, 1)])
+        mk.command(8, 0, 1, 1)
+        self.assertEqual(mk.task(ir1=IR1_KICK), [(EVENT_PDS_ENABLE, PDS_TA3D), (TA_KICK, 1)])
+        self.assertEqual((mk.scratch(PENDING_COUNT), mk.scratch(PENDING_VA)), (1, ACTIONS + 16))
+        self.assertEqual((mk.memory[RING + 4], mk.scratch(COMPLETED)), (1, 1))
+
+
+class MkProgramTests(CommonTests, unittest.TestCase):
+    MODEL = Model
+
+    def test_a_2d_feed_holds_the_commands_behind_it(self):
+        # why no host wait may depend on a command sent while a 2D job is fed
+        mk = Model()
+        mk.registers = FullPort(int)
+        mk.quads(TWOD, [(i, i + 1, i + 2, i + 3) for i in range(0, 1024, 4)])
+        mk.quads(ACTIONS, [write(R3D_KICK, 1)])
+        mk.command(4, 0, 2, 1024)
+        mk.command(5, 0, 1, 1)
+        writes = mk.task(ir1=IR1_KICK)
+        self.assertEqual(writes[:1024], [(TWOD_PORT, i) for i in range(1024)])
+        self.assertIn((R3D_KICK, 1), writes[1024:])
+        self.assertEqual(mk.registers.looks, 3 * 64)
+        self.assertEqual(mk.memory[RING + 4], 2)
+
     def test_a_2d_port_without_room_ends_in_an_abort(self):
         aborted = [(EVENT_PDS_ENABLE, 0), (SW_EVENT_REG, 0x4000)]
         # a ring command is retired
@@ -262,46 +369,6 @@ class MkProgramTests(unittest.TestCase):
         self.assertEqual(mk.task(ir0=IR0_TWOD)[-2:], aborted)
         self.assertEqual((mk.scratch(ACT_ABORT), mk.memory[RING + 4]), (0xDEAD0001, 2))
 
-    def test_a_command_that_aborts_is_retired_and_nothing_behind_it_runs(self):
-        # The host waits for read_idx, then looks at act_abort: the word is stored and fenced first.
-        for opcode, args in ((5, (0, 2)), (7, (2, 1)), (8, (1, 1))):
-            with self.subTest(opcode=opcode):
-                mk = Model()
-                mk.quads(ACTIONS, [wait(EVENT_STATUS, 0x400, 0x400), write(R3D_KICK, 1)])
-                mk.command(opcode, 1, *args)
-                mk.command(5, 1, 0, 2)
-                writes = mk.task(ir1=IR1_KICK)
-                self.assertEqual(writes, [(EVENT_PDS_ENABLE, 0), (SW_EVENT_REG, 0x4000)])
-                self.assertEqual(mk.scratch(ACT_ABORT), 0xDEAD0001)
-                self.assertEqual((mk.memory[RING + 4], mk.scratch(COMPLETED)), (1, 0))
-                abort, index = ("store", SCRATCH + 4 * ACT_ABORT), ("store", RING + 4)
-                self.assertEqual(mk.order_of(abort, index), [abort, FENCE, index])
-
-    def test_a_hand_off_is_counted_and_fenced_before_the_doorbell_is_read(self):
-        # The host does the reverse: it writes ta_notify_seq, then reads ta3d_jobs.
-        for wanted, last in ((1, [(SW_EVENT_REG, 0x4000)]), (2, [])):
-            with self.subTest(wanted=wanted):
-                mk = Model()
-                mk.registers[EVENT_PDS_ENABLE] = PDS_TA3D
-                mk.set_scratch(PENDING_COUNT, 1)
-                mk.set_scratch(PENDING_VA, ACTIONS)
-                mk.quads(ACTIONS, [write(R3D_KICK, 1)])
-                mk.memory[TA_NOTIFY_SEQ] = wanted
-                self.assertEqual(mk.task(ir1=IR1_TA_FINISHED), [(R3D_KICK, 1), *last])
-                jobs, doorbell = ("store", SCRATCH + 4 * TA3D_JOBS), ("load", TA_NOTIFY_SEQ)
-                self.assertEqual(mk.scratch(TA3D_JOBS), 1)
-                self.assertEqual(mk.order_of(jobs, doorbell), [jobs, FENCE, doorbell])
-
-    def test_arm_next_3d_runs_one_quad(self):
-        # Phase 2 stands right behind it, for the end of the raster and the TA
-        mk = Model()
-        kick = write(EVENT_PDS_ENABLE, PDS_TA3D, TA_KICK, 1)
-        mk.quads(ACTIONS, [kick, write(R3D_KICK, 1)])
-        mk.command(8, 0, 1, 1)
-        self.assertEqual(mk.task(ir1=IR1_KICK), [(EVENT_PDS_ENABLE, PDS_TA3D), (TA_KICK, 1)])
-        self.assertEqual((mk.scratch(PENDING_COUNT), mk.scratch(PENDING_VA)), (1, ACTIONS + 16))
-        self.assertEqual((mk.memory[RING + 4], mk.scratch(COMPLETED)), (1, 1))
-
     def test_a_late_chain_command_is_retired_after_phase_1(self):
         # its completion has passed: it starts at once and the ring goes on behind it
         mk = Model()
@@ -315,6 +382,26 @@ class MkProgramTests(unittest.TestCase):
         self.assertEqual(writes, [(TA_KICK, 1), (TWOD_PORT, 7), (SW_EVENT_REG, 0x4000)])
         self.assertEqual((mk.scratch(CHAIN_LATE), mk.scratch(PENDING_COUNT)), (1, 1))
         self.assertEqual((mk.memory[RING + 4], mk.scratch(COMPLETED)), (2, 2))
+
+
+class Sgx545ProgramTests(CommonTests, unittest.TestCase):
+    MODEL = Sgx545Model
+
+    def test_commands_for_units_that_the_core_has_not_are_counted_as_unknown(self):
+        mk = self.MODEL()
+        commands = (4, 6, 9)  # TWOD_STREAM, HWR_SAMPLE, CHAIN_TA3D
+        for opcode in commands:
+            mk.command(opcode, 0, 1, 1)
+        self.assertEqual(mk.task(IR0_TWOD, IR1_KICK), [])
+        self.assertEqual((mk.scratch(UNKNOWN), mk.scratch(COMPLETED)), (len(commands), 0))
+        self.assertEqual(mk.memory[RING + 4], len(commands))
+
+    def test_core_id(self):
+        mk = self.MODEL()
+        mk.registers.update({0x1C: 0x01150000, 0x20: 0x0001000D})
+        mk.command(2, 0, 0, 0)
+        self.assertEqual(mk.task(ir1=IR1_KICK), [])
+        self.assertEqual((mk.scratch(3), mk.scratch(4)), (0x01150000, 0x0001000D))
 
 
 if __name__ == "__main__":

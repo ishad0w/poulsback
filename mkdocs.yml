@@ -1,5 +1,5 @@
 site_name: Poulsback
-site_description: Open Linux graphics for Intel GMA 500 and GMA 600
+site_description: Open Linux graphics for Intel GMA 500, GMA 600 and GMA 3600/3650
 site_url: https://ishad0w.github.io/poulsback/
 repo_name: !ENV [POULSBACK_DOCS_REPOSITORY, ishad0w/poulsback]
 repo_url: !ENV [POULSBACK_DOCS_REPO_URL, https://github.com/ishad0w/poulsback]
@@ -85,6 +85,7 @@ nav:
   - Architecture:
       - Overview: architecture/index.md
       - Job and resource lifetime: architecture/lifetime.md
+      - GPU cores: architecture/gpu-cores.md
   - Hardware:
       - 2D core: hardware/2d.md
       - 3D pipeline: hardware/3d.md
@@ -122,6 +123,7 @@ nav:
       - Publication: re/publication.md
       - Evidence sources: re/sources.md
       - Hardware claim register: re/register.md
+      - SGX545 and Cedarview claims: re/register-sgx545.md
       - Fragment state and textures: re/findings/fragment-state-and-textures.md
       - Vertex fetch and output: re/findings/vertex-fetch-and-output.md
       - Depth and storage: re/findings/depth-contract.md

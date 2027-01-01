@@ -305,7 +305,7 @@ The directory `/sys/devices/system/cpu/poulsback_cpu_power_control/` appears whe
 
 | Condition | Needed |
 | --- | --- |
-| Board | GMA 500 or GMA 600, where the `poulsback` module loads |
+| Board | One where the `poulsback` module loads |
 | CPU | Intel family 6, model `1CH` (Atom Z5xx) or `26H` (Atom Z6xx and E6xx) |
 | Module parameter | `cpu_power_control` [switched on](#switching-the-controls-on); it is off by default |
 
@@ -496,9 +496,10 @@ The controls are part of the `poulsback` module, not a module of their own:
 - **One module.** The project keeps one kernel module, which its build signs and every package already
   ships and loads early. A second module would need its own build entry, packages and loading on each
   distribution for a few hundred lines.
-- **The right machines.** The `poulsback` module loads only on a GMA 500 or GMA 600 machine, the
-  platforms the project supports, so the controls exist exactly there. A machine without it gets
-  nothing: no directory, and the [boot service](#settings-at-boot) applies nothing.
+- **The right machines.** The `poulsback` module loads only on a machine whose GPU it knows, so the
+  controls exist only there, and only on the [CPUs above](#where-the-controls-appear): Cedar Trail's
+  is not one of them. Any other machine gets nothing: no directory, and the
+  [boot service](#settings-at-boot) applies nothing.
 
 ## Limits
 

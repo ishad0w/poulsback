@@ -7,7 +7,17 @@
 # Linux 6.1 is tested on four boards: Dell Inspiron 1210 (Z520), Fujitsu LOOX
 # U/C50N (Z550), Sony VAIO P (Z530) and Fujitsu Q550 (Z670).
 
+# --- CPU: Bonnell code generation ---
+# MATOM compiles with -march=atom (GCC's bonnell), which also sets the tuning.
+# X86_GENERIC would override that with -mtune=generic, so it is off too. The
+# kernel then needs MOVBE and refuses to boot without it (the minimum CPU:
+# docs/development/building.md#build-targets-and-compatibility).
+CONFIG_MATOM=y
+# CONFIG_X86_GENERIC is not set
+
 # --- CPU features Bonnell lacks, other vendors' CPU drivers ---
+# The crypto engine of AMD's Geode, a 32-bit CPU.
+# CONFIG_CRYPTO_DEV_GEODE is not set
 # PCLMUL and SSE4.2 CRC32C.
 # CONFIG_CRYPTO_CRC32C_INTEL is not set
 # CONFIG_CRYPTO_CRC32_PCLMUL is not set

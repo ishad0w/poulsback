@@ -143,7 +143,7 @@ enum msvdx_status msvdx_message_decode(const uint8_t *input, size_t bytes,
 }
 
 void msvdx_proto_stamp_renders(uint8_t *renders, uint32_t count, uint32_t ptd, uint32_t context,
-                               uint32_t fence)
+                               uint32_t fence, uint32_t burst)
 {
     uint32_t i;
     for (i = 0; i < count; ++i) {
@@ -151,6 +151,10 @@ void msvdx_proto_stamp_renders(uint8_t *renders, uint32_t count, uint32_t ptd, u
         put32(r + MSVDX_RENDER_OFFSET_PTD, ptd);
         put32(r + MSVDX_RENDER_OFFSET_CONTEXT, context);
         put32(r + MSVDX_RENDER_OFFSET_FENCE, fence);
+        if (msvdx_render_interim(i, count, burst))
+            put32(r + MSVDX_RENDER_OFFSET_FLAGS,
+                  (le32(r + MSVDX_RENDER_OFFSET_FLAGS) & ~MSVDX_RENDER_FLAG_NO_RESPONSE) |
+                      MSVDX_RENDER_FLAG_HOST_INT);
     }
 }
 

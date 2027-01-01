@@ -6,11 +6,12 @@
 #include "poulsback_bo_uapi.h"
 #include "poulsback_exec_uapi.h"
 #include "poulsback_frame.h"
+#include "poulsback_gpu_caps.h"
 #include "poulsback_lost.h"
 #include "poulsback_refuse.h"
 #include "poulsback_selfcheck.h"
+#include "sgx_frame_core.h"
 #include <errno.h>
-#include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdbool.h>
@@ -29,9 +30,6 @@
 #define ALL_SLOTS (SLOTS + UTILITY_SLOTS)
 #define UTILITY_PDS_BYTES (POULSBACK_FRAME_GPU_PDS + 16384u)
 #define UTILITY_VERTEX_BYTES 16384u
-/* A slot or copy wait has no deadline: the kernel's job timeout completes a hung job with -EIO, and
- * a long healthy frame, or one behind other clients, is waited for. */
-#define WAIT_FOREVER INT64_MAX
 enum slot_buffer { PDS, VERTICES, LOAD_CODE, LOAD_OBJECT, CONT_CODE, CONT_OBJECT, SLOT_BUFFERS };
 static const uint32_t slot_class[SLOT_BUFFERS] = {
     POULSBACK_BO_CLASS_PDS,       POULSBACK_BO_CLASS_GENERAL, POULSBACK_BO_CLASS_CODE,
@@ -66,6 +64,7 @@ struct slot {
 struct poulsback_engine {
     int fd;
     uint32_t context;
+    struct poulsback_jobs jobs;
     /* each ring's next slot, and the open frame's slot, an index of slots */
     unsigned next, utility_next, open;
     struct slot slots[ALL_SLOTS];
@@ -106,7 +105,8 @@ struct poulsback_engine {
     unsigned outcome;
     /* the last job has the scratch in its depth attachment's place */
     bool depth_spared;
-    bool nostore_split;
+    enum sgx_use_core core;
+    bool nostore_split, has_2d;
     /* the kernel writes shader code (BO_CODE_WRITE); an older one lets the engine map it */
     bool kernel_writes_code;
     /* the test option POULSBACK_NO_CONTINUATION */
@@ -269,62 +269,45 @@ static bool not_queued(int error)
     }
 }
 
-/* A descriptor kept for the process, since a queued job whose sync-file cannot be exported at the
- * fd limit has an unknown owner and stops its context. The failed export runs again in its place.
- * -1 while it cannot be opened; a later export that succeeds takes it again. */
-static pthread_mutex_t reserve_lock = PTHREAD_MUTEX_INITIALIZER;
-static int reserve_fd = -1;
-static void reserve_take_locked(void)
+static int syncobj_make(int fd, uint32_t *handle)
 {
-    if (reserve_fd < 0)
-        __atomic_store_n(&reserve_fd, open("/dev/null", O_RDONLY | O_CLOEXEC), __ATOMIC_RELAXED);
-}
-static void reserve_take(void)
-{
-    pthread_mutex_lock(&reserve_lock);
-    reserve_take_locked();
-    pthread_mutex_unlock(&reserve_lock);
-}
-static void reserve_refill(void)
-{
-    if (__atomic_load_n(&reserve_fd, __ATOMIC_RELAXED) < 0)
-        reserve_take();
-}
-/* After a failed export: 0 with EXPORTED's fd, or the failure's negative errno. */
-static int export_reserved(int fd, struct drm_syncobj_handle *exported)
-{
-    int ret = -errno;
-    if (ret != -EMFILE && ret != -ENFILE)
-        return ret;
-    pthread_mutex_lock(&reserve_lock);
-    if (reserve_fd >= 0) {
-        close(reserve_fd);
-        __atomic_store_n(&reserve_fd, -1, __ATOMIC_RELAXED);
-        ret = drmIoctl(fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, exported) ? -errno : 0;
-        reserve_take_locked();
-    }
-    pthread_mutex_unlock(&reserve_lock);
-    return ret;
+    struct drm_syncobj_create sync = {0};
+    if (drmIoctl(fd, DRM_IOCTL_SYNCOBJ_CREATE, &sync))
+        return POULSBACK_REFUSED(-errno);
+    *handle = sync.handle;
+    return 0;
 }
 
-/* Submits a frame or a copy. An error that is not_queued leaves the owner as it was. Any other
- * error, or a failed export, leaves it OWNER_UNKNOWN, and the job is never submitted again. */
-static int publish_current(int fd, uint32_t syncobj, unsigned long request, void *job,
-                           unsigned *unknown, struct pipe_fence_handle **owner,
-                           enum ownership *used, struct pipe_fence_handle **completion,
+/* Submits a frame, or with TWOD a copy. JOB's *OUT becomes the owner's *SYNCOBJ, a new one when its
+ * last job, not known to have succeeded, keeps the old. An error that is not_queued leaves the owner
+ * as it was. Any other leaves it OWNER_UNKNOWN, with a fence that reads no syncobj, as that may still
+ * hold an older job's fence; the job is never submitted again. */
+static int publish_current(struct poulsback_engine *e, bool twod, uint32_t *syncobj, void *job,
+                           uint32_t *out, struct pipe_fence_handle **owner, enum ownership *used,
+                           struct pipe_fence_handle **completion,
                            enum poulsback_publication *publication, bool *rejected,
                            struct pipe_fence_handle **prepared)
 {
     struct pipe_fence_handle *next = *prepared;
-    int ret = next ? 0 : poulsback_fence_prepare_native(&next);
+    int status, ret = next ? 0 : poulsback_fence_prepare_native(&next);
     *rejected = false;
     if (ret)
         return ret;
-    if (drmIoctl(fd, request, job)) {
+    *prepared = next;
+    /* a SUBMIT refused after the change left the owner with its last job and the new syncobj */
+    if (*used == OWNER_IN_FLIGHT && !poulsback_fence_keeps_syncobj(*owner) &&
+        (poulsback_fence_completion(*owner, &status) || status != 1)) {
+        uint32_t fresh;
+        ret = syncobj_make(e->fd, &fresh);
+        if (ret)
+            return ret;
+        poulsback_fence_keep_syncobj(*owner);
+        *syncobj = fresh;
+    }
+    *out = *syncobj;
+    if (drmIoctl(e->fd, twod ? DRM_IOCTL_PB_SUBMIT_2D : DRM_IOCTL_PB_SUBMIT, job)) {
         ret = poulsback_lost_note(-errno);
         if (not_queued(ret)) {
-            if (!*prepared)
-                poulsback_fence_reference(&next, NULL);
             *rejected = ret == -EINVAL || ret == -ENOENT;
             return POULSBACK_REFUSED(ret);
         }
@@ -332,47 +315,31 @@ static int publish_current(int fd, uint32_t syncobj, unsigned long request, void
     *prepared = NULL;
     poulsback_fence_reference(owner, NULL);
     *owner = next;
-    *unknown += *used != OWNER_UNKNOWN;
-    *used = OWNER_UNKNOWN;
-    *publication = POULSBACK_PUBLICATION_MAY;
-    if (ret)
+    if (ret) {
+        __atomic_store_n(&e->jobs.counted, false, __ATOMIC_RELEASE);
+        e->unknown += *used != OWNER_UNKNOWN;
+        *used = OWNER_UNKNOWN;
+        *publication = POULSBACK_PUBLICATION_MAY;
         return POULSBACK_REFUSED(ret);
-    *publication = POULSBACK_PUBLICATION_CONFIRMED;
-    struct drm_syncobj_handle exported = {
-        .handle = syncobj, .flags = DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE, .fd = -1};
-    if (!drmIoctl(fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &exported))
-        reserve_refill();
-    else if ((ret = export_reserved(fd, &exported)))
-        return ret;
-    ret = poulsback_fence_bind_native(*owner, exported.fd);
-    if (ret)
-        return ret;
+    }
+    poulsback_fence_bind_job(next, &e->jobs, twod, *syncobj);
     *used = OWNER_IN_FLIGHT;
-    --*unknown;
-    poulsback_fence_reference(completion, *owner);
+    *publication = POULSBACK_PUBLICATION_CONFIRMED;
+    poulsback_fence_reference(completion, next);
     return 0;
 }
 
-/* *STATUS is 1 or the job's error: a running job is waited for without a deadline. */
-static int syncobj_status(int fd, uint32_t syncobj, enum ownership *used,
-                          struct pipe_fence_handle **completion, int *status)
+/* *STATUS is 1 or the job's error. The wait has no deadline: the kernel's job timeout completes a hung
+ * job with -EIO, and a long healthy frame, or one behind other clients, is waited for. */
+static int owner_status(enum ownership *used, struct pipe_fence_handle **completion, int *status)
 {
-    struct drm_syncobj_wait wait = {
-        .handles = (uintptr_t)&syncobj, .count_handles = 1, .timeout_nsec = WAIT_FOREVER};
-    int ret;
     if (!*used) {
         *status = 1;
         return 0;
     }
     if (*used == OWNER_UNKNOWN || !*completion)
         return -EIO;
-    ret = poulsback_fence_completion(*completion, status);
-    if (ret || *status)
-        goto done;
-    if (drmIoctl(fd, DRM_IOCTL_SYNCOBJ_WAIT, &wait))
-        return -errno;
-    ret = poulsback_fence_completion(*completion, status);
-done:
+    const int ret = poulsback_fence_wait_job(*completion, status);
     if (!ret && *status == 1) {
         *used = OWNER_IDLE;
         poulsback_fence_reference(completion, NULL);
@@ -382,10 +349,9 @@ done:
 /* COUNT: a job's -EIO is noted as a loss. The context's destroy does not count: it may read the
  * failure of a job the context never waited for, and a context created before that destroy would
  * report the loss. */
-static int syncobj_wait(int fd, uint32_t syncobj, enum ownership *used,
-                        struct pipe_fence_handle **completion, bool count)
+static int owner_wait(enum ownership *used, struct pipe_fence_handle **completion, bool count)
 {
-    int status, ret = syncobj_status(fd, syncobj, used, completion, &status);
+    int status, ret = owner_status(used, completion, &status);
     return ret           ? ret
            : status == 1 ? 0
            : status >= 0 ? -EBUSY
@@ -393,9 +359,9 @@ static int syncobj_wait(int fd, uint32_t syncobj, enum ownership *used,
                          : status;
 }
 
-static int slot_wait(int fd, struct slot *s, bool count)
+static int slot_wait(struct slot *s, bool count)
 {
-    return syncobj_wait(fd, s->syncobj, &s->used, &s->completion, count);
+    return owner_wait(&s->used, &s->completion, count);
 }
 
 /* Has the kernel write the changed code of E's buffers, each with one request. A buffer that fails
@@ -486,7 +452,7 @@ static int slots_idle(struct poulsback_engine *e, bool count)
 {
     int ret = 0;
     for (unsigned i = 0; !ret && i < ALL_SLOTS; i++)
-        ret = slot_wait(e->fd, &e->slots[i], count);
+        ret = slot_wait(&e->slots[i], count);
     return ret;
 }
 static int writer_idle(void *data)
@@ -497,7 +463,7 @@ static int writer_idle(void *data)
 static int idle_owned(struct poulsback_engine *e)
 {
     int ret = slots_idle(e, false);
-    return ret ? ret : syncobj_wait(e->fd, e->copy_syncobj, &e->copied, &e->copy_completion, false);
+    return ret ? ret : owner_wait(&e->copied, &e->copy_completion, false);
 }
 
 static void abort_owned(struct poulsback_engine *e)
@@ -512,11 +478,7 @@ static void abort_owned(struct poulsback_engine *e)
 static int slot_make(struct poulsback_engine *e, struct slot *s, const uint64_t bytes[SLOT_BUFFERS],
                      uint32_t flags, bool trial)
 {
-    struct drm_syncobj_create sync = {0};
-    if (drmIoctl(e->fd, DRM_IOCTL_SYNCOBJ_CREATE, &sync))
-        return POULSBACK_REFUSED(-errno);
-    s->syncobj = sync.handle;
-    int ret = 0;
+    int ret = syncobj_make(e->fd, &s->syncobj);
     for (unsigned b = 0; !ret && b < SLOT_BUFFERS; b++)
         ret = (trial ? bo_try : bo_alloc)(e, slot_class[b], bytes[b], flags, &s->bo[b]);
     return ret;
@@ -652,7 +614,8 @@ static int storage_make(struct poulsback_engine *e)
         return POULSBACK_REFUSED(-errno);
     e->nostore_split = info.features & POULSBACK_BO_FEATURE_NOSTORE_SPLIT;
     e->kernel_writes_code = info.features & POULSBACK_BO_FEATURE_CODE_WRITE;
-    ret = poulsback_frame_writer_create(&ops, &e->writer);
+    e->jobs.counted = info.features & POULSBACK_BO_FEATURE_CONTEXT_STATUS;
+    ret = poulsback_frame_writer_create(&ops, e->core, &e->writer);
     return ret ? ret : slot_make(e, &e->slots[0], slot_bytes[0], retried_flags(e), !e->wait_next);
 }
 static void storage_free(struct poulsback_engine *e)
@@ -674,9 +637,18 @@ int poulsback_engine_create_reclaiming(int fd, void (*reclaim)(void *data), void
     int ret = -ENOMEM;
     if (!e)
         return ret;
-    e->fd = fd;
+    e->fd = e->jobs.drm = fd;
     e->withhold_continuation = no_continuation();
-    reserve_take();
+    poulsback_fence_reserve_fd();
+    {
+        uint32_t caps;
+        ret = poulsback_gpu_caps(fd, &e->core, &caps);
+        if (ret) {
+            ret = POULSBACK_REFUSED(ret);
+            goto fail;
+        }
+        e->has_2d = caps & POULSBACK_GPU_CAP_2D;
+    }
     /* As for a frame's BOs, the kernel first refuses without a wait. Refused also after the
      * reclaims, the context's creation fails, rather than its draws later. */
     ret = storage_make(e);
@@ -692,14 +664,9 @@ int poulsback_engine_create_reclaiming(int fd, void (*reclaim)(void *data), void
     if (ret)
         goto fail;
     e->frames = 1;
-    {
-        struct drm_syncobj_create sync = {0};
-        if (drmIoctl(fd, DRM_IOCTL_SYNCOBJ_CREATE, &sync)) {
-            ret = POULSBACK_REFUSED(-errno);
-            goto fail;
-        }
-        e->copy_syncobj = sync.handle;
-    }
+    ret = syncobj_make(fd, &e->copy_syncobj);
+    if (ret)
+        goto fail;
     if (drmIoctl(fd, DRM_IOCTL_PB_CONTEXT_CREATE, &request)) {
         static bool full;
         ret = poulsback_lost_note(-errno);
@@ -712,7 +679,7 @@ int poulsback_engine_create_reclaiming(int fd, void (*reclaim)(void *data), void
                             "(-ENOSPC)\n");
         goto fail;
     }
-    e->context = request.handle;
+    e->context = e->jobs.context = request.handle;
     pthread_mutex_lock(&registry_lock);
     e->registry_next = registry;
     registry = e;
@@ -739,12 +706,11 @@ int poulsback_engine_destroy(struct poulsback_engine *e, int *status)
     engine_unlink(e); /* no reclaim trims it from here on */
     /* The buffers are shared across slots, so one job without a successful end keeps them all. */
     for (unsigned i = 0; i < ALL_SLOTS; i++) {
-        ret = syncobj_status(e->fd, e->slots[i].syncobj, &e->slots[i].used, &e->slots[i].completion,
-                             status);
+        ret = owner_status(&e->slots[i].used, &e->slots[i].completion, status);
         if (ret || *status != 1)
             return ret;
     }
-    ret = syncobj_status(e->fd, e->copy_syncobj, &e->copied, &e->copy_completion, status);
+    ret = owner_status(&e->copied, &e->copy_completion, status);
     if (ret || *status != 1)
         return ret;
     if (e->writer)
@@ -806,7 +772,6 @@ static int submit(struct poulsback_engine *e, struct slot *s, struct poulsback_f
         .ta_regs = (uintptr_t)j->ta,
         .raster_reg_count = j->raster_count,
         .raster_regs = (uintptr_t)j->raster,
-        .out_syncobj = s->syncobj,
         .query_bo = e->query_mask ? j->bo_count : 0,
         .query_offset = e->query_mask ? e->query_slot * 32u : 0,
         .query_mask = e->query_mask,
@@ -815,9 +780,8 @@ static int submit(struct poulsback_engine *e, struct slot *s, struct poulsback_f
         .mask_stencil = j->mask_stencil};
     if (j->mask_cut)
         job.flags |= POULSBACK_SUBMIT_DRAW_MASK_CUT;
-    return publish_current(e->fd, s->syncobj, DRM_IOCTL_PB_SUBMIT, &job, &e->unknown,
-                           &s->completion, &s->used, completion, publication, &e->rejected,
-                           &e->prepared_frame);
+    return publish_current(e, false, &s->syncobj, &job, &job.out_syncobj, &s->completion, &s->used,
+                           completion, publication, &e->rejected, &e->prepared_frame);
 }
 
 int poulsback_engine_publication_prepare(struct poulsback_engine *e, bool copy)
@@ -835,7 +799,7 @@ static int depth_bo_replace(struct poulsback_engine *e, struct poulsback_frame_b
     struct poulsback_frame_bo next = {0};
     int ret = 0;
     for (unsigned i = 0; !ret && i < ALL_SLOTS; i++)
-        ret = slot_wait(e->fd, &e->slots[i], true);
+        ret = slot_wait(&e->slots[i], true);
     if (ret)
         return ret;
     *made = bo_alloc(e, POULSBACK_BO_CLASS_DEPTH, bytes, retried_flags(e), &next);
@@ -878,6 +842,8 @@ static int mask_ready_owned(struct poulsback_engine *e, uint32_t width, uint32_t
 {
     if (!e)
         return -EINVAL;
+    if (sgx_frame_core_of(e->core)->mask_in_depth)
+        return 0;
     const uint64_t bytes = mask_bytes(width, height);
     if (e->mask.size >= bytes)
         return 0;
@@ -895,7 +861,7 @@ static void mask_job(const struct poulsback_engine *e, struct poulsback_frame_jo
     job->mask_bo = job->mask_stencil = 0;
     if (!job->mask_cut)
         return;
-    const uint32_t pitch = poulsback_frame_job_zls_pitch(job);
+    const uint32_t pitch = job->zs_pitch;
     const uint64_t depth = mask_depth_bytes(pitch, job->height);
     if (!e->mask.handle || e->mask.size < mask_bytes(pitch, job->height) ||
         (e->mask.gpu_va ^ depth_va) >> 28 ||
@@ -913,9 +879,9 @@ static void mask_job(const struct poulsback_engine *e, struct poulsback_frame_jo
 static int mask_pending(struct poulsback_engine *e)
 {
     struct poulsback_frame_job *job = &e->pending;
-    if (!job->mask_cut || job->mask_bo)
+    if (!job->mask_cut || job->mask_bo || sgx_frame_core_of(e->core)->mask_in_depth)
         return 0;
-    const uint64_t bytes = mask_bytes(poulsback_frame_job_zls_pitch(job), job->height);
+    const uint64_t bytes = mask_bytes(job->zs_pitch, job->height);
     const int made = e->mask.size >= bytes ? 0 : mask_make(e, bytes);
     if (!made)
         mask_job(e, job, e->pending_depth_va, true);
@@ -946,11 +912,10 @@ static int grow_depth(struct poulsback_engine *e, uint64_t bytes, bool optional)
 }
 /* Sizes the scratch at a frame's first operation: for its own depth without an attachment, or to
  * the size a Z-free part last lacked. The latter never while a chain holds the scratch. */
-static int scratch_depth(struct poulsback_engine *e, const poulsback_frame_shape *shape)
+static int scratch_depth(struct poulsback_engine *e, const struct poulsback_frame_shape *shape)
 {
-    const struct sgx535_window_mesh_request *m = &shape->scene.foreground;
     if (shape->no_depth)
-        return grow_depth(e, poulsback_frame_depth_bytes(m->width, m->height), false);
+        return grow_depth(e, poulsback_frame_depth_bytes(shape->width, shape->height), false);
     if (e->depth_in_scratch || poulsback_frame_open(e->writer) || e->zfree_need <= e->depth.size ||
         e->zfree_need <= e->zfree_failed)
         return 0;
@@ -1130,7 +1095,7 @@ static int frame_open(struct poulsback_engine *e, bool utility)
         e->pending_valid = false; /* a refused frame that was kept is given up */
         e->mask_failed = 0;
         e->local_count = 0;
-        int ret = slot_wait(e->fd, s, true);
+        int ret = slot_wait(s, true);
         if (ret)
             return ret;
         witnesses_read(e, s);
@@ -1145,20 +1110,20 @@ static int frame_open(struct poulsback_engine *e, bool utility)
     }
     return 0;
 }
-static int draw_owned(struct poulsback_engine *e, const poulsback_frame_shape *shape,
+static int draw_owned(struct poulsback_engine *e, const struct poulsback_frame_shape *shape,
                       const struct poulsback_frame_vertices *vertices)
 {
     int ret = frame_open(e, false);
     return ret ? ret : poulsback_frame_draw(e->writer, shape, vertices);
 }
-static int draw_gpu_owned(struct poulsback_engine *e, const poulsback_frame_shape *shape,
+static int draw_gpu_owned(struct poulsback_engine *e, const struct poulsback_frame_shape *shape,
                           const struct poulsback_frame_gpu_draw *draw)
 {
     int ret = frame_open(e, false);
     return ret ? ret : poulsback_frame_draw_gpu(e->writer, shape, draw);
 }
 static int draw_gpu_pair_owned(struct poulsback_engine *e,
-                               const poulsback_frame_shape *const shape[2],
+                               const struct poulsback_frame_shape *const shape[2],
                                const struct poulsback_frame_gpu_draw draw[2])
 {
     int ret = frame_open(e, false);
@@ -1309,6 +1274,10 @@ uint32_t poulsback_engine_draws(const struct poulsback_engine *e)
 {
     return poulsback_frame_draws(e->writer);
 }
+uint32_t poulsback_engine_state_builds(const struct poulsback_engine *e)
+{
+    return poulsback_frame_state_builds(e->writer);
+}
 
 static bool unknown_owner(const struct poulsback_engine *e)
 {
@@ -1408,6 +1377,7 @@ static bool zfree_depth(const struct poulsback_engine *e,
     out->no_depth_load = true;
     out->no_depth_store = true;
     out->tiled = false;
+    out->stencil_at = 0; /* the scratch has room for depth, and the frame uses no stencil */
     return true;
 }
 /* A region renders only in a job that loads no depth or stencil and is not in a split chain, whose
@@ -1475,12 +1445,13 @@ static int engine_submit(struct poulsback_engine *e, const struct poulsback_engi
             target->format, .region_width = region ? target->region_width : 0,
             .region_height = region ? target->region_height : 0,
             .region_x = region ? target->region_x : 0, .region_y = region ? target->region_y : 0,
-            .level_width = target->level_width, .level_height = target->level_height},
-        &(struct poulsback_frame_buffer){depth->handle, depth->stride, depth->gpu_va, depth->size,
-                                         .no_depth_load = depth->no_depth_load,
-                                         .no_depth_store = depth->no_depth_store,
-                                         .nostore_split = e->nostore_split, .tiled = depth->tiled,
-                                         .chain = job_chain(e, split, &chain)},
+            .level_width = target->level_width, .level_height = target->level_height,
+            .column = target->column},
+        &(struct poulsback_frame_buffer){
+            depth->handle, depth->stride, depth->gpu_va, depth->size,
+            .no_depth_load = depth->no_depth_load, .no_depth_store = depth->no_depth_store,
+            .nostore_split = e->nostore_split, .tiled = depth->tiled,
+            .stencil_at = depth->stencil_at, .chain = job_chain(e, split, &chain)},
         &job);
     /* the writer renders a region it does not admit at the whole extent */
     if (!ret && target->region_width) {
@@ -1491,9 +1462,9 @@ static int engine_submit(struct poulsback_engine *e, const struct poulsback_engi
     }
     if (!ret && zfree_asked)
         e->outcome |= POULSBACK_ENGINE_ZFREE | (zfree_taken ? 0u : POULSBACK_ENGINE_ZFREE_KEPT);
-    /* the job's ZLS pitch may be wider than the extent that its first cut asked for */
+    /* the job's depth pitch may be wider than the extent that its first cut asked for */
     if (!ret && target->mask_cut && !job.raster_only) {
-        const int made = mask_ready_owned(e, poulsback_frame_job_zls_pitch(&job), job.height);
+        const int made = mask_ready_owned(e, job.zs_pitch, job.height);
         if (made < 0)
             ret = made;
     }
@@ -1501,6 +1472,32 @@ static int engine_submit(struct poulsback_engine *e, const struct poulsback_engi
         mask_job(e, &job, depth->gpu_va, target->mask_cut);
     e->pending_depth_va = depth->gpu_va;
     return ret ? ret : submit_job(e, &e->slots[e->open], &job, split, completion, publication);
+}
+static int submit_copy_owned(struct poulsback_engine *e, const struct poulsback_frame_copy *copy,
+                             const struct poulsback_engine_buffer *target,
+                             struct pipe_fence_handle **completion,
+                             enum poulsback_publication *publication)
+{
+    struct poulsback_frame_job job;
+    if (poulsback_frame_open(e->writer) || e->pending_valid || e->depth_in_scratch)
+        return -EINVAL;
+    *completion = NULL;
+    *publication = POULSBACK_PUBLICATION_NOT;
+    e->rejected = false, e->outcome = 0u;
+    e->depth_spared = false;
+    if (unknown_owner(e))
+        return -EIO;
+    int ret = frame_open(e, false);
+    if (!ret)
+        ret = poulsback_frame_end_copy(
+            e->writer, copy,
+            &(struct poulsback_frame_buffer){target->handle, target->stride, target->gpu_va,
+                                             target->size, target->twiddled, target->format},
+            &job);
+    if (ret)
+        return ret;
+    mask_job(e, &job, 0, false);
+    return submit_job(e, &e->slots[e->open], &job, false, completion, publication);
 }
 bool poulsback_engine_rejected(const struct poulsback_engine *e)
 {
@@ -1523,6 +1520,14 @@ bool poulsback_engine_depth_spared(const struct poulsback_engine *e)
 bool poulsback_engine_nostore_split(const struct poulsback_engine *e)
 {
     return e->nostore_split;
+}
+enum sgx_use_core poulsback_engine_core(const struct poulsback_engine *e)
+{
+    return e->core;
+}
+bool poulsback_engine_has_2d(const struct poulsback_engine *e)
+{
+    return e->has_2d;
 }
 
 int poulsback_engine_query(struct poulsback_engine *e, uint8_t mask, uint32_t slot)
@@ -1560,6 +1565,8 @@ static int copy_owned(struct poulsback_engine *e, const struct poulsback_engine_
     *publication = POULSBACK_PUBLICATION_NOT;
     if (e->copied == OWNER_UNKNOWN)
         return -EIO;
+    if (!e->has_2d)
+        return -EOPNOTSUPP;
     /* The kernel refuses two views of one BO, and copies a surface onto itself as if through a
      * temporary. */
     if (copy->fills > POULSBACK_ENGINE_FILLS)
@@ -1584,29 +1591,27 @@ static int copy_owned(struct poulsback_engine *e, const struct poulsback_engine_
                                       .op_count = copy->fills ? copy->fills : 1u,
                                       .bos = (uintptr_t)bos,
                                       .surfaces = (uintptr_t)surfaces,
-                                      .ops = (uintptr_t)ops,
-                                      .out_syncobj = e->copy_syncobj};
+                                      .ops = (uintptr_t)ops};
     bool rejected;
-    return publish_current(e->fd, e->copy_syncobj, DRM_IOCTL_PB_SUBMIT_2D, &job, &e->unknown,
-                           &e->copy_completion, &e->copied, completion, publication, &rejected,
-                           &e->prepared_copy);
+    return publish_current(e, true, &e->copy_syncobj, &job, &job.out_syncobj, &e->copy_completion,
+                           &e->copied, completion, publication, &rejected, &e->prepared_copy);
 }
 
 /* The owner's calls that reach its writer or slots claim the engine against the CODE reclaim. */
-int poulsback_engine_draw(struct poulsback_engine *e, const poulsback_frame_shape *shape,
+int poulsback_engine_draw(struct poulsback_engine *e, const struct poulsback_frame_shape *shape,
                           const struct poulsback_frame_vertices *vertices)
 {
     engine_enter(e);
     return engine_left(e, draw_owned(e, shape, vertices));
 }
-int poulsback_engine_draw_gpu(struct poulsback_engine *e, const poulsback_frame_shape *shape,
+int poulsback_engine_draw_gpu(struct poulsback_engine *e, const struct poulsback_frame_shape *shape,
                               const struct poulsback_frame_gpu_draw *draw)
 {
     engine_enter(e);
     return engine_left(e, draw_gpu_owned(e, shape, draw));
 }
 int poulsback_engine_draw_gpu_pair(struct poulsback_engine *e,
-                                   const poulsback_frame_shape *const shape[2],
+                                   const struct poulsback_frame_shape *const shape[2],
                                    const struct poulsback_frame_gpu_draw draw[2])
 {
     engine_enter(e);
@@ -1658,6 +1663,12 @@ int poulsback_engine_load(struct poulsback_engine *e, bool sampled)
     engine_enter(e);
     return engine_left(e, load_owned(e, sampled));
 }
+void poulsback_engine_offset(struct poulsback_engine *e, const uint32_t words[3])
+{
+    engine_enter(e);
+    poulsback_frame_offset(e->writer, words);
+    engine_leave(e);
+}
 void poulsback_engine_utility(struct poulsback_engine *e, bool utility)
 {
     engine_enter(e);
@@ -1703,6 +1714,17 @@ int poulsback_engine_submit_split(struct poulsback_engine *e,
                                   enum poulsback_publication *publication)
 {
     return submit_locked(e, target, depth, true, completion, publication);
+}
+int poulsback_engine_submit_copy(struct poulsback_engine *e,
+                                 const struct poulsback_frame_copy *copy,
+                                 const struct poulsback_engine_buffer *target,
+                                 struct pipe_fence_handle **completion,
+                                 enum poulsback_publication *publication)
+{
+    if (!e || !copy || !target || !completion || !publication)
+        return -EINVAL;
+    engine_enter(e);
+    return engine_left(e, submit_copy_owned(e, copy, target, completion, publication));
 }
 int poulsback_engine_copy(struct poulsback_engine *e, const struct poulsback_engine_image *dst,
                           const struct poulsback_engine_image *src,

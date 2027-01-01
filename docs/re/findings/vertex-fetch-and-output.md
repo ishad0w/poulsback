@@ -55,7 +55,8 @@ The task encoder sets DOUTU1 bit 26 from that flag and splits the temporary coun
 bits 31:27 and DOUTU2 bits 3:0. Invalid-instance program-counter behavior remains unresolved.
 
 [Matched source profile](../sources.md#linux-emgd-18),
-[project compiler and task encoder](../../../src/compiler/vertex.c) and
+[project compiler](../../../src/compiler/vertex.c),
+[its task encoder](../../../src/compiler/sgx535_vertex_pds.c) and
 [host fixture](../../../tests/unit/test_sgx535_vertex.c).
 
 ## Per-instance mode with a second phase
@@ -120,7 +121,7 @@ clipped edges; its per-draw clamp is 1e−7, distinct from the 1e−6 global reg
 
 These captures establish the selected state and output convention (B).
 The project's [MTE state](../../../src/raster/sgx535_mte_state.h) and
-[index stream](../../../src/raster/poulsback_frame_gpu.c) represent the
+[index stream](../../../src/raster/sgx535_frame_emit.c) represent the
 coupled orientation and provoking-vertex choices (S). Edge ties
 ([HW-RASTER-007](../register.md#hw-raster-007--edge-tie-rule)) and unequal-W interpolation
 ([HW-RASTER-H002](../register.md#hw-raster-h002)) have their own measurements.

@@ -37,14 +37,17 @@ static void harvest(struct poulsback_context *c, uint32_t slot)
     c->base.screen->fence_reference(c->base.screen, &f->fence, NULL);
 }
 
-/* 1: signalled; 0: not yet; negative: failed, its counts never become readable. */
+/* 1: signalled; 0: not yet, never after WAIT; negative: its counts never become readable. */
 static int frame_state(struct poulsback_context *c, uint32_t slot, bool wait)
 {
     struct poulsback_query_frame *f = &c->query_frames[slot];
     if (!f->fence)
         return 1;
-    const bool finished = c->base.screen->fence_finish(c->base.screen, &c->base, f->fence,
-                                                       wait ? OS_TIMEOUT_INFINITE : 0);
+    if (wait) {
+        const int error = poulsback_fence_wait(c->base.screen, f->fence);
+        return error ? error : 1;
+    }
+    const bool finished = c->base.screen->fence_finish(c->base.screen, &c->base, f->fence, 0);
     const int e = poulsback_fence_error(f->fence);
     return e ? e : finished;
 }

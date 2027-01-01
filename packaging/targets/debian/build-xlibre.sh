@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 # SPDX-License-Identifier: MIT
 
-# Build the pinned XLibre server and its libinput driver as Debian i386 packages,
-# and stage the ABI 28 SDK the XLibre DDX builds against.
+# Build the pinned XLibre server and its libinput driver as packages of this Debian's
+# architecture, and stage the ABI 28 SDK the XLibre DDX builds against.
 # Usage: build-xlibre.sh <sources-dir> <out-dir> <jobs> <server-version> <input-version>
 # Output: <out>/debs/*.deb and <out>/sdk/usr/{include,lib/pkgconfig}.
 set -eu
@@ -15,6 +15,8 @@ ver=$4
 in_ver=$5
 recipe=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 debpkg="python3 -I -B $recipe/../../tools/debpkg.py"
+arch=$(dpkg --print-architecture)
+libdir=usr/lib/$(dpkg-architecture -q DEB_HOST_MULTIARCH)
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT HUP INT TERM
 mkdir -p "$out/debs"
@@ -62,7 +64,7 @@ fi
 cat > "$root/DEBIAN/control" <<EOF
 Package: xserver-xlibre-core
 Version: $ver
-Architecture: i386
+Architecture: $arch
 $maintainer
 Section: x11
 Priority: optional
@@ -81,18 +83,18 @@ $debpkg "$root" "$out/debs" --copyright "$server_notices"
 # does not ship them, so the development package exists only where it installs.
 if test -z "${own_protocols:-}"; then
     droot=$work/pkg-dev
-    mkdir -p "$droot/DEBIAN" "$droot/usr/include" "$droot/usr/lib/i386-linux-gnu" \
+    mkdir -p "$droot/DEBIAN" "$droot/usr/include" "$droot/$libdir" \
         "$droot/usr/share/lintian/overrides"
     cp -a "$dest/usr/include/xorg" "$droot/usr/include/"
     # Multiarch pkg-config directory, as Debian's xserver-xorg-dev.
-    cp -a "$dest/usr/lib/pkgconfig" "$droot/usr/lib/i386-linux-gnu/"
+    cp -a "$dest/usr/lib/pkgconfig" "$droot/$libdir/"
     # The server's own Cflags, as in Debian's xorg-server.pc: drivers build with hidden visibility.
     echo 'xserver-xlibre-dev: pkg-config-bad-directive -fvisibility=hidden *' \
         > "$droot/usr/share/lintian/overrides/xserver-xlibre-dev"
     cat > "$droot/DEBIAN/control" <<EOF
 Package: xserver-xlibre-dev
 Version: $ver
-Architecture: i386
+Architecture: $arch
 $maintainer
 Section: x11
 Priority: optional
@@ -115,7 +117,7 @@ find "$iroot" -name '*.la' -delete
 cat > "$iroot/DEBIAN/control" <<EOF
 Package: xserver-xlibre-input-libinput
 Version: $in_ver
-Architecture: i386
+Architecture: $arch
 $maintainer
 Section: x11
 Priority: optional
