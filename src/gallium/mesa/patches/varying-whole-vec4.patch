@@ -1,0 +1,105 @@
+Description: nir_opt_varyings packs the inputs of a fragment shader without a gap in the order of their locations, so a vec4 behind a vec3 lies in two slots. An option lets a driver ask for the slots of vec4s read whole first.
+Forwarded: no
+--- a/src/compiler/nir/nir_opt_varyings.c
++++ b/src/compiler/nir/nir_opt_varyings.c
+@@ -5363,6 +5363,63 @@
+                    color_channel_rotate, progress);
+ }
+ 
++/* The number of slots the FS reads. Compaction takes no more, in any order, or
++ * one more where code motion has put a value of another qualifier into a slot.
++ */
++static unsigned
++fs_num_input_slots(struct linkage_info *linkage)
++{
++   unsigned num = 0;
++
++   for (unsigned i = 0; i < NUM_TOTAL_VARYING_SLOTS; i++) {
++      unsigned num_slots = 0;
++
++      for (unsigned c = 0; c < 8; c++) {
++         struct scalar_slot *slot = &linkage->slot[i * 8 + c];
++
++         if (!list_is_empty(&slot->consumer.loads))
++            num_slots = MAX2(num_slots, slot->num_slots);
++      }
++      num += num_slots;
++   }
++   return num;
++}
++
++/* Assign slots to those inputs of the mask that fill a vec4, and take them out
++ * of the mask.
++ *
++ * Indirectly-indexed inputs are in no mask and stay where they are. Components
++ * they leave free are filled first, so beside them a vec4 can still be split.
++ */
++static void
++fs_assign_whole_vec4s(struct linkage_info *linkage,
++                      BITSET_WORD *assigned_mask,
++                      uint8_t assigned_fs_vec4_type[NUM_TOTAL_VARYING_SLOTS],
++                      BITSET_WORD *interp_mask,
++                      enum fs_vec4_type fs_vec4_type,
++                      nir_opt_varyings_progress *progress)
++{
++   BITSET_DECLARE(vec4s, NUM_SCALAR_SLOTS);
++   BITSET_ZERO(vec4s);
++
++   for (unsigned i = 0; i < NUM_TOTAL_VARYING_SLOTS; i++) {
++      /* A 32-bit component sets the bit of its low half only. */
++      if (BITSET_GET_RANGE_INSIDE_WORD(interp_mask, i * 8, i * 8 + 7) == 0x55 &&
++          !is_interpolated_color(linkage, i * 8)) {
++         for (unsigned c = 0; c < 8; c += 2) {
++            BITSET_SET(vec4s, i * 8 + c);
++            BITSET_CLEAR(interp_mask, i * 8 + c);
++         }
++      }
++   }
++   if (BITSET_IS_EMPTY(vec4s))
++      return;
++
++   fs_assign_slots(linkage, assigned_mask, assigned_fs_vec4_type, vec4s,
++                   fs_vec4_type, 2, NUM_SCALAR_SLOTS, false, false, 0,
++                   progress);
++}
++
+ /**
+  * Same as fs_assign_slot_groups, but don't mix different interpolation
+  * qualifiers in the same vec4.
+@@ -5599,6 +5656,17 @@
+                                linkage->convergent16_mask, NULL,
+                                FS_VEC4_TYPE_INTERP_FP16, slot_size_16bit, false, 0, progress);
+       } else {
++         if (fs_num_input_slots(linkage) <=
++             linkage->consumer_builder.shader->options->max_fs_inputs_keep_vec4s) {
++            for (unsigned i = 0; i < NUM_INTERP_QUALIFIERS; i++) {
++               fs_assign_whole_vec4s(linkage, assigned_mask,
++                                     assigned_fs_vec4_type,
++                                     linkage->interp_fp32_qual_masks[i],
++                                     FS_VEC4_TYPE_INTERP_FP32_PERSP_PIXEL + i,
++                                     progress);
++            }
++         }
++
+          /* Basically the same as above. */
+          fs_assign_slot_groups_separate_qual(
+             linkage, assigned_mask, assigned_fs_vec4_type,
+--- a/src/compiler/nir/nir_shader_compiler_options.h
++++ b/src/compiler/nir/nir_shader_compiler_options.h
+@@ -945,6 +945,16 @@
+    nir_io_options io_options;
+ 
+    /**
++    * nir_opt_varyings gives the interpolated 32-bit FS inputs that are read as
++    * whole vec4s their slots before all others, so that compaction doesn't
++    * split such a vec4 over 2 slots, if the FS reads at most this many input
++    * slots before compaction. That also bounds the slots of a shader in which
++    * the driver finds more components unused later. 0 turns it off. It has no
++    * effect with nir_io_has_flexible_input_interpolation_except_flat.
++    */
++   unsigned max_fs_inputs_keep_vec4s;
++
++   /**
+     * Bit mask of nir_lower_packing_op to skip lowering some nir ops in
+     * nir_lower_packing().
+     */

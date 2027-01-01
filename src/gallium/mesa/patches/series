@@ -35,3 +35,4 @@ whole-screen-swap.patch
 display-list-pool.patch
 texture-gradients.patch
 vertex-buffer-mapped.patch
+varying-whole-vec4.patch

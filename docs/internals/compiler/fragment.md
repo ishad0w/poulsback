@@ -2395,6 +2395,9 @@ one by rotating each triangle's indices.
 The draw supplies uniforms, literals, orientation/facing, texture and
 feedback constants. COL0 uses the current vertex/PBE channel convention.
 
+Mesa's link packs a program's varyings, those of four components first if the
+program reads at most five slots
+([varying-whole-vec4.patch](../../development/building.md#mesa)).
 The varyings take texture-coordinate slots in location order, except
 `gl_PointCoord`, which is the first (TC0, two components: the sprite
 coordinate the ISP fills,

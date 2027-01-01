@@ -1471,6 +1471,7 @@ the pinned Mesa contains that commit.
 | `display-list-pool.patch` | keeps one shared buffer of display lists for new lists, whatever memory size the driver reports | not-needed |
 | `texture-gradients.patch` | a texture read with the derivatives of its own coordinate becomes a plain read for a driver whose derivatives are one per quad, but not under a projector | no |
 | `vertex-buffer-mapped.patch` | keeps the buffer of `glBegin` vertices mapped from draw to draw | not-needed |
+| `varying-whole-vec4.patch` | an option of the varying packing that keeps a vec4 in one slot | no |
 
 The libglvnd build configures `poulsback` as the vendor and the sole Gallium driver. Alpine instead
 builds the system Mesa layout with the Poulsback driver and softpipe.
@@ -1751,6 +1752,19 @@ and each draw only flushes what it wrote. The map discards nothing. It waits whe
 for a refill without memory for new storage. With the option `force_gl_map_buffer_synchronized` every
 map waits for the GPU, and the buffer is unmapped for each draw as before. Fixture
 `poulsback-buffer-writes`.
+
+`varying-whole-vec4.patch` (`nir_opt_varyings.c`) adds the option `max_fs_inputs_keep_vec4s`, which the
+driver sets for fragment shaders. Mesa packs the components of a linked program's varyings without a
+gap, in the order of their locations, so a colour declared after a `vec2` and a `float` lay in two
+slots: the program iterated both and had no [byte form](../internals/compiler/fragment.md#byte-forms)
+for it. With the option the smooth varyings of which all four components are read and differ by vertex
+get their slots first, and the rest is packed after them. Mesa assigns as many slots as before: it
+reads no varying at a variable index for this driver. But it counts components as read that the driver
+drops after the packing, so a program with such vec4s can keep one varying or more beyond what it had.
+The option is therefore a number, the slots a program may read before the packing. The driver sets five
+of its ten, so that two back colours, a line stipple's coordinate and the two slots of SGX545's clip
+planes still fit; a program that reads more is packed in the old order.
+Fixture `poulsback-fs-nir` (`check_whole_colour`).
 
 GBM is limited by the system libgbm. When `poulsback_gbm.so` declines a device (no GPU screen, or
 `GBM_ALWAYS_SOFTWARE`) it prints one line
