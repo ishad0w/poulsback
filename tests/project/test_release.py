@@ -28,17 +28,14 @@ class ModuleVersion(unittest.TestCase):
 
     def makefile(self, release):
         with tempfile.TemporaryDirectory() as scratch:
-            stage = Path(scratch)
-            (stage / "Makefile").write_text("obj-m += poulsback.o\n")
-            self.builder["stage_module"](
-                stage, (), module_objects="", selfcheck=False, release=release
-            )
-            return (stage / "Makefile").read_text()
+            stage = Path(scratch) / "stage"
+            self.builder["stage_module"](stage, (), selfcheck=False, release=release)
+            return (stage / "build.mk").read_text()
 
     def test_staging_adds_the_version_only_when_given(self):
         self.assertNotIn("POULSBACK_RELEASE", self.makefile(None))
         self.assertIn(
-            "ccflags-y += -DPOULSBACK_RELEASE='\"0.20261220.3723\"'\n",
+            " -DPOULSBACK_RELEASE='\"0.20261220.3723\"'\n",
             self.makefile("0.20261220.3723"),
         )
         for version in ("git-0123abcd", "git-0123abcd-changed"):
@@ -58,7 +55,7 @@ class ModuleVersion(unittest.TestCase):
             and re.search(r"^MODULE_VERSION\(POULSBACK_RELEASE\);$", path.read_text(), re.M)
         ]
         self.assertEqual(declared, ["kernel/debug/sgx535_debug.c"])
-        self.assertIn("sgx535_debug.o", self.builder["MODULE_OBJECTS"].split())
+        self.assertIn("sgx535_debug.o", self.builder["module_objects"]())
 
     def test_the_package_build_passes_the_packages_version(self):
         calls = [
@@ -208,7 +205,7 @@ class ModuleVersion(unittest.TestCase):
             self.assertLessEqual(
                 {
                     "kernel/debug/sgx535_debug.c",
-                    f"{series}/gma500.patch",
+                    "kernel/gma500/psb_drv.c",
                     f"{series}/config/i686-pae.config",
                     "tools/build-kernel.py",
                 },

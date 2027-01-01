@@ -101,9 +101,10 @@ def main():
                     "/out/kernel",
                     "/out/packages",
                     str(renderer.load_spec()["kernel_uapi"]),
+                    build.ARCHITECTURES[target["arch"]].debian,
                 ],
                 "kernel-packages.log",
-                env=(build.source_date(receipt),),
+                env=(build.source_date(receipt), *build.target_env(target)),
             )
             build.package_debian(options, target, out, receipt)
             build.index_candidate(target, out, options.jobs)

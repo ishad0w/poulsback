@@ -12,12 +12,13 @@
 # The single-quoted code is the maintainer scripts', which expand it at install time.
 # shellcheck disable=SC2016
 set -eu
-test "$#" -eq 5
+test "$#" -eq 6
 release=$1
 version=$2
 payload=$3
 out=$4
 uapi=$5
+arch=$6
 case "$release" in ""|*[!a-zA-Z0-9.-]*) exit 2 ;; esac
 recipe=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 files=$recipe/../../files
@@ -32,6 +33,14 @@ case "$(cut -d. -f1 /etc/debian_version)" in
     12) moddir=lib/modules ;;
     *) moddir=usr/lib/modules ;;
 esac
+# Only one model has run an amd64 kernel (docs/development/building.md#debian-12-amd64): its
+# description says so.
+note=
+test "$arch" != amd64 || note='
+ .
+ This is the kernel for 64-bit systems. Only a Fujitsu STYLISTIC Q552 has
+ run it. Support for GMA 3600 and GMA 3650 is experimental. Keep
+ another kernel.'
 
 # Write one stock-style maintainer script that ends in its /etc/kernel hook directory.
 hook_script() {
@@ -60,7 +69,7 @@ cp -a "$payload/modules/$release" "$image/$moddir/"
 cat > "$image/DEBIAN/control" <<CONTROL
 Package: linux-image-$release
 Version: $version
-Architecture: i386
+Architecture: $arch
 Maintainer: Poulsback <repo@poulsback.in>
 Section: kernel
 Priority: optional
@@ -69,10 +78,10 @@ Suggests: grub-pc | extlinux
 Provides: poulsback-kernel-uapi (= $uapi)
 Breaks: $breaks
 Homepage: https://poulsback.in/
-Description: Linux $release for Intel GMA 500/600 netbooks
+Description: Linux $release for Intel GMA 500/600/3600/3650 netbooks
  Upstream Linux with the Poulsback GMA500 driver, installed in the stock
  Debian kernel layout. The boot loader and initramfs follow the system's
- /etc/kernel hooks.
+ /etc/kernel hooks.$note
 CONTROL
 # The kernel is built for Bonnell (MATOM) and refuses to boot without MOVBE: refuse the install
 # instead, with the userspace packages' check.
@@ -118,10 +127,14 @@ install -Dm755 "$files/initramfs/dracut-module-setup.sh" \
 sh "$files/notice/install.sh" "$early"
 sh "$files/cpu-power-control/install.sh" "$early"
 mkdir -p "$early/DEBIAN"
+# An amd64 kernel on an i386 system finds this package, which counts as i386 there.
+multi_arch=
+test "${POULSBACK_MULTI_ARCH:-}" != yes || multi_arch='
+Multi-Arch: foreign'
 cat > "$early/DEBIAN/control" <<CONTROL
 Package: poulsback-initramfs
 Version: $version
-Architecture: all
+Architecture: all$multi_arch
 Maintainer: Poulsback <repo@poulsback.in>
 Section: kernel
 Priority: optional
@@ -132,9 +145,9 @@ Description: Poulsback KMS driver in the initramfs, and its notices
  driver to the initramfs of each Poulsback kernel, so the display device
  exists before a display manager starts. Other kernels are left unchanged.
  .
- Its notices say at desktop login when a GMA 500/600 runs without the
- Poulsback driver (a stock kernel), and why system sleep is unavailable after
- the driver refused it.
+ Its notices say at desktop login when a GMA 500, 600 or 3600/3650 runs
+ without the Poulsback driver (a stock kernel), and why system sleep is
+ unavailable after the driver refused it.
 CONTROL
 {
     printf '#!/bin/sh\nset -e\n[ "$1" = configure ] || exit 0\n'
@@ -173,7 +186,7 @@ fi
 cat > "$headers/DEBIAN/control" <<CONTROL
 Package: linux-headers-$release
 Version: $version
-Architecture: i386
+Architecture: $arch
 Maintainer: Poulsback <repo@poulsback.in>
 Section: kernel
 Priority: optional
@@ -182,7 +195,7 @@ Recommends: gcc, make, libc6-dev
 Homepage: https://poulsback.in/
 Description: Header files for Linux $release
  Kernel headers and host tools for building external modules (DKMS) against
- Poulsback Linux $release.
+ Poulsback Linux $release.$note
 CONTROL
 hook_script headers postinst header_postinst.d '[ "$1" = configure ] || exit 0
 '

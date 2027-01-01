@@ -3,12 +3,12 @@
   "kernel": {
    "description": "Kernel module: engine, memory, GEM, microkernel, UAPI",
    "color": "b60205",
-   "paths": ["kernel/", "include/uapi/", "kernel/linux/*/gma500.patch"]
+   "paths": ["kernel/", "include/uapi/", "kernel/gma500/"]
   },
   "display": {
    "description": "DRM/KMS: modes, planes, overlay, HDMI, VGA",
    "color": "d93f0b",
-   "paths": ["kernel/display/", "kernel/linux/*/gma500.patch"]
+   "paths": ["kernel/display/", "kernel/gma500/"]
   },
   "mesa": {
    "description": "Gallium driver and its Mesa patches",

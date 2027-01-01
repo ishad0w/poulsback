@@ -5,6 +5,7 @@
 #include "poulsback_errsite.h"
 #include "poulsback_job.h"
 #include "poulsback_sgx_regs.h"
+#include "poulsback_vm_layout.h"
 #include "sgx535_engine_irq.h"
 #include "sgx535_spm.h"
 
@@ -36,8 +37,6 @@ _Static_assert(POULSBACK_MK_CHAIN_HEAD_QUADS + POULSBACK_MK_JOB_MAX_QUADS <= POU
 /* The image's PDS addresses (tools/check-mk.py) are in the page the layout maps there. */
 _Static_assert(POULSBACK_MK_PDS_SECONDARY_VA == POULSBACK_MK_PDS_VA,
 	       "MK image PDS base differs from the layout's PDS page");
-_Static_assert(POULSBACK_MK_RESIDENT_USE_BYTES > 4096U && POULSBACK_MK_RESIDENT_USE_BYTES <= 8192U,
-	       "mk resident USE code fills page 3 and runs into USE code page 2");
 _Static_assert(offsetof(struct poulsback_mk_ctrl_page, kicker) + sizeof(poulsback_mk_u32) -
 			       offsetof(struct poulsback_mk_ctrl_page, ring) <=
 		       64U,
@@ -47,10 +46,12 @@ _Static_assert(offsetof(struct poulsback_mk_ctrl_page, ta_notify_seq) -
 		       64U,
 	       "mk ta_notify_seq must live on its own 64-byte cache line");
 
-void poulsback_mk_init(struct poulsback_mk *state, void __iomem *regs, bool enabled)
+void poulsback_mk_init(struct poulsback_mk *state, void __iomem *regs,
+		       const struct poulsback_mk_image *image)
 {
 	state->regs = regs;
-	state->enabled = enabled;
+	state->image = image;
+	state->enabled = image;
 	mutex_init(&state->lock);
 	init_waitqueue_head(&state->wait);
 }
@@ -75,7 +76,7 @@ int poulsback_mk_alloc_pages(struct poulsback_mk *state)
 	u32 i;
 
 	for (i = 0; i < POULSBACK_MK_PAGES; i++) {
-		state->pages[i] = alloc_page(GFP_KERNEL | __GFP_DMA32 | __GFP_ZERO);
+		state->pages[i] = alloc_page(POULSBACK_VM_GFP | __GFP_ZERO);
 		if (!state->pages[i]) {
 			poulsback_mk_free_pages(state);
 			return -ENOMEM;
@@ -106,6 +107,8 @@ void poulsback_mk_link(struct poulsback_mk *state, struct page *directory)
 
 int poulsback_mk_rearm(struct poulsback_mk *state)
 {
+	const struct poulsback_mk_image *image = state->image;
+	const u32 first = min_t(u32, image->use_bytes, PAGE_SIZE);
 	struct poulsback_mk_ctrl_page *ctrl;
 	void __iomem *regs = state->regs;
 	void *use_mem, *pds_mem;
@@ -139,10 +142,10 @@ int poulsback_mk_rearm(struct poulsback_mk *state)
 	use_mem = page_address(state->pages[3]);
 	pds_mem = page_address(state->pages[4]);
 	ctrl = page_address(state->pages[5]);
-	memcpy(use_mem, poulsback_mk_resident_use, PAGE_SIZE);
-	memcpy(page_address(state->pages[POULSBACK_MK_USE2_PAGE]),
-	       poulsback_mk_resident_use + PAGE_SIZE, POULSBACK_MK_RESIDENT_USE_BYTES - PAGE_SIZE);
-	memcpy(pds_mem, poulsback_mk_resident_pds, POULSBACK_MK_RESIDENT_PDS_BYTES);
+	memcpy(use_mem, image->use, first);
+	memcpy(page_address(state->pages[POULSBACK_MK_USE2_PAGE]), image->use + first,
+	       image->use_bytes - first);
+	memcpy(pds_mem, image->pds, image->pds_bytes);
 	poulsback_mk_ctrl_init(ctrl);
 	state->kicker++;
 	ctrl->kicker = state->kicker;
@@ -163,8 +166,8 @@ int poulsback_mk_rearm(struct poulsback_mk *state)
 	writel(POULSBACK_MK_USE_CODE_BASE15_VAL, regs + POULSBACK_MK_REG_USE_CODE_BASE15);
 	writel(POULSBACK_MK_KICKER_VA, regs + POULSBACK_MK_REG_EVENT_KICKER);
 	writel(POULSBACK_MK_PDS_PRIMARY1_VA, regs + POULSBACK_MK_REG_EVENT_OTHER_PDS_EXEC);
-	writel(POULSBACK_MK_PDS_DATA_CHUNKS, regs + POULSBACK_MK_REG_EVENT_OTHER_PDS_DATA);
-	writel(POULSBACK_MK_EVENT_PDS_INFO_VAL, regs + POULSBACK_MK_REG_EVENT_OTHER_PDS_INFO);
+	writel(image->pds_chunks, regs + POULSBACK_MK_REG_EVENT_OTHER_PDS_DATA);
+	writel(image->pds_info, regs + POULSBACK_MK_REG_EVENT_OTHER_PDS_INFO);
 	writel(0U, regs + POULSBACK_MK_REG_EVENT_PDS_ENABLE);
 	(void)readl(regs + POULSBACK_MK_REG_EVENT_PDS_ENABLE);
 	writel(1U, regs + POULSBACK_MK_REG_EVENT_KICK);
@@ -185,7 +188,7 @@ int poulsback_mk_rearm(struct poulsback_mk *state)
 	if (state->lost) {
 		ret = -EIO;
 	} else {
-		writel(POULSBACK_MK_PDS_ENABLE_BASE, regs + POULSBACK_MK_REG_EVENT_PDS_ENABLE);
+		writel(image->events, regs + POULSBACK_MK_REG_EVENT_PDS_ENABLE);
 		(void)readl(regs + POULSBACK_MK_REG_EVENT_PDS_ENABLE);
 		state->ready = true;
 	}
@@ -197,8 +200,7 @@ unlock:
 
 static u32 mk_pds_base_mask(const struct poulsback_mk *state)
 {
-	return state->twod_host_fallback ? POULSBACK_MK_PDS_ENABLE_3D
-					 : POULSBACK_MK_PDS_ENABLE_BASE;
+	return state->image->events & ~(state->twod_host_fallback ? EV_TWOD_COMPLETE : 0U);
 }
 
 void poulsback_mk_disarm_locked(struct poulsback_mk *state)

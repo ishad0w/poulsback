@@ -84,6 +84,21 @@ static void psb_intel_lvds_centre(int size, int step, u16 *display, u16 *blank_s
 	*sync_end = *sync_start + sync;
 }
 
+/* The picture's width, or its height, on the panel. */
+static void psb_intel_lvds_centre_width(int size, struct drm_display_mode *adjusted)
+{
+	psb_intel_lvds_centre(size, 2, &adjusted->crtc_hdisplay, &adjusted->crtc_hblank_start,
+			      &adjusted->crtc_hblank_end, &adjusted->crtc_hsync_start,
+			      &adjusted->crtc_hsync_end);
+}
+
+static void psb_intel_lvds_centre_height(int size, struct drm_display_mode *adjusted)
+{
+	psb_intel_lvds_centre(size, 1, &adjusted->crtc_vdisplay, &adjusted->crtc_vblank_start,
+			      &adjusted->crtc_vblank_end, &adjusted->crtc_vsync_start,
+			      &adjusted->crtc_vsync_end);
+}
+
 /* Full aspect on Poulsbo: the active area shrinks to MODE's picture, centred
  * between borders of the border colour (LVDS border bit, psb_intel_crtc_program).
  * The panel fitter scales the pipe's source to that active area with the
@@ -95,16 +110,23 @@ static void psb_intel_lvds_centre(int size, int step, u16 *display, u16 *blank_s
 void psb_intel_lvds_keep_aspect(const struct drm_display_mode *mode,
 				struct drm_display_mode *adjusted)
 {
-	if (mode->hdisplay * adjusted->crtc_vdisplay < mode->vdisplay * adjusted->crtc_hdisplay)
-		psb_intel_lvds_centre(mode->hdisplay * adjusted->crtc_vdisplay / mode->vdisplay, 2,
-				      &adjusted->crtc_hdisplay, &adjusted->crtc_hblank_start,
-				      &adjusted->crtc_hblank_end, &adjusted->crtc_hsync_start,
-				      &adjusted->crtc_hsync_end);
+	int width = mode->hdisplay * adjusted->crtc_vdisplay;
+	int height = mode->vdisplay * adjusted->crtc_hdisplay;
+
+	if (width < height)
+		psb_intel_lvds_centre_width(width / mode->vdisplay, adjusted);
 	else
-		psb_intel_lvds_centre(mode->vdisplay * adjusted->crtc_hdisplay / mode->hdisplay, 1,
-				      &adjusted->crtc_vdisplay, &adjusted->crtc_vblank_start,
-				      &adjusted->crtc_vblank_end, &adjusted->crtc_vsync_start,
-				      &adjusted->crtc_vsync_end);
+		psb_intel_lvds_centre_height(height / mode->hdisplay, adjusted);
+}
+
+/* Center on Cedarview: the active area is MODE's picture, one pixel for one, so
+ * the fitter stays off, but for a side one pixel short of the panel's, which
+ * stays the panel's (gma_lvds_fitter). As for Full aspect the blank starts one
+ * border earlier. */
+void psb_intel_lvds_center(const struct drm_display_mode *mode, struct drm_display_mode *adjusted)
+{
+	psb_intel_lvds_centre_width(mode->hdisplay, adjusted);
+	psb_intel_lvds_centre_height(mode->vdisplay, adjusted);
 }
 
 /* A new scaling mode reaches the panel at a mode set: a changed value on a

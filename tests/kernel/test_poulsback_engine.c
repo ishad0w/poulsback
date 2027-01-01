@@ -49,7 +49,14 @@ __attribute__((format(printf, 1, 2))) static void log_err(const char *format, ..
 }
 #undef drm_err
 #define drm_err(dev, ...) ((void)(dev), log_err(__VA_ARGS__))
+#define drm_err_ratelimited drm_err
 
+#include "../../kernel/engine/poulsback_gpu.c"
+/* The driver logs an error's origin where the mark is evaluated: a job that goes well meets none. */
+#include "../../kernel/debug/poulsback_errsite.h"
+#undef POULSBACK_ERRSITE
+static unsigned errsites;
+#define POULSBACK_ERRSITE(err) (errsites++, (err))
 #include "../../kernel/engine/poulsback_engine.c"
 #include "../../kernel/engine/poulsback_mk.c"
 #include "../../kernel/memory/poulsback_vm.c"
@@ -214,6 +221,8 @@ void poulsback_job_release(struct poulsback_job *job)
 /* The register model: probe's values, the program barriers' events from
  * their kicks, acks that clear them, the 2D core's count and busy bit. */
 #define REG(off) model[(off) / 4]
+#define ENGINE_STATUS2_BIF_FAULT 0x10U
+#define SOFT_RESET_ALL_BUT_BIF 0x7eU /* the SGX535's */
 static u32 model[ENGINE_MMIO_BYTES / 4];
 struct mmio {
     u32 offset, value;
@@ -221,6 +230,9 @@ struct mmio {
 };
 #define MMIO_LOG 100000
 static struct mmio mmio_log[MMIO_LOG];
+/* Beside each entry: the clock before it, and whether debugfs asked. */
+static u64 mmio_at[MMIO_LOG];
+static bool mmio_debugfs[MMIO_LOG], debugfs_reads;
 static unsigned mmio_n, mmio_writes, twod_port_words, twod_busy_reads, tpc_flush_reads,
     usse_busy_reads;
 /* test_action_waits: a register no model touches, its bit late by that many reads. */
@@ -263,6 +275,8 @@ static void mmio_note(u32 offset, u32 value, bool write)
     CHECK(!model_off);
     if (mmio_n == MMIO_LOG)
         abort();
+    mmio_at[mmio_n] = engine_clock_ns;
+    mmio_debugfs[mmio_n] = debugfs_reads;
     mmio_log[mmio_n++] = (struct mmio){offset, value, write};
     mmio_writes += write;
 }
@@ -271,7 +285,12 @@ static void mmio_note(u32 offset, u32 value, bool write)
  * of reset, RESET_FAULTS more faults come, one per reset cycle. */
 static bool reset_model;
 static unsigned reset_faults, reset_drained;
-static u32 reset_fault_addr;
+static u32 reset_fault_addr, reset_fault_stat = 0x4020U;
+static struct psb_ops chip_ops;
+static bool all_but_bif_reset(u32 reset)
+{
+    return reset == (chip_ops.gpu->soft_reset & ~1U);
+}
 static bool reset_on_pd(void)
 {
     const struct poulsback_engine *e = READ_ONCE(engine);
@@ -302,12 +321,17 @@ static u32 state_op_bit(u32 op)
 {
     return op == 1 ? 0x10U : op == 4 ? 0x20U : 0x40U;
 }
+/* The other hardware thread at a register's read, before its value is taken. */
+static void (*model_read)(u32 offset);
 static u32 engine_model_read(u32 offset)
 {
-    u32 v = REG(offset);
+    u32 v;
+    if (model_read)
+        model_read(offset);
+    v = REG(offset);
     if (offset == REG_BIF_INT_STAT && reset_faults && reset_on_pd() &&
-        REG(REG_SOFT_RESET) == SOFT_RESET_ALL_BUT_BIF) {
-        v = 0x4020U;
+        all_but_bif_reset(REG(REG_SOFT_RESET))) {
+        v = reset_fault_stat;
         REG(REG_BIF_FAULT) = reset_fault_addr = 0x40000000U + reset_faults * 0x1000U;
     }
     if (offset == REG_EVENT_STATUS && hold_state_armed &&
@@ -394,8 +418,11 @@ static void use_cache_write(u32 offset)
         use_ta_kicked = ta->serial;
 }
 static void (*mk_kick_hook)(void);
+/* What another core than the SGX535 raises at a write besides. */
+static void (*model_core)(u32 offset, u32 value);
 /* The MK ring's write_idx when REG_USE_CACHE was last written (~0: no MK ring). */
 static u32 use_inv_write_idx;
+static void dpm_model_write(u32 offset, u32 value);
 static void engine_model_write(u32 offset, u32 value)
 {
     static const struct {
@@ -425,8 +452,8 @@ static void engine_model_write(u32 offset, u32 value)
     }
     /* The units leave reset with the BIF running: the faulting request completes only
      * through a mapping of its address. */
-    if (reset_model && offset == REG_SOFT_RESET && value == SOFT_RESET_ALL_BUT_BIF &&
-        reset_faults && reset_on_pd() && reset_fault_addr && reset_maps(reset_fault_addr)) {
+    if (reset_model && offset == REG_SOFT_RESET && all_but_bif_reset(value) && reset_faults &&
+        reset_on_pd() && reset_fault_addr && reset_maps(reset_fault_addr)) {
         reset_faults--;
         reset_drained++;
         reset_fault_addr = 0;
@@ -446,6 +473,9 @@ static void engine_model_write(u32 offset, u32 value)
     for (u32 i = 0; i < ARRAY_SIZE(events); i++)
         if (offset == events[i].kick)
             REG(events[i].status) |= events[i].bits;
+    dpm_model_write(offset, value);
+    if (model_core)
+        model_core(offset, value);
     if (offset == 0x114)
         REG(0x118) &= ~value;
     if (offset == REG_HOST_CLEAR)
@@ -468,23 +498,38 @@ static void engine_model_write(u32 offset, u32 value)
         hold_state_armed = true;
 }
 
+#define sgx535 poulsback_sgx535
+static struct psb_ops chip_ops = {&sgx535};
+
+/* Called with the log of each boot as the next one drops it (test_poulsback_engine_record.c). */
+static void (*mmio_log_hook)(void);
+
 /* As left by probe (engine_program's check), with the USSE idle. */
+static void use_model_idle(void)
+{
+    for (const u32 *r = chip_ops.gpu->use_pixel; *r; r++)
+        REG(*r) = USE_SERV_EMPTY;
+    for (const u32 *r = chip_ops.gpu->use_slots; *r; r++)
+        REG(*r) = USE_DM_SLOTS_IDLE;
+}
+
 static void model_reset(void)
 {
+    if (mmio_log_hook)
+        mmio_log_hook();
     memset(model, 0, sizeof(model));
     mmio_n = mmio_writes = twod_port_words = twod_busy_reads = tpc_flush_reads = usse_busy_reads =
         0;
     invaldc_stuck = hold_at_tpc_read = hold_at_usse_read = hold_at_dpm_free_read = false;
     hold_writes_at = 0;
-    REG(REG_CORE_ID) = SGX535_ENGINE121_CORE_ID;
-    REG(REG_CORE_REVISION) = SGX535_ENGINE121_REVISION;
+    REG(chip_ops.gpu->reg_core_id) = chip_ops.gpu->core_id;
+    REG(chip_ops.gpu->reg_core_revision) = chip_ops.gpu->core_revision;
     REG(REG_EVENT_STATUS) = 1U << 31;
     REG(REG_3D_REQ_BASE) = POULSBACK_VM_PARAM_VA;
     REG(REG_TWOD_REQ_BASE) = POULSBACK_VM_TWOD_REQ_BASE;
     REG(REG_TWOD_SOCIF) = TWOD_SOCIF_EMPTY;
     REG(REG_TWOD_BLIT_STATUS) = 0x00fffffeU; /* the count wraps during a job */
-    REG(REG_USE0_SERV_PIXEL) = REG(REG_USE1_SERV_PIXEL) = USE_SERV_EMPTY;
-    REG(REG_USE0_DM_SLOT) = REG(REG_USE1_DM_SLOT) = USE_DM_SLOTS_IDLE;
+    use_model_idle();
 }
 
 /* The log's first write of VALUE to OFFSET from FROM, or -1. */
@@ -512,7 +557,13 @@ static int write_before(int i)
 #define last_write() write_before((int)mmio_n)
 
 /* The device, gma500's private around it, and an open file's parts. */
-static struct drm_psb_private psb;
+static struct drm_psb_private psb = {.ops = &chip_ops};
+/* poulsback_sgx.c's identity check, over the register model. */
+bool poulsback_sgx_known(struct drm_device *d)
+{
+    return readl(psb.sgx_reg + chip_ops.gpu->reg_core_id) == chip_ops.gpu->core_id &&
+           readl(psb.sgx_reg + chip_ops.gpu->reg_core_revision) == chip_ops.gpu->core_revision;
+}
 static struct drm_minor minor;
 static struct dentry debugfs_root;
 static struct device pci;
@@ -525,6 +576,128 @@ struct file_parts {
 };
 static struct drm_gem_object objs[4];
 static struct drm_file job_file;
+
+/* The DPM's free list as the core follows it, for the tests that set dpm_model: from a requester's
+ * directory slot through the page tables to the links, with what the BIF keeps of them until INVALDC.
+ * Every scene takes two pages from the list's start and gives them back at its end. */
+#define DPM_SLOT_TA (REG(REG_BIF_BANK0) >> 4 & 15U)
+#define DPM_SLOT_3D (REG(REG_BIF_BANK0) >> 12 & 15U)
+static bool dpm_model;
+static bool dpm_wrong_load; /* the next load of a list ends with another in the registers */
+static struct file_parts *dpm_files[4];
+static u32 *dpm_kept[16][POULSBACK_VM_LINK_PAGES];
+
+static u32 *dpm_page(u32 word)
+{
+    const struct poulsback_engine *e = READ_ONCE(engine);
+    const u32 phys = word & ~4095U;
+    if (phys == page_to_phys(e->directory))
+        return page_address(e->directory);
+    if (phys == page_to_phys(e->tables[ENGINE_LINK_TABLE]))
+        return page_address(e->tables[ENGINE_LINK_TABLE]);
+    for (u32 i = 0; i < POULSBACK_VM_LINK_PAGES; i++)
+        if (phys == page_to_phys(e->dpm[1][i]))
+            return page_address(e->dpm[1][i]);
+    for (u32 f = 0; f < ARRAY_SIZE(dpm_files); f++) {
+        const struct poulsback_vm *vm = dpm_files[f] ? dpm_files[f]->vm : NULL;
+        if (vm && phys == page_to_phys(vm->directory))
+            return page_address(vm->directory);
+        for (u32 i = 0; vm && i < POULSBACK_VM_LINK_PAGES; i++)
+            if (phys == page_to_phys(vm->links->pages[i]))
+                return page_address(vm->links->pages[i]);
+    }
+    return NULL;
+}
+
+static u32 *dpm_word(u32 slot, u32 page)
+{
+    const u32 base = slot == 15U ? REG(REG_BIF_BASE15)
+                     : slot      ? REG(REG_BIF_BASE1)
+                                 : REG(REG_BIF_BASE0);
+    u32 **kept = &dpm_kept[slot][page / 1024U];
+    static u32 nowhere;
+    if (page >= ENGINE_DPM_PAGES) {
+        CHECK(false);
+        return &nowhere;
+    }
+    if (!*kept) {
+        const u32 *dir = dpm_page(base);
+        const u32 *table = dir ? dpm_page(dir[POULSBACK_VM_TABLE_VA >> 22]) : NULL;
+        *kept = table ? dpm_page(table[page / 1024U]) : NULL;
+        CHECK(*kept != NULL);
+        if (!*kept)
+            return &nowhere;
+    }
+    return *kept + page % 1024U;
+}
+
+/* The tail-before the 3D view's load last carried, as the model saw it (REG_DPM_3D_ALLOC >> 16): the
+ * TA and 3D views load from one register each, and only the TA's alloc is otherwise modelled. */
+static u32 dpm_3d_prev;
+static void dpm_model_write(u32 offset, u32 value)
+{
+    if (!dpm_model)
+        return;
+    if (offset == REG_BIF_CTRL && (value & 8U)) {
+        memset(dpm_kept, 0, sizeof(dpm_kept));
+    } else if (offset == REG_DPM_TASK_TA_FREE) {
+        const u32 pages = REG(REG_DPM_CONTEXT_PAGES);
+        REG(REG_DPM_FREE_STATUS1) = REG(REG_DPM_TA_FREE_LIST) + dpm_wrong_load;
+        REG(REG_DPM_FREE_STATUS2) = REG(REG_DPM_TA_ALLOC) >> 16;
+        REG(REG_DPM_PAGE_STATUS) = pages << 16;
+        REG(REG_DPM_GLOBAL_STATUS) = pages & 0xffff0000U;
+        dpm_wrong_load = false;
+    } else if (offset == REG_DPM_TASK_3D_FREE) {
+        dpm_3d_prev = REG(REG_DPM_3D_ALLOC) >> 16;
+    } else if (offset == 0x6a8) {
+        for (u32 page = 0; page < ENGINE_DPM_PAGES; page++)
+            *dpm_word(DPM_SLOT_TA, page) = (page - 1U) << 16 | ((page + 1U) & 0xffffU);
+    }
+}
+
+/* Whether SLOT leads to F's links. */
+static bool dpm_reaches(const struct file_parts *f, u32 slot)
+{
+    const u32 *at = dpm_word(slot, 0);
+    return at == page_address(f->vm->links->pages[0]);
+}
+
+/* A page of F's scene goes behind the last one, through SLOT. */
+static void dpm_page_back(const struct file_parts *f, u32 slot)
+{
+    const u32 list = REG(REG_DPM_FREE_STATUS1), head = list & 0xffffU, tail = list >> 16;
+    const u32 next = *dpm_word(slot, head) & 0xffffU;
+    u32 *last = dpm_word(slot, tail);
+    CHECK(dpm_reaches(f, slot) && next < ENGINE_DPM_PAGES && next != head);
+    *last = (*last & 0xffff0000U) | head;
+    *dpm_word(slot, head) = tail << 16 | 0xffffU;
+    REG(REG_DPM_FREE_STATUS1) = head << 16 | next;
+    REG(REG_DPM_FREE_STATUS2) = tail;
+}
+
+static void dpm_model_events(const struct poulsback_engine *e, u32 status1)
+{
+    const struct poulsback_job *job = e ? e->raster_job : NULL;
+    if (e && !job && e->mk.ta3d_active) /* the microkernel started the raster itself */
+        job = e->ta_job;
+    if (!dpm_model || !job || e->state != ENGINE_READY)
+        return;
+    for (u32 f = 0; f < ARRAY_SIZE(dpm_files); f++) {
+        if (!dpm_files[f])
+            continue;
+        if (job->raster_only && (status1 & EV_PIXELBE_END) && job->vm == dpm_files[f]->vm) {
+            /* a store wherever its directory leads */
+            if (job->vm != e->links_vm)
+                for (u32 page = 0; page < ENGINE_DPM_PAGES; page++)
+                    *dpm_word(DPM_SLOT_3D, page) = 0xdeadbeefU;
+        } else if (!job->raster_only && (status1 & EV_DPM_3D_MEM_FREE) &&
+                   job->vm == dpm_files[f]->vm) {
+            /* by either requester */
+            dpm_page_back(dpm_files[f], DPM_SLOT_TA);
+            dpm_page_back(dpm_files[f], DPM_SLOT_3D);
+        }
+    }
+}
 
 static struct poulsback_engine *boot(void)
 {
@@ -590,10 +763,16 @@ static void reboot(struct poulsback_engine *kept)
 static void open_file(struct poulsback_engine *e, struct file_parts *f)
 {
     memset(f, 0, sizeof(*f));
-    f->vm = poulsback_vm_create();
+    f->vm = poulsback_vm_create(e->gpu);
     CHECK(f->vm != NULL);
     poulsback_engine_link_vm(e, f->vm);
-    f->scene = poulsback_scene_create(f->vm);
+    CHECK(!poulsback_vm_links_alloc(f->vm));
+    for (u32 i = 0; i < ARRAY_SIZE(dpm_files); i++)
+        if (!dpm_files[i]) {
+            dpm_files[i] = f;
+            break;
+        }
+    f->scene = poulsback_scene_create(f->vm, e->gpu->programs);
     CHECK(!IS_ERR(f->scene));
     f->entity.sched = poulsback_engine_scheduler(e, false);
     f->entity2d.sched = poulsback_engine_scheduler(e, true);
@@ -604,6 +783,9 @@ static void close_file(struct file_parts *f)
     engine_sched_kill(&f->entity);
     engine_sched_kill(&f->entity2d);
     poulsback_scene_put_context(f->scene);
+    for (u32 i = 0; i < ARRAY_SIZE(dpm_files); i++)
+        if (dpm_files[i] == f)
+            dpm_files[i] = NULL;
     poulsback_vm_put(f->vm);
 }
 
@@ -637,20 +819,23 @@ static struct poulsback_job *job_common(struct file_parts *f, size_t bytes, u32 
  * to the query. */
 static void pack(struct poulsback_job *job)
 {
+    const struct poulsback_gpu *gpu = engine->gpu;
     struct poulsback_mk_packer p;
     job->mk_quads = (struct poulsback_mk_quad *)(job->programs + POULSBACK_JOB_TA_ACTIONS +
                                                  POULSBACK_JOB_RASTER_ACTIONS);
     poulsback_mk_packer_init(&p, job->mk_quads, POULSBACK_MK_JOB_MAX_QUADS);
-    CHECK(!poulsback_mk_packer_ta_finish(&p, job->ta, job->ta_count));
+    CHECK(!poulsback_mk_packer_ta_finish(&p, gpu->microkernel, job->ta, job->ta_count));
     job->mk_ta_quads = p.count;
-    CHECK(!poulsback_mk_packer_r3d_begin(&p, job->query_mask, &job->mk_dpm_word_idx));
-    CHECK(!poulsback_mk_packer_r3d_finish(&p, job->raster, job->raster_count));
+    CHECK(!poulsback_mk_packer_r3d_begin(&p, gpu->raster_begin.list, gpu->raster_begin.count,
+                                         job->query_mask, &job->mk_dpm_word_idx));
+    CHECK(!poulsback_mk_packer_r3d_finish(&p, gpu->microkernel, job->raster, job->raster_count));
     job->mk_r3d_quads = p.count - job->mk_ta_quads;
 }
 
-/* A 64 x 64 job on the file's scene with the kernel's TA and raster programs. */
-static struct poulsback_job *job3d(struct file_parts *f, u32 bos)
+/* A job of WIDTH x HEIGHT on the file's scene with the kernel's TA and raster programs. */
+static struct poulsback_job *job3d_size(struct file_parts *f, u32 bos, u32 width, u32 height)
 {
+    struct sgx535_engine121_raster tail = {0};
     struct sgx535_engine121_scene sizes;
     struct poulsback_job *job;
     size_t built = 0;
@@ -658,8 +843,8 @@ static struct poulsback_job *job3d(struct file_parts *f, u32 bos)
         .storage = 1,
         .gpu_va_bytes = f->scene->node.start,
         .allocation_bytes = f->scene->node.size,
-        .width = 64,
-        .height = 64,
+        .width = width,
+        .height = height,
         .region_array = f->arrays++ & 1,
         .layout_width = POULSBACK_SUBMIT_MAX_SIZE,
         .layout_height = POULSBACK_SUBMIT_MAX_SIZE,
@@ -676,17 +861,21 @@ static struct poulsback_job *job3d(struct file_parts *f, u32 bos)
     job->binding = binding;
     job->ta = job->programs;
     job->raster = job->programs + POULSBACK_JOB_TA_ACTIONS;
-    CHECK(!sgx535_engine121_ta_build(&binding, job->ta, POULSBACK_JOB_TA_ACTIONS, &built));
+    CHECK(!engine->gpu->programs->ta(&binding, job->ta, POULSBACK_JOB_TA_ACTIONS, &built));
     job->ta_count = (u32)built;
-    CHECK(!sgx535_engine121_raster_build(&binding, job->raster, POULSBACK_JOB_RASTER_ACTIONS,
-                                         &built));
-    job->raster_count = (u32)built;
-    CHECK(!sgx535_engine121_scene_build(64, 64, &sizes));
+    CHECK(!sgx535_engine121_regions(engine->gpu->programs->scene, &binding, &tail));
+    job->raster_count = (u32)engine->gpu->programs->raster(&tail, job->raster);
+    CHECK(!engine->gpu->programs->scene(width, height, &sizes));
     job->clear_start = sizes.clear_page_start;
     job->clear_count = sizes.clear_page_count;
     if (mk)
         pack(job);
     return job;
+}
+
+static struct poulsback_job *job3d(struct file_parts *f, u32 bos)
+{
+    return job3d_size(f, bos, 64, 64);
 }
 
 /* COUNT words of EXPECTED commands. */
@@ -713,6 +902,7 @@ static void raise(u32 status1)
 {
     struct poulsback_engine *e = READ_ONCE(engine);
     u32 mk_owned = e && e->mk.ready ? status1 & REG(POULSBACK_MK_REG_EVENT_PDS_ENABLE) : 0;
+    dpm_model_events(e, status1);
     REG(REG_EVENT_STATUS) |= status1;
     if (status1 & EV_TA_FINISHED)
         use_ta_kicked = 0;
@@ -748,6 +938,15 @@ static void done_both(struct poulsback_engine *e)
     engine_sched_done(&e->sched2d);
 }
 
+/* The engine's debugfs file into the one seq_file. */
+static int read_debugfs(void)
+{
+    int ret;
+    debugfs_reads = true;
+    ret = engine_seq_show(&engine_seq, NULL);
+    debugfs_reads = false;
+    return ret;
+}
 static char show_text[sizeof(((struct seq_file *)0)->buf)];
 static const char *show(struct poulsback_engine *e)
 {
@@ -757,7 +956,7 @@ static const char *show(struct poulsback_engine *e)
     CHECK(engine_fops.open(&inode, &file) == 0);
     m = file.private_data;
     CHECK(m == &engine_seq && m->private == e && engine_seq_show == engine_show);
-    CHECK(engine_seq_show(m, NULL) == 0);
+    CHECK(read_debugfs() == 0);
     memcpy(show_text, m->buf, sizeof(show_text));
     return show_text;
 }
@@ -812,8 +1011,8 @@ static void test_bringup(void)
     /* The probe's state is read before the first write. */
     for (first = 0; first < (int)mmio_n && !mmio_log[first].write; first++)
         ;
-    CHECK(first >= 2 && mmio_log[0].offset == REG_CORE_ID &&
-          mmio_log[1].offset == REG_CORE_REVISION);
+    CHECK(first >= 2 && mmio_log[0].offset == sgx535.reg_core_id &&
+          mmio_log[1].offset == sgx535.reg_core_revision);
     /* Code banks, bootstrap, the kernel directory and idle routing with an
      * INVALDC, the DPM program, then the host enables last. */
     base15 = find_write(0, REG_BIF_BASE15, (u32)page_to_phys(e->directory));
@@ -894,7 +1093,7 @@ static void test_bringup_refused(void)
 
     /* Another core: refused on the probe's readback, before any write. */
     model_reset();
-    REG(REG_CORE_ID) = 0x01120000U;
+    REG(sgx535.reg_core_id) = 0x01120000U;
     e = poulsback_engine_get(dev);
     CHECK(e == ERR_PTR(-EIO) && engine && engine->state == ENGINE_WEDGED &&
           engine->error == -ENODEV && mmio_writes == 0);
@@ -1005,7 +1204,7 @@ static void test_job_3d(void)
     CHECK(!dma_fence_is_signaled(fa) && engine_sched_done(&e->sched) == 0);
 
     /* A's TA finishes: the interrupt writes the TPC flush and leaves its wait
-     * and the TA's end to ta_end_work, which acks it; then A's raster and B's TA. */
+     * and the TA's end to ta_end_work, which acks it and starts A's raster; then B's TA. */
     from = mmio_n;
     REG(REG_DPM_PAGE_STATUS) = 37U << 16;
     tpc_flush_reads = 3;
@@ -1014,7 +1213,7 @@ static void test_job_3d(void)
           find_write((int)from, REG_HOST_CLEAR, EV_TPC_FLUSH) < 0 && tpc_flush_reads == 3);
     CHECK(e->ta_job == a && e->ta_ending == a && !e->start_raster && engine_queued(e->wq) == 1);
     usse_busy_reads = 2;
-    CHECK(engine_run_work(NULL) == 3 && e->raster_job == a && e->ta_job == b && !e->ta_ending);
+    CHECK(engine_run_work(NULL) == 2 && e->raster_job == a && e->ta_job == b && !e->ta_ending);
     /* the flush acked before A's raster starts (its ISP reset) */
     CHECK(find_write((int)from, REG_HOST_CLEAR, EV_TPC_FLUSH) <
               find_write((int)from, REG_SOFT_RESET, 0x20) &&
@@ -1180,49 +1379,620 @@ static void test_ta_drain_deferred(void)
 static void run_3d_alone(struct poulsback_engine *e, struct file_parts *f)
 {
     struct poulsback_job *j = job3d(f, 1);
+    const unsigned marks = errsites;
     CHECK(engine_sched_run(&e->sched) == 1);
     engine_run_work(NULL);
     play_3d();
     CHECK(dma_fence_is_signaled(j->done) && !j->done->error && engine_sched_done(&e->sched) >= 1);
+    CHECK(errsites == marks);
 }
 
-/* The DPM tables are mapped in every file's space, so a job of file B
- * can store into them (here: 0x48000000 + 4 KiB). Before the next TA of another
- * file than the last 3D jobs' the table pages the free lists use are zeroed
- * and the DPM program runs again; jobs of one file reload nothing. */
-static void test_dpm_owner_reload(void)
+/* F's list as the DPM would follow it: from the registers while it is loaded, else as it was kept. */
+static bool dpm_whole(const struct poulsback_engine *e, const struct file_parts *f)
 {
-    unsigned pages = mock_pages_live, heap = heap_live;
-    struct poulsback_engine *e = boot();
-    struct file_parts fa, fb;
-    u32 *t1;
-    int from, ev;
+    struct poulsback_vm_links l = *poulsback_vm_links(f->vm);
+    if (e->links_vm == f->vm) {
+        l.list = REG(REG_DPM_FREE_STATUS1);
+        l.previous = REG(REG_DPM_FREE_STATUS2) & 0xffffU;
+    }
+    return engine_links_whole(&l);
+}
+
+static struct poulsback_job *job_ro(struct file_parts *f);
+
+/* A raster-only job of F, alone on the 3D core. */
+static void run_ro_alone(struct poulsback_engine *e, struct file_parts *f)
+{
+    struct poulsback_job *j = job_ro(f);
+    CHECK(engine_sched_run(&e->sched) == 1);
+    engine_run_work(NULL);
+    CHECK(e->raster_job == j);
+    raise(EV_PIXELBE_END);
+    CHECK(dma_fence_is_signaled(j->done) && !j->done->error && engine_sched_done(&e->sched) == 1);
+}
+
+/* The page table's entries of the links reach memory at each turn. */
+static unsigned links_flushed;
+static void links_flush(void *address)
+{
+    links_flushed += address == page_address(engine->tables[ENGINE_LINK_TABLE]);
+}
+
+/* A link that the DPM's last store brings only while the engine waits. */
+static u32 *late_link, late_value;
+static void store_late_link(void)
+{
+    if (late_link)
+        *late_link = late_value;
+    late_link = NULL;
+}
+
+/* Each space's free list, over the DPM's model: made anew once, then loaded as its last scene left it,
+ * and out of the reach of another space's job. */
+static void test_links(void)
+{
+    unsigned pages = mock_pages_live, heap = heap_live, live;
+    struct poulsback_engine *e;
+    struct file_parts a, b, c;
+    struct poulsback_job *j, *twod;
+    int from, at;
+    u32 made;
+
+    dpm_model = true;
+    e = boot();
     CHECK(e != NULL);
     if (!e)
         return;
-    open_file(e, &fa);
-    open_file(e, &fb);
-    t1 = page_address(e->dpm[1][1]);
-    run_3d_alone(e, &fa);
+    open_file(e, &a);
+    open_file(e, &b);
     from = (int)mmio_n;
-    run_3d_alone(e, &fa);
-    CHECK(find_write(from, 0x6a8, 1) < 0 && strstr(show(e), "dpm_reloads 0 "));
-    run_3d_alone(e, &fb);
-    CHECK(strstr(show(e), "dpm_reloads 1 "));
-    /* B's job stored into the table; A's next TA finds it zeroed and loaded. */
-    t1[0] = 0xdeadbeefU;
+    run_3d_alone(e, &a);
+    at = find_write(from, 0x6a8, 1);
+    CHECK(e->links_vm == a.vm && e->links_made == 1 && at > find_write(from, REG_BIF_CTRL, 8) &&
+          at > find_write(from, 0x664, 5) && find_write(at, 0x200, 1) > at);
     from = (int)mmio_n;
-    run_3d_alone(e, &fa);
-    ev = find_write(from, 0x6a8, 1);
-    CHECK(t1[0] == 0 && ev > find_write(from, 0x664, 5) && find_write(from, 0x664, 5) >= from);
-    CHECK(find_write(from, 0x684, 1) >= 0 && find_write(from, 0x680, 1) >= 0 &&
-          find_write(from, 0x618, POULSBACK_VM_TABLE_VA) >= 0);
-    CHECK(ev >= 0 && find_write(ev, 0x200, 1) > ev); /* the program before the TA's kick */
-    CHECK(strstr(show(e), "dpm_reloads 2 "));
+    run_3d_alone(e, &a);
+    CHECK(!writes_to((unsigned)from, REG_DPM_TASK_TA_FREE) && e->links_made == 1);
+    run_3d_alone(e, &b);
+    CHECK(e->links_vm == b.vm && e->links_made == 2 && !e->links_switched);
+
+    /* A's list again, as its two scenes left it, after INVALDC and before the TA; nothing made */
+    from = (int)mmio_n;
+    run_3d_alone(e, &a);
+    at = find_write(from, REG_DPM_TA_FREE_LIST, 3U << 16 | 4U);
+    CHECK(e->links_switched == 1 && e->links_made == 2 && find_write(from, 0x6a8, 1) < 0 &&
+          at > find_write(from, REG_BIF_CTRL, 8) && find_write(at, REG_DPM_TASK_TA_FREE, 1) > at &&
+          find_write(at, REG_DPM_TASK_3D_FREE, 1) > at &&
+          find_write(at, 0x200, 1) > find_write(at, REG_DPM_TASK_3D_FREE, 1));
+
+    CHECK(engine_mte_pt(e, 3000) == (u32 *)page_address(a.vm->links->pages[2]) + 952);
+
+    /* B's raster-only job writes wherever it can; A's list is only shown again */
+    mock_flush_hook = links_flush;
+    links_flushed = 0;
+    run_ro_alone(e, &b);
+    CHECK(!e->links_shown && links_flushed == 1 && dpm_whole(e, &a) && dpm_whole(e, &b));
+    from = (int)mmio_n;
+    run_3d_alone(e, &a);
+    CHECK(links_flushed == 2);
+    mock_flush_hook = NULL;
+    CHECK(e->links_reshown == 1 && e->links_switched == 1 && e->links_made == 2 &&
+          !writes_to((unsigned)from, REG_DPM_TASK_TA_FREE) && dpm_whole(e, &a));
+    /* one of A's own hides nothing, and one of A's shows what B's hid */
+    run_ro_alone(e, &a);
+    CHECK(e->links_shown);
+    run_ro_alone(e, &b);
+    run_ro_alone(e, &a);
+    CHECK(e->links_shown);
+    run_3d_alone(e, &a);
+    /* hidden, and then a change of space */
+    run_ro_alone(e, &b);
+    run_3d_alone(e, &b);
+    run_3d_alone(e, &a);
+    CHECK(e->links_switched == 3 && e->links_made == 2 && dpm_whole(e, &a) && dpm_whole(e, &b));
+
+    /* B's raster-only job waits for the end of A's scene, which goes on beside B's 2D job */
+    j = job3d(&a, 1);
+    CHECK(engine_sched_run(&e->sched) == 1);
+    engine_run_work(NULL);
+    CHECK(e->ta_job == j);
+    (void)job_ro(&b);
+    (void)engine_sched_run(&e->sched);
+    engine_run_work(NULL);
+    CHECK(e->ta_job == j && !e->raster_job && e->links_shown);
+    raise(EV_TA_FINISHED);
+    engine_run_work(NULL);
+    CHECK(e->raster_job == j && e->links_shown);
+    twod = job2d(&b, 4, 1);
+    engine_sched_run(&e->sched2d);
+    engine_run_work(NULL);
+    CHECK(e->job2d == twod && REG(REG_BIF_BASE1) == poulsback_vm_directory(b.vm) && e->links_shown);
+    raise(EV_PIXELBE_END | EV_DPM_3D_MEM_FREE);
+    engine_run_work(NULL);
+    /* ... and starts beside it: the 2D job follows no link */
+    CHECK(e->job2d == twod && e->raster_job && e->raster_job->raster_only && !e->links_shown);
+    raise(EV_PIXELBE_END);
+    /* A's next TA waits for the 2D job, so nothing runs when its list is shown */
+    (void)job3d(&a, 1);
+    (void)engine_sched_run(&e->sched);
+    engine_run_work(NULL);
+    CHECK(!e->ta_job && !e->links_shown);
+    REG(REG_TWOD_BLIT_STATUS) = twod->start + 1;
+    raise(EV_TWOD_COMPLETE);
+    engine_run_work(NULL);
+    CHECK(e->ta_job && e->links_shown && e->links_vm == a.vm);
+    play_3d();
+    done_both(e);
+    CHECK(dpm_whole(e, &a) && dpm_whole(e, &b) && e->links_made == 2);
+
+    /* pages that did not come back, and a load that ends with another list: made anew, no loss */
+    REG(REG_DPM_PAGE_STATUS) = 5U << 16;
+    run_3d_alone(e, &b);
+    CHECK(e->links_taken == 1 && e->links_made == 2);
+    REG(REG_DPM_GLOBAL_STATUS) = 5U << 16;
+    from = (int)mmio_n;
+    e->zls_raised = true;
+    run_3d_alone(e, &a);
+    /* the program that makes a list has the limit, too */
+    CHECK(e->links_taken == 2 && e->links_made == 3 && !e->zls_raised &&
+          writes_to((unsigned)from, REG_DPM_ZLS_THRESHOLD) == 1);
+    REG(REG_DPM_GLOBAL_STATUS) = 5U << 16;
+    run_3d_alone(e, &b);
+    CHECK(e->links_taken == 3 && e->links_made == 4 && e->state == ENGINE_READY);
+    run_3d_alone(e, &a);
+    dpm_wrong_load = true;
+    run_3d_alone(e, &b);
+    CHECK(e->links_taken == 3 && e->links_made == 6 && e->state == ENGINE_READY &&
+          dpm_whole(e, &b));
+    /* the last link reaches memory during the wait; it never does, on either side of the end */
+    CHECK(!e->links_late && !e->links_broken);
+    made = e->links_made;
+    late_link = dpm_word(DPM_SLOT_TA, REG(REG_DPM_FREE_STATUS1) >> 16);
+    late_value = *late_link;
+    *late_link = 0xffffffffU;
+    engine_sleep_hook = store_late_link;
+    run_3d_alone(e, &a);
+    engine_sleep_hook = NULL;
+    CHECK(e->links_late == 1 && !e->links_broken && !late_link);
+    run_3d_alone(e, &b);
+    CHECK(e->links_made == made && dpm_whole(e, &b));
+    *dpm_word(DPM_SLOT_TA, REG(REG_DPM_FREE_STATUS2) & 0xffffU) ^= 1U;
+    run_3d_alone(e, &a);
+    CHECK(e->links_late == 1 && e->links_broken == 1);
+    run_3d_alone(e, &b);
+    CHECK(e->links_made == made + 1 && dpm_whole(e, &b));
+    e->links_made = made;
+    e->links_broken = 0;
+#if POULSBACK_SELFCHECK
+    /* a link lost while the list was loaded, at a change of space and at the turn back */
+    CHECK(!e->links_broken);
+    *dpm_word(DPM_SLOT_TA, 3000) = 0;
+    run_3d_alone(e, &a);
+    CHECK(e->links_broken == 1);
+    run_3d_alone(e, &b);
+    CHECK(e->links_made == 7 && dpm_whole(e, &b));
+    run_ro_alone(e, &a);
+    *((u32 *)page_address(b.vm->links->pages[2]) + 9) ^= 1U << 16; /* the way back alone */
+    run_3d_alone(e, &b);
+    CHECK(e->links_broken == 2 && e->links_made == 8 && dpm_whole(e, &b));
+#endif
+    CHECK(strstr(show(e), "\ndpm_lists switched "));
+
+    /* a space that goes while its list is loaded, and one that never had a TA */
+    open_file(e, &c);
+    run_ro_alone(e, &c);
+    CHECK(!e->links_shown);
+    close_file(&b);
     gem_rcu_grace();
-    close_file(&fa);
-    close_file(&fb);
+    live = mock_pages_live;
+    run_3d_alone(e, &a);
+    gem_rcu_grace();
+    CHECK(mock_pages_live + POULSBACK_VM_LINK_PAGES < live && e->links_vm == a.vm);
+    close_file(&c);
+    close_file(&a);
+    gem_rcu_grace();
     unload_clean(pages, heap);
+    dpm_model = false;
+}
+
+/* The turn to a space whose whole list is still loaded: the entries are shown (the link table reaches
+ * memory) before the INVALDC, so a job after the invalidate never translates through the space that ran
+ * before; the TA and 3D free-list loads each carry the list's own tail-before, not 0; and the
+ * kept-whole flag is cleared with the load, so a later loss or power-down finds nothing falsely whole. */
+static int links_shown_at;
+static void links_turn_flush(void *address)
+{
+    if (links_shown_at < 0 && address == page_address(engine->tables[ENGINE_LINK_TABLE]))
+        links_shown_at = (int)mmio_n;
+}
+static void test_links_turn_guard(void)
+{
+    unsigned pages = mock_pages_live, heap = heap_live;
+    struct poulsback_engine *e;
+    struct file_parts a, b;
+    u32 prev;
+    int from, inval;
+
+    dpm_model = true;
+    e = boot();
+    CHECK(e != NULL);
+    if (!e)
+        return;
+    open_file(e, &a);
+    open_file(e, &b);
+    run_3d_alone(e, &a);
+    run_3d_alone(e, &a);
+    run_3d_alone(e, &b);
+    prev = poulsback_vm_links(a.vm)->previous;
+    CHECK(e->links_vm == b.vm && poulsback_vm_links(a.vm)->whole);
+
+    links_shown_at = -1;
+    dpm_3d_prev = 0xffffU;
+    mock_flush_hook = links_turn_flush;
+    from = (int)mmio_n;
+    CHECK(engine_links_take(e, a.vm) == 0);
+    mock_flush_hook = NULL;
+
+    inval = find_write(from, REG_BIF_CTRL, 8);
+    CHECK(e->links_switched == 1 && inval >= 0);
+    CHECK(links_shown_at >= 0 && links_shown_at <= inval);
+    CHECK(prev != 0 && find_write(from, REG_DPM_TA_ALLOC, prev << 16) > inval);
+    CHECK(find_write(from, REG_DPM_3D_ALLOC, prev << 16) > inval && dpm_3d_prev == prev);
+    CHECK(!poulsback_vm_links(a.vm)->whole);
+
+    close_file(&a);
+    close_file(&b);
+    gem_rcu_grace();
+    unload_clean(pages, heap);
+    dpm_model = false;
+}
+
+/* A list built anew (engine_links_make): this core reads the made link pages from memory, so every one
+ * of the space's link pages must reach memory before the DPM loads from them. Force the made path (the
+ * kept list not whole) and watch each page flush. */
+static void *made_pages[POULSBACK_VM_LINK_PAGES];
+static unsigned made_flushed;
+static void links_made_flush(void *address)
+{
+    u32 i;
+    for (i = 0; i < POULSBACK_VM_LINK_PAGES; i++)
+        if (address == made_pages[i])
+            made_flushed |= 1U << i;
+}
+static void test_links_made_guard(void)
+{
+    unsigned pages = mock_pages_live, heap = heap_live, made;
+    struct poulsback_engine *e;
+    struct file_parts a, b;
+    u32 i;
+
+    dpm_model = true;
+    e = boot();
+    CHECK(e != NULL);
+    if (!e)
+        return;
+    open_file(e, &a);
+    open_file(e, &b);
+    run_3d_alone(e, &a);
+    run_3d_alone(e, &b);
+    made = e->links_made;
+    for (i = 0; i < POULSBACK_VM_LINK_PAGES; i++)
+        made_pages[i] = page_address(poulsback_vm_links(a.vm)->pages[i]);
+    poulsback_vm_links(a.vm)->whole =
+        false; /* so the turn makes A's list anew, not switches to it */
+
+    made_flushed = 0;
+    mock_flush_hook = links_made_flush;
+    CHECK(engine_links_take(e, a.vm) == 0);
+    mock_flush_hook = NULL;
+
+    CHECK(e->links_made == made + 1 && e->links_vm == a.vm);
+    CHECK(made_flushed == (1U << POULSBACK_VM_LINK_PAGES) - 1U);
+
+    close_file(&a);
+    close_file(&b);
+    gem_rcu_grace();
+    unload_clean(pages, heap);
+    dpm_model = false;
+}
+
+/* A raster-only job of another space, with a space's whole list loaded: the engine turns the entries to
+ * its own pages (the link table reaches memory) before the raster-only INVALDC, so the job never
+ * translates through the loaded list. */
+static void test_links_raster_turn_guard(void)
+{
+    unsigned pages = mock_pages_live, heap = heap_live;
+    struct poulsback_engine *e;
+    struct poulsback_job *rb;
+    struct file_parts a, b;
+    int from, inval;
+
+    dpm_model = true;
+    e = boot();
+    CHECK(e != NULL);
+    if (!e)
+        return;
+    open_file(e, &a);
+    open_file(e, &b);
+    run_3d_alone(e, &b);
+    run_3d_alone(e, &a);
+    CHECK(e->links_vm == a.vm && e->links_shown);
+
+    /* Rule 1 leaves a raster-only that would turn the links to raster_work; it is raster_work that
+     * shows the entries (the link table reaches memory) and then INVALDCs. */
+    rb = job_ro(&b);
+    CHECK(engine_sched_run(&e->sched) == 1);
+    links_shown_at = -1;
+    mock_flush_hook = links_turn_flush;
+    from = (int)mmio_n;
+    engine_run_work(NULL);
+    mock_flush_hook = NULL;
+
+    inval = find_write(from, REG_BIF_CTRL, 8);
+    CHECK(e->raster_job == rb && !e->links_shown && inval >= 0);
+    CHECK(links_shown_at >= 0 && links_shown_at <= inval);
+    raise(EV_PIXELBE_END);
+    CHECK(dma_fence_is_signaled(rb->done) && !rb->done->error && engine_sched_done(&e->sched) == 1);
+
+    close_file(&a);
+    close_file(&b);
+    gem_rcu_grace();
+    unload_clean(pages, heap);
+    dpm_model = false;
+}
+
+/* Rule 1: a raster-only job that would turn the links (show a set other than the one that stands now)
+ * is left to raster_work, not kicked in the event; one whose entries already stand right is kicked in
+ * the event. The DPM may not have stored its last link to the space that just ended by its memory-free
+ * event, and a turn in the event could drop that store; raster_work runs after the event. */
+static void test_links_raster_defer(void)
+{
+    unsigned pages = mock_pages_live, heap = heap_live, now0, turn0;
+    struct poulsback_engine *e;
+    struct poulsback_job *ahead, *rb;
+    struct file_parts a, b;
+    int from;
+
+    dpm_model = true;
+    e = boot();
+    CHECK(e != NULL);
+    if (!e)
+        return;
+    open_file(e, &a);
+    open_file(e, &b);
+    /* build each space's raster-only region table, so the deferral below is the turn, not the table */
+    run_3d_alone(e, &a);
+    run_ro_alone(e, &a);
+    run_3d_alone(e, &b);
+    run_ro_alone(e, &b);
+    run_3d_alone(e, &a);
+    CHECK(e->links_vm == a.vm && e->links_shown);
+
+    /* same space, entries already right: kicked in the event (rasters_now, no turn deferral) */
+    now0 = e->rasters_now;
+    turn0 = e->rasters_later[ENGINE_RASTER_TURN];
+    ahead = job_ro(&a);
+    from = (int)mmio_n;
+    CHECK(engine_sched_run(&e->sched) == 1);
+    engine_run_work(NULL);
+    CHECK(e->raster_job == ahead && writes_to((unsigned)from, 0x428) == 1 &&
+          e->rasters_now == now0 + 1 && e->rasters_later[ENGINE_RASTER_TURN] == turn0);
+
+    /* another space while a's entries stand: left to raster_work, not kicked in the event */
+    now0 = e->rasters_now;
+    rb = job_ro(&b);
+    CHECK(engine_sched_run(&e->sched) == 1 && e->ready3d[0] == rb);
+    from = (int)mmio_n;
+    raise(EV_PIXELBE_END);
+    CHECK(dma_fence_is_signaled(ahead->done) && engine_sched_done(&e->sched) == 1 &&
+          !e->ready3d[0]);
+    CHECK(e->start_raster == rb && e->raster_job != rb && writes_to((unsigned)from, 0x428) == 0 &&
+          e->rasters_later[ENGINE_RASTER_TURN] == turn0 + 1 && e->rasters_now == now0 &&
+          engine_queued(e->wq) == 1);
+
+    /* raster_work then turns the links and kicks it, and it completes */
+    from = (int)mmio_n;
+    engine_run_work(NULL);
+    CHECK(e->raster_job == rb && writes_to((unsigned)from, 0x428) == 1);
+    raise(EV_PIXELBE_END);
+    CHECK(dma_fence_is_signaled(rb->done) && !rb->done->error && engine_sched_done(&e->sched) == 1);
+
+    close_file(&a);
+    close_file(&b);
+    gem_rcu_grace();
+    unload_clean(pages, heap);
+    dpm_model = false;
+}
+
+/* A TA behind its own space's raster-only job, with another space's list loaded: it neither joins that
+ * job nor is armed for the microkernel, but starts alone, on its own list. */
+static void test_links_wait(void)
+{
+    unsigned pages = mock_pages_live, heap = heap_live;
+    struct poulsback_engine *e;
+    struct poulsback_job *ro, *j;
+    struct file_parts a, b;
+
+    dpm_model = true;
+    e = boot();
+    CHECK(e != NULL);
+    if (!e)
+        return;
+    open_file(e, &a);
+    open_file(e, &b);
+    run_3d_alone(e, &b); /* so that the root of its scene keeps no chain off */
+    run_3d_alone(e, &a);
+    ro = job_ro(&b);
+    CHECK(engine_sched_run(&e->sched) == 1);
+    engine_run_work(NULL);
+    j = job3d(&b, 1);
+    CHECK(engine_sched_run(&e->sched) == 1);
+    engine_run_work(NULL);
+    CHECK(e->raster_job == ro && !e->ta_job && e->wait3d[0] == j && !j->chain_id &&
+          e->links_vm == a.vm);
+    raise(EV_PIXELBE_END);
+    engine_run_work(NULL);
+    CHECK(e->ta_job == j && e->links_vm == b.vm && e->links_shown && !e->ta_in_raster);
+    play_3d();
+    CHECK(dma_fence_is_signaled(j->done) && !j->done->error && dpm_whole(e, &a) &&
+          dpm_whole(e, &b));
+    done_both(e);
+    close_file(&a);
+    close_file(&b);
+    gem_rcu_grace();
+    unload_clean(pages, heap);
+    dpm_model = false;
+}
+
+/* A wake makes the list of the space that ran last; the others keep theirs. A loss takes the list that
+ * was loaded with its space, and the engine's own takes its place. */
+static struct poulsback_engine *recover_boot(void);
+static void recover_done(void);
+static void test_links_restart(void)
+{
+    struct poulsback_engine *e;
+    struct file_parts a, b, c;
+    struct poulsback_job *j;
+
+    dpm_model = engine_sgx_island = true;
+    e = recover_boot();
+    CHECK(e != NULL);
+    if (!e)
+        goto out;
+    open_file(e, &a);
+    open_file(e, &b);
+    open_file(e, &c);
+    run_3d_alone(e, &b);
+    run_3d_alone(e, &a);
+    run_ro_alone(e, &b);
+    mod_delayed_work(system_percpu_wq, &e->power_work, 0);
+    CHECK(engine_fire(&e->power_work) && e->off && !e->links_shown);
+    run_3d_alone(e, &a);
+    CHECK(e->links_vm == a.vm && e->links_made == 2 && !e->links_reshown && dpm_whole(e, &a));
+    run_3d_alone(e, &b);
+    CHECK(e->links_switched == 1 && e->links_made == 2);
+    run_3d_alone(e, &c);
+    run_3d_alone(e, &a);
+    CHECK(e->links_switched == 2 && e->links_made == 3);
+
+    /* A's scene hangs; B's list is as it was, C's raster-only job reaches neither */
+    j = job3d(&a, 1);
+    CHECK(engine_sched_run(&e->sched) == 1);
+    engine_run_work(NULL);
+    CHECK(e->ta_job == j && engine_sched_timeout(&e->sched) == &j->base);
+    engine_run_work(NULL);
+    CHECK(e->state == ENGINE_READY && e->recoveries == 1 && poulsback_vm_held(a.vm) &&
+          !e->links_vm && !e->links_shown);
+    done_both(e);
+    run_ro_alone(e, &c);
+    run_3d_alone(e, &b);
+    CHECK(e->links_switched == 3 && e->links_made == 3 && dpm_whole(e, &b));
+
+    /* C's raster-only job hangs with B's list loaded: B goes on with its own, made at the restart */
+    j = job_ro(&c);
+    CHECK(engine_sched_run(&e->sched) == 1);
+    engine_run_work(NULL);
+    CHECK(e->raster_job == j && engine_sched_timeout(&e->sched) == &j->base);
+    engine_run_work(NULL);
+    CHECK(e->state == ENGINE_READY && e->recoveries == 2 && e->links_vm == b.vm && e->links_shown);
+    done_both(e);
+    run_3d_alone(e, &b);
+    CHECK(e->links_made == 3 && !e->links_taken && !e->links_broken && dpm_whole(e, &b));
+
+    /* a space that only the decoder's loss holds goes on; its list was not kept over the wake */
+    poulsback_vm_hold(b.vm);
+    mod_delayed_work(system_percpu_wq, &e->power_work, 0);
+    CHECK(engine_fire(&e->power_work) && e->off);
+    run_3d_alone(e, &b);
+    CHECK(e->links_vm == b.vm && e->links_made == 4 && dpm_whole(e, &b));
+    close_file(&a);
+    close_file(&b);
+    close_file(&c);
+out:
+    recover_done();
+    engine_sgx_island = false;
+    bo_holds = 0; /* the failed jobs' */
+    dpm_model = false;
+}
+
+/* A core lost between two spaces' TAs: its end-of-list registers and the list it had loaded read 0,
+ * so the note of the space that ran reads a falsely whole, empty list. The -EIO take must leave that
+ * space's list not known whole, or its next load would trust the lost list instead of making one. */
+static void test_links_lost_note(void)
+{
+    unsigned pages = mock_pages_live, heap = heap_live, n;
+    struct poulsback_vm_links *lb;
+    struct poulsback_engine *e;
+    struct file_parts a, b;
+    enum engine_state was;
+
+    dpm_model = true;
+    e = boot();
+    CHECK(e != NULL);
+    if (!e)
+        return;
+    open_file(e, &a);
+    open_file(e, &b);
+    run_3d_alone(e, &a);
+    run_3d_alone(e, &b);
+    CHECK(e->links_vm == b.vm);
+    lb = poulsback_vm_links(b.vm);
+
+    REG(REG_DPM_FREE_STATUS1) = REG(REG_DPM_FREE_STATUS2) = 0;
+    REG(REG_DPM_PAGE_STATUS) = REG(REG_DPM_GLOBAL_STATUS) = 0;
+    for (n = 0; n < POULSBACK_VM_LINK_PAGES; n++)
+        memset(page_address(lb->pages[n]), 0, PAGE_SIZE);
+    lb->whole = true;
+    was = e->state;
+    e->state = ENGINE_WEDGED;
+    CHECK(engine_links_take(e, a.vm) == -EIO && !lb->whole);
+    e->state = was;
+
+    close_file(&a);
+    close_file(&b);
+    gem_rcu_grace();
+    unload_clean(pages, heap);
+    dpm_model = false;
+}
+
+/* A core whose free lists follow links and whose loads end one by one: the table before the first
+ * load, and a space's own at its first TA. */
+static bool table_links(struct poulsback_engine *e)
+{
+    const u32 *first = page_address(engine_links_page(e, 0));
+    const u32 *last = page_address(engine_links_page(e, ENGINE_TABLE_LIVE_PAGES - 1));
+    const u32 *behind = page_address(e->dpm[1][ENGINE_TABLE_LIVE_PAGES]);
+
+    return first[0] == 0xffff0001U && first[1] == 0x00000002U && first[1023] == 0x03fe0400U &&
+           last[0] == 0x1bff1c01U && last[1022] == 0x1ffd1fffU && last[1023] == 0x1ffeffffU &&
+           !behind[0] && !behind[1023];
+}
+
+static void test_linked_lists(void)
+{
+    unsigned pages = mock_pages_live, heap = heap_live;
+    struct poulsback_gpu gpu = sgx535;
+    struct poulsback_engine *e;
+    struct file_parts f;
+    int ta, wait;
+
+    gpu.dpm.links = gpu.dpm.load_waits = true;
+    chip_ops.gpu = &gpu;
+    e = boot();
+    CHECK(e != NULL);
+    if (e) {
+        CHECK(table_links(e));
+        ta = find_write(0, 0x684, 1);
+        wait = find_write(ta, 0x114, 1);
+        CHECK(find_write(0, 0x664, 5) >= 0 && ta > 0 && wait > ta &&
+              find_write(wait, 0x680, 1) > wait && find_write(wait, 0x114, 2) > wait &&
+              find_write(0, 0x6a8, 1) < 0);
+        open_file(e, &f);
+        CHECK(!engine_links_take(e, f.vm) && table_links(e));
+        close_file(&f);
+        unload_clean(pages, heap);
+    }
+    chip_ops.gpu = &sgx535;
 }
 
 /* 2D jobs: slot 1 at the file's directory, the words through the slave port
@@ -1418,10 +2188,10 @@ static void test_kill(void)
     if (!e)
         return;
     open_file(e, &f);
-    bo_pages[0] = alloc_page(GFP_KERNEL);
-    bo_pages[1] = alloc_page(GFP_KERNEL);
+    bo_pages[0] = alloc_page(POULSBACK_VM_GFP);
+    bo_pages[1] = alloc_page(POULSBACK_VM_GFP);
     CHECK(!poulsback_vm_map(f.vm, POULSBACK_VM_GENERAL, PAGE_SIZE, bo_pages, 2, false, &node));
-    other = poulsback_vm_create();
+    other = poulsback_vm_create(e->gpu);
     CHECK(other && !poulsback_vm_map(other, POULSBACK_VM_GENERAL, PAGE_SIZE, bo_pages, 1, false,
                                      &other_node));
     a = job3d(&f, 2);
@@ -1449,7 +2219,8 @@ static void test_kill(void)
     __free_page(bo_pages[1]);
     poulsback_scene_put_context(f.scene);
     poulsback_vm_put(f.vm);
-    CHECK(kref_read(&a->vm->ref) == 2 && kref_read(&a->scene->ref) == 1); /* A's, its scene's */
+    /* A's, its scene's and the loaded free list's */
+    CHECK(kref_read(&a->vm->ref) == 3 && kref_read(&a->scene->ref) == 1);
 
     /* A completes after the close and lets the address space go. */
     play_3d();
@@ -1547,8 +2318,6 @@ static void wedge_order_check(struct poulsback_engine *e, unsigned n3d, unsigned
         for (i = 1; i < wedge_n[k]; i++)
             CHECK(wedge_seq[k][i - 1] < wedge_seq[k][i]);
 }
-
-static struct poulsback_job *job_ro(struct file_parts *f);
 
 /* The loss holds the 3D slots oldest first - a raster, then the jobs ready
  * to raster, the waiting TAs; and a raster between slots (popped from ready's
@@ -1980,6 +2749,7 @@ static void test_oom_reserve_beside(void)
     CHECK(a->oom_resumed && e->zls_raised && REG(REG_DPM_ZLS_THRESHOLD) == ENGINE_ZLS_RESERVE);
     b = job3d(&f, 1);
     b->planes = 1;
+    b->splits = true;
     b->continuation = 1;
     CHECK(!b->ta_samples && b->region_array != a->region_array);
     engine_sched_run(&e->sched);
@@ -2296,6 +3066,7 @@ static struct poulsback_job *job_split(struct file_parts *f, u32 bos)
     job->raster_count += ARRAY_SIZE(client);
     job->planes = SGX535_SPM_DEPTH | SGX535_SPM_STENCIL;
     job->continuation = SPLIT_CONTINUATION;
+    job->splits = true;
     job->state_table = poulsback_scene_state_table(job->scene);
     job->query_mask = 5U;
     if (mk)
@@ -2572,6 +3343,56 @@ static void test_split_partial(void)
         close_file(&f);
         unload_clean(pages, heap);
     }
+}
+
+/* A's scene that starts after B's raster-only job hid its links, and is split: it has them from its
+ * TA's start to its end, also with another job of B waiting. */
+static void test_links_split(void)
+{
+    unsigned pages = mock_pages_live, heap = heap_live;
+    struct poulsback_engine *e;
+    struct poulsback_job *j, *ro;
+    struct file_parts a, b;
+
+    dpm_model = true;
+    e = boot();
+    CHECK(e != NULL);
+    if (!e)
+        return;
+    open_file(e, &a);
+    open_file(e, &b);
+    run_3d_alone(e, &a);
+    run_ro_alone(e, &b);
+    CHECK(!e->links_shown);
+    j = job_split(&a, 1);
+    engine_sched_run(&e->sched);
+    engine_run_work(NULL);
+    CHECK(e->ta_job == j && e->links_shown && e->links_reshown == 1);
+    ro = job_ro(&b);
+    (void)engine_sched_run(&e->sched);
+    split_oom(e, 2);
+    raise(EV_TA_TERMINATE);
+    engine_run_work(NULL);
+    CHECK(e->spm == SPM_RENDER && e->links_shown && e->raster_job != ro);
+    split_render_end();
+    CHECK(e->ta_job == j && j->partials == 1 && e->links_shown && e->raster_job != ro);
+    raise(EV_TA_FINISHED);
+    engine_run_work(NULL);
+    CHECK(e->raster_job == j && e->links_shown);
+    raise(EV_PIXELBE_END | EV_DPM_3D_MEM_FREE);
+    engine_run_work(NULL);
+    CHECK(dma_fence_is_signaled(j->done) && !j->done->error && e->raster_job == ro &&
+          !e->links_shown);
+    raise(EV_PIXELBE_END);
+    done_both(e);
+    run_3d_alone(e, &a);
+    CHECK(e->links_reshown == 2 && e->links_made == 1 && !e->links_taken && !e->links_broken &&
+          dpm_whole(e, &a));
+    close_file(&a);
+    close_file(&b);
+    gem_rcu_grace();
+    unload_clean(pages, heap);
+    dpm_model = false;
 }
 
 /* The MTE's last page across a partial render (docs/internals/kernel/engine.md#te-steps and
@@ -3360,16 +4181,15 @@ static int sgx_power(bool on)
     model_off = false;
     /* power-on reset values, then the probe state psb_sgx_power restores */
     memset(model, 0, sizeof(model));
-    REG(REG_CORE_ID) = SGX535_ENGINE121_CORE_ID;
-    REG(REG_CORE_REVISION) = SGX535_ENGINE121_REVISION;
+    REG(chip_ops.gpu->reg_core_id) = chip_ops.gpu->core_id;
+    REG(chip_ops.gpu->reg_core_revision) = chip_ops.gpu->core_revision;
     REG(REG_EVENT_STATUS) = 1U << 31;
     REG(REG_3D_REQ_BASE) = POULSBACK_VM_PARAM_VA;
     REG(REG_TWOD_REQ_BASE) = POULSBACK_VM_TWOD_REQ_BASE;
     REG(REG_TWOD_SOCIF) = TWOD_SOCIF_EMPTY;
-    REG(REG_USE0_SERV_PIXEL) = REG(REG_USE1_SERV_PIXEL) = USE_SERV_EMPTY;
-    REG(REG_USE0_DM_SLOT) = REG(REG_USE1_DM_SLOT) = USE_DM_SLOTS_IDLE;
+    use_model_idle();
     if (sgx_on_bad_core)
-        REG(REG_CORE_ID) = 0;
+        REG(sgx535.reg_core_id) = 0;
     return 0;
 }
 
@@ -3422,7 +4242,7 @@ static void test_idle_power(void)
     CHECK(find_write((int)from, REG_BIF_BASE15, (u32)page_to_phys(e->directory)) >= 0 &&
           find_write((int)from, REG_HOST_ENABLE, mk ? ENGINE_HOST_ENABLE_MK : ENGINE_HOST_ENABLE) >=
               0 &&
-          find_write((int)from, REG_DPM_CONTEXT_PB_BASE, DPM_PB_SHARED_TA_3D) >= 0);
+          find_write((int)from, REG_DPM_CONTEXT_PB_BASE, 5) >= 0);
     CHECK(strstr(show(e), "power off 0 downs 1 wakes 1 ") && strstr(show_text, "bank0 "));
 
     /* A job between its slots (start_work took it from start_ta, ta_job not yet set) is in
@@ -4025,6 +4845,8 @@ static void mk_mock_run_quads(const struct poulsback_mk_quad *quads, u32 count)
     for (u32 i = 0; i < count && i < POULSBACK_MK_ACT_MAX; i++) {
         u32 w0 = quads[i].w0, w1 = quads[i].w1, w2 = quads[i].w2, w3 = quads[i].w3;
         if (!(w0 & POULSBACK_MK_PKT_EXT_BIT)) {
+            /* a bare write would invalidate the code under the task that makes it */
+            CHECK(w0 << 2 != REG_USE_CACHE && w2 << 2 != REG_USE_CACHE);
             engine_model_write(w0 << 2, w1);
             if (!(w2 & POULSBACK_MK_PKT_EXT_BIT))
                 engine_model_write(w2 << 2, w3);
@@ -4093,7 +4915,7 @@ static void mk_mock_launch_pending(struct poulsback_engine *e, bool from_r3d)
     scratch->ta3d_jobs++;
     if (!from_r3d && scratch->ta3d_jobs == ctrl->ta_notify_seq) {
         REG(REG_EVENT_STATUS) |= EV_SW_EVENT;
-        CHECK(engine_interrupt(EV_SW_EVENT, 0));
+        CHECK(engine_interrupt(EV_SW_EVENT, REG(REG_EVENT_STATUS2)));
     }
 }
 
@@ -4238,8 +5060,7 @@ static void mk_mock_r3d_event(struct poulsback_engine *e, u32 ir1_bits)
     struct poulsback_mk_scratch_page *scratch = page_address(e->mk.pages[6]);
     u32 started = scratch->chain_started;
 
-    CHECK((REG(POULSBACK_MK_REG_EVENT_PDS_ENABLE) & POULSBACK_MK_PDS_ENABLE_3D) ==
-          POULSBACK_MK_PDS_ENABLE_3D);
+    CHECK((REG(POULSBACK_MK_REG_EVENT_PDS_ENABLE) & EV_DONE) == EV_DONE);
     CHECK((REG(REG_HOST_ENABLE) & EV_DONE) == 0U);
     if (scratch->act_abort)
         return;
@@ -4265,7 +5086,7 @@ static void mk_mock_r3d_event(struct poulsback_engine *e, u32 ir1_bits)
             return;
         }
         REG(REG_EVENT_STATUS) |= EV_SW_EVENT;
-        CHECK(engine_interrupt(EV_SW_EVENT, 0));
+        CHECK(engine_interrupt(EV_SW_EVENT, REG(REG_EVENT_STATUS2)));
         if (scratch->chain_started != started)
             mk_mock_chain_invariant(e, false);
     }
@@ -4324,11 +5145,11 @@ static void mk_mock_twod_complete_event(struct poulsback_engine *e)
         scratch->twod_active = 0U;
     }
     REG(REG_EVENT_STATUS) |= EV_SW_EVENT;
-    CHECK(engine_interrupt(EV_SW_EVENT, 0));
+    CHECK(engine_interrupt(EV_SW_EVENT, REG(REG_EVENT_STATUS2)));
 }
 
 static bool mk_mock_stall, mk_mock_kick_quiet;
-/* A poll of the next EXEC_ACTIONS times out. The mock leaves 0xa58 alone: its event functions check
+/* A poll of the next EXEC_ACTIONS or EXEC_TA3D times out. The mock leaves 0xa58 alone: its event functions check
  * that their event is routed. */
 static bool mk_mock_abort_command;
 static void mk_mock_kick(void)
@@ -4344,10 +5165,10 @@ static void mk_mock_kick(void)
     scratch = page_address(e->mk.pages[6]);
     if (!ctrl->init_done) {
         REG(POULSBACK_MK_REG_EVENT_OTHER_PDS_EXEC) = ctrl->sa_init[4];
-        REG(POULSBACK_MK_REG_EVENT_OTHER_PDS_DATA) = ctrl->sa_init[5];
+        REG(POULSBACK_MK_REG_EVENT_OTHER_PDS_DATA) = e->mk.image->pds_chunks;
         ctrl->init_done = 1U;
         REG(REG_EVENT_STATUS) |= EV_SW_EVENT;
-        CHECK(engine_interrupt(EV_SW_EVENT, 0));
+        CHECK(engine_interrupt(EV_SW_EVENT, REG(REG_EVENT_STATUS2)));
         return;
     }
     scratch->kicks_served++;
@@ -4361,11 +5182,18 @@ static void mk_mock_kick(void)
         u32 slot = (s->flags >> POULSBACK_MK_FLAG_SLOT_SHIFT) & POULSBACK_MK_BUF_MASK;
         if (s->flags & POULSBACK_MK_FLAG_IRQ)
             need_irq = true;
+        if (mk_mock_abort_command && (s->opcode == POULSBACK_MK_CMD_EXEC_ACTIONS ||
+                                      s->opcode == POULSBACK_MK_CMD_EXEC_TA3D)) {
+            scratch->act_abort = 0xdead0001U;
+            ctrl->ring.read_idx++;
+            need_irq = true;
+            break;
+        }
         if (s->opcode == POULSBACK_MK_CMD_NOP) {
             scratch->completed_cmds++;
         } else if (s->opcode == POULSBACK_MK_CMD_CORE_ID) {
-            scratch->core_id = REG(REG_CORE_ID);
-            scratch->core_rev = REG(REG_CORE_REVISION);
+            scratch->core_id = REG(e->gpu->reg_core_id);
+            scratch->core_rev = REG(e->gpu->reg_core_revision);
             scratch->completed_cmds++;
         } else if (s->opcode == POULSBACK_MK_CMD_PING) {
             scratch->ping_out0 = s->arg0 ^ 0x5a5a0000U;
@@ -4386,11 +5214,6 @@ static void mk_mock_kick(void)
             scratch->completed_cmds++;
         } else if (s->opcode == POULSBACK_MK_CMD_EXEC_ACTIONS &&
                    e->mk.pages[POULSBACK_MK_ACT_PAGE_BASE + slot]) {
-            if (mk_mock_abort_command) {
-                scratch->act_abort = 0xdead0001U;
-                ctrl->ring.read_idx++;
-                break;
-            }
             mk_mock_run_quads(page_address(e->mk.pages[POULSBACK_MK_ACT_PAGE_BASE + slot]),
                               s->arg1);
             scratch->ta3d_jobs++;
@@ -4456,7 +5279,7 @@ static void mk_mock_kick(void)
     }
     if (need_irq && !mk_mock_kick_quiet) {
         REG(REG_EVENT_STATUS) |= EV_SW_EVENT;
-        CHECK(engine_interrupt(EV_SW_EVENT, 0));
+        CHECK(engine_interrupt(EV_SW_EVENT, REG(REG_EVENT_STATUS2)));
     }
 }
 
@@ -4529,8 +5352,8 @@ static void test_mk_resident(void)
     CHECK(mk_debugfs_fops && mk_debugfs_fops->open && !mk_debugfs_fops->write);
     ino.i_private = mk_debugfs_data;
     CHECK(mk_debugfs_fops->open(&ino, &fil) == 0);
-    CHECK(engine_seq_show(&engine_seq, NULL) == 0 &&
-          strstr(engine_seq.buf, "mk enabled 1 ready 1") && !strstr(engine_seq.buf, "lat_ns"));
+    CHECK(read_debugfs() == 0 && strstr(engine_seq.buf, "mk enabled 1 ready 1") &&
+          !strstr(engine_seq.buf, "lat_ns"));
     /* SUBMIT packs a job's programs for it (test_bringup: not without it) */
     CHECK(poulsback_engine_mk_enabled(e));
 
@@ -4669,7 +5492,7 @@ static void test_mk_resident(void)
             CHECK(dma_fence_is_signaled(j3a->done));
             REG(REG_EVENT_STATUS) |= EV_TA_FINISHED;
             CHECK(engine_interrupt(EV_TA_FINISHED, 0));
-            CHECK(engine_run_work(e->wq) == 2); /* ta_end_work + raster_work */
+            CHECK(engine_run_work(e->wq) == 1); /* ta_end_work, which starts the raster */
             mk_mock_r3d_event(e, 0x400010U);
             CHECK(dma_fence_is_signaled(j3b->done) && engine_sched_done(&e->sched) == 2);
         }
@@ -4780,7 +5603,7 @@ static void test_mk_resident(void)
             CHECK(engine_run_work(e->wq) == 1); /* oom_work reserve resume */
             REG(REG_EVENT_STATUS) |= EV_TA_FINISHED;
             CHECK(engine_interrupt(EV_TA_FINISHED, 0));
-            CHECK(engine_run_work(e->wq) == 2); /* ta_end_work + raster_work */
+            CHECK(engine_run_work(e->wq) == 1); /* ta_end_work, which starts the raster */
             mk_mock_r3d_event(e, 0x400010U);
             CHECK(dma_fence_is_signaled(j3->done) && engine_sched_done(&e->sched) == 1);
         }
@@ -4843,7 +5666,7 @@ static void test_mk_resident(void)
             big = job2d(&f, POULSBACK_MK_TWOD_MAX_WORDS + 4U, 1);
             CHECK(engine_sched_run(&e->sched2d) == 1 && engine_run_work(e->wq2d) == 1);
             CHECK(e->mk.twod_host_fallback && !e->mk.twod_active &&
-                  REG(POULSBACK_MK_REG_EVENT_PDS_ENABLE) == POULSBACK_MK_PDS_ENABLE_3D &&
+                  REG(POULSBACK_MK_REG_EVENT_PDS_ENABLE) == EV_DONE &&
                   REG(REG_HOST_ENABLE) == (ENGINE_HOST_ENABLE_MK | EV_TWOD_COMPLETE));
             REG(REG_TWOD_BLIT_STATUS) = (big->start + 1U) & TWOD_COUNT;
             CHECK(engine_interrupt(EV_TWOD_COMPLETE, 0));
@@ -5290,7 +6113,7 @@ static void test_mk_resident(void)
               ws->r3d_done_seq == 0U);
         REG(REG_EVENT_STATUS) |= EV_TA_FINISHED;
         CHECK(engine_interrupt(EV_TA_FINISHED, 0));
-        CHECK(engine_run_work(e->wq) == 2);
+        CHECK(engine_run_work(e->wq) == 1);
         mk_mock_r3d_event(e, 0x400010U);
         CHECK(dma_fence_is_signaled(j3b->done) && !j3b->done->error && e->mk.r3d_seen_seq == 1U &&
               e->state == ENGINE_READY && engine_sched_done(&e->sched) == 2);
@@ -5417,7 +6240,7 @@ static const char *chain_mk_show(struct poulsback_engine *e)
     struct file fil = {0};
     (void)e;
     CHECK(mk_debugfs_fops->open(&ino, &fil) == 0);
-    CHECK(engine_seq_show(&engine_seq, NULL) == 0);
+    CHECK(read_debugfs() == 0);
     return engine_seq.buf;
 }
 
@@ -5435,6 +6258,48 @@ static void chain_pair(struct poulsback_engine *e, struct file_parts *f, struct 
     *j2 = job3d(f, 1);
     CHECK(engine_sched_run(&e->sched) == 1 && e->wait3d[0] == *j2 && (*j2)->chain_id &&
           e->mk.chain_armed == armed + 1U);
+}
+
+/* The same for a TA that the microkernel starts: it follows a job of its own space, whose start showed
+ * the links, and a job of B behind the two waits for both. */
+static void test_links_chain(void)
+{
+    unsigned pages = mock_pages_live, heap = heap_live;
+    struct poulsback_job *j1, *j2, *ro;
+    struct poulsback_engine *e;
+    struct file_parts a, b;
+
+    dpm_model = true;
+    e = chain_boot();
+    if (!e)
+        goto out;
+    open_file(e, &a);
+    open_file(e, &b);
+    run_3d_alone(e, &a);
+    for (u32 round = 1; round <= 2; round++) {
+        run_ro_alone(e, &b);
+        CHECK(!e->links_shown);
+        chain_pair(e, &a, &j1, &j2);
+        CHECK(e->links_shown && e->links_reshown == round);
+        ro = job_ro(&b);
+        (void)engine_sched_run(&e->sched);
+        raise(EV_TA_FINISHED);
+        raise(EV_PIXELBE_END | EV_DPM_3D_MEM_FREE);
+        CHECK(dma_fence_is_signaled(j1->done) && e->ta_job == j2 && e->links_shown &&
+              e->raster_job != ro);
+        chain_drain(e, 3);
+        CHECK(!e->links_shown && e->links_vm == a.vm);
+    }
+    run_3d_alone(e, &a);
+    CHECK(e->links_reshown == 3 && e->links_made == 1 && !e->links_switched && !e->links_taken &&
+          !e->links_broken && dpm_whole(e, &a));
+    close_file(&a);
+    close_file(&b);
+    gem_rcu_grace();
+    unload_clean(pages, heap);
+out:
+    chain_end();
+    dpm_model = false;
 }
 
 /* Arm sites, depth, the coalesced completion (BANK0 never idle), the chained
@@ -5588,7 +6453,7 @@ static void test_mk_chain_refusals(void)
         if (why == POULSBACK_MK_CHAIN_NO_VM) {
             j2 = job3d(&g, 1);
         } else if (why == POULSBACK_MK_CHAIN_NO_ROOT) {
-            other = poulsback_scene_create(f.vm);
+            other = poulsback_scene_create(f.vm, e->gpu->programs);
             CHECK(!IS_ERR(other));
             kref_put(&f.scene->ref, NULL);
             j2 = job3d(&f, 1);
@@ -6254,7 +7119,7 @@ static void test_mk_chain_ta_gap(void)
     j1 = job3d(&f, 1);
     CHECK(engine_sched_run(&e->sched) == 1 && e->ta_job == j1);
     /* j2 on a scene of unknown root: refused (root), its TA the host's */
-    other = poulsback_scene_create(f.vm);
+    other = poulsback_scene_create(f.vm, e->gpu->programs);
     CHECK(!IS_ERR(other));
     kref_put(&f.scene->ref, NULL);
     j2 = job3d(&f, 1);
@@ -6564,7 +7429,7 @@ static void test_mk_chain_sweep(void)
     open_file(e, &f);
     sweep.e = e;
     sweep.f = &f;
-    sweep.other = poulsback_scene_create(f.vm);
+    sweep.other = poulsback_scene_create(f.vm, e->gpu->programs);
     CHECK(!IS_ERR(sweep.other));
     sweep.orders = sweep.gaps = 0;
     do {
@@ -6743,17 +7608,52 @@ static bool scene_holds(const struct poulsback_scene *scene, u32 box)
     return false;
 }
 
-/* A raster-only job as SUBMIT builds it from job3d's programs: no TA, a
- * raster that frees no DPM pages. */
+/* A raster-only job as SUBMIT queues it: no TA and no raster program, which its start builds after
+ * the client's writes. */
+#define RO_CLIENT_REG 0x414U
+#define RO_CLIENT 0x100U
 static struct poulsback_job *job_ro(struct file_parts *f)
 {
     struct poulsback_job *job = job3d(f, 1);
     job->raster_only = true;
-    job->ta_count = job->clear_count = 0;
-    for (u32 i = 0; i < job->raster_count; i++)
-        if (job->raster[i].offset == 0x63c)
-            job->raster[i].value = 0;
+    job->ta_count = job->raster_count = job->clear_count = 0;
+    job->raster[0] =
+        (struct sgx535_engine121_action){SGX535_ENGINE121_WRITE, RO_CLIENT_REG, RO_CLIENT, 0};
+    job->raster_client = 1;
     return job;
+}
+
+/* The log from the client's first raster write after FROM is a raster-only raster's whole program,
+ * reads of the polled registers left out: no 3D memory free, the region table at REGIONS, and the
+ * USE cache invalidate only with no TA beside it. */
+static void ro_program(unsigned from, u32 regions, bool beside_ta)
+{
+    const struct mmio program[] = {{RO_CLIENT_REG, RO_CLIENT, true},
+                                   {0x65c, 0, true},
+                                   {0x63c, 0, true},
+                                   {0x658, 0, true},
+                                   {0x408, regions, true},
+                                   {0xad4, 1, true},
+                                   {0x140, 0x44, true},
+                                   {0xae0, 1, true},
+                                   {0x140, 1, true},
+                                   {0x804, 0x1000ffffU, true},
+                                   {0x134, 0x04000000U, true},
+                                   {0x43c, 1, true},
+                                   {0xa08, 1, true},
+                                   {0xa08, 1, false},
+                                   {0x428, 1, true}};
+    int at = find_write((int)from, RO_CLIENT_REG, RO_CLIENT);
+    CHECK(at >= 0);
+    for (unsigned i = 0; at >= 0 && i < ARRAY_SIZE(program); i++) {
+        if (beside_ta && program[i].offset == 0xa08)
+            continue;
+        while ((unsigned)at < mmio_n && !mmio_log[at].write && mmio_log[at].offset != 0xa08)
+            at++;
+        CHECK((unsigned)at < mmio_n && mmio_log[at].offset == program[i].offset &&
+              mmio_log[at].value == program[i].value && mmio_log[at].write == program[i].write);
+        at++;
+    }
 }
 
 /* Raster-only jobs (docs/internals/kernel/engine.md "Raster-only jobs"), with mk on
@@ -6774,6 +7674,7 @@ static void test_raster_only(void)
     if (!e)
         return;
     open_file(e, &f);
+    run_3d_alone(e, &f); /* F's free list is loaded, so its TAs join */
     rgn = page_address(f.scene->pages[f.scene->empty_offset >> PAGE_SHIFT]);
     r1 = job_ro(&f);
     CHECK(engine_sched_run(&e->sched) == 1 && e->start_raster == r1 && !e->start_ta &&
@@ -6783,10 +7684,9 @@ static void test_raster_only(void)
     dpm_next = e->dpm_next;
     CHECK(engine_run_work(NULL) == 1 && e->raster_job == r1 && r1->dpm == !dpm_next);
     CHECK(find_write((int)from, REG_BIF_BASE0, poulsback_vm_directory(f.vm)) >= 0 &&
-          writes_to(from, REG_DPM_CONTEXT_ID) == 0 && find_write((int)from, 0x63c, 0) >= 0 &&
-          find_write((int)from, 0x63c, 3) < 0 &&
-          find_write((int)from, 0x408, (u32)f.scene->node.start + f.scene->empty_offset) >= 0 &&
-          mmio_log[last_write()].offset == 0x428 && REG(REG_BIF_BANK0) == 0xf0f0fU);
+          writes_to(from, REG_DPM_CONTEXT_ID) == 0 && mmio_log[last_write()].offset == 0x428 &&
+          REG(REG_BIF_BANK0) == 0xf0f0fU);
+    ro_program(from, (u32)(f.scene->node.start + f.scene->empty_offset), false);
     /* 64 x 64: 4 x 4 tiles in rows, the last LASTREGION */
     CHECK(rgn[0] == 0x08000000u && rgn[3] == 0x08020000u && rgn[12] == 0x08000002u &&
           rgn[45] == 0x88060006u && scene_holds(f.scene, 4u | 4u << 16));
@@ -6818,14 +7718,13 @@ static void test_raster_only(void)
     from = mmio_n;
     ((u32 *)rgn)[1] = 0xdeadbeefu; /* the same box: not written again */
     raise(EV_PIXELBE_END | EV_DPM_3D_MEM_FREE);
-    CHECK(dma_fence_is_signaled(fw) && e->start_raster == r2);
-    CHECK(engine_run_work(NULL) == 1 && e->raster_job == r2 && rgn[1] == 0xdeadbeefu &&
-          writes_to(from, REG_DPM_CONTEXT_ID) == 0);
+    CHECK(dma_fence_is_signaled(fw) && e->raster_job == r2 && rgn[1] == 0xdeadbeefu &&
+          writes_to(from, REG_DPM_CONTEXT_ID) == 0 && !engine_run_work(NULL));
     ((u32 *)rgn)[1] = 0;
     raise(EV_PIXELBE_END);
     CHECK(dma_fence_is_signaled(f2) && !e->raster_job && REG(REG_BIF_BANK0) == ENGINE_BANK0_IDLE);
-    CHECK(engine_sched_done(&e->sched) == 3 && e->jobs == 3 && e->raster_only_jobs == 2);
-    CHECK(strstr(metrics(), "gpu.jobs_3d 3\ngpu.jobs_3d_raster_only 2\n"));
+    CHECK(engine_sched_done(&e->sched) == 3 && e->jobs == 4 && e->raster_only_jobs == 2);
+    CHECK(strstr(metrics(), "gpu.jobs_3d 4\ngpu.jobs_3d_raster_only 2\n"));
     close_file(&f);
     unload_clean(pages, heap);
 }
@@ -6875,11 +7774,13 @@ static void test_raster_only_tables(void)
             unsigned from;
             int at;
             r->binding.width = r->binding.height = sizes[i];
-            CHECK(engine_sched_run(&e->sched) == 1 && e->start_raster == r);
             scene_flushes = 0;
             mock_flush_hook = count_scene_flush;
             from = mmio_n;
-            CHECK(engine_run_work(NULL) == 1 && e->raster_job == r);
+            /* a table that is not there yet is raster_work's to write */
+            CHECK(engine_sched_run(&e->sched) == 1 &&
+                  (chain ? e->raster_job : e->start_raster) == r);
+            CHECK(engine_run_work(NULL) == !chain && e->raster_job == r);
             mock_flush_hook = NULL;
             at = last_write_to(from, 0x408);
             CHECK(at >= 0 &&
@@ -6997,8 +7898,8 @@ static void test_raster_queue(void)
     CHECK(e->raster_job == ro[1] && e->ro_beside_ta == 1);
     CHECK(find_write((int)from, REG_BIF_BASE0, poulsback_vm_directory(f.vm)) < 0 &&
           writes_to(from, REG_SOFT_RESET) == 0 && writes_to(from, REG_DPM_CONTEXT_ID) == 0 &&
-          find_write((int)from, 0x63c, 0) >= 0 && mmio_log[last_write()].offset == 0x428 &&
-          REG(REG_BIF_BANK0) == 0xf0f0fU);
+          mmio_log[last_write()].offset == 0x428 && REG(REG_BIF_BANK0) == 0xf0f0fU);
+    ro_program(from, (u32)(f.scene->node.start + f.scene->empty_offset), true);
     /* W runs out with raster-only rasters ahead: no restart at their ends */
     from = mmio_n;
     raise(EV_OOM_MT);
@@ -7048,6 +7949,7 @@ static void test_raster_queue_paths(void)
     if (!e)
         return;
     open_file(e, &f);
+    run_3d_alone(e, &f); /* F's free list is loaded, so its TAs join */
 
     /* T1's TA beside R1; T1 queued behind R1; T2 waits although it may join */
     r1 = job_ro(&f);
@@ -7067,8 +7969,7 @@ static void test_raster_queue_paths(void)
     /* R1 ends: T1's raster (its DALLOC and ISP reset, no TA running), then T2's TA */
     from = mmio_n;
     raise(EV_PIXELBE_END);
-    CHECK((mk ? e->raster_job == t1 && !e->start_raster : e->start_raster == t1) &&
-          e->start_ta == t2);
+    CHECK(e->raster_job == t1 && !e->start_raster && e->start_ta == t2);
     engine_run_work(NULL);
     CHECK(e->raster_job == t1 && e->ta_job == t2 && !e->ro_beside_ta);
     CHECK(find_write((int)from, REG_DPM_CONTEXT_ID,
@@ -7101,7 +8002,7 @@ static void test_raster_queue_paths(void)
     CHECK(find_write((int)from, REG_DPM_OUTOFMEM, DPM_OOM_RESTART) >= 0 && !e->oom_deferred &&
           e->start_raster == r2);
     engine_run_work(NULL);
-    CHECK(e->raster_job == r2 && e->ro_beside_ta == 1);
+    CHECK(e->raster_job == r2 && e->ro_beside_ta == 1 && e->rasters_later[ENGINE_RASTER_TA] == 1);
     /* a second out of memory, only raster-only rasters left: the drain; no
      * restart at R2's end */
     raise(EV_OOM_MT);
@@ -7148,8 +8049,7 @@ static void test_raster_queue_paths(void)
     raise(EV_PIXELBE_END);
     CHECK(dma_fence_is_signaled(r2->done) && !e->raster_job);
     close_file(&g);
-    /* G's raster-only job may have written the DPM tables: F's next TA starts
-     * alone after their reload, then F's TAs join F's rasters again. */
+    /* G's raster-only job hid F's free list: F's next TA starts alone and shows it. */
     run_3d_alone(e, &f);
 
     /* A drain that ends in a split: W has planes and a continuation. */
@@ -7157,6 +8057,7 @@ static void test_raster_queue_paths(void)
         ro[i] = job_ro(&f);
     w = job3d(&f, 1);
     w->planes = 1;
+    w->splits = true;
     w->continuation = 1;
     CHECK(engine_sched_run(&e->sched) == 4);
     engine_run_work(NULL);
@@ -7189,6 +8090,7 @@ static void test_raster_queue_hold(void)
     if (!e)
         return;
     open_file(e, &f);
+    run_3d_alone(e, &f); /* F's free list is loaded, so its TAs join */
     for (unsigned i = 0; i < 4; i++)
         ro[i] = job_ro(&f);
     w = job3d(&f, 1);
@@ -7276,7 +8178,8 @@ static void test_split_final_beside_2d(void)
         if (pass != 1)
             CHECK(engine_sched_run(&e->sched2d) == 1 && e->wait2d[0] == b);
         raise(EV_TA_FINISHED);
-        CHECK(flush_work(&e->ta_end_work) && e->start_raster == a);
+        CHECK(flush_work(&e->ta_end_work) && e->start_raster == a &&
+              e->rasters_later[ENGINE_RASTER_SPLIT] == 1);
         if (pass == 1)
             CHECK(engine_sched_run(&e->sched2d) == 1);
         if (pass != 2) {
@@ -7453,6 +8356,8 @@ static bool hold_when_spm_render(const struct poulsback_engine *e)
 {
     return e->spm == SPM_RENDER;
 }
+static struct poulsback_engine *recover_boot(void);
+static void recover_done(void);
 static bool hold_when_raster_job(const struct poulsback_engine *e)
 {
     return e->raster_job != NULL;
@@ -7518,16 +8423,30 @@ static void test_spm_kick_after_hold(void)
     }
 }
 
-/* The raster start after raster_work's locked READY
- * check (ISP reset, VISTEST, the raster's engine121 actions) writes only while
- * ready, under the IRQ lock. Pass 0, READY: the SOFT_RESET pulse, VISTEST = the
- * query mask, then the raster in order, its kick (0x428) last. A HOLD after that
- * check, at the ISP reset (1), the VISTEST (2), the raster's first writes (3) or
- * its writes after its first wait (4): nothing is written after the HOLD's acks,
- * and no kick. */
+/* JOB's raster waits for ACTION_REG, which answers after LATE reads: a TA job's before its kick, a
+ * raster-only job's behind the client's writes. */
+static void raster_waits(struct poulsback_job *job, u32 late)
+{
+    static const struct sgx535_engine121_action wait = {SGX535_ENGINE121_WAIT_SET, ACTION_REG, 0x10,
+                                                        0x10};
+    if (job->raster_only) {
+        job->raster[job->raster_client++] = wait;
+    } else {
+        job->raster[job->raster_count] = job->raster[job->raster_count - 1];
+        job->raster[job->raster_count++ - 1] = wait;
+    }
+    REG(ACTION_REG) = 0x10;
+    action_late_reads = late;
+}
+
+/* A TA job's raster starts where its TA ends, in one IRQ-lock section: the SOFT_RESET pulse,
+ * VISTEST = the query mask, then the raster in order, its kick (0x428) last (pass 0). With a wait
+ * that outlasts the late reads (pass 1) raster_work runs the steps from that wait on, each once. A
+ * HOLD before raster_work's section (2) or before the kick (3): nothing is written after the HOLD's
+ * acks, and no kick. */
 static void test_raster_start_after_hold(void)
 {
-    for (unsigned pass = 0; pass < 5; pass++) {
+    for (unsigned pass = 0; pass < 4; pass++) {
         unsigned pages = mock_pages_live, heap = heap_live;
         struct poulsback_engine *e = boot();
         struct poulsback_job *a;
@@ -7543,41 +8462,248 @@ static void test_raster_start_after_hold(void)
         engine_sched_run(&e->sched);
         engine_run_work(NULL);
         CHECK(e->ta_job == a && !a->partials && a->raster[0].kind == SGX535_ENGINE121_WRITE);
-        if (pass) {
-            hold_lock_when = hold_when_raster_job;
-            hold_lock_skip = pass - 1U;
-            mock_irq_lock_hook = hold_lock_hook;
-            mock_irq_lock_hook_at = 1;
-        }
+        if (pass)
+            raster_waits(a, ENGINE_ACTION_SPIN_READS + 2);
         from = mmio_n;
         lost = lost_writes;
         raise(EV_TA_FINISHED);
-        engine_run_work(NULL);
+        CHECK(flush_work(&e->ta_end_work) && e->raster_job == a && !e->start_raster &&
+              engine_queued(e->wq) == !!pass && e->rasters_now == 1 && e->rasters_rest == !!pass &&
+              writes_to(from, 0x428) == !pass);
         rst = find_write((int)from, REG_SOFT_RESET, SOFT_RESET_ISP_TSP);
         vis = find_write((int)from, REG_ISP_VISTEST_CTRL, 1U);
         first = vis < 0 ? -1 : find_write(vis, a->raster[0].offset, a->raster[0].value);
-        if (!pass) {
-            CHECK(e->state == ENGINE_READY && e->raster_job == a);
-            CHECK(rst >= 0 && find_write(rst, REG_SOFT_RESET, 0) == rst + 1 && vis > rst + 1 &&
-                  first == vis + 1 && find_write(first, 0x428, 1U) == last_write());
+        CHECK(rst >= 0 && find_write(rst, REG_SOFT_RESET, 0) == rst + 1 && vis > rst + 1 &&
+              first == vis + 1);
+        if (pass > 1) {
+            hold_lock_when = hold_when_raster_job;
+            hold_lock_skip = pass - 2U;
+            mock_irq_lock_hook = hold_lock_hook;
+            mock_irq_lock_hook_at = 1;
+        }
+        CHECK(engine_run_work(NULL) == !!pass && !e->raster_next && !mock_irq_lock_hook);
+        if (pass <= 1) {
+            CHECK(e->state == ENGINE_READY && find_write(first, 0x428, 1U) == last_write() &&
+                  writes_to(from, 0x428) == 1 && writes_to(from, REG_SOFT_RESET) == 2 &&
+                  writes_to(from, 0xad4) == 1);
             raise(EV_PIXELBE_END | EV_DPM_3D_MEM_FREE);
             CHECK(dma_fence_is_signaled(a->done) && engine_sched_done(&e->sched) == 1);
         } else {
-            CHECK(!mock_irq_lock_hook && e->state == ENGINE_WEDGED && a->held);
-            CHECK(mmio_writes == hold_writes_at && lost_writes == lost &&
-                  writes_to(from, 0x428) == 0);
-            CHECK(pass == 1 ? rst < 0 : rst >= 0);
-            CHECK(pass <= 2 ? vis < 0 : vis > rst);
-            CHECK(pass <= 3 ? first < 0 : first == vis + 1 && writes_to(from, 0xad4) == 1);
+            CHECK(e->state == ENGINE_WEDGED && a->held && mmio_writes == hold_writes_at &&
+                  lost_writes == lost && writes_to(from, 0x428) == 0);
             done_both(e);
         }
-        mock_irq_lock_hook = NULL;
+        action_late_reads = 0;
         close_file(&f);
-        if (pass)
+        if (pass > 1)
             reboot(NULL);
         else
             unload_clean(pages, heap);
     }
+}
+
+/* A raster-only job queued behind the running raster-only one, whose end then lets it start: whether
+ * it did so in the interrupt. */
+static struct poulsback_job *ro_after(struct poulsback_engine *e, struct file_parts *f, u32 late,
+                                      bool *now)
+{
+    struct poulsback_job *ahead = e->raster_job, *r = job_ro(f);
+    unsigned from;
+    if (late)
+        raster_waits(r, late);
+    CHECK(engine_sched_run(&e->sched) == 1 && e->ready3d[0] == r);
+    from = mmio_n;
+    raise(EV_PIXELBE_END);
+    CHECK(dma_fence_is_signaled(ahead->done) && engine_sched_done(&e->sched) == 1 &&
+          !e->ready3d[0] && (e->raster_job == r) != (e->start_raster == r));
+    *now = writes_to(from, 0x428) == 1;
+    CHECK(engine_queued(e->wq) == !*now);
+    return r;
+}
+
+/* Which rasters start in the interrupt, and which raster_work starts or ends: raster-only ones, and a
+ * TA job's at the end. With the microkernel its last task must be over, seen in two looks at the USE
+ * slots; without it nobody looks. However it starts, the raster is kicked once. */
+static void test_raster_now(void)
+{
+    unsigned pages = mock_pages_live, heap = heap_live, from;
+    struct poulsback_engine *e = boot();
+    struct poulsback_gpu unknown_slots;
+    const struct poulsback_gpu *gpu;
+    struct poulsback_mk_scratch_page *scratch;
+    struct poulsback_job *r, *w;
+    struct file_parts f;
+    bool now;
+    CHECK(e != NULL);
+    if (!e)
+        return;
+    gpu = e->gpu;
+    scratch = mk ? page_address(e->mk.pages[6]) : NULL;
+    open_file(e, &f);
+    /* no region table yet; then, with one, in run_job */
+    r = job_ro(&f);
+    CHECK(engine_sched_run(&e->sched) == 1 && e->start_raster == r && engine_run_work(NULL) == 1 &&
+          e->raster_job == r && e->rasters_later[ENGINE_RASTER_TABLE] == 1);
+    raise(EV_PIXELBE_END);
+    CHECK(engine_sched_done(&e->sched) == 1 && !e->raster_job);
+    /* a scene, which loads the file's free list: without it no TA starts beside a raster */
+    w = job3d(&f, 1);
+    CHECK(engine_sched_run(&e->sched) == 1);
+    engine_run_work(NULL);
+    raise(EV_TA_FINISHED);
+    engine_run_work(NULL);
+    raise(EV_PIXELBE_END | EV_DPM_3D_MEM_FREE);
+    CHECK(engine_sched_done(&e->sched) == 1 && e->links_vm == f.vm && e->rasters_now == !mk);
+    from = mmio_n;
+    r = job_ro(&f);
+    CHECK(engine_sched_run(&e->sched) == 1 && e->raster_job == r && !engine_queued(NULL) &&
+          writes_to(from, 0x428) == 1 && e->rasters_now == 1U + !mk);
+
+    ro_after(e, &f, 0, &now);
+    CHECK(now && (!scratch || scratch->r3d_events == POULSBACK_MK_R3D_FREE));
+    usse_busy_reads = 1; /* gone at the second look */
+    ro_after(e, &f, 0, &now);
+    CHECK(now && usse_busy_reads == !mk);
+    usse_busy_reads = 2;
+    from = mmio_n;
+    r = ro_after(e, &f, 0, &now);
+    CHECK(now == !mk && usse_busy_reads == (mk ? 0 : 2) &&
+          e->rasters_later[ENGINE_RASTER_MK] == mk);
+    CHECK(now || (e->start_raster == r && !scratch->r3d_events));
+    CHECK(engine_run_work(NULL) == mk && e->raster_job == r && writes_to(from, 0x428) == 1 &&
+          (!scratch || scratch->r3d_events == POULSBACK_MK_R3D_FREE));
+    usse_busy_reads = 0;
+    /* a core whose slot registers nobody named */
+    unknown_slots = *gpu;
+    unknown_slots.use_slots[0] = 0;
+    e->gpu = &unknown_slots;
+    r = ro_after(e, &f, 0, &now);
+    e->gpu = gpu;
+    CHECK(now == !mk && engine_run_work(NULL) == mk && e->raster_job == r);
+
+    /* the late reads are the whole list's; past them raster_work goes on */
+    ro_after(e, &f, ENGINE_ACTION_SPIN_READS, &now);
+    CHECK(now && !e->rasters_rest && !action_late_reads);
+    from = mmio_n;
+    /* start_work, queued before that, finds a TA due: it starts behind the rest of the raster */
+    queue_work(e->wq, &e->start_work);
+    r = job_ro(&f);
+    raster_waits(r, ENGINE_ACTION_SPIN_READS + 2);
+    CHECK(engine_sched_run(&e->sched) == 1);
+    raise(EV_PIXELBE_END);
+    CHECK(e->raster_job == r && e->raster_next && e->rasters_rest == 1 && !writes_to(from, 0x428));
+    w = job3d(&f, 1);
+    CHECK(engine_sched_run(&e->sched) == 1 && e->start_ta == w);
+    engine_run_work(NULL);
+    CHECK(!e->raster_next && e->raster_job == r && e->ta_job == w && writes_to(from, 0x428) == 1 &&
+          writes_to(from, RO_CLIENT_REG) == 1 &&
+          last_write_to(from, 0x428) < find_write((int)from, REG_DPM_CONTEXT_ID, e->dpm_id) &&
+          mmio_log[last_write()].offset == 0x200);
+    raise(EV_PIXELBE_END);
+    raise(EV_TA_FINISHED);
+    engine_run_work(NULL);
+    raise(EV_PIXELBE_END | EV_DPM_3D_MEM_FREE);
+    CHECK(dma_fence_is_signaled(w->done) && engine_sched_done(&e->sched) == 3 &&
+          e->state == ENGINE_READY);
+
+    /* a TA job's raster, the host's as its TA started beside a raster with a query, falls due in the
+     * TA's end work, and raster_work comes after that */
+    r = job_ro(&f);
+    r->query_mask = 1;
+    CHECK(engine_sched_run(&e->sched) == 1 && e->raster_job == r);
+    w = job3d(&f, 1);
+    CHECK(engine_sched_run(&e->sched) == 1);
+    engine_run_work(NULL);
+    raise(EV_PIXELBE_END);
+    CHECK(e->ta_job == w && !e->raster_job);
+    from = mmio_n;
+    usse_busy_reads = 2;
+    raise(EV_TA_FINISHED);
+    CHECK(engine_run_work(NULL) == 1U + mk && usse_busy_reads == (mk ? 0 : 2) &&
+          e->raster_job == w && writes_to(from, 0x428) == 1);
+    usse_busy_reads = 0;
+    raise(EV_PIXELBE_END | EV_DPM_3D_MEM_FREE);
+    CHECK(dma_fence_is_signaled(w->done) && engine_sched_done(&e->sched) == 2);
+    CHECK(strstr(show(e),
+                 mk ? "\nrasters_now 6 rest 1 later ta 0 split 0 busy 0 table 1 mk 3 turn 0\n"
+                    : "\nrasters_now 11 rest 1 later ta 0 split 0 busy 0 table 1 mk 0 turn 0\n"));
+    close_file(&f);
+    unload_clean(pages, heap);
+}
+
+/* The route's INVALDC fails in the event that lets a raster start: the loss empties every slot before
+ * the start, which finds no job. A raster's end (pass 0) and a TA's (pass 1). */
+static void test_raster_due_after_loss(void)
+{
+    for (unsigned pass = 0; pass < 2; pass++) {
+        struct poulsback_engine *e = boot();
+        struct poulsback_job *a, *b;
+        struct file_parts f;
+        unsigned from;
+        CHECK(e != NULL);
+        if (!e)
+            return;
+        open_file(e, &f);
+        a = pass ? job3d(&f, 1) : job_ro(&f);
+        CHECK(engine_sched_run(&e->sched) == 1);
+        engine_run_work(NULL);
+        b = job_ro(&f);
+        CHECK(engine_sched_run(&e->sched) == 1);
+        from = mmio_n;
+        if (pass)
+            raise(EV_TA_FINISHED);
+        invaldc_stuck = true;
+        if (!pass)
+            raise(EV_PIXELBE_END);
+        engine_run_work(NULL);
+        CHECK(e->state == ENGINE_WEDGED && !e->start_raster && !e->raster_job && b->held &&
+              a->held == pass && !writes_to(from, 0x428));
+        invaldc_stuck = false;
+        done_both(e);
+        close_file(&f);
+        reboot(NULL);
+    }
+}
+
+/* A loss while raster_work still has the rest of a raster: the recovery drops it, no step of it
+ * reaches the new core, and the next raster starts from its first step. */
+static void test_raster_rest_recovered(void)
+{
+    struct poulsback_engine *e = recover_boot();
+    struct poulsback_job *r;
+    struct file_parts f, g;
+    unsigned from;
+    CHECK(e != NULL);
+    if (!e)
+        return;
+    open_file(e, &f);
+    open_file(e, &g);
+    r = job_ro(&f);
+    engine_sched_run(&e->sched);
+    engine_run_work(NULL);
+    raise(EV_PIXELBE_END);
+    CHECK(engine_sched_done(&e->sched) == 1);
+    r = job_ro(&f);
+    raster_waits(r, ENGINE_ACTION_SPIN_READS + 2);
+    CHECK(engine_sched_run(&e->sched) == 1 && e->raster_job == r && e->raster_next);
+    from = mmio_n;
+    model_bif_hold();
+    engine_run_work(NULL);
+    CHECK(e->state == ENGINE_READY && !e->raster_next && !e->raster_job && r->held &&
+          !writes_to(from, 0x428) && !writes_to(from, 0xad4));
+    done_both(e);
+    action_late_reads = 0;
+    from = mmio_n;
+    r = job_ro(&g);
+    engine_sched_run(&e->sched);
+    engine_run_work(NULL);
+    CHECK(e->raster_job == r && writes_to(from, 0x428) == 1 && writes_to(from, RO_CLIENT_REG) == 1);
+    raise(EV_PIXELBE_END);
+    CHECK(dma_fence_is_signaled(r->done) && !r->done->error);
+    done_both(e);
+    close_file(&g);
+    close_file(&f);
+    recover_done();
 }
 
 /* The IRQ-lock sections engine_actions_ready takes for A[0..N): one per run of
@@ -7734,10 +8860,11 @@ static void hold_flush_hook(void *address)
  * each under the IRQ lock while ready. A BIF fault raised in that section (delivered
  * at its unlock, pass 1): the seed precedes the HOLD, no region word is stored after
  * it. A HOLD at the region's second page (pass 2): the first page stored, the others
- * not, the box not recorded. No ISP reset or raster after either. */
+ * not, the box not recorded. A HOLD after the last page (pass 3): the table stands. No ISP reset or
+ * raster after any. */
 static void test_raster_only_after_hold(void)
 {
-    for (unsigned pass = 1; pass < 3; pass++) {
+    for (unsigned pass = 1; pass < 4; pass++) {
         struct poulsback_engine *e = boot();
         struct poulsback_mk_scratch_page *scratch;
         struct poulsback_job *r;
@@ -7764,12 +8891,13 @@ static void test_raster_only_after_hold(void)
         hold_snap_arm();
         /* raster_work's section is the next acquisition, the region pages' follow */
         mock_irq_lock_hook = pass == 1 ? latch_bif_hold : model_bif_hold;
-        mock_irq_lock_hook_at = pass == 1 ? 1 : 3;
+        mock_irq_lock_hook_at = pass == 1 ? 1 : pass == 2 ? 3 : 5;
         from = mmio_n;
         engine_run_work(NULL);
         CHECK(hold_snap_kept() && !mock_irq_lock_hook && e->state == ENGINE_WEDGED && r->held);
         CHECK(writes_to(from, REG_SOFT_RESET) == 0 && writes_to(from, 0x428) == 0);
-        CHECK(rgn1[0] == 0xdeadbeefU && !scene_holds(f.scene, 32u | 32u << 16));
+        CHECK((rgn1[0] == 0xdeadbeefU) == (pass < 3) &&
+              scene_holds(f.scene, 32u | 32u << 16) == (pass == 3));
         CHECK(pass == 1 ? rgn0[0] == 0xdeadbeefU : rgn0[0] == 0x08000000u);
         CHECK(!scratch || scratch->r3d_events == POULSBACK_MK_R3D_FREE);
         mock_irq_lock_hook = NULL;
@@ -8397,6 +9525,58 @@ static void recover_done(void)
     gpu_recovery = false;
 }
 
+/* A command stream that links back into itself runs out of memory after each partial render, always
+ * within the job's time: the job is lost after more of them than any scene has, and the GPU works on
+ * for the others, whose scenes may be split as well. */
+static void test_split_endless(void)
+{
+    struct poulsback_engine *e = recover_boot();
+    struct poulsback_job *a, *b;
+    struct file_parts f, g;
+    unsigned parts = 0;
+    CHECK(e != NULL);
+    if (!e)
+        return;
+    open_file(e, &f);
+    open_file(e, &g);
+    a = job_split(&f, 1);
+    engine_sched_run(&e->sched);
+    engine_run_work(NULL);
+    while (e->state == ENGINE_READY && !a->held && parts < 2000) {
+        mmio_n = 0;
+        split_oom(e, 2);
+        raise(EV_TA_TERMINATE);
+        engine_run_work(NULL);
+        REG(REG_DPM_PAGE_STATUS) = 0;
+        raise(EV_PIXELBE_END | EV_DPM_3D_MEM_FREE);
+        err_log[0] = 0;
+        engine_run_work(e->wq);
+        parts++;
+    }
+    CHECK(parts == ENGINE_SPM_PARTS_MAX + 1U && a->partials == ENGINE_SPM_PARTS_MAX && a->held &&
+          a->done->error == -EIO && e->recover_cause == -ETIMEDOUT &&
+          strstr(err_log, "goes on after 1024 partial renders: lost"));
+    engine_run_work(NULL); /* the recovery */
+    CHECK(e->state == ENGINE_READY && !e->error);
+    done_both(e);
+    b = job_split(&g, 1);
+    CHECK(engine_sched_run(&e->sched) == 1);
+    engine_run_work(NULL);
+    split_oom(e, 2);
+    raise(EV_TA_TERMINATE);
+    engine_run_work(NULL);
+    REG(REG_DPM_PAGE_STATUS) = 0;
+    raise(EV_PIXELBE_END | EV_DPM_3D_MEM_FREE);
+    engine_run_work(e->wq);
+    CHECK(b->partials == 1);
+    play_3d();
+    CHECK(b->done && dma_fence_is_signaled(b->done) && !b->done->error && !b->held);
+    done_both(e);
+    close_file(&f);
+    close_file(&g);
+    recover_done();
+}
+
 /* The USE cache invalidates of raster-only rasters (docs/internals/kernel/engine.md "Raster-only
  * jobs"), over use_cache_write's model, with mk on or off. A raster that starts beside a TA makes
  * none: it was queued before the TA started, whose own start invalidated with the USSE idle. A job
@@ -8412,6 +9592,7 @@ static void test_raster_use_cache(void)
     if (!e)
         goto out;
     open_file(e, &f);
+    run_3d_alone(e, &f); /* F's free list is loaded, so its TAs join */
 
     /* R0 alone, W's TA beside it with R1 queued: one invalidate each, W's while DMS_CTRL
      * stops the PDS */
@@ -8520,6 +9701,17 @@ static struct poulsback_job *recover_lose(struct poulsback_engine *e, struct fil
     return job;
 }
 
+/* The waits of a reset, in the log from FROM on: a read of SOFT_RESET, then 10 us before the next
+ * access. */
+static unsigned reset_waits(unsigned from)
+{
+    unsigned n = 0;
+    for (; from + 1U < mmio_n; from++)
+        n += !mmio_log[from].write && mmio_log[from].offset == REG_SOFT_RESET &&
+             mmio_at[from + 1U] - mmio_at[from] >= 10000U;
+    return n;
+}
+
 /* The reset's order and its drain: the BIF paused and its pending fault cleared, every
  * unit into reset, every requester on the reset directory, all but the BIF out of reset;
  * two faults drained through the dummy page, each mapping gone after its cycle; the
@@ -8554,6 +9746,9 @@ static void test_recover_drain(void)
     CHECK(pause >= 0 &&
           find_write(pause, REG_BIF_CTRL, BIF_CTRL_PAUSE | BIF_CTRL_CLEAR_FAULT) > pause);
     CHECK(reset > pause && base0 > reset && release > base0);
+    /* Three for the pause and the pending fault, five up to the drain, four for each fault, one at
+     * the end. */
+    CHECK(reset_waits((unsigned)pause) == 3 + 5 + 2 * 4 + 1);
     CHECK(e->recover_pending == 1 && e->recover_drain == 2 && reset_faults == 0 &&
           reset_drained == 2 && e->recover_fault_stat[0] == 0x4020U &&
           e->recover_fault_addr[0] == 0x40002000U);
@@ -8565,7 +9760,7 @@ static void test_recover_drain(void)
           ((u32 *)page_address(e->reset_pt))[2] == 0 && ((u32 *)page_address(e->reset_pt))[1] == 0);
     CHECK(strstr(show(e), "recovery enabled 1 recoveries 1 failures 0 ") != NULL &&
           strstr(show_text, "recovery drain 1 stat 00004020 addr 40001000\n") != NULL &&
-          strstr(show_text, "recovery regs 12c=") != NULL);
+          strstr(show_text, "recovery regs 12c=") != NULL && strstr(show_text, " 004=") != NULL);
     done_both(e);
     /* a drain that never ends: the HOLD */
     open_file(e, &g);
@@ -8915,7 +10110,7 @@ out:
 }
 
 /* Before the program the reset holds every unit and no interrupt is delivered; a poll
- * of the event registers then (the display island cycle's gma_sgx_service while the
+ * of the event registers then (the display island cycle's poulsback_sgx_service while the
  * restore waits for the island lock on Oak Trail) finds the event bits cleared at the
  * reset's end, and a fault bit it reports anyway is not the new core's: the recovery
  * ends ready. */
@@ -9401,6 +10596,77 @@ static void test_recover_split_whole(void)
     close_file(&f);
 out:
     recover_done();
+}
+
+/* An event that does not fit during the render of a part, or of the WHOLE scene. Out of memory, of either
+ * unit or both, is recovered with a line of its own, and another file's scene is drawn. The TA's end,
+ * also with an out of memory beside it, and an event of the render that comes twice are a HOLD. */
+static void test_recover_split_events(void)
+{
+    static const u32 events[] = {EV_OOM_MT,
+                                 EV_OOM_GBL,
+                                 EV_OOM_MT | EV_OOM_GBL,
+                                 EV_TA_FINISHED,
+                                 EV_TA_FINISHED | EV_OOM_MT,
+                                 EV_PIXELBE_END};
+    for (unsigned i = 0; i < 2 * ARRAY_SIZE(events); i++) {
+        const u32 bits = events[i / 2];
+        const bool whole = i & 1, memory = !(bits & ~(EV_OOM_MT | EV_OOM_GBL));
+        struct poulsback_engine *e = recover_boot();
+        struct poulsback_job *a, *b;
+        struct file_parts f, g;
+        unsigned from;
+        CHECK(e != NULL);
+        if (!e)
+            break;
+        open_file(e, &f);
+        open_file(e, &g);
+        a = job_split(&f, 1);
+        engine_sched_run(&e->sched);
+        engine_run_work(NULL);
+        if (whole) {
+            split_oom(e, 1);
+        } else { /* before the TA's end another out of memory is no news */
+            REG(REG_DPM_REQUESTING) = 2;
+            raise(EV_OOM_MT);
+            raise(EV_OOM_GBL);
+            CHECK(e->spm == SPM_SETTLE);
+            engine_run_work(NULL);
+            raise(EV_OOM_GBL);
+            CHECK(e->spm == SPM_ABORTING);
+        }
+        raise(whole ? EV_TA_FINISHED : EV_TA_TERMINATE);
+        engine_run_work(NULL);
+        CHECK(e->spm == SPM_RENDER && e->spm_whole == whole);
+        err_log[0] = 0;
+        from = mmio_n;
+        if (bits == EV_PIXELBE_END)
+            raise(bits);
+        CHECK(e->state == ENGINE_READY);
+        raise(bits);
+        CHECK(a->held && a->done->error == -EIO && writes_to(from, REG_DPM_OUTOFMEM) == 0 &&
+              !strstr(err_log, "of a split scene ran out of memory after its end: lost") ==
+                  !memory);
+        if (memory) {
+            CHECK(e->state == ENGINE_RECOVERING && e->recover_cause == -EPROTO);
+            engine_run_work(NULL);
+            CHECK(e->state == ENGINE_READY && !e->error && e->recoveries == 1 &&
+                  poulsback_vm_held(f.vm) && !poulsback_vm_held(g.vm) && !poulsback_vm_frozen());
+            done_both(e);
+            b = job3d(&g, 1);
+            engine_sched_run(&e->sched);
+            engine_run_work(NULL);
+            play_3d();
+            CHECK(dma_fence_is_signaled(b->done) && !b->done->error);
+        } else {
+            CHECK(e->state == ENGINE_WEDGED && e->error == -EPROTO && !e->recoveries &&
+                  !engine_queued(system_dfl_wq) && poulsback_vm_frozen());
+        }
+        done_both(e);
+        close_file(&g);
+        close_file(&f);
+        recover_done();
+    }
 }
 
 /* A job the scheduler runs during a recovery waits for it and runs on the engine it
@@ -10430,7 +11696,7 @@ static void test_hang_bringup(void)
     CHECK(!engine);
     memset(&engine_hangs, 0, sizeof(engine_hangs));
     model_reset();
-    REG(REG_CORE_ID) = 0x01120000U;
+    REG(sgx535.reg_core_id) = 0x01120000U;
     CHECK(poulsback_engine_get(dev) == ERR_PTR(-EIO) && mmio_writes == 0);
     CHECK(strstr(hang(), " error -19 outcome held absorbed 0 off 0\n") &&
           !strstr(show_text, "\njob"));
@@ -10504,7 +11770,21 @@ int main(void)
     test_show_means();
     test_job_3d();
     test_ta_drain_deferred();
-    test_dpm_owner_reload();
+    test_links();
+    with_mk(test_links);
+    test_links_turn_guard();
+    test_links_made_guard();
+    test_links_raster_turn_guard();
+    test_links_raster_defer();
+    test_links_wait();
+    with_mk(test_links_wait);
+    test_links_restart();
+    with_mk(test_links_restart);
+    test_links_lost_note();
+    test_links_split();
+    with_mk(test_links_split);
+    test_links_chain();
+    test_linked_lists();
     test_job_2d();
     test_job_2d_unknown_start();
     test_fence_lifetime();
@@ -10523,6 +11803,7 @@ int main(void)
     test_split_mte_page();
     test_split_whole_loss();
     test_split_no_progress();
+    test_split_endless();
     test_spm_tails();
     test_spm_state_after_hold();
     test_reissue_after_hold();
@@ -10532,6 +11813,11 @@ int main(void)
     test_spm_write_after_hold();
     test_spm_kick_after_hold();
     test_raster_start_after_hold();
+    test_raster_now();
+    with_mk(test_raster_now);
+    test_raster_due_after_loss();
+    test_raster_rest_recovered();
+    with_mk(test_raster_rest_recovered);
     test_ta_start_after_hold();
     test_raster_only_after_hold();
     with_mk(test_raster_only_after_hold);
@@ -10594,6 +11880,7 @@ int main(void)
     with_mk(test_find_reissue);
     with_mk(test_split_whole);
     with_mk(test_split_partial);
+    with_mk(test_split_endless);
     with_mk(test_split_final_beside_2d);
     with_mk(test_split_mte_page);
     with_mk(test_split_whole_loss);
@@ -10652,6 +11939,8 @@ int main(void)
     test_recover_not_fatal();
     test_recover_split_whole();
     with_mk(test_recover_split_whole);
+    test_recover_split_events();
+    with_mk(test_recover_split_events);
     test_recover_run_waits();
     with_mk(test_recover_run_waits);
     test_drain_slow();

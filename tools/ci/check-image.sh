@@ -1,20 +1,34 @@
 #!/bin/sh
 # SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 # SPDX-License-Identifier: MIT
-# Build the i386 image that `make check` and `make check-series` run in on GitHub
+# Build the image that `make check` and `make check-series` run in on GitHub
 # (.github/workflows/check.yml, kernel-series.yml): Debian 12 bookworm, with the packages they need,
-# from the Debian archive as it was on 2026-11-28. The numbers of
-# src/gallium/mesa/poulsback/tests/draw-price.txt hold for its GCC: count them anew with another one.
-#   tools/ci/check-image.sh [TAG]   (default poulsback-check)
+# from the Debian archive as it was on 2026-11-28; for i686 (i386) or x86_64 (amd64). The numbers of
+# src/gallium/mesa/poulsback/tests/draw-price.txt hold for the i686 image's GCC: count them anew with
+# another one.
+#   tools/ci/check-image.sh [TAG [ARCH]]   (default poulsback-check i686)
 # Docker's default seccomp profile refuses socket() to i386 programs on some hosts, GitHub's runners
 # among them, and `docker build` cannot lift it: the packages are installed in a container without
 # that profile, which is then committed.
 set -eu
 tag=${1:-poulsback-check}
-base=docker.io/i386/debian:bookworm-20261104@sha256:25a29406cd6945ae7cfc59f1f466c18a3b29a988c8e235c84360ba16161e60ed
+case ${2:-i686} in
+i686)
+    platform=linux/386
+    base=docker.io/i386/debian:bookworm-20261104@sha256:25a29406cd6945ae7cfc59f1f466c18a3b29a988c8e235c84360ba16161e60ed
+    ;;
+x86_64)
+    platform=linux/amd64
+    base=docker.io/amd64/debian:bookworm-20261104@sha256:675cb0914be4e5a3ee192885d4e6eb16cbdb5a5ef083ea0b359618fbaeec2dca
+    ;;
+*)
+    echo "check-image.sh: ARCH is i686 or x86_64, not $2" >&2
+    exit 2
+    ;;
+esac
 name=poulsback-check-image-$$
 trap 'docker rm --force "$name" >/dev/null 2>&1 || :' EXIT INT TERM
-docker run --name "$name" --platform linux/386 --security-opt seccomp=unconfined "$base" sh -euc '
+docker run --name "$name" --platform "$platform" --security-opt seccomp=unconfined "$base" sh -euc '
 printf "%s\n" \
     "Types: deb" \
     "URIs: http://snapshot.debian.org/archive/debian/20261128T000000Z" \

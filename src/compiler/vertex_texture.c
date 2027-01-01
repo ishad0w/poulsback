@@ -105,30 +105,31 @@ static struct sgx535_vertex_source state(struct expander *x, uint32_t fs_kind, u
 {
     return constant(x, SGX535_VERTEX_STATE, fs_kind << 16 | v);
 }
-/* The first of three consecutive state words (FIRST | 0, 1, 2) of KIND. The first three a unit's
- * reads ask for take the place of its TEXTURE constants, which nothing reads any more: every read
- * of the unit is expanded. */
+/* The first of a read's consecutive state words (FIRST | 0, 1, ...) of KIND, as many as the core's
+ * reads take. The first ones a unit's reads ask for take the place of its TEXTURE constants, which
+ * nothing reads any more: every read of the unit is expanded. */
 static uint16_t words(struct expander *x, uint32_t fs_kind, uint32_t first)
 {
     struct sgx535_vertex_nir_program *p = x->out;
-    const uint32_t base = fs_kind << 16 | first;
-    for (uint32_t k = 1; k + 2u < p->constant_count; k++)
-        if (p->constant[k].kind == SGX535_VERTEX_STATE && p->constant[k].value == base &&
-            p->constant[k + 1u].kind == SGX535_VERTEX_STATE &&
-            p->constant[k + 1u].value == (base | 1u) &&
-            p->constant[k + 2u].kind == SGX535_VERTEX_STATE &&
-            p->constant[k + 2u].value == (base | 2u))
+    const uint32_t base = fs_kind << 16 | first, count = sgx_use_target[p->core].sampler_words;
+    for (uint32_t k = 1; k + count <= p->constant_count; k++) {
+        uint32_t w = 0;
+        while (w < count && p->constant[k + w].kind == SGX535_VERTEX_STATE &&
+               p->constant[k + w].value == (base | w))
+            w++;
+        if (w == count)
             return (uint16_t)k;
+    }
     uint32_t at = x->unit;
     if (p->constant[at].kind != SGX535_VERTEX_TEXTURE) {
         at = p->constant_count;
-        if (at + 3u > SGX535_VERTEX_CONSTANTS) {
+        if (at + count > SGX535_VERTEX_CONSTANTS) {
             no_register(x);
             return 1;
         }
-        p->constant_count += 3u;
+        p->constant_count += count;
     }
-    for (uint32_t w = 0; w < 3u; w++)
+    for (uint32_t w = 0; w < count; w++)
         p->constant[at + w] = (struct sgx535_vertex_constant){SGX535_VERTEX_STATE, base | w};
     return (uint16_t)at;
 }

@@ -138,6 +138,7 @@ static inline bool PageMemcgKmem(const struct page *page)
     return page->memcg != NULL;
 }
 struct mem_cgroup *folio_memcg(struct folio *folio);
+#define CONFIG_MEMCG 1
 struct mem_cgroup *mem_cgroup_from_task(struct task_struct *task);
 int set_pages_array_wc(struct page **pages, int count);
 int set_pages_array_wb(struct page **pages, int count);

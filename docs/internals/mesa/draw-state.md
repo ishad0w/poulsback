@@ -380,6 +380,11 @@ A call takes a kept draw when all of these are the same:
   vertex program carries the
   [bias of its coordinates](resources.md#linear-coordinate-bias), its size.
 
+A fragment program's constant memory, its tables and the uniforms it reads at an index, is copied
+once: the draws that take the kept one are of the same frame with the same constants, so its address
+serves them, too. Where the capture of the draw's textures ends that frame, the draw goes the whole
+way and makes the next frame's copy.
+
 Vertex constants may differ: they are made anew for the same program. Vertices, indices, the scissor
 and the texture's image may differ, too, as the frame reads them for every draw.
 
@@ -387,8 +392,8 @@ Never kept are draws that need more than their state:
 
 - points and lines, polygon modes, both faces apart, stipple, an occlusion query, slices, several
   colour buffers, a robust context's draws, a viewport past the vertex range;
-- a program that loops, uses memory, reads a texture in the vertex stage or is a variant for its
-  uniforms' values or its texture groups;
+- a program that loops, uses scratch memory, reads constant memory or a texture in the vertex stage or
+  is a variant for its uniforms' values or its texture groups;
 - a fragment constant that is the texture's (a border, a size, a level), also where only the
   arithmetic on uniforms reads it;
 - a texture whose reads depend on the draw's coordinates (a size that is no power of two under a
@@ -708,17 +713,18 @@ order, at most six.
 
 Vertex link. The vertex link (`sgx535_vertex_nir_link_clip`'s `clip_planes` mask, the
 rasterizer's `clip_plane_enable`) adds one dword per enabled plane after the texture coordinates
-and the point size, in plane order.
+and the point size, in plane order. On SGX545 the point size stands behind them.
 
 Each is an `fdpc.rpt2`: the dot product that also sets the MTE's flag of that plane (FDP word 0
 bit 14 and the plane in bits 17:15).
 
 The repeat is at least two and its sum lands one dword after the destination named, so the
-instruction names the dword before the plane's.
+instruction names the dword before the plane's. An SGX545 program has `fdpc.rpt4`, whose sum lands
+three dwords after it.
 
 Output selects. The draw's output selects
 (`poulsback_frame_gpu_draw.clip_planes`) set PLANE0 to PLANEK-1 (word 0 bits
-7:0), count the dwords in VTXSIZE (bits 30:24) and are sent even without texture
+7:0), count the dwords in VTXSIZE (bits 30:24, on SGX545 23:16) and are sent even without texture
 coordinates or points.
 
 Refusals:
@@ -726,12 +732,14 @@ Refusals:
 - A shader that does not write an enabled plane's distance has no program for the
   draw.
 - On GMA 600, one of more than 44 vertex dwords has none either (skipped as "program for
-  the elements").
+  the elements"), and so has one on SGX545 whose texture coordinates leave
+  [no output size](../../hardware/3d.md#draws-of-the-sgx545) for the planes.
 
 A draw without planes has none of these words.
 
-Not measured: whether the MTE keeps the side of a plane where the distance is not
-negative, and how it cuts points and lines.
+Not measured on GMA 500 and GMA 600: whether the MTE keeps the side of a plane where the distance is
+not negative, and how it cuts points and lines. The SGX545 keeps that side, cuts lines, and draws a
+point whole or not at all.
 
 ## Polygon mode
 
@@ -814,12 +822,20 @@ front culled. Each half has its own face's stencil state for both faces
 (`poulsback_fragment_one_face`), so its words are those of a culled draw under a one-sided stencil
 test.
 
-- A draw whose other face is culled anyway, and one of points or lines, which take the front face's
-  state, needs no pair: it is one list with the state of the face that it has.
+- A draw whose other face is culled anyway needs no pair: it is one list with the state of the face
+  that it has. Nor do points and lines, which GL gives the front face's state: every draw of them
+  under a stencil test has it for both faces.
 - A pair costs two hardware draws a triangle, and the faces' order stays. An alpha test that always
   passes is no test, so its draw stays one list, as does that of any program that does not decide
   on its pixel.
 - The two halves' constants differ in the feedback words alone.
+
+Faces that differ in function or operations alone need no pair: one set of feedback words holds
+both faces', and the program's visibility test has the
+[option for two faces](../compiler/fragment.md#stencil-operations-of-two-faces). The packed state
+sets the key's `two_sided` for it, whichever faces a triangle draw has: the words hold a culled face's
+state too, and the face that is drawn may be the second one in them. In a window that is so for the
+ordinary counter-clockwise front with its back faces culled.
 
 ### Polygon offset in polygon mode
 
@@ -832,9 +848,10 @@ test.
   not looked at.
 
 For a pair, both faces are reserved together, including preservation and
-helper work, before either is appended. A pair that still fails stops the
-context, whose frame is never submitted. A polygon's entire fan and a quad's two
-triangles stay together.
+helper work, before either is appended. A pair whose first face the frame writer refuses is
+[skipped](#a-draw-the-frame-writer-refuses); a second face that fails would leave the first in the
+frame, so it stops the context, whose frame is never submitted. A polygon's entire fan and a quad's
+two triangles stay together.
 
 Not measured: the combined EDGETRIS and uniform FILL route. The single-face cull,
 mixed-object and equal-outline-offset cases cover its components only.
@@ -868,7 +885,8 @@ Refused by name (the draw is skipped):
 ### A draw the frame writer refuses
 
 The preparation reserves the room a draw needs, so the frame writer is not expected to refuse the
-draw itself ([writer limits](frames.md#writer-limits)). If it still refuses a single draw
+draw itself ([writer limits](frames.md#writer-limits)). If it still refuses a single draw, or the
+first face of a [pair](#face-mode-pairs), or the object that counts for a draw behind it
 (`-EOPNOTSUPP`), that draw is skipped like the ones above, as `the frame writer's refusal`. The
 causes: its reservation is missing; the TA window, the PDS area, the BO list or the code chunks are
 full; the shape is not the draw's; or a program's PDS program or task has no encoding.
@@ -888,8 +906,21 @@ full; the shape is not the draw's; or a program's PDS program or task has no enc
   `refused (ERRNO) in FUNCTION:LINE` names the place.
 
 Any other error of the draw stops the context, the GPU's loss (`-EIO`) included. So does the
-writer's refusal of a load, a clear's or mask's object, a face pair, a preparation or the whole
-frame: without it the frame would show something else than was asked.
+writer's refusal of a load, a clear's or mask's object, a preparation or the whole frame: without it
+the frame would show something else than was asked. If it refuses only the second face of a pair, or
+only the draw behind the object that counts for it, the first is in the frame already, and the
+context stops, too. Mesa sends no such pair:
+
+- Both halves have the same vertices, indices, vertex program and constants, so what the writer asks
+  of those it has asked of the first.
+- One reservation holds the programs, buffers and memory of both, and both objects are looked up
+  before the first is written.
+- The pixel state is each half's own. Its iterations, registers and constants are within the limits
+  that the compiler keeps, which are the writer's. The outputs that it reads are named from the
+  inputs of the same fragment shader, and `GL_FLAT` changes the colours in both together and no
+  other coordinate.
+- What the core has no words for, a texture's form included, is refused by name before the frame is
+  asked for either half.
 
 ## Fragment state and blits
 
@@ -905,10 +936,15 @@ connects:
 - per-draw depth functions/write masks;
 - Z24S8 stencil and two-sided stencil;
 - culling;
-- polygon offset: GL's factor and units, any finite values, each truncated toward
+- polygon offset: GL's factor and units, any finite values, on SGX535 each truncated toward
   zero and clamped to −16…15 (a factor below 1 in size is 0); every unit, with its
   fraction, also moves the depth in the draw's viewport words by one step of the depth buffer
-  ([depth storage](../../hardware/3d.md#isp-and-depth-storage)); no offset clamp.
+  ([depth storage](../../hardware/3d.md#isp-and-depth-storage)); no offset clamp. On SGX545 the
+  factor goes as it is, units count in 64ths, any smaller part as a whole one, and the
+  viewport moves nothing. The frame's
+  first offset is in its registers, another one is an object before the draw
+  ([words](../../hardware/3d.md#raster-state-words)); a draw with the first one's numbers sends none
+  while they hold.
 
 Linked output variants supply blending, colour masks, logic operations, alpha
 tests, discard and depth feedback within the
@@ -1056,8 +1092,8 @@ Other draws under this rule:
 
 - A draw under an occlusion query that writes no colour is the same translucent
   object (its tag is written, and the key's `keep_tag` changes nothing).
-- A point or line draw takes the variant by the same rule. Not measured: such a
-  draw with faces that differ, whose face test has no defined register.
+- A point or line draw takes the variant by the same rule, with the front face's
+  state for both faces: the register of the face test is undefined for it.
 
 The plain program is kept by a draw that:
 
@@ -1084,8 +1120,8 @@ Behind a per-pixel loop the plain program is refused when it writes stencil and 
 a blend or a logic op, unless it discards, tests alpha or writes depth ([per-pixel
 flow](../compiler/fragment.md#uniform-and-per-pixel-control-flow)).
 
-A body that discards, tests alpha or writes depth, with faces that differ, does not test the face:
-its draw is a [pair for each primitive](#pairs-for-two-stencil-references).
+A body that discards, tests alpha or writes depth does not test the face: where the faces differ in
+reference or masks, its draw is a [pair for each primitive](#pairs-for-two-stencil-references).
 
 ### Varyings, viewport and scissor
 
@@ -1216,7 +1252,7 @@ where the viewport words and the constants together put a point with GL's viewpo
 | --- | --- |
 | Mesa DRI3 buffer preservation: an unscaled whole-pixel copy between matching colour formats (or within one image), inside both images, with no scissor, swizzle, window rectangles or blending | Submits the open frame first when it writes or samples either image (else the frame stays open behind the copy), then issues `SUBMIT_2D`, ordered by the context and `dma_resv`, without a CPU copy. |
 | A copy that involves a texture in EMGD's layouts | Goes through the CPU. |
-| Any other blit (scaled, flipped, converting, of a level) | Mesa's `util_blitter` on the context's own state objects, with every state it binds saved and restored. Where its draw has no form for the source or the destination, the CPU copies ([CPU routes](index.md#cpu-routes)) or the blit is skipped. |
+| Any other blit (scaled, flipped, converting, of a level) | Mesa's `util_blitter` on the context's own state objects, with every state it binds saved and restored. Where its draw has no form for the source or the destination, or was refused, the CPU copies ([CPU routes](index.md#cpu-routes)) or the blit is skipped. |
 
 A copy whose draw writes every texel of its destination level opaquely begins its frame cleared,
 as a mipmap level's does, instead of with the load draw. That requires one single-sampled colour
@@ -1636,7 +1672,7 @@ A ninth query begun in one frame submits the frame first:
 
 ### Which draws count
 
-An object counts only if it keeps its ISP tag; ISPA NO_TAG_WRITE objects are not
+On SGX535 an object counts only if it keeps its ISP tag; ISPA NO_TAG_WRITE objects are not
 counted. A pixel of an object that counts does so also when its program discards it.
 
 A draw that writes no colour and has no discard, alpha test or depth output (a
@@ -1662,6 +1698,25 @@ With no active counter (no query, or util_blitter's pause) the key, the program
 and the ISP words are those of a draw without a query. The depth-only sink
 keeps its own tagged colour write, and discard and alpha-test draws keep their
 visibility program.
+
+On SGX545 the counters leave out an object whose program answers the test in pass type 4 or 5, and
+they count an object without a tag. Pass type 2 is taken to be left out as well; that was not
+measured. A draw that discards, tests alpha or writes depth is two objects there while a query counts (`counts_apart` in the core's frame record):
+
+- The first counts (`sgx535_isp_counting`): the draw's vertices, culling, offset, mask, depth test
+  and stencil test in pass type 0, without a tag or a pixel program. It writes no colour, depth or
+  stencil.
+- The second is the draw as it is without a query, but for an alpha test without any effect: without
+  a query it has no pixel program, with one it has the visibility program.
+- Both are appended to the frame together or not at all. The parts of a merged run go alone.
+
+The first object sees the depth and stencil from before the whole draw, so primitives of the draw
+that overlap can count too many or too few pixels. If a failed stencil or depth test changes the
+stencil, a later triangle may pass only because of an earlier one: the first object then takes every
+stencil, so that a draw with a visible pixel does not count 0. It may count too many. So it does with
+the depth of a program that writes it, which the first object does not know: it takes every depth.
+
+Not measured: the number that such an object of a line, a point or a sprite counts.
 
 ### Publication of the query slot
 

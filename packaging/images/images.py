@@ -23,6 +23,9 @@ import sys
 
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+from build_targets import ARCHITECTURES  # noqa: E402
+
 RECIPES = ROOT / "packaging/images"
 LOCK = ROOT / "packaging/release.lock.json"
 REPOSITORY = "poulsback-build"
@@ -47,6 +50,11 @@ def enabled_targets():
 
 def spec(target):
     return json.loads((RECIPES / target / "images.json").read_text())
+
+
+def platform(target):
+    """The container platform of TARGET's architecture."""
+    return ARCHITECTURES[json.loads(LOCK.read_text())["targets"][target]["arch"]].platform
 
 
 def recipe_hash(target):
@@ -98,7 +106,7 @@ def build(registry, target, push, cache, records):
             "buildx",
             "build",
             "--platform",
-            "linux/386",
+            platform(target),
             "--target",
             stage,
             "--tag",
@@ -127,7 +135,7 @@ def build(registry, target, push, cache, records):
                     "run",
                     "--rm",
                     "--platform",
-                    "linux/386",
+                    platform(target),
                     reference,
                     "sh",
                     "-c",

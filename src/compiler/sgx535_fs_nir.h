@@ -56,16 +56,17 @@ struct sgx535_fs_nir {
 };
 
 /* A load_uniform's base, offset and range are dwords, as the screen's packed_uniforms has st lay
- * them out. */
-enum sgx535_fs_status sgx535_fs_from_nir(const struct nir_shader *, struct sgx535_fs_nir *);
+ * them out. The program is for CORE (enum sgx_use_core), which its key names. */
+enum sgx535_fs_status sgx535_fs_from_nir(uint8_t core, const struct nir_shader *,
+                                         struct sgx535_fs_nir *);
 /* The same with RESERVED constant words left free for a draw's textures and epilogue, as far as
  * uniforms can be read from the draw's copy instead and literals made where they are read. */
-enum sgx535_fs_status sgx535_fs_from_nir_reserved(const struct nir_shader *, uint32_t reserved,
-                                                  struct sgx535_fs_nir *);
+enum sgx535_fs_status sgx535_fs_from_nir_reserved(uint8_t core, const struct nir_shader *,
+                                                  uint32_t reserved, struct sgx535_fs_nir *);
 /* The same without the form that keeps an if round its per-pixel loops: that one links no second
  * phase, which an alpha test or the stencil workaround of a draw needs. RESERVED as above. */
-enum sgx535_fs_status sgx535_fs_from_nir_unguarded(const struct nir_shader *, uint32_t reserved,
-                                                   struct sgx535_fs_nir *);
+enum sgx535_fs_status sgx535_fs_from_nir_unguarded(uint8_t core, const struct nir_shader *,
+                                                   uint32_t reserved, struct sgx535_fs_nir *);
 /* Writes into COPY, the draw's copy of the constant buffer CB0, the values of the dwords that the
  * program reads there as integers and Booleans: those that constants of their kinds have. */
 void sgx535_fs_nir_integers(const struct sgx535_fs_nir *, const void *cb0, void *copy);

@@ -7,6 +7,7 @@
 #include "poulsback_metrics.h"
 #include "poulsback_nir.h"
 #include "poulsback_refuse.h"
+#include "sgx535_vertex_pds.h"
 #include "util/format/u_format.h"
 #include "util/u_atomic.h"
 #include "util/u_prim.h"
@@ -144,7 +145,7 @@ static struct facts facts_of(const struct sgx535_vertex_nir_program *p)
         if (p->constant[k].kind == SGX535_VERTEX_LOOP_CAP)
             f.loop_cap = p->constant[k].value;
         if (p->constant[k].kind == SGX535_VERTEX_LOCAL && f.local_fits &&
-            !poulsback_local_area_add(&f.local, k, p->constant[k].value))
+            !poulsback_local_area_add(&f.local, p->core, k, p->constant[k].value))
             f.local_fits = false;
     }
     return f;
@@ -184,7 +185,8 @@ static struct sgx535_vertex_nir_program *scratch_program(const struct nir_shader
                                                          const struct sgx535_vertex_nir_program *ir)
 {
     struct sgx535_vertex_nir_program *scratch = malloc(sizeof(*scratch));
-    if (scratch && sgx535_nir_vertex_ir_scratch(nir, arrays, scratch) == SGX535_VERTEX_OK &&
+    if (scratch &&
+        sgx535_nir_vertex_ir_scratch(ir->core, nir, arrays, scratch) == SGX535_VERTEX_OK &&
         same_reads(scratch, ir))
         return trimmed(scratch);
     free(scratch);
@@ -277,7 +279,7 @@ static struct sgx535_vertex_nir_program *shorter_program(const struct nir_shader
 }
 static const char no_link[] = "its instructions or temporaries do not fit one link";
 
-/* The last program of NIR that a compile makes, into P, whose first program is refused: with all
+/* The last program of NIR that a compile makes, into P, which holds the refused first one: with all
  * its arrays in the scratch area, the F32 ones, or none. False: none links, and *REFUSAL says why:
  * its size when one of them compiles. */
 static bool last_program(const struct nir_shader *nir, struct sgx535_vertex_nir_program *p,
@@ -285,7 +287,7 @@ static bool last_program(const struct nir_shader *nir, struct sgx535_vertex_nir_
 {
     bool compiled = false;
     for (unsigned scratch = SGX535_VERTEX_SCRATCH_ALL + 1u; scratch-- > 0;)
-        if (sgx535_nir_vertex_ir_last(nir, (enum sgx535_vertex_scratch)scratch, p) ==
+        if (sgx535_nir_vertex_ir_last(p->core, nir, (enum sgx535_vertex_scratch)scratch, p) ==
             SGX535_VERTEX_OK) {
             if (links_varyings(nir, p, SGX535_VERTEX_STEP_LONG))
                 return true;
@@ -303,7 +305,8 @@ void poulsback_program_name(char *name, size_t size, const char *stage,
              nir->info.name ? nir->info.name : "", h[0], h[1], h[2], h[3]);
 }
 
-struct poulsback_vertex_shader *poulsback_vertex_shader_create(const struct nir_shader *nir,
+struct poulsback_vertex_shader *poulsback_vertex_shader_create(enum sgx_use_core core,
+                                                               const struct nir_shader *nir,
                                                                const char **refusal)
 {
     struct poulsback_vertex_shader *vs = calloc(1, sizeof(*vs));
@@ -312,7 +315,7 @@ struct poulsback_vertex_shader *poulsback_vertex_shader_create(const struct nir_
         *refusal = "memory";
         return NULL;
     }
-    const bool refused = sgx535_nir_vertex_ir(nir, &vs->ir) != SGX535_VERTEX_OK;
+    const bool refused = sgx535_nir_vertex_ir(core, nir, &vs->ir) != SGX535_VERTEX_OK;
     vs->shorter = shorter_program(nir, &vs->ir, refused);
     if (refused && !vs->shorter && !last_program(nir, &vs->ir, refusal)) {
         free(vs);
@@ -368,7 +371,8 @@ poulsback_vertex_shader_create_split(const struct nir_shader *nir,
         return NULL;
     nir_shader *s = poulsback_nir_split_colours(nir, shared, first);
     const char *refusal;
-    struct poulsback_vertex_shader *split = s ? poulsback_vertex_shader_create(s, &refusal) : NULL;
+    struct poulsback_vertex_shader *split =
+        s ? poulsback_vertex_shader_create(vs->ir.core, s, &refusal) : NULL;
     ralloc_free(s);
     if (split) {
         /* set, not found: a branch in either body counts for every output of the IR */
@@ -1001,7 +1005,8 @@ const struct poulsback_frame_gpu_program *poulsback_vertex_shader_program_biased
                                                       v->code->temps,
                                                       v->code->per_instance,
                                                       vs->ir_facts.samplers,
-                                                      uniform_constants(program_ir(vs))};
+                                                      uniform_constants(program_ir(vs)),
+                                                      v->code->core};
     v->layout = layout;
     vs->next = (vs->next + 1u) % VARIANTS;
     if (poulsback_trace_on()) {
@@ -1074,9 +1079,10 @@ uint32_t poulsback_vertex_shader_loop_instructions(const struct poulsback_vertex
     return cost;
 }
 
-bool poulsback_local_area_add(struct poulsback_local_area *local, uint32_t slot, uint32_t stride)
+bool poulsback_local_area_add(struct poulsback_local_area *local, uint8_t core, uint32_t slot,
+                              uint32_t stride)
 {
-    const uint32_t bytes = sgx535_use_local_area_bytes(stride);
+    const uint32_t bytes = sgx535_use_local_area_bytes(core, stride);
     /* sa0 is the memory base's, and the encoder takes one area and the strides it can */
     if (local->slot || !slot || !bytes)
         return false;
@@ -1151,11 +1157,11 @@ bool poulsback_vertex_shader_textures(const struct poulsback_vertex_shader *vs,
     const struct sgx535_vertex_nir_program *p = program_ir(vs);
     const uint32_t units = vs->ir_facts.samplers;
     for (uint32_t k = 0; k < p->constant_count; k++)
-        if (p->constant[k].kind == SGX535_VERTEX_TEXTURE)
-            out[k] = t[p->constant[k].value >> 2].words[p->constant[k].value & 3u];
-        else if (p->constant[k].kind == SGX535_VERTEX_STATE &&
-                 !poulsback_fragment_texture_constant(t, units, p->constant[k].value >> 16,
-                                                      p->constant[k].value & 0xffffu, &out[k]))
+        if (p->constant[k].kind == SGX535_VERTEX_TEXTURE) {
+            out[k] = t[p->constant[k].value >> 2].words.word[p->constant[k].value & 3u];
+        } else if (p->constant[k].kind == SGX535_VERTEX_STATE &&
+                   !poulsback_fragment_texture_constant(t, units, p->constant[k].value >> 16,
+                                                        p->constant[k].value & 0xffffu, &out[k]))
             return false;
     return true;
 }

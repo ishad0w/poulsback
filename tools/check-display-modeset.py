@@ -17,14 +17,15 @@ import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
+import kernel_source  # noqa: E402
+
 # stage_sources is also tools/coverage.py's way to this fixture's stage.
 from kernel_fixture import (  # noqa: E402
+    chip_data,
     command,
     identity,
     item,
-    series_inputs,
     series_number,
-    source_series,
     stage_sources,
     without_includes,
     write_json,
@@ -32,9 +33,14 @@ from kernel_fixture import (  # noqa: E402
 
 FIXTURE = ROOT / "tests/kernel/test_display_modeset.c"
 TUNNEL_CREEK = ROOT / "kernel/integration/poulsback_tunnel_creek.c"
-GOLDEN = ROOT / "tests/kernel/display-modeset.golden"
+# Each run of the fixture by its argument, and its log. Cedarview's is a prediction from Linux's
+# gma500, not a recording of a board.
+GOLDENS = {
+    None: ROOT / "tests/kernel/display-modeset.golden",
+    "cedarview": ROOT / "tests/kernel/display-modeset-cedarview.golden",
+}
 
-# Complete items of the patched gma500 files, in the order the fixture compiles them.
+# Complete items of the kernel/gma500 files, in the order the fixture compiles them.
 # A pattern names the first line of a function or initializer; its body runs to the
 # matching brace (and the initializer's semicolon).
 ITEMS = {
@@ -52,9 +58,14 @@ ITEMS = {
     ),
     "psb_device.c": (r"static const struct psb_offset psb_regmap\[2\] =",),
     "oaktrail_device.c": (r"const struct psb_offset oaktrail_regmap\[2\] =",),
+    "cdv_device.c": (
+        r"static const struct psb_offset cdv_regmap\[2\] =",
+        r"static void cdv_firmware_off\(",
+    ),
     "gma_display.c": (
         r"bool gma_pipe_has_type\(",
         r"void gma_wait_for_vblank\(",
+        r"void gma_pipe_timings\(",
         r"static int gma_pipe_set_base_common\(",
         r"int gma_pipe_set_base\(",
         r"void gma_pipe_set_base_prepared\(",
@@ -67,6 +78,8 @@ ITEMS = {
         r"void gma_crtc_disable\(",
         r"bool gma_pll_is_valid\(",
         r"bool gma_find_best_pll\(",
+        r"void gma_encoder_prepare\(",
+        r"void gma_encoder_commit\(",
     ),
     "psb_intel_lvds.c": (
         r"static u32 psb_intel_lvds_get_max_backlight\(",
@@ -74,7 +87,8 @@ ITEMS = {
         r"int psb_intel_lvds_set_power\(",
         r"static void psb_intel_lvds_encoder_dpms\(",
         r"static enum drm_mode_status psb_intel_lvds_mode_check\(",
-        r"enum drm_mode_status psb_intel_lvds_mode_valid\(",
+        r"static enum drm_mode_status psb_intel_lvds_mode_valid\(",
+        r"u32 gma_lvds_fitter\(",
         r"static bool psb_intel_lvds_fixup\(",
         r"static void psb_intel_lvds_prepare\(",
         r"static void psb_intel_lvds_commit\(",
@@ -106,18 +120,9 @@ ITEMS = {
     # psb_framebuffer_is_legacy, and the legacy ADDFB2's checks (psb_user_framebuffer_create's init).
     "framebuffer.c": (
         r"bool psb_framebuffer_is_legacy\(",
-        r"static int psb_framebuffer_init\(",
+        r"struct drm_framebuffer \*psb_framebuffer_create\(",
+        r"static struct drm_framebuffer \*\npsb_user_framebuffer_create\(",
         r"static void psb_create_scaling_property\(",
-    ),
-    "mmu.h": (r"struct psb_mmu_driver \{", r"struct psb_mmu_pd \{"),
-    "mmu.c": (
-        r"static void psb_mmu_flush_pd_locked\(",
-        r"void psb_mmu_set_pd_context\(",
-        r"static struct psb_mmu_pd \*psb_mmu_alloc_pd\(",
-        r"static void psb_mmu_free_pagedir\(",
-        r"struct psb_mmu_pd \*psb_mmu_get_default_pd\(",
-        r"void psb_mmu_driver_takedown\(",
-        r"struct psb_mmu_driver \*psb_mmu_driver_init\(",
     ),
     "gem.c": (r"static vm_fault_t psb_gem_fault\(struct vm_fault \*vmf\)\n\{",),
     # The SDVO encoder's mode set, DPMS, restore, connector check and property body over
@@ -160,10 +165,9 @@ ITEMS = {
         r"static int psb_intel_sdvo_connector_atomic_check\(",
         r"static int\npsb_intel_sdvo_set_property_body\(",
     ),
-    "psb_drv.c": (r"static void psb_lastclose\(",),
     "psb_irq.c": (
         r"void gma_enable_pipestat\(",
-        r"void gma_disable_pipestat\(",
+        r"static void gma_disable_pipestat\(",
         r"static void gma_pipe_event_handler\(",
     ),
     "oaktrail_crtc.c": (
@@ -185,28 +189,44 @@ ITEMS = {
         r"static void oaktrail_lvds_mode_set\(",
         r"static void oaktrail_lvds_panel_clock\(",
     ),
+    "cdv_intel_display.c": (
+        r"static const struct gma_limit_t cdv_intel_limits_lvds =",
+        r"static const struct gma_limit_t cdv_intel_limits_dac_hdmi_27 =",
+        r"static const struct gma_limit_t cdv_intel_limits_dac_hdmi_96 =",
+        r"static int cdv_sb_idle\(",
+        r"static int cdv_sb_read\(",
+        r"static int cdv_sb_write\(",
+        r"static int cdv_sb_rmw\(",
+        r"static u32 cdv_vco_band\(",
+        r"static int cdv_dpll_set_clock\(",
+        r"static const struct gma_limit_t \*cdv_intel_limit\(",
+        r"static void cdv_intel_clock\(",
+        r"static bool cdv_intel_find_pll\(",
+        r"static bool cdv_intel_crtc_mode_fixup\(",
+        r"void cdv_update_wm\(",
+        r"static int cdv_intel_pipe_start\(",
+        r"static int cdv_intel_crtc_mode_set\(",
+        r"static void cdv_intel_crtc_dpms\(",
+        r"void cdv_lit_panel_report\(",
+        r"struct drm_display_mode \*cdv_lit_panel_mode\(",
+        r"const struct drm_crtc_helper_funcs cdv_intel_helper_funcs =",
+        r"const struct gma_clock_funcs cdv_clock_funcs =",
+    ),
+    "cdv_intel_crt.c": (
+        r"static void cdv_intel_crt_dpms\(",
+        r"static void cdv_intel_crt_mode_set\(",
+    ),
+    "cdv_intel_hdmi.c": (
+        r"struct cdv_hdmi \{",
+        r"static void cdv_hdmi_mode_set\(",
+        r"static void cdv_hdmi_dpms\(",
+    ),
 }
-# What a series after 6.1 has in place of an item: from this series on, {file: patterns}.
-LATER_ITEMS = {
-    # The console is a DRM client, whose restore is the last close's.
-    "6.6": {
-        "psb_drv.c": (),
-        "fbdev.c": (r"static int psb_fbdev_client_restore\(",),
-    },
-    # gma500's checks and the framebuffer it makes are one function's.
-    "7.3": {
-        "framebuffer.c": (
-            r"bool psb_framebuffer_is_legacy\(",
-            r"static struct drm_framebuffer \*\npsb_framebuffer_create\(",
-            r"static struct drm_framebuffer \*\npsb_user_framebuffer_create\(",
-            r"static void psb_create_scaling_property\(",
-        ),
-    },
-}
-# Single-line definitions the bodies use, from the same patched files.
+# Single-line definitions the bodies use, from the same files.
 DEFINES = {
-    "psb_reg.h": r"#define (?:PSB_CR_BIF_(?:CTRL|DIR_LIST_BASE[01])|_PSB_CB_CTRL_(?:INVALDC|CLEAR_FAULT))\s[^\n]*",
-    "psb_intel_drv.h": r"#define INTEL_OUTPUT_\w+ \d+",
+    "cdv_device.c": r"#define VGA_SR_\w+\s[^\n]*",
+    "psb_intel_drv.h": r"#define (?:INTEL_OUTPUT_\w+ \d+|DDI(?:\d_SELECT|_MASK)\s\S+)",
+    "cdv_intel_hdmi.c": r"#define HDMIB?_\w+\s[^\n]*",
     "psb_intel_display.c": r"#define INTEL_LIMIT_I9XX_\w+\s+\d+",
     "psb_intel_lvds.c": r"#define (?:BRIGHTNESS_MAX_LEVEL|BLC_POLARITY_\w+|PSB_BACKLIGHT_PWM_POLARITY_BIT_CLEAR)\s[^\n]*",
     "oaktrail_crtc.c": r"#define MRST_(?:LIMIT|DOT|M|P1)_\w+\s+\d+",
@@ -251,6 +271,40 @@ PROJECT_DEFINES = {
 PROJECT = tuple(ROOT / name for name in dict.fromkeys((*PROJECT_ITEMS, *PROJECT_DEFINES)))
 
 
+# The chips' plane data; the fixture's psb_ops take them from the drivers' own.
+CHIP_FIELDS = (
+    "max_vblank_count",
+    "vblank_late",
+    "scan_lines",
+    "no_xrgb1555",
+    "plane_surf",
+    "rotate_mask",
+    "lvds_center",
+    "center_timings",
+    "pfit_mode",
+    "pgetbl_mask",
+    "dspfw4",
+    "overlay",
+)
+
+
+def write_chip_data(stage, output):
+    chips = {
+        "PSB_CHIP_DATA": stage / "psb_device.c",
+        "OAKTRAIL_CHIP_DATA": stage / "oaktrail_device.c",
+        "TNC_CHIP_DATA": TUNNEL_CREEK,
+        "CDV_CHIP_DATA": stage / "cdv_device.c",
+    }
+    regs = (ROOT / "kernel/display/poulsback_overlay_regs.h").read_text()
+    (output / "chip-data.current.inc").write_text(
+        item(regs, r"enum poulsback_overlay_chip ", "poulsback_overlay_regs.h")
+        + "".join(
+            f"#define {macro} {' '.join(chip_data(path.read_text(), *CHIP_FIELDS).split())}\n"
+            for macro, path in chips.items()
+        )
+    )
+
+
 def include_name(name, kind=""):
     """The file that the fixture includes for NAME, by which tools/coverage.py finds NAME again."""
     return Path(name).name.replace(".", "-") + kind + ".current.inc"
@@ -265,12 +319,10 @@ def extract_defines(texts, defines, output):
 
 
 def series_items(series):
-    """ITEMS of a kernel series; a file it has no item of is left out."""
-    items = dict(ITEMS)
-    for first, later in LATER_ITEMS.items():
-        if series_number(series) >= series_number(first):
-            items.update(later)
-    return {name: patterns for name, patterns in items.items() if patterns}
+    """ITEMS with the last close's restore: the console client's, on 6.1 the driver's own hook."""
+    if series == "6.1":
+        return {**ITEMS, "psb_drv.c": (r"static void psb_lastclose\(",)}
+    return {**ITEMS, "fbdev.c": (r"static int psb_fbdev_client_restore\(",)}
 
 
 def extract(stage, output, series):
@@ -280,6 +332,7 @@ def extract(stage, output, series):
     for name, patterns in items.items():
         body = "".join(item(texts[name], pattern, name) for pattern in patterns)
         (output / include_name(name)).write_text(body)
+    write_chip_data(stage, output)
     # What the CRTC's init declares of its gamma; the fixture checks that nothing is missing.
     gamma = r"(?m)^\t(?:drm_mode_crtc_set_gamma_size|drm_crtc_enable_color_mgmt)\(.*\);\n"
     (output / "crtc-gamma-init.current.inc").write_text(
@@ -312,22 +365,23 @@ def extract(stage, output, series):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--linux-source", type=Path, required=True)
+    parser.add_argument(
+        "--series", choices=kernel_source.all_series(), default=kernel_source.SERIES
+    )
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--i386", action="store_true")
     parser.add_argument(
         "--update-golden",
         action="store_true",
-        help="write the recorded log to the golden file instead of comparing",
+        help="write the recorded logs to the golden files instead of comparing",
     )
     args = parser.parse_args()
-    source = args.linux_source.resolve(strict=True)
-    series = source_series(source)
+    series = args.series
     output = args.output.absolute()
     if output.parent.resolve(strict=True) != output.parent:
         raise ValueError("Use a canonical output parent")
     inputs = (
-        *series_inputs(series),
+        *sorted((ROOT / "kernel/gma500").iterdir()),
         FIXTURE,
         TUNNEL_CREEK,
         Path(__file__).resolve(),
@@ -336,8 +390,8 @@ def main():
     )
     project = [identity(path) for path in inputs]
     output.mkdir()  # Existing and partial outputs are never reused.
-    selected, stage, patched = stage_sources(source, output, series)
-    children = [patched]
+    stage = stage_sources(output, series)
+    children = []
     extract(stage, output, series)
     (output / "test.c").write_bytes(FIXTURE.read_bytes())
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
@@ -371,36 +425,36 @@ def main():
         ):
             raise ValueError("Unexpected compiled target")
         binaries.append(identity(binary))
-        log = output / (flavor + ".log")
-        children.append(command([str(binary)], output, flavor + "-run", log))
-        logs[flavor] = log.read_bytes()
-    if logs["strict"] != logs["ubsan"]:
+        for run in GOLDENS:
+            name = "-".join(filter(None, (flavor, run)))
+            log = output / (name + ".log")
+            argv = [str(binary), *filter(None, (run,))]
+            children.append(command(argv, output, name + "-run", log))
+            logs.setdefault(run, []).append(log.read_bytes())
+    if any(strict != ubsan for strict, ubsan in logs.values()):
         raise ValueError("Strict and UBSAN logs differ")
     if project != [identity(path) for path in inputs]:
         raise ValueError("Project inputs changed")
-    if selected != {relative: identity(source / relative) for relative in selected}:
-        raise ValueError("Linux inputs changed")
-    recorded = logs["strict"]
-    if args.update_golden:
-        GOLDEN.write_bytes(recorded)
-        status = "GOLDEN_WRITTEN"
+    differences = []
+    for run, golden in GOLDENS.items():
+        recorded = logs[run][0]
+        if args.update_golden:
+            golden.write_bytes(recorded)
+        elif golden.read_bytes() != recorded:
+            differences += diff(golden, recorded.decode())
+    if differences:
+        (output / "golden.diff").write_text("".join(line + "\n" for line in differences))
+        status = "FAIL_DISPLAY_MODESET_SEQUENCE"
     else:
-        golden = GOLDEN.read_bytes()
-        if golden != recorded:
-            (output / "golden.diff").write_text(
-                "".join(line + "\n" for line in diff(golden.decode(), recorded.decode()))
-            )
-            status = "FAIL_DISPLAY_MODESET_SEQUENCE"
-        else:
-            status = "PASS_DISPLAY_MODESET_SEQUENCE"
+        status = "GOLDEN_WRITTEN" if args.update_golden else "PASS_DISPLAY_MODESET_SEQUENCE"
     report = {
         "status": status,
         "scope": "I386_RAM_CPU" if args.i386 else "HOST_RAM_CPU",
         "project_inputs": project,
-        "golden": identity(GOLDEN),
-        "events": recorded.count(b"\n"),
-        "linux_inputs": selected,
-        "patched_sources": [identity(stage / name) for name in sorted(series_items(series))],
+        "goldens": [identity(golden) for golden in GOLDENS.values()],
+        "events": sum(recorded[0].count(b"\n") for recorded in logs.values()),
+        "series": series,
+        "staged_sources": [identity(stage / name) for name in sorted(series_items(series))],
         "binaries": binaries,
         "children": children,
         "hardware": False,
@@ -416,7 +470,12 @@ def main():
 
 def diff(golden, recorded):
     return difflib.unified_diff(
-        golden.splitlines(), recorded.splitlines(), "golden", "recorded", lineterm="", n=2
+        golden.read_text().splitlines(),
+        recorded.splitlines(),
+        golden.name,
+        "recorded",
+        lineterm="",
+        n=2,
     )
 
 

@@ -6,11 +6,12 @@
  * after its preparation is skipped, whether the group reserved for it was taken or its pixel task
  * has no encoding, which the writer finds after it listed the draw's buffers: the frame keeps its
  * clear or load, its helper objects and its other draws, its job lists none of the draw's buffers
- * and textures, and an occlusion query takes no counter for it. The same refusal of a load, a
- * clear's object, a pair of faces or a whole frame stops the context, and so does any other error
- * of the draw. A draw in bands ends at the band refused and keeps those before it, and a draw
- * refused after it split the frame leaves the next job its loads and the depth chain. After a
- * refused mipmap pass the CPU makes the levels, and a target drawn through a copy keeps its bytes.
+ * and textures, and an occlusion query takes no counter for it. So is a pair of faces whose first
+ * one is refused. The same refusal of a load, a clear's object or a whole frame stops the context,
+ * and so does any other error of the draw, or a pair's second face that fails. A draw in bands ends
+ * at the band refused and keeps those before it, and a draw refused after it split the frame leaves
+ * the next job its loads and the depth chain. After a refused mipmap pass the CPU makes the levels,
+ * and a target drawn through a copy keeps its bytes.
  * More buffers than a frame lists end the frame, and every draw is made. A program whose new uniform
  * value waits is refused to its variant, which draws the call.
  * The kernel's refusal for want of memory, while the screen keeps empty slabs: one reclaim gives
@@ -50,15 +51,15 @@ static unsigned checks;
 /* ---- the writer's calls ---- */
 struct group;
 struct group *poulsback_frame_resolved(struct poulsback_frame_writer *,
-                                       const poulsback_frame_shape *);
+                                       const struct poulsback_frame_shape *);
 
 /* The call with number AT from now on (0: none) fails: a GPU draw with ERROR, or by its reservation
- * (LATE: by its pixel task) where ERROR is 0, and AGAIN more GPU draws after it; the others with
- * -EOPNOTSUPP. */
+ * (LATE: by its pixel task) where ERROR is 0, and AGAIN more GPU draws after it; a pair by the
+ * pixel task of its first face, or of its SECOND; the others with -EOPNOTSUPP. */
 static struct {
     unsigned draw, again, object, pair, prepare, end;
     int error;
-    bool late;
+    bool late, second;
 } at;
 static uint32_t refused_texture; /* the first texture BO of the last draw refused */
 /* The GPU draws asked for, the jobs submitted before each, the rows its mask leaves, and the number
@@ -82,12 +83,14 @@ static struct {
 } ended;
 static const struct poulsback_context *watched;
 
-int __real_poulsback_frame_draw_gpu(struct poulsback_frame_writer *, const poulsback_frame_shape *,
+int __real_poulsback_frame_draw_gpu(struct poulsback_frame_writer *,
+                                    const struct poulsback_frame_shape *,
                                     const struct poulsback_frame_gpu_draw *);
-int __wrap_poulsback_frame_draw_gpu(struct poulsback_frame_writer *, const poulsback_frame_shape *,
+int __wrap_poulsback_frame_draw_gpu(struct poulsback_frame_writer *,
+                                    const struct poulsback_frame_shape *,
                                     const struct poulsback_frame_gpu_draw *);
 int __wrap_poulsback_frame_draw_gpu(struct poulsback_frame_writer *w,
-                                    const poulsback_frame_shape *shape,
+                                    const struct poulsback_frame_shape *shape,
                                     const struct poulsback_frame_gpu_draw *draw)
 {
     if (asked.count < ASKED) {
@@ -118,23 +121,34 @@ int __wrap_poulsback_frame_draw_gpu(struct poulsback_frame_writer *w,
     return e;
 }
 int __real_poulsback_frame_draw_gpu_pair(struct poulsback_frame_writer *,
-                                         const poulsback_frame_shape *const[2],
+                                         const struct poulsback_frame_shape *const[2],
                                          const struct poulsback_frame_gpu_draw[2]);
 int __wrap_poulsback_frame_draw_gpu_pair(struct poulsback_frame_writer *,
-                                         const poulsback_frame_shape *const[2],
+                                         const struct poulsback_frame_shape *const[2],
                                          const struct poulsback_frame_gpu_draw[2]);
 int __wrap_poulsback_frame_draw_gpu_pair(struct poulsback_frame_writer *w,
-                                         const poulsback_frame_shape *const shape[2],
+                                         const struct poulsback_frame_shape *const shape[2],
                                          const struct poulsback_frame_gpu_draw draw[2])
 {
-    return hit(&at.pair) ? -EOPNOTSUPP : __real_poulsback_frame_draw_gpu_pair(w, shape, draw);
+    if (!hit(&at.pair))
+        return __real_poulsback_frame_draw_gpu_pair(w, shape, draw);
+    struct poulsback_frame_fragment fragment = *draw[at.second].fragment;
+    struct poulsback_frame_gpu_draw faces[2] = {draw[0], draw[1]};
+    fragment.temps = UINT_MAX, faces[at.second].fragment = &fragment;
+    const unsigned before = poulsback_frame_draws(w);
+    const int e = __real_poulsback_frame_draw_gpu_pair(w, shape, faces);
+    CHECK(e == (at.second ? -EPROTO : -EOPNOTSUPP));
+    CHECK(poulsback_frame_draws(w) == before + at.second);
+    return e;
 }
-int __real_poulsback_frame_draw(struct poulsback_frame_writer *, const poulsback_frame_shape *,
+int __real_poulsback_frame_draw(struct poulsback_frame_writer *,
+                                const struct poulsback_frame_shape *,
                                 const struct poulsback_frame_vertices *);
-int __wrap_poulsback_frame_draw(struct poulsback_frame_writer *, const poulsback_frame_shape *,
+int __wrap_poulsback_frame_draw(struct poulsback_frame_writer *,
+                                const struct poulsback_frame_shape *,
                                 const struct poulsback_frame_vertices *);
 int __wrap_poulsback_frame_draw(struct poulsback_frame_writer *w,
-                                const poulsback_frame_shape *shape,
+                                const struct poulsback_frame_shape *shape,
                                 const struct poulsback_frame_vertices *vertices)
 {
     return hit(&at.object) ? -EOPNOTSUPP : __real_poulsback_frame_draw(w, shape, vertices);
@@ -432,6 +446,24 @@ static void between_draws(bool late)
     CHECK(!s.c->error && s.c->skipped == 1 && ended.frames == 2 && listed(made) && listed(texture));
     s.p->sampler_view_release(s.p, view);
     pipe_resource_reference(&t, NULL);
+    closed(&s);
+}
+/* A pair of faces refused with its first one: the frame keeps its clear and the draws beside it, and
+ * the same pair after it is made. */
+static void face_pair(void)
+{
+    struct scene s = scene(PIPE_FORMAT_B8G8R8A8_UNORM);
+    clear(&s, NULL);
+    const uint32_t first = draw(&s);
+    rasterizer(s.p, true);
+    at.pair = 1;
+    const uint32_t skipped = draw(&s);
+    CHECK(!at.pair && !s.c->error && s.c->skipped == 1);
+    const uint32_t last = draw(&s);
+    flush(&s);
+    CHECK(!s.c->error && s.c->skipped == 1 && captable_kernel.submits == 1);
+    CHECK(ended.frames == 1 && ended.draws == 3 && !ended.color_load);
+    CHECK(listed(first) && listed(last) && !listed(skipped));
     closed(&s);
 }
 /* A draw that tests and writes depth and stencil in a scissor makes helper objects. Skipped, it
@@ -1010,14 +1042,14 @@ static void stops(void)
     clear(&s, &(struct pipe_scissor_state){.minx = 8, .miny = 8, .maxx = 24, .maxy = 24});
     CHECK(!at.object);
     stopped(&s, -EOPNOTSUPP);
-    /* the two faces */
+    /* a pair's second face, the first one being in the frame */
     s = scene(PIPE_FORMAT_B8G8R8A8_UNORM);
     clear(&s, NULL);
     rasterizer(s.p, true);
-    at.pair = 1;
+    at.pair = 1, at.second = true;
     draw(&s);
     CHECK(!at.pair);
-    stopped(&s, -EOPNOTSUPP);
+    stopped(&s, -EPROTO);
     /* a preparation, and the whole frame */
     s = scene(PIPE_FORMAT_B8G8R8A8_UNORM);
     clear(&s, NULL);
@@ -1494,6 +1526,7 @@ int main(void)
     glsl_type_singleton_init_or_ref();
     between_draws(false);
     between_draws(true);
+    face_pair();
     helpers();
     alone();
     covering(false);

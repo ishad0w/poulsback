@@ -5,10 +5,10 @@
 #include "poulsback_bo.h"
 #include "poulsback_errsite.h"
 #include "poulsback_exec_uapi.h"
+#include "poulsback_gpu.h"
 #include "poulsback_colour.h"
 #include "poulsback_vm.h"
 #include "poulsback_vm_layout.h"
-#include "sgx535_engine121.h"
 
 #include <asm/cacheflush.h>
 #include <linux/err.h>
@@ -153,31 +153,31 @@ void *poulsback_scene_empty_page(struct poulsback_scene *scene, u32 box, u32 off
 	return words;
 }
 
-struct poulsback_scene *poulsback_scene_create(struct poulsback_vm *vm)
+struct poulsback_scene *poulsback_scene_create(struct poulsback_vm *vm,
+					       const struct poulsback_gpu_programs *programs)
 {
 	struct sgx535_engine121_scene sizes;
 	struct poulsback_scene *scene;
-	u32 i, count;
+	u32 i, count, empty = programs->raster_only_regions ? SCENE_EMPTY_BYTES : 0;
 	int ret;
-	if (sgx535_engine121_scene_build(POULSBACK_SUBMIT_MAX_SIZE, POULSBACK_SUBMIT_MAX_SIZE,
-					 &sizes))
+	if (programs->scene(POULSBACK_SUBMIT_MAX_SIZE, POULSBACK_SUBMIT_MAX_SIZE, &sizes))
 		return ERR_PTR(POULSBACK_ERRSITE(-EINVAL));
 	scene = kzalloc(sizeof(*scene), GFP_KERNEL);
 	if (!scene)
 		return ERR_PTR(-ENOMEM);
 	kref_init(&scene->ref);
 	scene->vm = poulsback_vm_get(vm);
-	/* the scene, the raster-only region area, then the DPM state table's page */
+	/* the scene, the raster-only region area where one is read, then the DPM state table's page */
 	scene->empty_offset =
 		(u32)DIV_ROUND_UP(sgx535_engine121_scene_bytes(&sizes, 2), PAGE_SIZE) * PAGE_SIZE;
 	scene->empty_end = scene->empty_offset;
-	count = (u32)DIV_ROUND_UP(scene->empty_offset + SCENE_EMPTY_BYTES, PAGE_SIZE) + 1;
+	count = (u32)DIV_ROUND_UP(scene->empty_offset + empty, PAGE_SIZE) + 1;
 	ret = poulsback_bo_charge((u64)count * PAGE_SIZE);
 	if (ret)
 		goto put;
 	scene->accounted_bytes = (u64)count * PAGE_SIZE;
 	ret = -ENOMEM;
-	scene->pages = poulsback_colour_alloc_pages(POULSBACK_COLOUR_GPU, count, GFP_KERNEL);
+	scene->pages = poulsback_colour_alloc_pages(POULSBACK_COLOUR_GPU, count, POULSBACK_VM_GFP);
 	if (!scene->pages)
 		goto put;
 	/* Published only with its array: release walks count entries. */

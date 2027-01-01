@@ -13,6 +13,22 @@ extern "C" {
  * the boot. */
 #define POULSBACK_EXEC_ABI 1U
 
+/* GPU_INFO: which SGX core the device has and what the driver runs on it. Read-only software state,
+ * on the primary node too; every field but abi must be zero on input. A device without CAP_ENGINE
+ * answers this ioctl alone and has no render node. A kernel without the ioctl refuses it with EINVAL
+ * and drives only SGX535, with both capabilities. The abi is the query's own and never changes, so
+ * EINVAL has no other meaning for a client that sends the rest zero. */
+#define POULSBACK_GPU_INFO_ABI 1U
+#define POULSBACK_GPU_CORE_SGX535 0x01130000U
+#define POULSBACK_GPU_CORE_SGX545 0x01150000U
+#define POULSBACK_GPU_CAP_ENGINE (1U << 0) /* contexts, SUBMIT and buffer objects */
+#define POULSBACK_GPU_CAP_2D (1U << 1)     /* a 2D core: SUBMIT_2D */
+struct poulsback_gpu_info {
+    __u32 abi, caps;
+    __u32 core_id, core_revision; /* the core's own registers; revision 1.2.1 is 0x00010201 */
+    __u32 reserved[4];
+};
+
 struct poulsback_context_create {
     __u32 abi, flags, handle;
     __u32 reserved[5];
@@ -27,6 +43,20 @@ struct poulsback_context_destroy {
 struct poulsback_context_fence {
     __u32 abi, context, out_syncobj, flags;
     __u32 reserved[4];
+};
+
+/* CONTEXT_STATUS: how far a context's jobs are, without a wait. A context's 3D jobs (SUBMIT) and its
+ * 2D jobs (SUBMIT_2D) are each numbered from 1 in the order they were queued; a refused one gets no
+ * number. `done_3d` and `done_2d` are the last number up to which every job has ended, well or not.
+ * `error` is 0 or the negative errno of a failed job of the context. Once not 0 it stays so for the
+ * context's life, but which job's error it is can change while others end. With it 0 every job up to
+ * those numbers succeeded; with it set only a job's own fence tells whether that job did. Every
+ * field but abi and context is zero on input. */
+struct poulsback_context_status {
+    __u32 abi, context;
+    __s32 error;
+    __u32 reserved;
+    __u64 done_3d, done_2d;
 };
 
 /* SUBMIT: one TA -> 3D job of `width` x `height` on a context. The BO list
@@ -59,7 +89,11 @@ struct poulsback_submit_reg {
  * partial render (docs/internals/kernel/engine.md): bits 7:0 name a PARAMETER BO (1 +
  * its index in the list) whose offset 0 holds a background object that loads
  * the target, bits 29:24 its TSPDATASIZE, as in BGOBJTAG. 0: none, and the
- * job's scene cannot be split. */
+ * job's scene cannot be split. On SGX545 a job with one can be split, too, when ZLSCTL (0x480)
+ * is 0 and no ZLS base is bound: that promises that no draw depends on the depth or stencil which
+ * an earlier draw of the job left, as a partial render loses both. Else its ZLSCTL gives the planes
+ * (bit 20) in rows that hold the frame, and both depth bases are bound, and both stencil bases if its
+ * draws use a stencil. A job that cannot be split is not refused: it is lost when its scene outgrows the parameter memory. */
 /* `flags`: POULSBACK_SUBMIT_RASTER_ONLY, a raster pass with no TA pass
  * (docs/internals/kernel/engine.md, "Raster-only jobs"): no TA registers, no
  * occlusion query and no continuation; ZLSCTL (0x480) 0 and ISP_IPFMISC
@@ -83,8 +117,9 @@ struct poulsback_submit_reg {
  * aligned), both at the job's ZLS pitch and its rows padded to 32, inside 0xcb0's
  * 256 MiB window. Both 0: none, which a job that can split (its ZLS planes' bases bound and a
  * `continuation`) with DRAW_MASK_CUT may not have: SUBMIT refuses it with ENOSPC before queueing,
- * as its partial renders would lose the mask. A caller may pass a shorter struct: the rest reads
- * as 0. */
+ * as its partial renders would lose the mask. On SGX545 the job's own depth plane keeps the mask
+ * and `mask_bo` is refused; a job that can split without one gets the ENOSPC there. A caller may
+ * pass a shorter struct: the rest reads as 0. */
 #define POULSBACK_SUBMIT_DRAW_MASK_CUT 4U
 #define POULSBACK_SUBMIT_CONTINUATION_BO 0xffU
 #define POULSBACK_SUBMIT_CONTINUATION_TSP 0x3f000000U
@@ -194,6 +229,8 @@ struct poulsback_submit_2d {
 #define DRM_IOCTL_PB_SUBMIT DRM_IOWR(DRM_COMMAND_BASE + 50, struct poulsback_submit)
 #define DRM_IOCTL_PB_SUBMIT_2D DRM_IOWR(DRM_COMMAND_BASE + 52, struct poulsback_submit_2d)
 #define DRM_IOCTL_PB_CONTEXT_FENCE DRM_IOW(DRM_COMMAND_BASE + 53, struct poulsback_context_fence)
+#define DRM_IOCTL_PB_GPU_INFO DRM_IOWR(DRM_COMMAND_BASE + 59, struct poulsback_gpu_info)
+#define DRM_IOCTL_PB_CONTEXT_STATUS DRM_IOWR(DRM_COMMAND_BASE + 60, struct poulsback_context_status)
 #if defined(__cplusplus)
 }
 #endif

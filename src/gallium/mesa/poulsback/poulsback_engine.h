@@ -33,8 +33,10 @@ struct poulsback_engine_buffer {
     bool no_depth_load;
     bool no_depth_store;
     bool tiled;
+    uint32_t stencil_at; /* a depth buffer's stencil plane (struct poulsback_frame_buffer) */
     /* the target's rectangle the frame covers; width 0: all of it */
     uint32_t region_width, region_height, region_x, region_y;
+    uint32_t column; /* a target's pixels before the frame's first, in rows wider than it */
     /* The frame neither reads nor writes depth or stencil, so its job may bind the engine's scratch
      * in the attachment's place (docs/internals/mesa/frames.md#z-free-frames). */
     bool zfree;
@@ -69,9 +71,9 @@ int poulsback_engine_frames_idle(struct poulsback_engine *);
 void poulsback_engine_abort(struct poulsback_engine *);
 /* Adds a draw to the open frame. The first operation of a frame opens it in the next frame slot,
  * after that slot's last job. */
-int poulsback_engine_draw(struct poulsback_engine *, const poulsback_frame_shape *,
+int poulsback_engine_draw(struct poulsback_engine *, const struct poulsback_frame_shape *,
                           const struct poulsback_frame_vertices *);
-int poulsback_engine_draw_gpu(struct poulsback_engine *, const poulsback_frame_shape *,
+int poulsback_engine_draw_gpu(struct poulsback_engine *, const struct poulsback_frame_shape *,
                               const struct poulsback_frame_gpu_draw *);
 int poulsback_engine_stream(struct poulsback_engine *, uint32_t bytes, uint32_t alignment,
                             void **cpu, uint64_t *address, uint32_t *handle);
@@ -115,7 +117,11 @@ void poulsback_engine_utility(struct poulsback_engine *, bool utility);
 /* An empty frame in a utility slot, unlike one in a frame slot, may not have room for a batch. */
 bool poulsback_engine_utility_open(const struct poulsback_engine *);
 int poulsback_engine_load(struct poulsback_engine *, bool sampled);
+/* poulsback_frame_offset of the open frame. */
+void poulsback_engine_offset(struct poulsback_engine *, const uint32_t words[3]);
 uint32_t poulsback_engine_draws(const struct poulsback_engine *);
+/* The frame states built so far (poulsback_frame_state_builds). */
+uint32_t poulsback_engine_state_builds(const struct poulsback_engine *);
 /* Checks the room before it opens a frame or writes anything. POULSBACK_PREPARE_NO_FIT (positive)
  * means that the operation does not fit. */
 int poulsback_engine_prepare(struct poulsback_engine *, const struct poulsback_frame_space *,
@@ -135,6 +141,12 @@ int poulsback_engine_submit(struct poulsback_engine *, const struct poulsback_en
                             const struct poulsback_engine_buffer *depth,
                             struct pipe_fence_handle **completion,
                             enum poulsback_publication *publication);
+/* A frame of its own, with no other open or kept: COPY onto TARGET by the 3D core without a draw
+ * (poulsback_frame_end_copy). Completion, publication and a refusal's kept frame are a submit's. */
+int poulsback_engine_submit_copy(struct poulsback_engine *, const struct poulsback_frame_copy *copy,
+                                 const struct poulsback_engine_buffer *target,
+                                 struct pipe_fence_handle **completion,
+                                 enum poulsback_publication *publication);
 /* Submits a part of a frame that goes on in the next job. The part's depth stays in the engine's
  * scratch as F32Z, exact, until the last part, which poulsback_engine_submit ends.
  * poulsback_engine_split_ready comes first. Without a depth attachment this is
@@ -180,6 +192,10 @@ bool poulsback_engine_depth_spared(const struct poulsback_engine *);
 /* Whether the kernel can split a job that does not store its depth
  * (POULSBACK_BO_FEATURE_NOSTORE_SPLIT). Without it every job stores. */
 bool poulsback_engine_nostore_split(const struct poulsback_engine *);
+/* The core whose words its programs and frames need. */
+enum sgx_use_core poulsback_engine_core(const struct poulsback_engine *);
+/* Whether the GPU has the 2D core poulsback_engine_copy needs. */
+bool poulsback_engine_has_2d(const struct poulsback_engine *);
 /* The last submit was refused for capacity and its ended frame is kept: the next submit sends it
  * once more; discard and abort drop it. */
 bool poulsback_engine_resubmittable(const struct poulsback_engine *);
@@ -206,7 +222,7 @@ int poulsback_engine_copy(struct poulsback_engine *, const struct poulsback_engi
                           struct pipe_fence_handle **completion,
                           enum poulsback_publication *publication);
 int poulsback_engine_draw_gpu_pair(struct poulsback_engine *,
-                                   const poulsback_frame_shape *const shape[2],
+                                   const struct poulsback_frame_shape *const shape[2],
                                    const struct poulsback_frame_gpu_draw draw[2]);
 
 #endif

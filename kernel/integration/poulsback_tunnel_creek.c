@@ -26,6 +26,9 @@
 #include "power.h"
 #include "poulsback_atomic.h"
 #include "poulsback_errsite.h"
+#include "poulsback_gpu.h"
+#include "poulsback_msvdx_platform.h"
+#include "poulsback_vm_layout.h"
 #include "psb_drv.h"
 #include "psb_intel_drv.h"
 #include "psb_intel_reg.h"
@@ -96,7 +99,7 @@ int tnc_gtt_own(struct drm_psb_private *dev_priv)
 	    !pci_resource_len(pdev, PSB_GATT_RESOURCE))
 		return -ENODEV;
 	order = get_order(pages << PAGE_SHIFT);
-	table = alloc_pages(GFP_KERNEL | __GFP_ZERO, order);
+	table = alloc_pages(POULSBACK_VM_GFP | __GFP_ZERO, order);
 	if (!table)
 		return -ENOMEM;
 	if (page_to_phys(table) > U32_MAX - ((PAGE_SIZE << order) - 1)) {
@@ -467,6 +470,22 @@ u32 tnc_lvds_prepare(struct drm_encoder *encoder, const struct drm_display_mode 
 			     tnc_lvds_bpc(encoder));
 }
 
+/* HW-TNC-004: Tunnel Creek's second display function is device 3 only as 8086:8182 with its
+ * registers assigned. */
+static struct pci_dev *tnc_aux_function(struct drm_device *dev)
+{
+	struct pci_dev *aux = pci_get_domain_bus_and_slot(pci_domain_nr(to_pci_dev(dev->dev)->bus),
+							  0, PCI_DEVFN(3, 0));
+
+	if (aux && (aux->vendor != PCI_VENDOR_ID_INTEL || aux->device != 0x8182 ||
+		    !pci_resource_start(aux, PSB_AUX_RESOURCE) ||
+		    !pci_resource_len(aux, PSB_AUX_RESOURCE))) {
+		pci_dev_put(aux);
+		return NULL;
+	}
+	return aux;
+}
+
 /* HW-TNC-003: the core clock, the LVDS PLL's reference, from the fuse word
  * read over the host bridge's message port (unit
  * 0x81, register 9, every byte lane): SKU bits 14:12 give 200, 100 or 166 MHz;
@@ -476,11 +495,15 @@ static int tnc_chip_setup(struct drm_device *dev)
 	static const unsigned int core_mhz[] = {200, 100, 166};
 	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
 	int domain = pci_domain_nr(to_pci_dev(dev->dev)->bus);
-	struct pci_dev *root = pci_get_domain_bus_and_slot(domain, 0, PCI_DEVFN(0, 0));
+	struct pci_dev *root;
 	unsigned int sku;
 	u32 fuse = 0;
 	int ret;
 
+	ret = oaktrail_aux_setup(dev, tnc_aux_function(dev));
+	if (ret)
+		return ret;
+	root = pci_get_domain_bus_and_slot(domain, 0, PCI_DEVFN(0, 0));
 	if (!root)
 		return POULSBACK_ERRSITE(-ENODEV);
 	/* HW-TNC-003: the message port only on a Tunnel Creek host bridge
@@ -552,10 +575,22 @@ static int tnc_output_init(struct drm_device *dev)
 const struct psb_ops tnc_chip_ops = {
 	.name = "Tunnel Creek",
 	.pipes = 2,
-	.crtcs = 2,
 	.lvds_mask = (1 << 0),
 	.sdvo_mask = (1 << 1),
+	/* As Oak Trail's (HW-TNC-009). */
+	.vblank_irq = {_PSB_VSYNC_PIPEA_FLAG, _MDFLD_PIPEB_EVENT_FLAG},
+	.max_vblank_count = 0xffffff,
+	.vblank_late = (1 << 1),
+	/* No rotate_mask: the plane's turn is not tried (HW-TNC-004). */
+	.no_xrgb1555 = true,
+	.plane_surf = true,
+	.lvds_center = true,
+	.pfit_mode = true,
+	.pgetbl_mask = (u32)PAGE_MASK,
+	.overlay = POULSBACK_OVERLAY_TUNNEL_CREEK,
 	.sgx_offset = MRST_SGX_OFFSET,
+	.gpu = &poulsback_sgx535,
+	.msvdx = &poulsback_msvdx_tunnel_creek,
 
 	.chip_setup = tnc_chip_setup,
 	.chip_teardown = tnc_chip_teardown,

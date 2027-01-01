@@ -66,7 +66,14 @@ checks, what an unknown result keeps, and what has been qualified.
 
 ### Prepare and display users
 
-Prepare runs these steps:
+On [Cedarview](display.md#sleep-and-wake) and in a kernel that [loads an image](#hibernation),
+prepare first turns every pipe off with an atomic commit and keeps the display state for complete,
+which commits it again as a full mode set. On Cedarview a commit that fails refuses the sleep
+(`Display not turned off before the sleep`, `-EBUSY`). Before that commit prepare looks at the
+overlay there: a picture on it would still be a display user behind the dark pipes, so it refuses the
+sleep while they are lit. A picture that just went off gets the second of step 4 to leave.
+
+Prepare then runs these steps:
 
 1. It closes display admission.
 2. It stops the lid and connector polls (complete restarts them).
@@ -92,10 +99,11 @@ Refusals:
 | --- | --- |
 | A typed image still on the plane | `-EBUSY` with `System sleep refused (busy): a display plane still shows a client's image` |
 | A nonstolen legacy framebuffer that a plane fetches through its binding | `-EBUSY`, the same line |
+| On Cedarview, a picture on the overlay, or an overlay that an error holds | `-EBUSY` with `System sleep refused (busy): the overlay is still in use`; nothing was closed or stopped |
 | A held owner | `-EIO`, reason `held` ([refusal reasons](#refusal-reasons)) |
 | Any other user still present after the wait | `-EBUSY` with `System sleep: display still in use after N ms (users U, owners O, bindings B)` |
 
-The display debugfs file shows the same counts. Each refusal reopens admission, the lid and the
+The display debugfs file shows the same counts. Each later refusal reopens admission, the lid and the
 polls.
 
 A flip holds admission after its vblank until the release worker returns its backing. A held
@@ -114,8 +122,8 @@ The path accepts deep suspend (S3) and [hibernation](#hibernation) on:
   and 8 MiB of stolen memory, table included, at a multiple of 1 MiB.
 
 An Oak Trail board without the ports keeps its islands as the firmware left them and refuses
-system sleep; one with another memory layout only refuses system sleep. The load logs why. Tunnel Creek
-(`8086:4108`) always refuses it.
+system sleep; one with another memory layout only refuses system sleep. The load logs why. Tunnel
+Creek (`8086:4108`) and Cedar Trail always refuse it.
 
 On a board without an LVDS panel, the sleep skips the panel sequence and the backlight; a pipe A the
 firmware lit is stopped as on the Q550 and stays off after resume, which restores only the display
@@ -140,7 +148,7 @@ cases refuse is unchanged by the reporting.
 | Reason | Refused when | dmesg (`poulsback`) |
 | --- | --- | --- |
 | `s2idle`, `state` | The target is not deep suspend (`mem_sleep` selects s2idle, or another state) | `System sleep refused (s2idle): only deep sleep (S3, mem_sleep "deep") and hibernation are supported` |
-| `board` | An Oak Trail board whose power ports were not read at load, or with another memory layout, or a Tunnel Creek board | `System sleep refused (board): the driver does not support it on this board (on Oak Trail the load's log says why)` |
+| `board` | An Oak Trail board whose power ports were not read at load, or with another memory layout; a Cedar Trail board; a Tunnel Creek board | `System sleep refused (board): the driver does not support it on this board (on Oak and Cedar Trail the load's log says why)` |
 | `held` | The SGX source is unbound or lost, GEM objects are retained after a HOLD (before or after the display park), or the park found a held display owner | `System sleep refused (held): the GPU was lost or keeps resources after an earlier error; a reboot restores sleep` |
 | `display` | A display power island is in an unknown state, before or after the park | `System sleep refused (display): ...` |
 | `engine` | The engine is down or in HOLD, or its [drain](engine.md#teardown) stopped making progress (which puts it in HOLD); healthy jobs still running at the drain's 10 s limit are transient (`System sleep refused (busy): the GPU still has jobs to finish`) | `System sleep refused (engine): ...` |
@@ -148,8 +156,9 @@ cases refuse is unchanged by the reporting.
 | `hdmi` | Oak Trail pipe B (HDMI) lit at the suspend or hibernation entry | `System sleep refused (hdmi): ...` |
 
 A transient refusal sends no event: a second prepare while one is in flight, an image still on
-a plane, healthy GPU jobs that outlast the engine's drain, and the display users that outlive the
-park's wait (`System sleep: display still in use ...`, [above](#prepare-and-display-users)).
+a plane or on Cedarview's overlay, healthy GPU jobs that outlast the engine's drain, and the
+display users that outlive the park's wait (`System sleep: display still in use ...`,
+[above](#prepare-and-display-users)).
 
 ### Hibernation
 
@@ -282,8 +291,12 @@ Before restoring the table, the driver verifies:
 - OpRegion address;
 - the enabled GTT root.
 
-An OpRegion address that firmware reset to 0 is written back, and so is an Oak Trail stolen base.
-Another value, or a Poulsbo stolen base of 0, holds.
+An OpRegion address that firmware reset to 0 is written back, and so is an Oak Trail or Cedar Trail
+stolen base. Another value, or a Poulsbo stolen base of 0, holds.
+
+Cedar Trail has no BAR for the aperture and its table (`sleep_no_gtt_bars`), so there is no placement
+to check but the registers'. The stolen base, the table's root and the graphics control word still
+have to match, and the table may have room for more entries than the aperture has pages.
 
 Scanout left lit across a power cut stops before the table it fetches through is replaced. An S3
 wake on Poulsbo leaves both pipes off; after a cold boot the firmware, or a kernel booted before
@@ -381,8 +394,8 @@ Real S3 is qualified on:
 Every Q550/C resume logs the platform's IOCK NMI, which is not a driver fault; see
 [Oak Trail power and resume](../../hardware/platforms.md#oak-trail-power-and-resume).
 
-Enabled but not qualified: every other Oak Trail board whose power ports and memory layout are
-[accepted](#accepted-machines-and-states). On the rest sleep is off. The load of every Oak Trail
+Enabled but not qualified: every other Oak Trail board whose power ports and memory
+layout are [accepted](#accepted-machines-and-states). On the rest sleep is off. The load of every Oak Trail
 board logs the lines a tester report needs (see
 [troubleshooting](../../using/troubleshooting.md#system-sleep-on-oak-trail)).
 
@@ -442,13 +455,15 @@ the unload does not release.
 
 ## Recovery
 
-Three loss reports reset the SGX core instead of the HOLD below. They do so when the engine
+Five loss reports reset the SGX core instead of the HOLD below. They do so when the engine
 is ready and powered and the `gpu_recovery` parameter is on (its default):
 
 - a job timeout (`-ETIMEDOUT`, from the scheduler's timeout, a microkernel abort or a host-fed 2D
   blit still busy 100 ms into a run of its feeding work item);
-- a BIF fault (`-EFAULT`, from the interrupt);
-- an out of memory the engine cannot split (`-ENOSPC`).
+- a BIF fault (`-EFAULT`, from the interrupt, or [found at another loss](#a-core-without-a-fault-event));
+- an out of memory the engine cannot split (`-ENOSPC`);
+- an out of memory of a split scene's TA [after its end](engine.md#failures) (`-EPROTO`);
+- a scene that goes on after 1024 partial renders (`-ETIMEDOUT`).
 
 Every other loss report is a HOLD, whatever its error code.
 
@@ -496,6 +511,9 @@ address-space retention is this driver's.
        one reset cycle and the event cleared, at most 64 times;
     9. then `SOFT_RESET` `0x7F` again and the event bits cleared;
     10. the wake path's `psb_sgx_restore` and `engine_program` (the microkernel re-armed).
+
+    The `SOFT_RESET` values are SGX535's; SGX545 has one unit less, thus `0x3F` and `0x3E`. A core that
+    needs no BIF pause (the profile's `reset_pauses_bif`) skips step 3.
 
     A loss a work item or a timeout reports meanwhile is about the replaced core and is absorbed.
 
@@ -619,6 +637,31 @@ interrupt lock before declaring loss. A completion that has already signalled ow
   readiness under the lock that records loss. An earlier poll alone does not authorize a later
   write.
 
+#### A core without a fault event
+
+On a core whose BIF raises no event for a fault (SGX545) the job that faulted ends all the same, runs
+into its timeout or into the bound of a wait. There the end of every raster, of a partial render too, the
+end of a scene drawn whole after its limit went up, and every loss first read `BIF_INT_STAT`. A requester's
+bit makes a loss of it, a BIF fault with `-EFAULT`, the lines of a fault in dmesg and a count in debugfs
+(`faults`), and the recovery takes it whatever reported the loss. The error that was reported first
+stands in dmesg.
+
+So that a fault does not cost 2 s, the 3D scheduler's timer comes every 100 ms there. A look that finds
+a requester's bit loses the job at once. Any other puts it back, as a spurious timeout, until the job's
+2 s are over: 2.0 to 2.1 s from the moment it became the oldest one in the engine, or from its arrival
+if `run_job` waited for a wake. A look is no progress for the [drain](engine.md#teardown), and a job
+that ends within 100 ms meets none.
+
+Every look also reads `EVENT_STATUS`. If it finds an event the host enabled, it first waits 1 to 2 ms
+without the engine's lock, because the event's handler may be waiting for that lock. An event that is
+gone then was not missed and gives the job no more time. One that still stands after the job's 2 s,
+with no fault, counts as one that raised no interrupt: the timeout says so in dmesg, counts it
+(`irqs_missed`), serves the event as the interrupt would and leaves the job another 2 s, six times at
+most for a job and for each part of a split scene. With the microkernel the host enables fewer
+events: one that the microkernel should have taken is not served this way, and the timeout is a loss.
+The microkernel's own event (`EV_SW_EVENT`) is served at the next look, not only after the 2 s. It
+counts in `irqs_missed`, too, but takes nothing from the job's six events or its time.
+
 Scene, SPM and microkernel changes that SGX may read are ordered against the loss decision.
 No guarded store follows HOLD, though a flush of earlier stores may finish. A completion that
 wedges does not route the next job.
@@ -638,7 +681,7 @@ This section lists the driver's ioctls, the rules all of them share and what eac
 from a submission means.
 
 Public headers are in `include/uapi/poulsback`; the driver's ioctl table
-(`psb_ioctls`) is in [gma500.patch](../../../kernel/linux/6.1/gma500.patch).
+(`psb_ioctls`) is in [psb_drv.c](../../../kernel/gma500/psb_drv.c).
 
 - Every request carries its header's ABI number in `abi`: 1 in the buffer-object and execution
   headers, 2 in the video header. The kernel refuses a mismatch: kernel and userspace come from
@@ -646,12 +689,12 @@ Public headers are in `include/uapi/poulsback`; the driver's ioctl table
   ([versions](../../reference/uapi.md#versions-and-feature-bits)).
 - Layouts, reserved fields and ioctl numbers are versioned, and a change does not reinterpret an
   old wire format.
-- All thirteen ioctls are allowed on the render node; the driver slots not listed are unassigned.
+- All fifteen ioctls are allowed on the render node; the driver slots not listed are unassigned.
 - The client is Mesa's winsys ([engine frames](../mesa/frames.md#engine-frames)).
 
 | Driver slot | Interface |
 | --- | --- |
-| 46–47 | [Buffer objects](memory.md#buffer-objects-and-per-file-address-spaces): `BO_CREATE` (size, placement, class → handle, VA, mmap offset) and `BO_INFO` (a handle's size, placement, class, VA in this file, mmap offset, and `features`: `POULSBACK_BO_FEATURE_DISPLAY_WAIT` when slot 56 exists, `POULSBACK_BO_FEATURE_NOSTORE_SPLIT` when `SUBMIT` splits a job without store bits, `POULSBACK_BO_FEATURE_2D_VIEW` when `BO_CREATE` takes `VIEW_2D`, `POULSBACK_BO_FEATURE_CODE_WRITE` when slot 57 exists, `POULSBACK_BO_FEATURE_2D_TURN` when `SUBMIT_2D` takes turned copies, `POULSBACK_BO_FEATURE_2D_OVER` when it takes Overs); `poulsback_bo_uapi.h` ABI 1 |
+| 46–47 | [Buffer objects](memory.md#buffer-objects-and-per-file-address-spaces): `BO_CREATE` (size, placement, class → handle, VA, mmap offset) and `BO_INFO` (a handle's size, placement, class, VA in this file, mmap offset, and `features`: `POULSBACK_BO_FEATURE_DISPLAY_WAIT` when slot 56 exists, `POULSBACK_BO_FEATURE_NOSTORE_SPLIT` when `SUBMIT` splits a job without store bits, `POULSBACK_BO_FEATURE_2D_VIEW` when `BO_CREATE` takes `VIEW_2D`, `POULSBACK_BO_FEATURE_CODE_WRITE` when slot 57 exists, `POULSBACK_BO_FEATURE_2D_TURN` when `SUBMIT_2D` takes turned copies, `POULSBACK_BO_FEATURE_2D_OVER` when it takes Overs, `POULSBACK_BO_FEATURE_CONTEXT_STATUS` when slot 60 exists); `poulsback_bo_uapi.h` ABI 1 |
 | 48–49 | [Execution contexts](engine.md#p3-engine): `CONTEXT_CREATE` (→ handle; the first in a boot brings the engine up) and `CONTEXT_DESTROY`; `poulsback_exec_uapi.h` ABI 1 |
 | 50 | `SUBMIT`: one TA → 3D job (context, size, BO list, TA and raster table registers, in/out syncobjs); `poulsback_exec_uapi.h` ABI 1 |
 | 51 | `DISPLAY_INFO`: query eligible current primary geometry and its actual pitch; the output format is XRGB8888, including for an eligible ARGB8888 primary. Output and reserved fields must be zero on input. It reads software state under CRTC and primary locks; see [query selection and limits](../../reference/uapi.md#buffer-and-display-requests). Mesa uses the query for scanout-bound allocation ([graphics](../mesa/index.md#owned-image-client)); `poulsback_bo_uapi.h` ABI 1 |
@@ -661,6 +704,8 @@ Public headers are in `include/uapi/poulsback`; the driver's ioctl table
 | 56 | `BO_DISPLAY_WAIT`: wait, with a relative limit, until no display plane reads a BO (its display pin, a typed primary's image until it retires, an overlay image until the load that replaced it is done); no modeset lock ([display](overlay.md#overlay-plane)); `poulsback_bo_uapi.h` ABI 1 |
 | 57 | `BO_CODE_WRITE`: copy shader code into a CODE BO after [checking it](memory.md#checked-code) (handle, offset, size, user pointer → the refused instruction's offset and high word); `poulsback_bo_uapi.h` ABI 1 |
 | 58 | `BO_BUDGET`: the limit of ordinary buffers and scenes and the room left in it, in bytes ([backing budget](memory.md#backing-budget)); `poulsback_bo_uapi.h` ABI 1 |
+| 59 | [`GPU_INFO`](../../reference/uapi.md#gpu_info): the core, its revision and whether it has an engine and a 2D core, from the [core profile](../../architecture/gpu-cores.md#the-core-profile); `poulsback_exec_uapi.h`, a version of its own (`POULSBACK_GPU_INFO_ABI`) |
+| 60 | [`CONTEXT_STATUS`](#context-status): the numbers up to which a context's 3D and 2D jobs have all ended, and whether one failed; `poulsback_exec_uapi.h` ABI 1 |
 
 ### Context fences
 
@@ -676,6 +721,23 @@ across both scheduler entities.
 The resulting syncobj can be exported as a sync_file with the DRM syncobj helpers. The
 outstanding-fence list and its completion callbacks retain the job's ordinary HOLD and resource
 rules.
+
+### Context status
+
+`CONTEXT_STATUS` tells a client in one call which of a context's jobs have ended. It waits for
+nothing, makes no fence and no descriptor, and changes nothing.
+
+- The publication lock orders a context's pushes, and `poulsback_exec_ctx_track` numbers each job
+  there, 3D and 2D jobs apart, from 1. A refused submission takes no number, so a client that counts
+  its queued jobs has the same numbers.
+- A kind's answer is the last number up to which every job of it has ended. After a loss a younger
+  job can end before an older one; it counts once the older one has ended too.
+- `error` is an error that `CONTEXT_FENCE` would report, and an ended job's shows even while an older
+  job runs. Once a job has failed it is never 0 again, but whose error it is can change until the
+  callbacks of all ended jobs have run.
+- A fence is signalled before its callback takes its job off the context's list, so the handler looks
+  at each listed fence. A wait that has just returned can still come before the job's number: then
+  the job's own fence tells its result.
 
 ### Submission results
 

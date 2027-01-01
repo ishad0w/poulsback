@@ -134,6 +134,14 @@ Depth resources with attachment, sampler or both bindings carry canonical format
 size and sample metadata. First native use lazily allocates the same D24S8 layout
 for logical Z16, Z24X8 or Z24S8; jobs retain their own native references.
 
+The SGX545 has no such word: its planes are a 32-bit float a pixel and, for Z24S8 alone, one byte of
+stencil a pixel behind them, both in rows (`stencil_apart` of [the core's
+record](../../architecture/gpu-cores.md#where-the-cores-meet-the-driver)). They are never tiled, and
+[a program reads the floats](#single-level-depth-textures) as they are. The CPU maps a copy in D24S8
+words, of which the box is converted: `z24 = z * 16777215`, rounded, and back. In the 24-bit formats
+a word whose depth the CPU leaves as it was keeps its float, so that an EQUAL test against what was
+drawn there still passes.
+
 Z16 is a view of those planes (2D only). The screen advertises
 `mixed_color_depth_bits` so 16-bit depth configs pair with the 32-bit colour
 formats. The CPU map converts, and a write keeps the stencil byte.
@@ -190,35 +198,36 @@ completion.
   driver has no GPU-side wait (`fence_server_sync`).
 
 `caps.native_fence_fd` is on, so EGL offers `EGL_ANDROID_native_fence_sync`: every
-job fence already is a kernel sync-file.
+job fence can be exported as a kernel sync-file.
 
-- `fence_get_fd` hands the caller a new close-on-exec duplicate of it (a failed
-  job's error travels with it). For the signalled fence it exports a new signalled
-  sync-file (a temporary `DRM_SYNCOBJ_CREATE_SIGNALED` syncobj). A failure-only fence
+- `fence_get_fd` hands the caller a new close-on-exec sync-file of the job (a failed
+  job's error travels with it), or a duplicate of an imported one. For the signalled fence, and for a
+  job that has succeeded, it exports a new signalled sync-file (a temporary `DRM_SYNCOBJ_CREATE_SIGNALED` syncobj). A failure-only fence
   has none (-1).
 - `create_fence_fd` takes `PIPE_FD_TYPE_NATIVE_SYNC` only. It checks the fd once with
   `SYNC_IOC_FILE_INFO` and owns a duplicate, so the caller keeps its fd; waits on it
-  are the job fences' waits.
+  poll that duplicate.
 - A server wait (`fence_server_sync`) waits on the CPU; there is no GPU-side wait. A wait
   whose outcome is unknown (the sync-file's status query or poll failed) stops the
-  context with the fence's error, as a job fence's does; the following work does not run.
+  context with the fence's error, as a job fence's does, or with `-EMFILE` where
+  [no descriptor was left](frames.md#a-jobs-result) to read it; the following work does not run.
 - Server signal, syncobj fds and a general external `flush_resource` handoff are not
   implemented.
 
 ### Completion ownership
 
 Native submission prepares one completion owner before
-[publication](../../reference/glossary.md#publication) and binds its exported
-sync-file once. The engine slot, winsys job and Gallium references share that
+[publication](../../reference/glossary.md#publication) and binds the queued
+job once. The engine slot, winsys job and Gallium references share that
 immutable owner.
 
-Only a validated terminal sync-file status is cached; pending status and
+Only a [validated result](frames.md#a-jobs-result) is cached; pending status and
 status-query failures do not establish completion. The public wait's sticky error is
 separate from this completion authority.
 
-A reap polls its running jobs' sync-files together without a timeout. It queries
-only those the poll does not find pending, so its cost while they run is one system
-call and each job's status is read once. A failed poll queries every job.
+A reap asks the kernel once for all of its context's jobs, so its cost while they run is
+one system call. Where the kernel's numbers do not serve, it looks at each unfinished job's
+own fence.
 
 ### Buffer storage
 
@@ -482,7 +491,7 @@ access of the CPU waits for each. A move or a return that finds no memory leaves
 was.
 
 **Packing private samplers.** A job using at least 85% of its available extra
-BO entries, including unused template places, enables packing for the rest
+BO entries, including the unused arena places of the kinds of draw, enables packing for the rest
 of its picture and the next. The latter covers the ordinary delay before a new
 sampler moves. A quiet picture ends the prediction. Existing slots stay intact.
 
@@ -575,7 +584,8 @@ padded to 32 texels, normalized coordinates and component swizzles.
 A linear RGB dma-buf with a different pitch can be sampled through a copy at the
 texture's natural pitch. The copy is kept for the open frame. Client memory and export
 retain the original layout. As a render target it is refused: the frame writer ends a linear
-frame only at the pitch of its width (padded to 32 texels). Its draws and clears are skipped
+frame with depth only at the pitch of its width (padded to 32 texels) or under a depth of its own
+pitch, and the context asks for no other. Its draws and clears are skipped
 with that reason, a blit that would draw into it goes through the CPU, and the context goes on.
 A target over 2048 a side is drawn through its [stage](frames.md#wide-window-stage), so its rows may
 be wider.
@@ -589,6 +599,38 @@ and the screen's `texrect` cap is off, so st normalizes their coordinates.
 | --- | --- |
 | CLAMP_TO_EDGE | any, different minification and magnification filters included |
 | GL_CLAMP, REPEAT, MIRRORED_REPEAT, CLAMP_TO_BORDER | any; different ones [by the LOD in USE](../compiler/fragment.md#one-level-under-two-filters). Nearest GL_CLAMP is CLAMP_TO_EDGE; repeats wrap coordinates in USE before a dependent read; a border read clamps, and USE takes the border colour outside [0, 1) |
+
+<a id="textures-by-core"></a>
+**By core.** A texture is stored and named as the GPU's core has it (`struct sgx_frame_core`), and
+`struct poulsback_texture_facts` says what its unit does itself. This page describes the SGX535's
+unit. An SGX545 differs in six points:
+
+| Fact | SGX535 | SGX545 |
+| --- | --- | --- |
+| Levels, faces and slices of any size | Of power-of-two sides alone: others lie in rows, padded, or decoded from DXT, and a mipmapped one is read from a copy or level by level in USE | As they are, with the unit's repeat and mirror. Nothing is padded, copied or decoded for its size |
+| Rows of any pitch | At the stride layout's pitch alone; an import at another one is read from a copy | In place |
+| Two filters over rows | In the words, [with a bias](#two-filters-over-rows) | One filter. A texture that the CPU wrote is read from its twiddled shadow, at its own size ([CPU routes](index.md#cpu-routes)). One that was rendered to or shared has none, and USE filters by the LOD |
+| sRGB | The unit decodes behind its filter | USE decodes behind the unit's filter |
+| Rendering into a [volume's slice](#rendering-into-volume-slices) | Yes | Refused by name: the jobs know the order of a volume that is twiddled as a whole, not in tiles |
+| DXT3 and DXT5 blocks whose first end colour is not the larger one | Read as GL has them | Stored in the other order ([below](#block-order)) |
+
+A one-level BGRA8 texture that repeats and that the CPU wrote is read from that shadow, too, and the
+unit wraps it: an SGX535 does so for power-of-two sides alone. Other rows repeat in USE on either
+core. Two reads have less than on the SGX535. A view of several levels of a chain with one or two
+bytes a texel is refused ("a texture's image or words") where it begins at a level that lies off a
+word boundary, as the descriptor's address is a word's. And an sRGB chain has the whole levels of
+MIN_LOD and MAX_LOD alone, since USE decodes it and so gives it no
+[fraction](../compiler/fragment.md#fractional-colour-lod). What no program on an SGX545 has shown yet is
+[on the hardware page](../../hardware/3d.md#texture-memory-of-the-sgx545).
+
+<a id="block-order"></a>
+**Block order.** An SGX545 has the four colours of a DXT3 or DXT5 block only where the first end
+colour is the larger number ([hardware](../../hardware/3d.md#texture-memory-of-the-sgx545)). The
+unmap (`poulsback_texture_order_blocks`) stores every other block with its ends exchanged and its
+indices renamed, and one with two equal ends and an index 3 with index 0 throughout. The colours are
+GL's. `glGetCompressedTexImage` then returns the stored block, which decodes to the same colours but
+is not the program's own bytes: keeping those would cost such a texture half its size again, for a
+call that is rare. The test `texture` checks both orders.
 
 <a id="two-filters-over-rows"></a>
 **Two filters over rows.** GL reads an LOD of 0 or less with the magnification filter, and one up to
@@ -832,6 +874,11 @@ selected logical slice, in bands of at most 2^17 scratch texels per job (64 rows
 scratch: a 128^3 mip takes 16 jobs; in one job it would come near the kernel's 2 s job timeout). An
 exact-span ARGB8888 GXcopy commits that mip to canonical storage.
 
+On a GPU [without a 2D core](../../architecture/gpu-cores.md#without-a-2d-core) the same jobs render
+into the canonical mip itself, with no scratch and no copy. The scratch has the mip's own word order,
+so each pixel reads the word it replaces and no other, as a frame that loads its target does. A slice
+given up between its bands then leaves some of its rows new.
+
 The raw pass has its own render and no application shader, viewport, blend, query or
 condition state.
 
@@ -860,12 +907,18 @@ above one are refused.
 
 #### Single-level depth textures
 
-A Z16, Z24X8 or Z24S8 depth resource is sampled through its stored D24S8 planes (rows
-of 32 pixels, a stride surface's), with the depth rebuilt in USE and the sampler's
-shadow comparison. Hardware never filters the packed depth bytes.
+A Z16, Z24X8 or Z24S8 depth resource is sampled through its stored planes, rows of 32 pixels as
+a stride surface has them, and USE makes the sampler's shadow comparison and every filter. Nothing
+is copied. `depth_texture` chooses the texel once for both stages:
+
+- On an SGX535 the unit returns the D24S8 word, whose depth USE rebuilds: the hardware must not
+  filter packed bytes.
+- On an SGX545 it returns the float that the frame stored, which needs no decoding.
+
+The levels of a [mipmapped depth texture](#depth-mip-chains) are D24S8 words on both.
 
 - Non-shadow reads whose minification and magnification filters are both
-  linear decode four nearest taps before interpolation, including per-tap
+  linear take four nearest taps before interpolation, including per-tap
   clamp/border weights.
 - A shadow comparison under linear minification and magnification
   compares each of the four taps (1.0 or 0.0) and weights the results (GL 2.1
@@ -1151,7 +1204,12 @@ of a cube or a volume, with a bias, and at a coordinate wrapped in USE. So a rea
 view takes one `smp` and no decode in USE, whichever coordinate it has, but for the first three
 below. A direct read's DOUTT carries the same words.
 
-Four reads take a descriptor without GAMMA and decode in USE, 18 instructions for three channels:
+On an SGX545 [every read decodes in USE](#textures-by-core), and the unit filters as the program
+asks, compressed texels too. Where USE has to filter, it decodes each nearest tap before. It takes
+four for a bilinear read of level 0 alone of a 2D texture, at any coordinate, and for a filtered read
+of one 2D level with a wrap that it makes or, in rows, under two filters; and eight for a volume's
+bilinear read with a border. On an SGX535 four reads take a descriptor without GAMMA and decode in
+USE, 18 instructions for three channels:
 
 - the bilinear read of one 2D level at a computed or wrapped coordinate, four nearest taps, each
   decoded ahead of the interpolation;
@@ -1284,7 +1342,9 @@ of 8×8, 4×4, 2×2 and 1×1 also use the ordinary target-load draw and the one-
 footprint. Tiny A8 views, views starting between two words (a packed 16-bit cube's
 later faces) and tiny colour-plus-depth views have no direct target: their frames draw into a
 stride image of the level's size, copied in and back by the CPU
-([CPU routes](index.md#cpu-routes), "GL draw into a texture level without target words").
+([CPU routes](index.md#cpu-routes), "GL draw into a texture level without target words"). On an
+SGX545 every twiddled level below 16×16 takes that copy, and a larger one whose depth buffer is
+smaller than the level: [its tiles lie by the frame's size](../../hardware/3d.md#frames-of-the-sgx545).
 
 Canonical colour-only BGRA8 UNORM levels whose stored span equals one row also render
 in place. Axis-drop twiddling makes their x addresses linear; the PBE uses an aligned
@@ -1315,20 +1375,27 @@ preserve destination stencil.
 
 A frame cannot sample the depth it writes. A blit within one depth attachment first
 ensures a linear source, then takes two passes through a private attachment of the
-same class. A self-blit that fails packed-copy admission tries the CPU copy path. For
-a refused Z24S8 depth-only copy, that path leaves both planes intact.
+same class. A self-blit that fails packed-copy admission, or whose first pass is skipped
+or dropped, takes the CPU copy path.
+
+A depth blit whose draw is refused is the CPU's, as a plain copy on the SGX545 is: between equal
+formats, and between Z24S8 and Z24X8. It takes rectangles of equal size, either way up and cut by
+the blit's scissor, and keeps the destination's stencil. The CPU skips one between
+Z16 and another format. On the SGX545 the copied depth is rounded to 24 bits.
 
 Stencil has no utility draw: the screen has no shader stencil export.
 
-- Equal, positive rectangles of Z24S8 attachments copy their stencil bytes through the
-  CPU map of the stored planes, keeping depth.
-- A combined depth and stencil blit of equal rectangles between Z24S8 textures or
-  attachments, its box running either way up (glCopyTexImage from a window), copies
-  the planes' words the same way.
-- Scaled blits, and a stencil or depth alone that is flipped, are refused.
+- Rectangles of equal size of Z24S8 textures or attachments copy their stencil bytes through the
+  CPU map of the stored planes, keeping depth. The box may run either way up, as between a window
+  and a framebuffer object, and the blit's scissor cuts it, as Mesa asks for one that is partly
+  outside a buffer.
+- A combined depth and stencil blit between them copies the planes' words the same way
+  (glCopyTexImage from a window).
+- Scaled blits are refused, and so is a rectangle past an edge without such a scissor.
 
-The utility's four-vertex fan becomes two indexed triangles. Its packed depth sample
-feeds DEPTHF, followed by a zero-colour store into the sink.
+The utility's four-vertex fan becomes two indexed triangles. On the SGX535, the only
+core that draws it, its packed depth sample feeds DEPTHF, followed by a zero-colour store into the
+sink.
 
 #### Mixed framebuffers
 
@@ -1359,7 +1426,7 @@ Not measured: the resulting sub-rectangle writes on a device. A level without
 PBE words draws into a stride image of the level's size (CPU routes).
 
 The load draw samples the corresponding portion of the colour, and the job's register copies
-carry the physical pitches and preserve the cached frame template.
+carry the physical pitches and leave the cached frame state as it is.
 
 A BGRA8 stride frame whose colour rows are wider than its own pitch keeps a continuation that
 samples the rows' width, so the kernel splits it as a matched frame.
@@ -1395,7 +1462,9 @@ at w - 1.
 
 A unit qualifies when its texture would take the apron copy above: a one-level NPOT BGRA8/BGRX8
 2D image, not sRGB, its rows the stride layout's, REPEAT on S and T, LINEAR filters or two filters of
-which the LOD clamps leave LINEAR (`poulsback_context_box_texture`).
+which the LOD clamps leave LINEAR (`poulsback_context_box_texture`). An SGX545 wraps the
+[shadow](#textures-by-core) of any size, so there only an image without one qualifies: it was
+rendered to or shared, and outside the box USE wraps and filters it.
 
 Such a unit is read instead as that image's stride CLAMP_TO_EDGE words, the PDS's own read with
 no USE, when the draw stays inside the box (`gpu_draw`'s `box_units`, per call of filled
@@ -1688,7 +1757,8 @@ BGRA8 views use the target-load route described above.
 
 ### CPU fallback
 
-Other shapes take the existing CPU route.
+Other shapes take the existing CPU route, and so does a texture whose levels lie in tiles (an
+SGX545's), as the passes draw into levels that are twiddled as a whole.
 
 A level that queues nothing, at any level of the range, takes the same CPU route for the whole
 range ([CPU routes](index.md#cpu-routes)).  A level queues nothing when its draw is refused, or

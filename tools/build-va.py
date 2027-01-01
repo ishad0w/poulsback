@@ -55,7 +55,7 @@ CFLAGS = [
     "-Wmissing-prototypes",
     "-O2",
     "-fno-lto",  # libpoulsback.a holds both forms: take the plain code
-    *TARGETS.I686_CPU_FLAGS,
+    *TARGETS.target().cpu_flags,
 ]
 
 
@@ -92,7 +92,7 @@ def build(output_dir, raster_lib, cc="cc"):
     out_dir.mkdir(parents=True, exist_ok=True)
     target = out_dir / "poulsback_drv_video.so"
     draw_compile, draw_link = draw_options(raster_lib)
-    TARGETS.check_compiler([cc, *CFLAGS])
+    TARGETS.check_compiler([cc, *CFLAGS], arch=TARGETS.target_name())
     cmd = [
         cc,
         *CFLAGS,

@@ -395,9 +395,10 @@ int poulsback_context_wide_bind(struct poulsback_context *c,
     uint32_t stride = 0;
     uint64_t bytes;
     w->active = false;
-    /* A drawable whose rows the 2D core cannot move takes no stage: its draws are refused. */
-    if (!t || t->target != PIPE_TEXTURE_2D || t->last_level || s->level || s->first_layer ||
-        s->last_layer || s->nr_samples > 1 || fb->samples > 1 || s->format != t->format ||
+    /* A drawable whose rows no 2D core can move takes no stage: its draws are refused. */
+    if (!poulsback_ws_render_has_2d(c->render) || !t || t->target != PIPE_TEXTURE_2D ||
+        t->last_level || s->level || s->first_layer || s->last_layer || s->nr_samples > 1 ||
+        fb->samples > 1 || s->format != t->format ||
         (t->format != PIPE_FORMAT_B8G8R8A8_UNORM && t->format != PIPE_FORMAT_B8G8R8X8_UNORM) ||
         fb->width != t->width0 || fb->height != t->height0 ||
         !poulsback_wide_view_init(fb->width, fb->height, &view) ||

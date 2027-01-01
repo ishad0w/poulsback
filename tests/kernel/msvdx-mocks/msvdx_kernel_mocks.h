@@ -10,6 +10,7 @@
 #define MSVDX_KERNEL_MOCKS_H
 
 #include "../vm-mocks/vm_kernel_mocks.h"
+#include "poulsback_msvdx_platform.h"
 
 #include <stdio.h>
 
@@ -41,9 +42,12 @@ static inline void writel(u32 value, volatile void *addr)
 {
     mock_mmio_write(mock_mmio_offset(addr), value);
 }
+static u64 mock_ioremap_phys; /* the last mapping */
+static size_t mock_ioremap_size;
 static inline void *ioremap(u64 phys, size_t size)
 {
-    (void)phys;
+    mock_ioremap_phys = phys;
+    mock_ioremap_size = size;
     return size <= sizeof(mock_mmio_window) ? mock_mmio_window : NULL;
 }
 static inline void iounmap(volatile void *addr)
@@ -120,7 +124,8 @@ static char mock_drm_last_error[256];
 static char mock_drm_line[256];
 #define drm_info(dev, ...)                                                                         \
     ((void)(dev), (void)snprintf(mock_drm_line, sizeof(mock_drm_line), __VA_ARGS__))
-#define drm_warn(dev, ...) drm_info(dev, __VA_ARGS__)
+static unsigned mock_drm_warns;
+#define drm_warn(dev, ...) (mock_drm_warns++, drm_info(dev, __VA_ARGS__))
 /* <linux/ratelimit.h>: this suite never limits. */
 #define DEFAULT_RATELIMIT_INTERVAL 5
 #define DEFAULT_RATELIMIT_BURST 10
@@ -130,7 +135,9 @@ static char mock_drm_line[256];
     ((void)(dev), mock_drm_errors++,                                                               \
      (void)snprintf(mock_drm_last_error, sizeof(mock_drm_last_error), __VA_ARGS__))
 
-/* PCI: one Poulsbo function. */
+#define drm_info_once(dev, ...) drm_info(dev, __VA_ARGS__)
+
+/* PCI: one Poulsbo function, with Cedarview's fuse word. */
 struct pci_dev {
     u16 device;
 };
@@ -148,26 +155,39 @@ static inline int pci_read_config_byte(const struct pci_dev *pdev, int where, u8
     *value = 6;
     return 0;
 }
+static u32 mock_fuses;
+static unsigned mock_fuse_reads;
+static inline int pci_read_config_dword(const struct pci_dev *pdev, int where, u32 *value)
+{
+    (void)pdev;
+    mock_fuse_reads++;
+    *value = where == 0xB4 ? mock_fuses : U32_MAX;
+    return 0;
+}
 
 /* psb_drv.h: a Poulsbo device whose power calls always succeed; with
- * mock_lincroft an Oak Trail one, whose PUnit ports (PM_SSS, APM_STS: an island
+ * mock_oaktrail_ops an Oak Trail one, whose PUnit ports (PM_SSS, APM_STS: an island
  * bit set is off) and VDC clock-gating register the suite sets and reads. */
+struct psb_ops {
+    const struct poulsback_msvdx_platform *msvdx;
+};
+static const struct psb_ops mock_poulsbo_ops = {&poulsback_msvdx_poulsbo};
+static const struct psb_ops mock_oaktrail_ops = {&poulsback_msvdx_oaktrail};
+static const struct psb_ops mock_tunnel_creek_ops = {&poulsback_msvdx_tunnel_creek};
+static const struct psb_ops mock_cedarview_ops = {&poulsback_msvdx_cedarview};
 struct drm_psb_private {
+    const struct psb_ops *ops;
     u64 vdc_phys_start;
     void *vdc_reg;
     unsigned long ospm_base, apm_base;
 };
-static struct drm_psb_private mock_dev_priv;
+static struct drm_psb_private mock_dev_priv = {.ops = &mock_poulsbo_ops};
 static unsigned mock_power_ons, mock_power_offs;
 static inline struct drm_psb_private *to_drm_psb_private(struct drm_device *dev)
 {
     (void)dev;
     return &mock_dev_priv;
 }
-static bool mock_lincroft, mock_tnc;
-#define IS_PSB(dev) ((void)(dev), !mock_lincroft)
-#define IS_MRST(dev) ((void)(dev), mock_lincroft)
-#define IS_TNC(dev) ((void)(dev), mock_tnc)
 static inline int psb_msvdx_power(struct drm_device *dev, bool on)
 {
     (void)dev;
@@ -184,6 +204,7 @@ static inline int psb_msvdx_power(struct drm_device *dev, bool on)
 #define PSB_PWRGT_VID_DEC_MASK 0xcU
 #define PSB_MSVDX_CLOCKGATING 0x2064
 static u32 mock_pm_sss, mock_apm_sts, mock_vdc_clockgating;
+static u32 mock_vdc_absent; /* the gate's bits that read back 0 */
 static unsigned mock_vdc_writes;
 static inline u32 inl(unsigned long port)
 {
@@ -200,7 +221,7 @@ static inline u32 mock_vdc_read(u32 reg)
 static inline void mock_vdc_write(u32 value, u32 reg)
 {
     if (reg == PSB_MSVDX_CLOCKGATING)
-        mock_vdc_clockgating = value;
+        mock_vdc_clockgating = value & ~mock_vdc_absent;
     mock_vdc_writes++;
 }
 #define PSB_RVDC32(reg) ((void)dev_priv, mock_vdc_read(reg))

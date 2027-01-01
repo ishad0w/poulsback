@@ -17,6 +17,8 @@ parsing.
   clocks/hardware. Write `baseline` in `Conditions` when those hold. Any deviation or hardware
   nuance is written as comma-separated, alphabetically sorted `key=value` tokens (for example
   `compositor=labwc`, `fast-strings=off`, `gpu-clock=266MHz`, `prochot=off`, `readback=cpu`).
+- **Applicable hardware:** on Cedar Trail, which has no 2D core, metrics of the 2D core do
+  not apply.
 - **Lifecycle:** `active` metrics are current; `deprecated` metrics remain valid for existing
   device rows whose hardware was not re-tested, while new submissions use the replacement metric.
 - **A/B rationales stay in component docs:** before-and-after experiments that justify a driver

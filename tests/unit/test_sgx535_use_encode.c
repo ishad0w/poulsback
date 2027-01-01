@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 /* The shared USSE encoder against pinned words (--dump prints the words and their text), and
- * the raw-word sequences it assembles, which the USSE model (sgx535_use_sim.c) then runs.
+ * the sequences it assembles, which the USSE model (sgx535_use_sim.c) then runs.
  * No GPU execution is implied. */
 #include "sgx535_use_encode.h"
 #include "sgx535_use_sim.c" /* the model, compiled with the test */
@@ -33,17 +33,78 @@ static unsigned failures;
 #define IMM(n) {SGX535_USE_IMM, n, 0}
 #define NEG(b, n) {SGX535_USE_##b, n, SGX535_USE_NEG}
 #define ABS(b, n) {SGX535_USE_##b, n, SGX535_USE_ABS}
+#define NEGABS(b, n) {SGX535_USE_##b, n, SGX535_USE_NEG | SGX535_USE_ABS}
 #define NONE {SGX535_USE_R, 0, 0}
 
 struct encoded {
     struct sgx535_use_instruction in;
     uint32_t w0, w1;
-    const char *text; /* tools/usse535_decode.py's text for w0, w1 */
+    const char *text; /* tools/usse_decode.py's text for w0, w1 */
 };
 
 #define OP(o, ...) {.opcode = SGX535_USE_##o, __VA_ARGS__}
 static const struct encoded cases[] = {
 #include "sgx535_use_encode_cases.inc"
+};
+
+/* SGX545's words where they are not SGX535's, with the model's text for them, if it has one. */
+#define OP545(o, ...) {.core = SGX_USE_SGX545, .opcode = SGX535_USE_##o, __VA_ARGS__}
+static const struct encoded cases_545[] = {
+    {OP545(FMAD, .dst = R(5), .src = {R(17), SA(3), C(9)}), 0xd0a44189, 0x00210000,
+     "fmad r5, r17, sa3, c9"},
+    {OP545(FMAD, .dst = R(7), .src = {ABS(R, 8), R(9), R(10)}), 0x00e2048a, 0x00200080,
+     "fmad r7, r8.abs, r9, r10"},
+    /* the product's sign is on src1 */
+    {OP545(FMAD, .dst = R(6), .src = {NEG(PA, 7), R(8), R(9)}), 0x00c1c409, 0x00200024,
+     "fmad r6, pa7, r8.neg, r9"},
+    {OP545(FMAD, .dst = R(10), .src = {NEG(R, 1), NEG(SA, 2), R(3)}), 0xc1404103, 0x00200000,
+     "fmad r10, r1, sa2, r3"},
+    {OP545(FMAD, .repeat = 4, .end = 1, .dst = O(12), .src = {R(20), R(24), R(28)}), 0x01850c1c,
+     0x00243001, "fmad.end.repeat4 o12, r20, r24, r28"},
+    {OP545(FFRC, .dst = R(3), .src = {NONE, R(11), R(11)}), 0x0060058b, 0x00200600,
+     "fsubflr r3, r11, r11"},
+    {OP545(FDP, .repeat = 3, .dst = R(4), .src = {NONE, PA(2), SA(16)}), 0xb0800110, 0x10202000,
+     "fdp.repeat3 r4, pa2, sa16"},
+    /* the clamps: a register is src0 and one of the two others */
+    {OP545(FMIN, .dst = R(1), .src = {NONE, PA(5), SA(6)}), 0xb0214286, 0x18200204,
+     "fminmax r1, pa5, pa5, sa6"},
+    {OP545(FMIN, .dst = R(3), .src = {NONE, SA(7), R(9)}), 0x30624487, 0x18200200,
+     "fminmax r3, r9, r9, sa7"},
+    {OP545(FMAX, .dst = R(2), .src = {NONE, SA(7), R(9)}), 0xc0424389, 0x18200000,
+     "fmaxmin r2, r9, sa7, r9"},
+    {OP545(FMAX, .dst = R(4), .src = {NONE, SA(7), NEG(R, 9)}), 0xc0824389, 0x18200088,
+     "fmaxmin r4, r9.abs, sa7, r9.neg"},
+    {OP545(FDSX, .dst = R(2), .src = {NONE, R(3), R(3)}), 0x00400183, 0x20200000,
+     "fdsx r2, r3, r3"},
+    {OP545(FDSY, .repeat = 2, .dst = R(2), .src = {NONE, R(3), R(3)}), 0x00400183, 0x20201200,
+     "fdsy.repeat2 r2, r3, r3"},
+    {OP545(FMAD16, .dst = R(3), .src = {R(4), PA(5), R(6)}), 0x80610286, 0x30000000,
+     "fmad16 r3, r4, pa5, r6"},
+    /* no LOD is #0 */
+    {OP545(SMP, .cdim = 1, .drc = 1, .dst = R(12), .src = {PA(4), SA(9), NONE}), 0xe1810480,
+     0xe0011405, "smp2d r12, pa4, sa9, drc1"},
+    /* the cache bypass is bit 1 */
+    {OP545(LD, .bpcache = 1, .drc = 1, .dst = R(3), .src = {SA(5), IMM(0)}), 0xa0614000, 0xe8270007,
+     NULL},
+    {OP545(ST, .skipinv = 1, .bpcache = 1, .src = {SA(5), IMM(0), R(3)}), 0x80014003, 0xf0a60006,
+     "stad.skipinv.bpcache [sa5, #0], r3"},
+    /* 18 bits of a branch's target */
+    {OP545(BR, .immediate = 0x20000), 0x00020000, 0xf8000040, "br -#0x00020000"},
+    {OP545(BA, .immediate = 0x1f003), 0x0001f003, 0xf8000000, "ba #0x0001F003"},
+    /* the phases of a program: one alone, one that does nothing, a vertex program's and a pixel
+     * program's first, with six temporaries for the second */
+    {OP545(PHASE, .wait = SGX535_USE_WAIT_LAST), 0, 0xfa440700, "phase #0x0, wait7, temps0"},
+    {OP545(PHASE, .wait = SGX535_USE_WAIT_LAST, .end = 1), 0, 0xfa4c0700,
+     "phase.end #0x0, wait7, temps0"},
+    {OP545(PHASE, .immediate = 0x33, .wait = SGX535_USE_WAIT_VERTEX), 0x33, 0xfa440200,
+     "phase #0x33, wait2, temps0"},
+    {OP545(PHASE, .immediate = 0x3ffff, .temps = 6, .wait = SGX535_USE_WAIT_PIXEL), 0x3ffff,
+     0xfa440102, "phase #0x3FFFF, wait1, temps8"},
+    {OP545(EMITVTX_BUFFER, .end = 1), 0xa0000000, 0xfb27d400, "emitvtx.buffer.end"},
+    {OP545(EMITVTX, .end = 1), 0xa0200000, 0xfb275400, "emitvtx.freep.end"},
+    {OP545(EMITST_BUFFER, .end = 0), 0xa0000000, 0xfb23c000, NULL},
+    {OP545(NEXT_OUTPUTS, .end = 0), 0, 0xff200000, NULL},
+    {OP545(EMITST, .end = 1), 0xa0200000, 0xfb274000, NULL},
 };
 
 /* Instructions the encoder must refuse. */
@@ -63,10 +124,13 @@ static const struct sgx535_use_instruction refused[] = {
     OP(MOVC, .test = SGX535_USE_TEST_LE, .dst = R(1), .src = {R(0), R(2), R(3)}),
     OP(TEST, .test = 6, .src = {NONE, R(1), R(2)}),
     OP(TEST, .end = 1, .src = {NONE, R(1), R(2)}),
+    OP(TEST, .nosched = 1, .src = {NONE, R(1), R(2)}), /* bit 22 is an integer saturation */
     OP(PCKU8F32, .mask = 7, .dst = O(0), .src = {NONE, R(0), R(1)}),
     /* F16 halves start at byte 0 or 2; an F16 destination is written whole (mask 15) */
     OP(PCKU8F16, .mask = 3, .lane1 = 1, .dst = O(0), .src = {NONE, R(0), R(1)}),
     OP(PCKU8F16, .mask = 3, .lane2 = 3, .dst = O(0), .src = {NONE, R(0), R(1)}),
+    OP(PCKU16F32, .mask = 12, .dst = R(0), .src = {NONE, R(0), NONE}),
+    OP(PCKU16F32, .mask = 3, .dst = R(0), .src = {NONE, R(0), R(1)}),
     OP(UNPCKF16U8, .mask = 3, .dst = R(0), .src = {NONE, PA(0), PA(0)}),
     OP(UNPCKF16U8, .mask = 12, .dst = R(0), .src = {NONE, PA(0), PA(0)}),
     OP(UNPCKF16U8, .mask = 15, .lane1 = 4, .dst = R(0), .src = {NONE, PA(0), PA(0)}),
@@ -82,6 +146,21 @@ static const struct sgx535_use_instruction refused[] = {
     OP(LIMM, .syncs = 1, .dst = R(1)),
     OP(LIMM, .repeat = 2, .dst = R(1)),
     OP(LIMM, .dst = R(1), .src = {NONE, R(2), NONE}),
+    OP(IMAE, .pred = 1, .dst = R(1), .src = {R(2), R(3), SA(4)}),
+    OP(IMAE, .dst = R(1), .src = {SA(2), R(3), SA(4)}),  /* src0 has no extension */
+    OP(IMAE, .dst = R(1), .src = {R(2), R(3), IMM(64)}), /* a signed immediate */
+    OP(IMAE, .repeat = 2, .dst = R(1), .src = {R(2), R(3), SA(4)}),
+    OP(LD, .dst = PA(1), .src = {R(2), IMM(0), NONE}),
+    OP(LD, .drc = 2, .dst = R(1), .src = {R(2), IMM(0), NONE}),
+    OP(LD, .dst = R(1), .src = {R(2), IMM(0), R(3)}), /* a range */
+    OP(LD, .repeat = 17, .fetch = 1, .dst = R(1), .src = {R(2), IMM(0), NONE}),
+    OP(ST, .fetch = 1, .src = {R(2), IMM(0), R(3)}),
+    OP(ST, .drc = 1, .src = {R(2), IMM(0), R(3)}),
+    OP(ST, .dst = R(1), .src = {R(2), IMM(0), R(3)}),
+    OP(EMITST, .end = 1, .immediate = 128),
+    OP(EMITVTX, .end = 1, .immediate = 1),
+    OP(EMITVTX, .end = 1, .pred = 1),
+    OP(EMITVTX, .end = 1, .dst = O(1)),
     OP(IDF, .drc = 4),
     OP(IDF, .pred = 1),
     OP(IDF, .end = 1),
@@ -92,9 +171,39 @@ static const struct sgx535_use_instruction refused[] = {
     OP(FMAD, .repeat = 2, .clip_plane = 1, .dst = R(1), .src = {R(2), R(3), R(4)}),
     OP(MOV, .clip_plane = 1, .dst = R(1), .src = {NONE, R(2), NONE}),
     {.opcode = 200},
+    {.core = SGX_USE_CORES, .opcode = SGX535_USE_NOP},
+    /* SGX545: float repeats and masks */
+    OP545(FMAD, .repeat = 5, .dst = R(0), .src = {R(1), R(2), R(3)}),
+    OP545(FMAD, .writemask = 1, .dst = R(0), .src = {R(1), R(2), R(3)}),
+    OP545(FMAD, .dst = R(0), .src = {SA(1), R(2), R(3)}),
+    OP545(FDP, .repeat = 2, .dst = R(0), .src = {NONE, R(2), R(3)}),
+    OP545(FMAD16, .repeat = 2, .dst = R(0), .src = {R(1), R(2), R(3)}),
+    OP545(FMAD16, .end = 1, .dst = R(0), .src = {R(1), R(2), R(3)}),
+    OP545(FMIN, .dst = R(0), .src = {R(1), R(2), R(3)}), /* src0 is the encoder's */
+    OP545(SMP, .cdim = 1, .drc = 2, .dst = R(4), .src = {R(2), SA(8), NONE}),
+    OP545(SMP, .cdim = 2, .lodm = 2, .dst = R(4), .src = {R(0), SA(8), C(48)}),
+    OP545(SMP, .cdim = 2, .lodm = 1, .dst = R(4), .src = {R(0), SA(8), IMM(0)}),
+    OP545(WDF, .drc = 2),
+    OP545(IDF, .drc = 2),
+    OP545(BR, .immediate = 0x40000),
+    OP545(EMITST, .end = 1, .immediate = 2),
+    OP545(ST, .local = 1, .src = {R(1), R(2), R(3)}), /* through the data cache */
+    OP545(EMITST_BUFFER, .immediate = 1),
+    OP545(EMITVTX_BUFFER, .immediate = 1),
+    OP545(EMITVTX_BUFFER, .pred = 1),
+    OP545(PHASE, .immediate = 0x40000),
+    OP545(PHASE, .temps = 125),
+    OP545(PHASE, .wait = 3),
+    OP545(PHASE, .wait = SGX535_USE_WAIT_PIXEL, .end = 1),
+    OP545(PHASE, .wait = SGX535_USE_WAIT_LAST, .immediate = 1),
+    OP545(PHASE, .wait = SGX535_USE_WAIT_LAST, .temps = 1),
+    {.opcode = SGX535_USE_PHASE, .wait = SGX535_USE_WAIT_LAST},
+    {.opcode = SGX535_USE_EMITST_BUFFER},
+    {.opcode = SGX535_USE_EMITVTX_BUFFER, .end = 1},
+    {.opcode = SGX535_USE_NEXT_OUTPUTS},
 };
 
-/* ---- sequences of raw words ---- */
+/* ---- sequences ---- */
 
 struct line {
     uint32_t w0, w1;
@@ -109,29 +218,29 @@ struct sequence {
  * two instructions are the local forms' too. */
 static enum sgx535_use_status fetch4_pa(uint32_t *w)
 {
-    return sgx535_use_fetch4(w, 0, 4, SGX535_USE_PA, 2, 1, true);
+    return sgx535_use_fetch4(w, SGX_USE_SGX535, 0, 4, SGX535_USE_PA, 2, 1, true);
 }
 static enum sgx535_use_status fetch4_r(uint32_t *w)
 {
-    return sgx535_use_fetch4(w, 9, 12, SGX535_USE_R, 3, 7, true);
+    return sgx535_use_fetch4(w, SGX_USE_SGX535, 9, 12, SGX535_USE_R, 3, 7, true);
 }
 static enum sgx535_use_status fetch4_sa(uint32_t *w)
 {
-    return sgx535_use_fetch4(w, 20, 21, SGX535_USE_SA, 5, 127, true);
+    return sgx535_use_fetch4(w, SGX_USE_SGX535, 20, 21, SGX535_USE_SA, 5, 127, true);
 }
 static enum sgx535_use_status fetch4_invalid(uint32_t *w)
 {
-    return sgx535_use_fetch4(w, 0, 4, SGX535_USE_PA, 2, 1, false);
+    return sgx535_use_fetch4(w, SGX_USE_SGX535, 0, 4, SGX535_USE_PA, 2, 1, false);
 }
 static enum sgx535_use_status index_pa(uint32_t *w)
 {
-    return sgx535_use_index(w, 4, SGX535_USE_PA, 2, 1, true);
+    return sgx535_use_index(w, SGX_USE_SGX535, 4, SGX535_USE_PA, 2, 1, true);
 }
 static enum sgx535_use_status local(uint32_t *w, bool store, unsigned base_bank, unsigned base,
                                     bool skipinv)
 {
     const struct sgx535_use_local x = {store, 3, 5, 4, 6, {(uint8_t)base_bank, (uint8_t)base, 0}};
-    return sgx535_use_local(w, &x, skipinv);
+    return sgx535_use_local(w, SGX_USE_SGX535, &x, skipinv);
 }
 static enum sgx535_use_status load_temp(uint32_t *w)
 {
@@ -159,20 +268,20 @@ static enum sgx535_use_status store_invalid(uint32_t *w)
 }
 static enum sgx535_use_status pipe_base(uint32_t *w)
 {
-    return sgx535_use_pipe_base(w, 10, 11, 12, 13, 64u * 176u, true);
+    return sgx535_use_pipe_base(w, SGX_USE_SGX535, 10, 11, 12, 13, 64u * 176u, true);
 }
 static enum sgx535_use_status pipe_base_invalid(uint32_t *w)
 {
-    return sgx535_use_pipe_base(w, 10, 11, 12, 13, 64u * 176u, false);
+    return sgx535_use_pipe_base(w, SGX_USE_SGX535, 10, 11, 12, 13, 64u * 176u, false);
 }
 /* the truncation witness's absolute store: one dword at an SA word's address */
 static enum sgx535_use_status store_word_sa5(uint32_t *w)
 {
-    return sgx535_use_store_word(w, 5, 3);
+    return sgx535_use_store_word(w, SGX_USE_SGX535, 5, 3);
 }
 static enum sgx535_use_status store_word_sa127(uint32_t *w)
 {
-    return sgx535_use_store_word(w, 127, 90);
+    return sgx535_use_store_word(w, SGX_USE_SGX535, 127, 90);
 }
 #define IMAE_INDEX "imae.skipinv.u r5, r4.low, #4.low, sa6, u32"
 static const struct sequence sequences[] = {
@@ -274,27 +383,39 @@ static void test_local_refusals(void)
     memset(w, 0x5a, sizeof(w));
     memcpy(before, w, sizeof(w));
     for (unsigned k = 0; k < n - 1u; k++)
-        EXPECT(sgx535_use_local(w, &bad[k], true) == SGX535_USE_ERR_RANGE &&
+        EXPECT(sgx535_use_local(w, SGX_USE_SGX535, &bad[k], true) == SGX535_USE_ERR_RANGE &&
                !memcmp(w, before, sizeof(w)));
-    EXPECT(sgx535_use_local(w, &bad[n - 1u], true) == SGX535_USE_OK); /* the last base register */
+    EXPECT(sgx535_use_local(w, SGX_USE_SGX535, &bad[n - 1u], true) ==
+           SGX535_USE_OK); /* the last base register */
     memcpy(w, before, sizeof(w));
-    EXPECT(sgx535_use_index(w, 124, SGX535_USE_PA, 2, 1, true) == SGX535_USE_ERR_RANGE);
-    EXPECT(sgx535_use_index(w, 4, 4, 2, 1, true) == SGX535_USE_ERR_RANGE);
-    EXPECT(sgx535_use_index(w, 4, SGX535_USE_R, 124, 1, true) == SGX535_USE_ERR_RANGE);
-    EXPECT(sgx535_use_index(w, 4, SGX535_USE_PA, 128, 1, true) == SGX535_USE_ERR_RANGE);
-    EXPECT(sgx535_use_index(w, 4, SGX535_USE_PA, 2, 128, true) == SGX535_USE_ERR_RANGE);
+    EXPECT(sgx535_use_index(w, SGX_USE_SGX535, 124, SGX535_USE_PA, 2, 1, true) ==
+           SGX535_USE_ERR_RANGE);
+    EXPECT(sgx535_use_fetch4(w, SGX_USE_SGX535, 124, 4, SGX535_USE_PA, 2, 1, true) ==
+           SGX535_USE_ERR_RANGE);
+    EXPECT(sgx535_use_index(w, SGX_USE_SGX535, 4, 4, 2, 1, true) == SGX535_USE_ERR_RANGE);
+    EXPECT(sgx535_use_index(w, SGX_USE_SGX535, 4, SGX535_USE_R, 124, 1, true) ==
+           SGX535_USE_ERR_RANGE);
+    EXPECT(sgx535_use_index(w, SGX_USE_SGX535, 4, SGX535_USE_PA, 128, 1, true) ==
+           SGX535_USE_ERR_RANGE);
+    EXPECT(sgx535_use_index(w, SGX_USE_SGX535, 4, SGX535_USE_PA, 2, 128, true) ==
+           SGX535_USE_ERR_RANGE);
     EXPECT(!memcmp(w, before, sizeof(w)));
-    EXPECT(sgx535_use_pipe_base(w, 10, 11, 12, 13, 65536, true) == SGX535_USE_ERR_RANGE);
-    EXPECT(sgx535_use_pipe_base(w, 124, 11, 12, 13, 1, true) == SGX535_USE_ERR_RANGE);
-    EXPECT(sgx535_use_pipe_base(w, 10, 124, 12, 13, 1, true) == SGX535_USE_ERR_RANGE);
-    EXPECT(sgx535_use_pipe_base(w, 10, 11, 124, 13, 1, true) == SGX535_USE_ERR_RANGE);
-    EXPECT(sgx535_use_pipe_base(w, 10, 11, 12, 128, 1, true) == SGX535_USE_ERR_RANGE);
+    EXPECT(sgx535_use_pipe_base(w, SGX_USE_SGX535, 10, 11, 12, 13, 65536, true) ==
+           SGX535_USE_ERR_RANGE);
+    EXPECT(sgx535_use_pipe_base(w, SGX_USE_SGX535, 124, 11, 12, 13, 1, true) ==
+           SGX535_USE_ERR_RANGE);
+    EXPECT(sgx535_use_pipe_base(w, SGX_USE_SGX535, 10, 124, 12, 13, 1, true) ==
+           SGX535_USE_ERR_RANGE);
+    EXPECT(sgx535_use_pipe_base(w, SGX_USE_SGX535, 10, 11, 124, 13, 1, true) ==
+           SGX535_USE_ERR_RANGE);
+    EXPECT(sgx535_use_pipe_base(w, SGX_USE_SGX535, 10, 11, 12, 128, 1, true) ==
+           SGX535_USE_ERR_RANGE);
     EXPECT(!memcmp(w, before, sizeof(w)));
-    EXPECT(sgx535_use_pipe_base(w, 10, 11, 12, 127, 65535, true) == SGX535_USE_OK);
+    EXPECT(sgx535_use_pipe_base(w, SGX_USE_SGX535, 10, 11, 12, 127, 65535, true) == SGX535_USE_OK);
     /* the store's base is a 7-bit SA number, its data a temporary below the internals */
     memcpy(w, before, sizeof(w));
-    EXPECT(sgx535_use_store_word(w, 128, 3) == SGX535_USE_ERR_RANGE &&
-           sgx535_use_store_word(w, 5, SGX535_USE_TEMPS) == SGX535_USE_ERR_RANGE &&
+    EXPECT(sgx535_use_store_word(w, SGX_USE_SGX535, 128, 3) == SGX535_USE_ERR_RANGE &&
+           sgx535_use_store_word(w, SGX_USE_SGX535, 5, SGX535_USE_TEMPS) == SGX535_USE_ERR_RANGE &&
            !memcmp(w, before, sizeof(w)));
 }
 
@@ -320,7 +441,7 @@ static void append_op(struct program *p, uint8_t opcode, uint8_t end)
 static void append_index(struct program *p, unsigned addr, unsigned pa)
 {
     uint32_t w[4];
-    EXPECT(sgx535_use_index(w, addr, SGX535_USE_PA, pa, 2, true) == SGX535_USE_OK);
+    EXPECT(sgx535_use_index(w, SGX_USE_SGX535, addr, SGX535_USE_PA, pa, 2, true) == SGX535_USE_OK);
     append(p, w, 2);
 }
 static void append_local(struct program *p, bool store, unsigned reg, unsigned index,
@@ -329,7 +450,7 @@ static void append_local(struct program *p, bool store, unsigned reg, unsigned i
     const struct sgx535_use_local x = {
         (uint8_t)store, (uint8_t)reg, 5, (uint8_t)index, 3, {(uint8_t)base_bank, 1, 0}};
     uint32_t w[4];
-    EXPECT(sgx535_use_local(w, &x, true) == SGX535_USE_OK);
+    EXPECT(sgx535_use_local(w, SGX_USE_SGX535, &x, true) == SGX535_USE_OK);
     append(p, w, 2);
 }
 
@@ -342,7 +463,8 @@ static void local_program(struct program *p, unsigned base_bank)
     uint32_t w[6];
     p->count = 0;
     if (base_bank == SGX535_USE_R) {
-        EXPECT(sgx535_use_pipe_base(w, 1, 2, 3, 1, 64u * STRIDE, true) == SGX535_USE_OK);
+        EXPECT(sgx535_use_pipe_base(w, SGX_USE_SGX535, 1, 2, 3, 1, 64u * STRIDE, true) ==
+               SGX535_USE_OK);
         append(p, w, 3);
     }
     append_index(p, 4, 0);
@@ -397,11 +519,11 @@ static void test_imae_sim(void)
     memset(&sim, 0, sizeof(sim));
     /* the pipe prologue's imae r9 = r10.low x r11.low + sa12, then the index form's
      * imae r5 = r4.low x #4.low + sa6 */
-    EXPECT(sgx535_use_pipe_base(w, 9, 10, 11, 12, 0, true) == SGX535_USE_OK);
+    EXPECT(sgx535_use_pipe_base(w, SGX_USE_SGX535, 9, 10, 11, 12, 0, true) == SGX535_USE_OK);
     append(&p, w + 4, 1);
     {
         const struct sgx535_use_local x = {0, 3, 5, 4, 6, {SGX535_USE_R, 7, 0}};
-        EXPECT(sgx535_use_local(w, &x, true) == SGX535_USE_OK);
+        EXPECT(sgx535_use_local(w, SGX_USE_SGX535, &x, true) == SGX535_USE_OK);
         append(&p, w, 1);
     }
     append_op(&p, SGX535_USE_NOP, 1);
@@ -630,6 +752,149 @@ static void test_movc_sim(void)
             EXPECT(sim.pixel[0].r[1] == sim.sa[rows[r].holds >> t & 1u ? 1 : 2]);
         }
 }
+/* FMIN and FMAX on SGX545, whose opcode 3 has a third source: every pair of banks and modifiers,
+ * equal sources too, gives the minimum or maximum of the operands, at once or, where neither is in a
+ * register the clamp can take, after its lead. A NaN gives the other operand, as on SGX535. */
+static void test_clamp_sim(void)
+{
+    static const struct sgx535_use_operand base[] = {R(1), R(2), PA(3), SA(4), SA(5), C(52)};
+    static const float value[] = {-2.5f, -1.0f, 0.5f, 3.0f, NAN};
+    const unsigned n = sizeof(base) / sizeof(base[0]), v = sizeof(value) / sizeof(value[0]);
+    unsigned refusals = 0;
+    sgx535_sim_core = 545;
+    for (unsigned form = 0; form < 2u * 16u * n * n; form++) {
+        struct sgx535_use_operand a = base[form / 32u % n], b = base[form / 32u / n];
+        const bool max = form & 1u;
+        uint32_t w[8], count = 0;
+        a.mod = form >> 1 & 3u, b.mod = form >> 3 & 3u;
+        const struct sgx535_use_instruction in[2] = {
+            {.core = SGX_USE_SGX545,
+             .opcode = max ? SGX535_USE_FMAX : SGX535_USE_FMIN,
+             .dst = O(0),
+             .src = {NONE, a, b}},
+            {.core = SGX_USE_SGX545, .opcode = SGX535_USE_NOP, .end = 1}};
+        const unsigned bad = max ? 0u : SGX535_USE_NEG;
+        const bool a_fits = (a.bank == SGX535_USE_R || a.bank == SGX535_USE_PA) && !(a.mod & bad),
+                   b_fits = (b.bank == SGX535_USE_R || b.bank == SGX535_USE_PA) && !(b.mod & bad),
+                   fits =
+                       a_fits || b_fits || (a.bank == SGX535_USE_C && !memcmp(&a, &b, sizeof(a)));
+        EXPECT(sgx535_use_append(w, &count, 4, &in[0]) ==
+               (fits ? SGX535_USE_OK : SGX535_USE_ERR_UNSUPPORTED));
+        refusals += !fits;
+        if (!fits) {
+            count = sgx535_use_clamp(&in[0], 5, w);
+            EXPECT(count == 2u || count == 3u);
+        }
+        EXPECT(sgx535_use_append(w, &count, 4, &in[1]) == SGX535_USE_OK);
+        for (unsigned at = 0; at < v * v; at++) {
+            struct sgx535_sim sim;
+            memset(&sim, 0, sizeof(sim));
+            sim.pixel[0].r[0] = sgx535_sim_bits(77.0f); /* no word may take its value */
+            /* the two operands take two values; one register read twice takes the second */
+            for (unsigned k = 0; k < 2; k++) {
+                const struct sgx535_use_operand o = k ? b : a;
+                const uint32_t bits = sgx535_sim_bits(value[k ? at / v : at % v]);
+                for (unsigned p = 0; p < 4; p++) {
+                    if (o.bank == SGX535_USE_R)
+                        sim.pixel[p].r[o.number] = bits;
+                    if (o.bank == SGX535_USE_PA)
+                        sim.pixel[p].pa[o.number] = bits;
+                }
+                if (o.bank == SGX535_USE_SA)
+                    sim.sa[o.number] = bits;
+            }
+            EXPECT_RUN(sim, sgx535_sim_run(&sim, w, count));
+            float x[2];
+            for (unsigned k = 0; k < 2; k++) {
+                const struct sgx535_use_operand o = k ? b : a;
+                x[k] = sgx535_sim_f32(o.bank == SGX535_USE_R    ? sim.pixel[0].r[o.number]
+                                      : o.bank == SGX535_USE_PA ? sim.pixel[0].pa[o.number]
+                                      : o.bank == SGX535_USE_SA ? sim.sa[o.number]
+                                                                : 0x3f800000u);
+                x[k] = o.mod & SGX535_USE_ABS ? fabsf(x[k]) : x[k];
+                x[k] = o.mod & SGX535_USE_NEG ? -x[k] : x[k];
+            }
+            const float want = max ? fmaxf(x[0], x[1]) : fminf(x[0], x[1]);
+            const float got = sgx535_sim_f32(sim.pixel[0].o[0]);
+            EXPECT(got == want || (isnan(got) && isnan(want)));
+        }
+    }
+    EXPECT(refusals);
+    sgx535_sim_core = 535;
+}
+
+/* The two cores have one word for an instruction, but for these, whose words cases_545 holds. */
+static bool words_differ(uint8_t opcode)
+{
+    static const uint8_t own[] = {
+        SGX535_USE_FMAD, SGX535_USE_FFRC,   SGX535_USE_FDP,    SGX535_USE_FMIN, SGX535_USE_FMAX,
+        SGX535_USE_FDSX, SGX535_USE_FDSY,   SGX535_USE_FMAD16, SGX535_USE_SMP,  SGX535_USE_LD,
+        SGX535_USE_ST,   SGX535_USE_EMITST, SGX535_USE_EMITVTX};
+    return memchr(own, opcode, sizeof(own));
+}
+static void test_545(void)
+{
+    unsigned shared = 0;
+    sgx535_sim_core = 545;
+    for (unsigned i = 0; i < sizeof(cases_545) / sizeof(cases_545[0]); i++) {
+        const struct encoded *c = &cases_545[i];
+        uint32_t w[2] = {0, 0};
+        char text[160] = "";
+        EXPECT(sgx535_use_encode(&c->in, w) == SGX535_USE_OK);
+        if (w[0] != c->w0 || w[1] != c->w1) {
+            fprintf(stderr, "SGX545 case %u: words %08x %08x\n", i, w[0], w[1]);
+            failures++;
+        }
+        if (c->text &&
+            (!sgx535_sim_text(c->w0, c->w1, text, sizeof(text)) || strcmp(text, c->text))) {
+            fprintf(stderr, "SGX545 case %u: model reads %s, expected %s\n", i, text, c->text);
+            failures++;
+        }
+    }
+    sgx535_sim_core = 535;
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        struct sgx535_use_instruction in = cases[i].in;
+        uint32_t w[2] = {0, 0};
+        in.core = SGX_USE_SGX545;
+        if (words_differ(in.opcode) || in.drc > 1)
+            continue;
+        EXPECT(sgx535_use_encode(&in, w) == SGX535_USE_OK);
+        EXPECT(w[0] == cases[i].w0 && w[1] == cases[i].w1);
+        shared++;
+    }
+    EXPECT(shared > 60);
+    /* the sequences: a local load has its cache bit in another place, a local store goes past the
+     * cache as well, and the pipe has two bits */
+    const struct sgx535_use_local load = {false, 3, 5, 4, 6, {SGX535_USE_R, 7, 0}};
+    uint32_t w[10] = {0}, same[10];
+    EXPECT(sgx535_use_local(w, SGX_USE_SGX545, &load, true) == SGX535_USE_OK);
+    EXPECT(w[0] == 0xb0a10206u && w[1] == 0xa8820080u);
+    EXPECT(w[2] == 0x2061c280u && w[3] == 0xe8a10402u);
+    EXPECT(sgx535_use_fetch4(w, SGX_USE_SGX545, 0, 4, SGX535_USE_PA, 2, 1, true) == SGX535_USE_OK);
+    EXPECT(fetch4_pa(same) == SGX535_USE_OK && !memcmp(w, same, sizeof(w)));
+    const struct sgx535_use_local store = {true, 3, 5, 4, 6, {SGX535_USE_R, 7, 0}};
+    EXPECT(sgx535_use_local(w, SGX_USE_SGX545, &store, true) == SGX535_USE_OK);
+    EXPECT(w[2] == 0x0001c283u && w[3] == 0xf0a00402u);
+    EXPECT(sgx535_use_pipe_base(w, SGX_USE_SGX545, 10, 11, 12, 13, 64u * 176u, true) ==
+           SGX535_USE_OK);
+    EXPECT(pipe_base(same) == SGX535_USE_OK && w[2] == same[2] + 2u); /* and.. g17, #3 */
+    same[2] = w[2];
+    EXPECT(!memcmp(w, same, 6u * sizeof(*w)));
+    EXPECT(sgx535_use_local_area_bytes(SGX_USE_SGX545, 176) ==
+           sgx535_use_local_area_bytes(SGX_USE_SGX535, 176) + 128u * 176u);
+    /* the end of a vertex program of three instructions, the first left free for its PHASE */
+    uint32_t code[14] = {0}, count = 3;
+    static const uint32_t vertex_end[] = {0xa0000000, 0xfb27d400, 0,
+                                          0xfa440700, 0xa0200000, 0xfb275400};
+    EXPECT(sgx535_use_append_emit(code, SGX_USE_SGX545, &count, 5) == SGX535_USE_ERR_RANGE);
+    count = 3;
+    EXPECT(sgx535_use_append_emit(code, SGX_USE_SGX545, &count, 6) == SGX535_USE_OK);
+    EXPECT(count == 6 && code[0] == 4 && code[1] == 0xfa440200u);
+    EXPECT(!memcmp(&code[6], vertex_end, sizeof(vertex_end)));
+    EXPECT(sgx535_use_append_emit(code, SGX_USE_CORES, &count, 7) == SGX535_USE_ERR_ARGUMENT);
+    EXPECT(sgx535_use_index(w, SGX_USE_CORES, 4, SGX535_USE_PA, 2, 1, true) ==
+           SGX535_USE_ERR_ARGUMENT);
+}
 
 int main(int argc, char **argv)
 {
@@ -686,12 +951,16 @@ int main(int argc, char **argv)
         test_local_sim();
         test_f16_sim();
         test_movc_sim();
+        test_clamp_sim();
+        test_545();
     }
     if (!dump && sgx535_use_encode(NULL, NULL) != SGX535_USE_ERR_ARGUMENT)
         failures++;
     if (!dump)
-        printf("use-encode: %zu encodings, %zu sequences, %zu refusals, %u failures\n",
-               sizeof(cases) / sizeof(cases[0]), sizeof(sequences) / sizeof(sequences[0]),
-               sizeof(refused) / sizeof(refused[0]), failures);
+        printf(
+            "use-encode: %zu encodings, %zu for SGX545, %zu sequences, %zu refusals, %u failures\n",
+            sizeof(cases) / sizeof(cases[0]), sizeof(cases_545) / sizeof(cases_545[0]),
+            sizeof(sequences) / sizeof(sequences[0]), sizeof(refused) / sizeof(refused[0]),
+            failures);
     return failures ? 1 : 0;
 }

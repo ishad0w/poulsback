@@ -4,6 +4,7 @@
 #ifndef SGX535_ISP_WORDS_H
 #define SGX535_ISP_WORDS_H
 
+#include "sgx535_use_encode.h"
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -32,7 +33,7 @@ struct sgx535_isp_state {
     uint8_t no_color;  /* the variant writes no colour (or alpha NEVER) */
     uint8_t
         object; /* ISPA 18:15: SGX535_ISP_TRIANGLES, _LINES, _LINETRI, _POINTTRI or a sprite type */
-    uint8_t width; /* ISPA 31:28: a line or point object's width - 1 (0..15); 0 elsewhere */
+    uint8_t width; /* a line or point object's width - 1 (0..15); 0 elsewhere */
     /* Polygon mode LINE or POINT on one face only: GL's front face keeps object and width, its back
      * face takes back_object and back_width. 0: both faces the same. */
     uint8_t back_own, back_object, back_width;
@@ -57,9 +58,37 @@ struct sgx535_isp_words {
     uint8_t has_ispc, two_sided;
 };
 
-/* The words for STATE. false for what has no form: a NaN polygon offset factor or units, a function
- * or op above 7, or another field out of its range. */
-bool sgx535_isp_words(const struct sgx535_isp_state *state, struct sgx535_isp_words *words);
+/* The words for STATE on CORE. false for what has no form: a NaN polygon offset factor or units, a
+ * function or op above 7, or another field out of its range; on the SGX545 also
+ * the passes 2 and 4 for anything but triangles, pass 5 for a polygon's edges or corners, and a draw
+ * that counts in one of them. */
+bool sgx535_isp_words(enum sgx_use_core core, const struct sgx535_isp_state *state,
+                      struct sgx535_isp_words *words);
+
+/* The object that counts for a draw of STATE whose program answers the test, on a core whose counters
+ * leave out such a program (struct sgx_frame_core, counts_apart): the draw's pixels that pass its
+ * test, written nowhere. Where a failed test changes the stencil, a later triangle of the draw may
+ * pass because of an earlier one, which this object does not see: it takes every stencil then, so
+ * that a draw with a pixel to see never counts 0. With OWN_DEPTH the program gives the depth, which
+ * this object does not see either: it takes every depth. */
+struct sgx535_isp_state sgx535_isp_counting(const struct sgx535_isp_state *state, bool own_depth);
+
+/* The SGX545's polygon offset, which a draw's ISPB only turns on: whole units, FACTOR and a limit
+ * (0: none), the last two floats. They are the registers 0x41c to 0x424, with which every render of
+ * a scene begins, and as an object's ISPA, ISPB and ISPC (sgx545_isp_offset_object) they hold for
+ * the draws after it in each tile that it covers. A unit is 64 steps of the depth's own float, as on
+ * the SGX535, and a part of a step counts as a whole, so that no units become none. */
+#define SGX545_ISP_OFFSET_WORDS 3u
+void sgx545_isp_offset(float factor, float units, uint32_t words[SGX545_ISP_OFFSET_WORDS]);
+/* The ISPA of the object that sets WORDS: a pass of its own over the units' 24 bits. */
+static inline uint32_t sgx545_isp_offset_object(const uint32_t words[SGX545_ISP_OFFSET_WORDS])
+{
+    return 7u << 25 | (words[0] & 0xffffffu);
+}
+static inline bool sgx545_isp_is_offset(uint32_t ispa)
+{
+    return (ispa >> 25 & 7u) == 7u;
+}
 
 /* Whether the ISP words an object or draw sends read or write the depth/stencil buffer: a depth
  * compare other than ALWAYS, a depth write, or a stencil word with a value or write mask on either

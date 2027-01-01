@@ -94,9 +94,15 @@ enum msvdx_status msvdx_message_decode(const uint8_t *input, size_t bytes,
                                        enum msvdx_direction direction,
                                        struct msvdx_message *message);
 
-/* Writes the page directory, the context and the fence into COUNT render envelopes back to back. */
+/* Render I of COUNT asks for an interim reply: every BURST-th that is not the last. */
+static inline bool msvdx_render_interim(uint32_t i, uint32_t count, uint32_t burst)
+{
+    return i % burst == burst - 1u && i + 1u < count;
+}
+/* Writes the page directory, the context and the fence into COUNT render envelopes back to back,
+ * and an interim render's reply flags: HOST_INT without NO_RESPONSE. */
 void msvdx_proto_stamp_renders(uint8_t *renders, uint32_t count, uint32_t ptd, uint32_t context,
-                               uint32_t fence);
+                               uint32_t fence, uint32_t burst);
 
 /* Indices count words. One word stays free, so a full ring never looks empty. An envelope that
  * would wrap follows a zero-filled padding envelope (ID 0); one write-index update publishes

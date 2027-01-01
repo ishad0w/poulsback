@@ -109,8 +109,8 @@ One DRM device serves rendering and display. The kernel resolves typed buffer ha
 submitting DRM file. A Poulsback BO shared through PRIME on the same device is mapped into the
 importing file's own graphics address space.
 
-MSVDX uses a separate directory with the submitting file's GENERAL mappings and private decoder
-regions. Display reads go through the display GTT. A `SCANOUT` allocation supplies storage
+MSVDX uses a separate directory with the submitting file's mappings of the BOs a picture lists, in the
+GENERAL class or, without a 2D core, also among the images, and private decoder regions. Display reads go through the display GTT. A `SCANOUT` allocation supplies storage
 eligible for KMS framebuffer admission, which checks the image separately. Graphics and display
 mappings can therefore have distinct owners and release conditions.
 
@@ -133,7 +133,7 @@ modeset and continuous presentation are separate observations. The
 | --- | --- |
 | `kernel/engine/` | [Per-file contexts, job admission, scheduling and execution](../internals/kernel/execution.md) |
 | `kernel/gem/`, `kernel/memory/` | [Buffer objects, PRIME and graphics mappings](../internals/kernel/memory.md) |
-| `kernel/display/` | [KMS framebuffers, the display GTT and scanout lifetime](../internals/kernel/display.md); [overlay plane](../internals/kernel/overlay.md) |
+| `kernel/gma500/`, `kernel/display/` | [KMS framebuffers, the display GTT and scanout lifetime](../internals/kernel/display.md); [overlay plane](../internals/kernel/overlay.md) |
 | `kernel/source/`, `kernel/integration/` | [Source epoch, writer admission, ownership and loss](../internals/kernel/memory.md#physical-source-transaction-boundary) |
 | `kernel/cpu/` | [CPU power controls](../hardware/cpu-power.md) |
 | `kernel/debug/` | [Error sites, tracepoints and debugfs records](../internals/kernel/diagnostics.md) |
@@ -143,38 +143,54 @@ modeset and continuous presentation are separate observations. The
 
 ### How the module relates to gma500
 
-`poulsback.ko` is Linux's gma500 driver, patched and renamed, with the project's
-kernel components added to it. The [kernel builder](../../tools/build-kernel.py):
+`poulsback.ko` replaces Linux's gma500 driver. Its display side, `kernel/gma500/`, is a fork of
+that driver for the chips this one supports, kept as ordinary sources; everything else is the
+project's own. No Linux file is patched but, for x86_64, the Kconfig entries of [Tunnel Creek's
+companion chip](../development/building.md#kernel-configuration). The [kernel builder](../../tools/build-kernel.py):
 
-1. takes `drivers/gpu/drm/gma500` from the Linux source that the
-   [kernel series'](../development/building.md#kernel-series)
+1. extracts the Linux source that the [kernel series'](../development/building.md#kernel-series)
    [`sources.lock.json`](../../kernel/linux/6.1/sources.lock.json) locks;
-2. applies that series' [`gma500.patch`](../../kernel/linux/6.1/gma500.patch) with no fuzz or
-   offset;
-3. adds every source under `kernel/` (the Linux inputs in `kernel/linux/` excepted), plus the three
-   UAPI headers and the `src/` files listed under [Repository layout](#repository-layout);
-4. builds the result inside the project's own kernel as
+2. replaces its `drivers/gpu/drm/gma500` with every source under `kernel/` (the Linux inputs in
+   `kernel/linux/` excepted), the three UAPI headers and the `src/` files listed under
+   [Repository layout](#repository-layout), flat, built by [`kernel/Kbuild`](../../kernel/Kbuild)
+   and configured by [`kernel/Kconfig`](../../kernel/Kconfig);
+3. builds the project's own kernel, with the module as
    `drivers/gpu/drm/gma500/poulsback.ko` ([kernel
    packages](../development/building.md#upstream-linux-kernel-packages)).
 
-The project components are separate objects linked beside the patched gma500 files.
+The module keeps gma500's directory and `CONFIG_DRM_GMA500`, so one kernel never has both drivers.
 
 The quality gates build the same staged directory as an external module (`make M=`) only to check it
 ([module gate](../development/tests.md#module-gate)).
 
-The module starts from Linux's gma500 driver because gma500 already drives the display side of
+The display side starts from Linux's gma500 driver because gma500 already drives the displays of
 these chips. That is a practical starting point, not a tie: the GPU engine, the GPU's memory
 management and video decode are the project's own code in separate files. GPU and video jobs go
 through Poulsback's own interface; mode setting is standard DRM.
 
-The project's own code is written from hardware facts that the project recorded; to our knowledge no
-vendor driver code is copied
+The project's own code is written from hardware facts that the project recorded
 ([sources and exceptions](../re/sources.md#attribution-and-implementation-boundaries)). Others can
 check and reuse these facts. The aim is the most complete driver this hardware allows. We are open
 to collaboration.
 
-Every [kernel series](../development/building.md#kernel-series) has its own patch, and that section
-says how to change them.
+The files of `kernel/gma500/` keep upstream's names, notices and style, so a fix to Linux's gma500
+is easy to carry over. The same sources serve every
+[kernel series](../development/building.md#kernel-series).
+
+### What differs between the chips
+
+One `struct psb_ops` per chip ([`psb_drv.h`](../../kernel/gma500/psb_drv.h)), chosen by the PCI ID,
+holds what the shared display and sleep code needs to know about it: `psb_chip_ops` for Poulsbo,
+`oaktrail_chip_ops` for Oak Trail, `tnc_chip_ops` for Tunnel Creek and `cdv_chip_ops` for
+[Cedarview](../internals/kernel/display.md#cedarview). Where a value differs it is a field (each
+pipe's vblank bit, the frame counter's width, the plane's base register and formats, the overlay's
+kind); where a sequence differs it is a function (chip setup, mode set, power, sleep). `IS_MRST` and
+`IS_TNC` remain in code that belongs to one chip's output or graphics table. `IS_MRST` holds for
+Tunnel Creek too.
+
+The same `psb_ops` name two more records, which code outside the display reads: `gpu`, the SGX core
+([GPU cores](gpu-cores.md)), and `msvdx`, how the chip wires up its
+[video decoder](../internals/video/va-driver.md#decoder-record).
 
 ### Two kinds of framebuffer
 
@@ -209,7 +225,7 @@ Two KMS limits follow:
 | Path | Contents |
 | --- | --- |
 | `kernel/` | DRM/KMS components and Linux integration ([kernel components](#kernel-components)) |
-| `kernel/linux/` | The Linux inputs of each [kernel series](../development/building.md#kernel-series): source lock, `gma500.patch` and the kernel configuration |
+| `kernel/linux/` | The Linux inputs of each [kernel series](../development/building.md#kernel-series): source lock, the kernel configuration and the x86_64 Kconfig patch |
 | `include/uapi/poulsback/` | Versioned kernel and userspace interfaces |
 | `src/compiler/`, `src/raster/` | Shader lowering, instruction codecs, geometry and packet construction |
 | `src/gallium/` | Mesa source overlay, Mesa patches (`src/gallium/mesa/patches/`), dependency lock and driver fixtures |
@@ -224,7 +240,8 @@ Two KMS limits follow:
 
 The kernel module also compiles some `src/` files. `sgx535_engine121` and
 `sgx535_use_code_bank` are shared with the Mesa driver, `msvdx_proto` with the VA driver. The
-sources `sgx535_2d_encoder.c`, `sgx535_spm.c`, `msvdx_s3.c` and
+sources `sgx535_2d_encoder.c`, `sgx535_spm.c`, `sgx545_engine.c`, `sgx545_spm.c`,
+`msvdx_s3.c` and
 `msvdx_validate.c` are kernel-only in the product, compiled in userspace only by their host tests,
 but some headers are shared: Mesa includes `sgx535_zls.h` (and through it `sgx535_spm.h`), and the
 VA driver includes `msvdx_cmd.h` and `msvdx_validate.h`.

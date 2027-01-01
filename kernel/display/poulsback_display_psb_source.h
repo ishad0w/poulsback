@@ -107,7 +107,7 @@ void poulsback_display_psb_event_error(struct poulsback_display_psb_commit *, st
  * mode. A stop it cannot witness holds the owner and is returned. */
 void poulsback_display_psb_pipe_stopping(struct drm_crtc *);
 /* Poulsbo's display FIFO split and display memory priority, at every DPMS call. */
-void poulsback_display_psb_fifo(struct drm_device *);
+void poulsback_display_psb_fifo(struct drm_device *, struct drm_crtc *);
 /* The priority alone (resume). */
 void poulsback_display_psb_priority(struct drm_device *);
 /* Unload: clears the priority bit if this driver set it. */

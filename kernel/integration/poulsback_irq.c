@@ -16,6 +16,7 @@
 #include <linux/pci.h>
 
 #include "poulsback_errsite.h"
+#include "poulsback_sgx.h"
 #include "poulsback_video.h"
 
 /* Firmware may have restored the VDC route. Mask it before restoring SGX. */
@@ -44,7 +45,7 @@ static void gma_irq_reconcile_vblank(struct drm_device *dev)
 
 		if (!(dev_priv->poulsback_vblank_disable_pending & BIT(i)))
 			continue;
-		dev_priv->vdc_irq_mask &= ~gma_vblank_flag(dev, i);
+		dev_priv->vdc_irq_mask &= ~dev_priv->ops->vblank_irq[i];
 		reg = gma_pipestat(i);
 		enabled = PSB_RVDC32(reg) & 0x7fff0000U;
 		PSB_WVDC32(enabled & ~PIPE_VBLANK_INTERRUPT_ENABLE, reg);
@@ -53,14 +54,20 @@ static void gma_irq_reconcile_vblank(struct drm_device *dev)
 	dev_priv->poulsback_vblank_disable_pending = 0;
 }
 
+/* vdc_irq_mask in the display controller's mask and enable. Under irqmask_lock. */
+void gma_irq_route(struct drm_psb_private *dev_priv)
+{
+	PSB_WVDC32(~dev_priv->vdc_irq_mask, PSB_INT_MASK_R);
+	PSB_WVDC32(dev_priv->vdc_irq_mask, PSB_INT_ENABLE_R);
+}
+
 /* Opens the sources of vdc_irq_mask; false when they do not read back. Under
  * irqmask_lock. */
 static bool gma_irq_open_route(struct drm_psb_private *dev_priv)
 {
 	u32 route_mask, route_enable;
 
-	PSB_WVDC32(~dev_priv->vdc_irq_mask, PSB_INT_MASK_R);
-	PSB_WVDC32(dev_priv->vdc_irq_mask, PSB_INT_ENABLE_R);
+	gma_irq_route(dev_priv);
 	route_mask = PSB_RVDC32(PSB_INT_MASK_R);
 	route_enable = PSB_RVDC32(PSB_INT_ENABLE_R);
 	return route_enable != ~0U && !(route_mask & dev_priv->vdc_irq_mask) &&
@@ -102,7 +109,7 @@ int gma_irq_publish(struct drm_device *dev)
 	 * once, after the route opened: anything raised later latches as usual,
 	 * and a latched bit only finds its events already acknowledged. */
 	if (sgx_route)
-		gma_sgx_service(dev);
+		poulsback_sgx_service(dev);
 	/* The same for MSVDX: a resume reload sets the unit's interrupt enable
 	 * while this route is still masked (poulsback_video.c, video_open_route). */
 	if (msvdx_route)

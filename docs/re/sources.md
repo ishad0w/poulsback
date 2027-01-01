@@ -51,13 +51,14 @@ matching Poulsbo captures.
 
 | Source | Licence | Use |
 | --- | --- | --- |
-| Linux gma500 (the pinned kernel release) | GPL-2.0-only; some files MIT-style | Platform, display, GTT and interrupt code; the base of the integration patch; `poulsback_hdmi.c` follows parts of `oaktrail_hdmi.c`, `poulsback_display_gate.c` and `poulsback_sleep.c` follow `power.c`, `poulsback_atomic.c` follows `psb_intel_display.c` and `gma_display.c`, `poulsback_lvds.c` follows `psb_intel_lvds.c`, `poulsback_acpi_backlight.c` follows `backlight.c`, `poulsback_lid.c` follows `psb_lid.c`, `poulsback_connector.c` follows `gma_display.c`, `poulsback_irq.c` follows `psb_irq.c`, `poulsback_gem_object.c` follows `gem.c`, `poulsback_engine_power.c` follows `psb_drv.c`, `poulsback_chip_power.c` follows `oaktrail_device.c` and `poulsback_tunnel_creek.c` follows `oaktrail_crtc.c`, `oaktrail_device.c` and `gtt.c` ([notices](../../NOTICES.md#source-and-build-boundaries)) |
+| Linux gma500 (the pinned kernel release) | GPL-2.0-only; some files MIT-style | Platform, display, GTT and interrupt code; the base of `kernel/gma500/`; `poulsback_hdmi.c` follows parts of `oaktrail_hdmi.c`, `poulsback_sgx.c` follows `psb_drv.c` and `psb_irq.c`, `poulsback_display_gate.c` and `poulsback_sleep.c` follow `power.c`, `poulsback_atomic.c` follows `psb_intel_display.c` and `gma_display.c`, `poulsback_lvds.c` follows `psb_intel_lvds.c`, `poulsback_acpi_backlight.c` follows `backlight.c`, `poulsback_lid.c` follows `psb_lid.c`, `poulsback_connector.c` follows `gma_display.c`, `poulsback_irq.c` follows `psb_irq.c`, `poulsback_gem_object.c` follows `gem.c`, `poulsback_engine_power.c` follows `psb_drv.c`, `poulsback_chip_power.c` follows `oaktrail_device.c` and `poulsback_tunnel_creek.c` follows `oaktrail_crtc.c`, `oaktrail_device.c` and `gtt.c` ([notices](../../NOTICES.md#source-and-build-boundaries)) |
 | Mesa (the pinned release) | MIT, with per-file notices | Gallium state and state-tracker transforms; the host tree of the driver overlay |
 | X.Org server and xf86-video-modesetting, XLibre, Xwayland | MIT and X11-style | DDX interfaces, DRI3 and Present behaviour; `poulsback_display.c` follows parts of `drmmode_display.c` ([notices](../../NOTICES.md#source-and-build-boundaries)) |
 | libva and GStreamer's VA-API elements | MIT (libva); LGPL-2.1-or-later (GStreamer) | The VA-API interface and how applications call it |
 | AOSP `psb_video` | MIT | MSVDX command fields for later Intel platforms; `src/va/codec_*.c` follow its register packing and command order and `src/video/msvdx_cmd.c` its DMA profile table ([notices](../../NOTICES.md#source-and-build-boundaries)); Oak Trail's overlay scaling and filter rules |
 | PSB 4.41 kernel source | GPL-2.0-only, with MIT-style DRM headers | Normal-success resource lifetime ([PSB profiles](#psb-source-and-runtime-profiles)) |
 | Intel's Linux kernel drivers for Moorestown, Oak Trail and Medfield, as released in MeeGo, Tizen and Yocto kernels | GPL-2.0-only, some files MIT | Oak Trail power-island order and the MSVDX reset and fault sequences of later platforms, kept as hints until checked on our devices |
+| Intel's Linux kernel driver for Cedar Trail, as patched into Ubuntu's [cedarview-drm-drivers](http://old-releases.ubuntu.com/ubuntu/pool/multiverse/c/cedarview-drm-drivers/) 20120717 | GPL-2.0-only, some files MIT | SGX545 register names, core features and errata, address-space layout and reset order; Cedar Trail's display, power and MSVDX sequences, all by source reading; [the core profile](../architecture/gpu-cores.md#the-core-profile) and [Cedarview](../internals/kernel/display.md#cedarview) say what a board has confirmed |
 | GNU binutils `metag` target | GPL-3.0-or-later | Cross-check of the 32-bit META core encodings; nothing of it is built in |
 
 [MSVDX command-register evidence](findings/msvdx-command-registers.md)
@@ -232,6 +233,7 @@ or in a Poulsback package ([vendor material](../../NOTICES.md#vendor-material)).
 | [Windows retail 2030](#windows-retail-2030) and other Intel Windows GMA 500 packages | Closed driver packages (proprietary, Intel licence) | Static analysis and comparison; we did not run them |
 | The Ubuntu 10.04 PSB stack ([profiles](#psb-source-and-runtime-profiles)) | Kernel source GPL-2.0-only; userspace binaries and the `psb-firmware` package proprietary (Intel) | Source reading; runtime traces of the installed stack on our Poulsbo boards; its MSVDX firmware ran under Poulsback in early bring-up ([vendor MSVDX firmware](#vendor-msvdx-firmware)) |
 | Android system images of the Cisco Cius and one other tablet | Closed vendor and OEM binaries (proprietary) | Static analysis of Intel's Lincroft graphics driver; the primary vendor comparison for Oak Trail; we did not run them |
+| Intel's closed drivers for Cedar Trail: Windows 7 `8.14.8.1065` and `8.14.8.1096`, and the Linux user space `1.0.2` in Ubuntu 12.04's `cedarview-graphics-drivers` | Closed driver packages (proprietary, Intel licence) | Static analysis and comparison for the SGX545: its instructions, formats, register values and the order of its steps; we did not run the drivers |
 | BIOS, VBIOS, ACPI and VBT images and register dumps, from our machines and contributed by users of other GMA 500 and GMA 600 machines | Vendor firmware (proprietary) and recorded device state | Panel, backlight, OpRegion and board configuration contracts; static inspection |
 
 Other comparison material is held separately and is not part of this reference.
@@ -309,6 +311,7 @@ Some files follow parts of open MIT-licensed code and keep its notice:
 (Linux gma500), and the VA-API driver's `src/va/codec_*.c` and `src/video/msvdx_cmd.c`
 (AOSP `psb_video`).
 
+`kernel/engine/poulsback_sgx.c` (`psb_drv.c`, `psb_irq.c`),
 `kernel/display/poulsback_atomic.c` (`psb_intel_display.c`, `gma_display.c`),
 `kernel/display/poulsback_lvds.c` (`psb_intel_lvds.c`), `kernel/display/poulsback_acpi_backlight.c`
 (`backlight.c`), `kernel/display/poulsback_lid.c` (`psb_lid.c`),

@@ -7,6 +7,7 @@
  * gives the per-draw record EMGD sent (the pds group alone) as its change.
  * CPU only. */
 #include "sgx535_mte_state.h"
+#include "sgx535_vertex_pds.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -80,16 +81,19 @@ int main(void)
     }
     /* no group selected: no record */
     CHECK(sgx535_mte_record(&s, 0, out) == 0);
-    /* EMGD's state task for its 4-word record at f8480100 (entry 0x11a) */
+    /* the state task of a 4-word record at f8480100 (entry 0x11a) */
     {
-        uint32_t t[SGX535_MTE_TASK_WORDS], emit[4];
-        static const uint32_t emgd[SGX535_MTE_TASK_WORDS] = {
+        static const uint32_t start[3] = {0x0020011a};
+        struct sgx535_vertex_secondary t;
+        uint32_t emit[4];
+        static const uint32_t recorded[SGX535_MTE_TASK_WORDS] = {
             0xf8480100, 0x00000003, 0x0020011a, 0, 0,          0,          0,         0,
             0,          0,          0,          0, 0x07030223, 0x07040345, 0xaf000000};
-        CHECK(sgx535_mte_task(0xf8480100u, 4, 0x11a, t));
-        for (unsigned i = 0; i < SGX535_MTE_TASK_WORDS; i++)
-            CHECK((i >= 4u && i < 12u) || t[i] == emgd[i]); /* EMGD's filler differs */
-        /* EMGD's STATE word 1 but for its 96-byte attributes (it emits 24) */
+        CHECK(sgx535_vertex_secondary_build(SGX_USE_SGX535, 4, start, &t) == SGX535_VERTEX_OK &&
+              t.word_count == SGX535_MTE_TASK_WORDS && !t.source_word[0]);
+        for (unsigned i = 1; i < SGX535_MTE_TASK_WORDS; i++)
+            CHECK((i >= 4u && i < 12u) || t.words[i] == recorded[i]); /* the filler differs */
+        /* the recorded STATE word 1 but for its 96-byte attributes (it emits 24) */
         CHECK(SGX535_MTE_STATE_W1 == (0x0c02a206u & ~0xffu) + SGX535_MTE_EMIT_COUNT / 4u);
         /* mov.repeatCOUNT o0, pa0; emitst.end.freep COUNT: the state task's, the TA packet's
          * and the clip mesh's program for every count one move holds */
@@ -99,7 +103,6 @@ int main(void)
                   emit[3] == 0xfb274000u);
         CHECK(!sgx535_mte_emit_program(0, emit) &&
               !sgx535_mte_emit_program(SGX535_MTE_EMIT_COUNT + 1u, emit));
-        CHECK(!sgx535_mte_task(0, 0, 0x11a, t) && !sgx535_mte_task(0, 17, 0x11a, t));
     }
     CHECK(!sgx535_mte_parse(records[2].words, 15, &s));
     CHECK(!sgx535_mte_parse((const uint32_t[]){0x10000}, 1, &s));

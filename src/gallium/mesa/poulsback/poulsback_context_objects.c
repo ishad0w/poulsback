@@ -7,7 +7,6 @@
 #include "poulsback_context_private.h"
 
 #include "poulsback_metrics.h"
-#include "sgx535_background_object.h"
 #include <errno.h>
 #include <string.h>
 
@@ -61,14 +60,14 @@ static int rect_object(struct poulsback_context *c, const struct poulsback_rect_
                                            .clip = words[0],
                                            .isp_groups = o->isp_groups,
                                            .isp = o->isp,
-                                           .cover = o->mask ? &none : r});
+                                           .cover = o->mask || o->offset ? &none : r});
 }
 /* Plans on copies of the mask and stencil state: nothing is appended before the plan is
  * reserved. The objects past COUNT stay unset, and COVER but for a draw. */
 static void object_plan_begin(struct poulsback_context *c, struct poulsback_object_plan *p)
 {
     p->count = 0;
-    p->mask_changes = 0;
+    p->changes = 0;
     p->mask_cut = c->mask_cut;
     p->mask = c->mask;
     p->stencil_ready = c->stencil_ready;
@@ -85,7 +84,7 @@ static int object_plan_rect(struct poulsback_context *c, struct poulsback_object
     *o = (struct poulsback_rect_object){
         .rect = *r, .z = z, .isp_groups = groups, .isp = {isp->ispa, isp->ispb, isp->ispc}};
     memcpy(o->colour, colour ? colour : poulsback_template_uniforms, sizeof(o->colour));
-    return poulsback_context_frame_shape(c, true, false, o->colour, 4, true, &o->shape);
+    return poulsback_context_frame_shape(c, POULSBACK_FRAME_SOLID, o->colour, true, &o->shape);
 }
 /* A plan cuts the mask last, so one that is cut before it has the context's box. */
 static int object_plan_mask_change(struct poulsback_context *c, struct poulsback_object_plan *p,
@@ -107,7 +106,7 @@ static int object_plan_mask_change(struct poulsback_context *c, struct poulsback
     }
     p->mask_cut = to != NULL;
     p->mask = next.pass, p->mask_box = next.box;
-    p->mask_changes++;
+    p->changes++;
     return 0;
 }
 /* The draw mask becomes TO, NULL being the whole target: nothing for the draws after the first. */
@@ -124,9 +123,30 @@ static int object_plan_full(struct poulsback_context *c, struct poulsback_object
 {
     const struct sgx535_rect all = {0, 0, (int32_t)c->fb.width, (int32_t)c->fb.height};
     struct sgx535_isp_words words;
-    return sgx535_isp_words(state, &words)
+    return sgx535_isp_words(c->core, state, &words)
                ? object_plan_rect(c, p, &all, 0.0f, NULL, &words, groups)
                : -EINVAL;
+}
+/* The offset of the bound rasterizer for the draw to come. A frame's first one is there from the
+ * start of each of its renders; another one is an object before each draw that has it, so that
+ * in a scene rendered in parts only the draw, or pair of faces, that is cut can lose it. */
+static int object_plan_offset(struct poulsback_context *c, struct poulsback_object_plan *p)
+{
+    const struct pipe_rasterizer_state *r = &c->bound[RASTER]->u.raster;
+    const struct sgx535_rect all = {0, 0, (int32_t)c->fb.width, (int32_t)c->fb.height};
+    uint32_t *w = p->offset;
+    sgx545_isp_offset(r->offset_scale, r->offset_units, w);
+    if (c->offset_set && !memcmp(c->offset, w, sizeof(c->offset)) &&
+        !memcmp(c->offset_first, w, sizeof(c->offset_first)))
+        return 0;
+    p->changes |= POULSBACK_PLAN_OFFSET;
+    if (!c->offset_set)
+        return 0;
+    const struct sgx535_isp_words isp = {sgx545_isp_offset_object(w), w[1], w[2]};
+    const int e = object_plan_rect(c, p, &all, 0.0f, NULL, &isp, 7);
+    if (!e)
+        p->object[p->count - 1u].offset = true;
+    return e;
 }
 static int object_plan_inert(struct poulsback_context *c, struct poulsback_object_plan *p)
 {
@@ -205,7 +225,7 @@ bool poulsback_context_draw_mask_cut(const struct poulsback_context *c, bool sci
     struct sgx535_rect to;
     return draw_mask_cut(c, scissor, &to);
 }
-int poulsback_context_objects_draw_prepare(struct poulsback_context *c, bool stencil, bool scissor,
+int poulsback_context_objects_draw_prepare(struct poulsback_context *c, uint8_t wants, bool scissor,
                                            bool loaded, struct poulsback_object_plan *p)
 {
     struct sgx535_rect to;
@@ -214,12 +234,17 @@ int poulsback_context_objects_draw_prepare(struct poulsback_context *c, bool ste
         p->mask_cut = false, p->stencil_ready = true;
         p->stencil_dirty |= poulsback_surface_mixed(&c->fb) != POULSBACK_MIXED_NONE;
     }
-    if (stencil) {
-        if (c->swap_depth.partial)
-            poulsback_context_swap_depth_stencil(c);
-        else
-            c->swap_depth.stencil_used = true;
-        const int e = p->stencil_ready ? 0 : object_plan_stencil(c, p);
+    if (wants) {
+        int e = 0;
+        if (wants & POULSBACK_WANTS_STENCIL) {
+            if (c->swap_depth.partial)
+                poulsback_context_swap_depth_stencil(c);
+            else
+                c->swap_depth.stencil_used = true;
+            e = p->stencil_ready ? 0 : object_plan_stencil(c, p);
+        }
+        if (!e && (wants & POULSBACK_WANTS_OFFSET))
+            e = object_plan_offset(c, p);
         if (e)
             return e;
     }
@@ -233,6 +258,30 @@ static int poulsback_context_prepare_objects(struct poulsback_context *c,
                                              const struct poulsback_object_plan *p)
 {
     return poulsback_context_operation_prepare(c, NULL, p, NULL, 0, 0);
+}
+/* What the emitted plan P changed but for the state that every plan holds. */
+static void plan_changes(struct poulsback_context *c, const struct poulsback_object_plan *p)
+{
+    const uint32_t mask_changes = p->changes & ~POULSBACK_PLAN_OFFSET;
+    if (p->changes & POULSBACK_PLAN_OFFSET) {
+        if (!c->offset_set) {
+            poulsback_ws_render_offset(c->render, p->offset);
+            memcpy(c->offset_first, p->offset, sizeof(c->offset_first));
+        }
+        c->offset_set = true;
+        memcpy(c->offset, p->offset, sizeof(c->offset));
+    }
+    if (mask_changes) {
+        uint32_t objects = 0;
+        uint64_t pixels = 0;
+        for (uint32_t i = 0; i < p->count; ++i)
+            if (p->object[i].mask) {
+                const struct sgx535_rect *r = &p->object[i].rect;
+                objects++, pixels += (uint64_t)(r->x1 - r->x0) * (uint64_t)(r->y1 - r->y0);
+            }
+        poulsback_metrics_mask(mask_changes, objects, pixels);
+        c->mask_box = p->mask_box;
+    }
 }
 int poulsback_context_objects_emit(struct poulsback_context *c,
                                    const struct poulsback_object_plan *p)
@@ -249,17 +298,8 @@ int poulsback_context_objects_emit(struct poulsback_context *c,
             return e;
         }
     }
-    if (p->mask_changes) {
-        uint32_t objects = 0;
-        uint64_t pixels = 0;
-        for (uint32_t i = 0; i < p->count; ++i)
-            if (p->object[i].mask) {
-                const struct sgx535_rect *r = &p->object[i].rect;
-                objects++, pixels += (uint64_t)(r->x1 - r->x0) * (uint64_t)(r->y1 - r->y0);
-            }
-        poulsback_metrics_mask(p->mask_changes, objects, pixels);
-        c->mask_box = p->mask_box;
-    }
+    if (p->changes)
+        plan_changes(c, p);
     c->mask_cut = p->mask_cut, c->mask = p->mask;
     c->job_mask_cut |= p->mask_cut;
     c->stencil_ready = p->stencil_ready, c->stencil_dirty = p->stencil_dirty;
@@ -301,7 +341,7 @@ static int object_plan_clear(struct poulsback_context *c, unsigned buffers, uint
     if (!c->frame || (!c->frame_cleared && !loaded) ||
         (colour && (!value || (colors & PIPE_MASK_RGBA) != PIPE_MASK_RGBA)) ||
         (buffers & ~(0u | PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTHSTENCIL)) ||
-        (d && !(depth >= 0.0 && depth <= 1.0)) || !sgx535_isp_words(&state, &w)) {
+        (d && !(depth >= 0.0 && depth <= 1.0)) || !sgx535_isp_words(c->core, &state, &w)) {
         c->refusal = "a clear the frame objects do not take";
         return -EOPNOTSUPP;
     }
@@ -425,12 +465,12 @@ static int load_program(struct poulsback_context *c)
 {
     if (c->load_program.id)
         return 0;
-    if (sgx535_vertex_passthrough(6, &c->load_code) != SGX535_VERTEX_OK)
+    if (sgx535_vertex_passthrough(c->core, 6, &c->load_code) != SGX535_VERTEX_OK)
         return -EINVAL;
     /* apart from the shaders' identities (poulsback_vertex.c) */
-    c->load_program =
-        (struct poulsback_frame_gpu_program){UINT64_C(3) << 62 | (uintptr_t)c, c->load_code.words,
-                                             c->load_code.instruction_count, c->load_code.temps};
+    c->load_program = (struct poulsback_frame_gpu_program){
+        UINT64_C(3) << 62 | (uintptr_t)c, c->load_code.words, c->load_code.instruction_count,
+        c->load_code.temps, .core = c->core};
     return 0;
 }
 
@@ -439,7 +479,7 @@ static int load_program(struct poulsback_context *c)
 static bool sampled_background(const struct poulsback_context *c)
 {
     struct poulsback_ws_target place;
-    const uint32_t pitch = sgx535_background_stride_load_pitch(c->fb.width, c->fb.height);
+    const uint32_t pitch = poulsback_frame_load_pitch(c->fb.width, c->fb.height);
     uint32_t stride;
     uint64_t size;
     return pitch && !poulsback_surface_mixed(&c->fb) && c->fb.samples <= 1 &&
@@ -479,7 +519,7 @@ int poulsback_context_load_prepare(struct poulsback_context *c,
                 .colormask = 15},
         .swap_rb = poulsback_scene_color_swap_rb(c->fb.cbufs[0].format),
         .texture = {&texture}};
-    if (!c->load_fragment && !(c->load_fragment = poulsback_fragment_create_load()))
+    if (!c->load_fragment && !(c->load_fragment = poulsback_fragment_create_load(c->core)))
         return -ENOMEM;
     struct poulsback_fragment *load_fragment = c->load_fragment;
     int e = load_program(c);
@@ -516,8 +556,8 @@ int poulsback_context_load_prepare(struct poulsback_context *c,
                                                .element = {{0, 0, 4, 24}, {0, 0, 2, 24}},
                                                .tc_count = 1,
                                                .tc = {2}};
-    return poulsback_context_frame_shape(c, true, false, poulsback_template_uniforms, 4, true,
-                                         &p->shape);
+    return poulsback_context_frame_shape(c, POULSBACK_FRAME_SOLID, poulsback_template_uniforms,
+                                         true, &p->shape);
 }
 int poulsback_context_load_commit(struct poulsback_context *c, const struct poulsback_load_plan *p)
 {

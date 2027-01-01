@@ -5,12 +5,6 @@
 #ifndef POULSBACK_MSVDX_REGS_H
 #define POULSBACK_MSVDX_REGS_H
 
-/* MMIO apertures relative to PCI BAR0 (vdc_phys_start). Tunnel Creek has Lincroft's. */
-#define MSVDX_PLB_MMIO_BASE 0x50000U
-#define MSVDX_PLB_MMIO_SIZE 0x8000U
-#define MSVDX_LNC_MMIO_BASE 0x90000U
-#define MSVDX_LNC_MMIO_SIZE 0x10000U
-
 /* MTX core control, status, fault and RAM access registers. */
 #define MSVDX_MTX_ENABLE 0x0000U
 #define MSVDX_MTX_ENABLE_BIT 0x00000001U
@@ -39,6 +33,7 @@
 #define MSVDX_CONTROL 0x0600U
 #define MSVDX_CONTROL_SOFT_RESET 0x00000100U
 #define MSVDX_CONTROL_SW_RESET_ALL 0x11110100U
+#define MSVDX_CONTROL_RESET_UNITS (~MSVDX_CONTROL_SOFT_RESET)
 #define MSVDX_INTERRUPT_STATUS 0x0608U
 #define MSVDX_INTERRUPT_CLEAR 0x060CU
 #define MSVDX_HOST_INTERRUPT_ENABLE 0x0610U
@@ -81,6 +76,8 @@
 #define MSVDX_MMU_CTRL0_FLUSH 0x00000004U
 #define MSVDX_MMU_CTRL0_INVALDC 0x00000008U
 #define MSVDX_MMU_CTRL0_FLUSH_INVALDC (MSVDX_MMU_CTRL0_FLUSH | MSVDX_MMU_CTRL0_INVALDC)
+/* One bit for each requester whose addresses then pass the directory: DMAC, VEC, VDMC, VDEB. */
+#define MSVDX_MMU_CTRL0_BYPASS 0x0F000000U
 /* The page address in a directory base; the low bits carry no address. */
 #define MSVDX_MMU_DIR_ADDR_MASK 0xFFFFF000U
 #define MSVDX_MMU_BANK_INDEX 0x0688U
@@ -109,10 +106,19 @@
 #define MSVDX_MTX_RAM_BANK 0x06F0U
 #define MSVDX_MTX_RAM_BANK_SIZE_SHIFT 16U
 #define MSVDX_MTX_RAM_BANK_SIZE_MASK 0x0FU
+#define MSVDX_MTX_RAM_BANK_COUNT_SHIFT 8U
+#define MSVDX_MTX_RAM_BANK_COUNT_MASK 0x0FU
+#define MSVDX_MTX_RAM_BANK_LAST_SHIFT 24U
 
 /* Lincroft and Tunnel Creek: GVD/VDC VED auto-clock-gating disable mask (BAR0 + 0x2064, bits 0..8,
  * 16). */
 #define MSVDX_VDC_CLOCKGATING_DISABLE 0x000101FFU
+/* Cedarview's: bit 16 reads back 0 there. */
+#define MSVDX_VDC_CLOCKGATING_DISABLE_CDV 0x000001FFU
+
+/* Cedarview: the bits of the fuse word in PCI configuration space. */
+#define MSVDX_FUSE_NO_DECODER 0x00000001U
+#define MSVDX_FUSE_NO_HD 0x00000002U
 
 /* VEC shift-register control (host/MTX master ownership). */
 #define MSVDX_VEC_SHIFTREG_CONTROL 0x0818U
@@ -121,6 +127,7 @@
 #define MSVDX_RENDEC_CONTROL0 0x0868U
 #define MSVDX_RENDEC_CONTROL1 0x086CU
 #define MSVDX_RENDEC_CONTROL1_INIT 0x01050000U
+#define MSVDX_RENDEC_CONTROL1_DEC_DISABLE 0x08000000U
 #define MSVDX_RENDEC_BUFFER_SIZE 0x0870U
 #define MSVDX_RENDEC_BASE_ADDR0 0x0874U
 #define MSVDX_RENDEC_BASE_ADDR1 0x0878U

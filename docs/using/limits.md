@@ -9,6 +9,7 @@ The kernel matches Intel GMA 500 (Poulsbo) and GMA 600 (Oak Trail and Tunnel Cre
 devices from the [platform profiles](../hardware/platforms.md#graphics-identity). A matching PCI ID is a starting
 point. The core revision, board wiring and boot configuration still govern admission and
 which outputs have been exercised. Compare your board with [Devices](../devices/index.md).
+Cedar Trail (GMA 3600/3650) has [a section of its own](#cedar-trail).
 
 Tunnel Creek is experimental: one board with Linux 6.1 has run the driver. It has no system sleep or
 hibernation, backlight control or plane rotation: X's turn by 180 degrees goes through a
@@ -37,9 +38,9 @@ A viewport may lie anywhere, also where the hardware holds no vertex (outside th
 3071 of the target). A draw whose vertex program has no room for the four instructions that such a
 viewport adds is skipped (`a viewport past the vertex range`).
 
-A render target (a texture or renderbuffer) can be up to 2048 pixels on each axis. A window that
-spans monitors draws up to 4064 pixels wide and 4095 high, with at most 16 MiB in its colour buffer
-(4064 × 1032, or 2560 × 1638; a larger one gets no back buffer).
+A render target (a texture or renderbuffer) can be up to 2048 pixels on each axis. With a 2D core a
+window that spans monitors draws up to 4064 pixels wide and 4095 high, with at most 16 MiB in its
+colour buffer (4064 × 1032, or 2560 × 1638; a larger one gets no back buffer).
 
 The viewport of such a window's scene stays within 2048 columns and rows, as GL's maximum viewport:
 a fullscreen application wider than 2048 draws its scene into 2048 columns and clears the rest.
@@ -61,7 +62,7 @@ wrong pixels; the rest of the frame draws:
 | A draw over the whole window's viewport that is not one filled rectangle with linear attributes under a pass-through program whose other outputs are linear in its inputs, or whose vertex colour varies outside 0 to 1 or, flat-shaded, varies at all (the `GALLIUM_HUD` overlay; Mesa's own quads, blits and clears draw) | `a draw past the wide stage` |
 | A draw under `glDrawBuffer(GL_FRONT_AND_BACK)` that writes depth or stencil | `a depth or stencil write into two colour targets` |
 | `glReadPixels`, `glBlitFramebuffer` or `glCopyPixels` of the window's depth or stencil | `a map of a wide window's depth` |
-| Any draw or clear into an imported buffer over 2048 whose rows the 2D core cannot move (past 16256 bytes) | `a drawable over 2048 pixels` |
+| Any draw or clear into an imported buffer over 2048 whose rows the 2D core cannot move (past 16256 bytes), or into any such window on a GPU without a 2D core | `a drawable over 2048 pixels` |
 
 Mesa keeps linked GLSL programs on disk between runs, in `~/.cache/mesa_shader_cache` (under
 `$XDG_CACHE_HOME`, if set). The GPU code made from them is not kept: every process start compiles
@@ -87,6 +88,9 @@ uniforms' values, and always as the corners of a polygon in mode `GL_POINT`. Eac
 is a draw of its own under `GL_POINT_SMOOTH`: many short ones take more processor time than aliased
 points, which are joined.
 
+While `GL_VERTEX_PROGRAM_POINT_SIZE` is on, points drawn without a vertex program are one pixel large
+instead of the size from `glPointSize`. Turn it off for such draws.
+
 Under a viewport smaller than the window or framebuffer, wide points and lines are drawn past the
 viewport's edge as OpenGL has it. The viewport's edge cuts their width in these cases only: the wide
 outlines and points of the polygon modes `GL_LINE` and `GL_POINT`, a window wider or higher than 2048
@@ -103,7 +107,17 @@ the edge that should be hidden is drawn and its neighbour is not. Other planes a
 two edges cut were not measured. The clip happens on the GPU after the vertex program, so the driver
 cannot detect it.
 
-An occlusion query also counts the pixels that a fragment program discards.
+An occlusion query also counts the pixels that a fragment program discards. On SGX545, for draws
+with a program that discards, tests alpha or writes the depth:
+
+- where primitives of one draw overlap, the count can differ from the pixels that pass;
+- where a failed stencil or depth test changes the stencil, the count also has the pixels that fail
+  the stencil test. A draw with a visible pixel does not count 0 for this;
+- where the program writes the depth, the count has the pixels that fail the depth test, too.
+
+In a frame that holds such draws the count of any other draw can also come out too large on SGX545,
+even above the number of its pixels. The cause is not known. No count was too small, and the
+pictures were right.
 
 A GLSL program fails its link only for a resource limit: more instructions, uniform words, varyings
 or vertex outputs than the GPU has, more constants or temporaries in a vertex program, more values
@@ -132,6 +146,8 @@ come after it. The table has the common cases; the guide lists every refusal of
 | Point sprites under a stencil write into a part of the target, or under an alpha test, with a texture coordinate that the sprite replaces | With a fragment program that has an `if` around its loops, taken for some of the pixels only. |
 | A stencil write together with a blend or logic op that reads the target | Over the whole target, with a fragment program whose loops run a different number of times for each pixel and which neither discards nor writes depth, and without an alpha test. |
 | User clip planes, or a point size written by the program, on GMA 600 | When a vertex then takes more than 44 words: 4 for its position, 4 for each varying of three or four components, 1 for each plane and 1 for the point size. Ten such varyings alone take 44. |
+| User clip planes on SGX545 | With ten varyings, or with nine and more than four planes. Two texture coordinates that share a varying can count as two. |
+| `GL_FLAT` on SGX545 | With two-sided colours and a secondary colour together: lighting under `GL_LIGHT_MODEL_TWO_SIDE` with `GL_SEPARATE_SPECULAR_COLOR` or `GL_COLOR_SUM`, or a shader that reads `gl_Color` and `gl_SecondaryColor` under `GL_VERTEX_PROGRAM_TWO_SIDE`. The GPU has two flat colours. Also triangles and lines whose fragment shader reads `gl_PointCoord`, which has a value in points only, beside such a colour. |
 | Textures in a vertex shader | sRGB cube maps and 3D textures under a linear filter; 1D and 2D textures with many mipmap levels that are sRGB or have a side that is not a power of two, under `GL_LINEAR_MIPMAP_NEAREST` or `GL_LINEAR_MIPMAP_LINEAR`, when a program reads more of them than it has room for (it has room for one sRGB texture with a side of 2048, for two with a side of 64, or for three others with a side of 60); and most reads that [a fragment shader is refused](#texture-forms-not-supported-yet). |
 
 With flat shading, a primitive that is cut at the edge of the view has interpolated colours instead
@@ -302,7 +318,9 @@ fragment shader, which are false.
 ## Polygon offset
 
 `glPolygonOffset` moves a surface in depth, so that decals and shadows show on the wall they lie on.
-The numbers do not count as OpenGL has them:
+On SGX545 the factor counts as OpenGL has it, with its fraction, and every unit moves the surface by
+64 steps of a 32-bit float of its depth, which are smaller nearer to 0. On SGX535 the numbers do not
+count as OpenGL has them:
 
 - The factor is a whole number from −16 to 15; its fraction is dropped: 1.5 is 1, and 0.5 is 0.
 - Every unit moves the surface by one step of the depth buffer. Whole units from −16 to 15 move it
@@ -365,10 +383,76 @@ It goes ahead of `poulsback_drop_swapped_depth`, which has the driver treat anot
 does the Quake III engine. The conditions are in
 [Frames](../internals/mesa/frames.md#glx-swaps-over-the-whole-screen).
 
+## Cedar Trail
+
+Support for the GMA 3600/3650 (Atom N2000/D2000, PowerVR SGX545) is experimental. It has run on two
+Fujitsu STYLISTIC Q552 tablets alone, with Linux 6.1, one i386 and one amd64, so keep another kernel
+in the boot menu. Both have revision 1.0.13 of the GPU; the driver does not load on another one.
+Install the kernel and Mesa packages of one release: an older Mesa does not know this GPU.
+
+- Works there: the panel at 1280x800, page flips, the cursor, the screen's power off and on, and the
+  driver's unload and load.
+- Not tested: HDMI and VGA, how a smaller mode looks when it is scaled to the panel, and whether the
+  brightness setting changes the light.
+- OpenGL 2.1 in windows ran on the amd64 tablet, under Xfce's window manager: gears, Quake and
+  OpenArena. Their pictures were looked at, not compared with a reference. Some of what OpenGL allows
+  is [not drawn](#what-opengl-skips-on-cedar-trail).
+- Video decoding ran on the i386 tablet: H.264 (Baseline, Main and High), VC-1, MPEG-4 and MPEG-2, up
+  to 1920x1080, in short clips. H.264 and VC-1 matched a software decoder in every byte. At 1920x1080
+  the decoder needed 6.5 ms (MPEG-2) to 13.8 ms (MPEG-4) a picture.
+- mpv played H.264, MPEG-2 and VC-1 from 360p to 1080p on the i386 tablet with VA-API and
+  `--vo=gpu`, without a dropped picture, and took 42 to 55 % of one processor thread. Through the
+  overlay, with `--vo=vaapi`, 720p and 1080p took 25 and 26 %
+  ([how](playback.md#least-processor-time-on-x11-the-overlay-straight-from-mpv)). Interlaced MPEG-2
+  (576i) played there as 50 pictures a second; its pixels were not compared.
+- Two whole sessions of Debian 12 ran on the i386 tablet: Xfce on X.Org, and sway on Wayland with a
+  program through Xwayland. Login, windows, OpenGL programs, a film, the text console and back, and
+  the logout worked. Under sway the 3D core draws the film instead of the overlay: at 720p and 30 fps
+  it dropped about 90 pictures in 35 s.
+- Not tested: whole or damaged films, and video decoding on amd64.
+- The [Debian 12 amd64 packages](install.md) for Xorg were installed on a tablet as the page says, used
+  and removed again: the driver starts by itself, and OpenGL works, in windows and over the whole screen.
+  Small i386 programs ran there on the i386 Mesa without packages. The packages for XLibre and for
+  Wayland have not been tried on a tablet. The patched `poulsback-xfwm4` exists for i386 alone.
+- There is no 2D core. The 3D core or the CPU does its work
+  ([which](../architecture/gpu-cores.md#without-a-2d-core)), and an OpenGL window over 2048 pixels wide
+  or high is not drawn.
+- The outputs are an LVDS panel and one monitor, on VGA or HDMI. DisplayPort and eDP do not work.
+  When the firmware lights only such an output, as on a netbook with an eDP panel, the driver does not
+  load and the firmware's console stays; `dmesg` says `only DisplayPort or eDP is lit`. When VGA, HDMI
+  or an LVDS panel is lit as well, the driver loads and the DisplayPort monitor or eDP panel goes dark.
+- A DisplayPort socket can be listed as a `DVI-D` connector. It sends no DisplayPort signal.
+- The overlay plane has shown pictures in each of its five YUV formats on the panel of a tablet.
+  Other outputs than the panel, and two displays at once, have not been tried. It takes no RGB
+  picture and shrinks one to half its width and height at most. Xv uses it through our Xorg
+  driver, for pictures made no smaller than half; a smaller one is drawn by the 3D core.
+- No suspend and no hibernation: no board has slept with this driver, so it
+  [refuses both](#when-suspend-is-refused) and the machine stays on.
+- No plane turns its picture. X's turn by 180 degrees (`xrandr --rotate inverted`) goes through a copy
+  by the processor, which was not tried there.
+
+[Cedarview](../internals/kernel/display.md#cedarview) has the outputs' limits.
+
+### What OpenGL skips on Cedar Trail
+
+These draws work on the GMA 500 and GMA 600 and are skipped on the GMA 3600/3650. The program gets no
+OpenGL error and goes on, with what it draws missing from the picture; each reason is named once in a
+[debug message](../development/diagnostics.md).
+
+| Skipped | Named as |
+| --- | --- |
+| Rendering into a slice of a 3D texture | `a volume's slice` |
+| Triangles with a polygon mode other than `GL_FILL` on one face or both, with a fragment program that discards or writes the depth (`gl_FragDepth`), or under an alpha test | `a discard or a written depth with a polygon mode`, `a visibility test on a polygon with one face filled` |
+| The same programs, or an alpha test, in filled polygons during an occlusion query, when front and back faces have different stencil references or masks | `a discard with a stencil for each face under an occlusion query` |
+| A texture with one or two bytes a texel (such as `GL_ALPHA8`, `GL_RG8` or `GL_RGB565`) and mipmaps, read from a base level above 0 that begins at an address the GPU cannot name; small levels alone can do so | `a texture's image or words` |
+| `GL_FLAT` with more than two flat colours | `a flat varying`, `a third flat colour`: [the cases](#hardware-and-api-scope) |
+
+`glGenerateMipmap` works; the CPU makes the levels.
+
 ## Isolation between clients
 
 Any program that can open the render node (`/dev/dri/renderD*`) can submit GPU work, and the
-driver checks every request at the ioctl. Three limits remain between clients.
+driver checks every request at the ioctl. The sections below describe known limits between clients.
 
 ### One client can reset the GPU for all, and stop acceleration until reboot
 
@@ -378,13 +462,18 @@ with any of these:
 - a 3D or 2D job that runs past the 2 s job timeout (for example a shader program too slow for even
   one band of a frame's tiles to finish in time);
 - a GPU access in its own address space that hits no mapping (a BIF fault);
-- a `SUBMIT` whose scene runs out of parameter memory twice and cannot be split.
+- a `SUBMIT` whose scene cannot be split and runs out of parameter memory: twice on SGX535, once on
+  SGX545;
+- a scene drawn in parts for which the GPU asks for parameter memory again after the driver ended a part;
+- a scene that goes on after it was drawn in 1024 parts, as a command stream without an end does.
 
 A job can be split only when it names a continuation and its depth and stencil bases
-([split scenes](../internals/kernel/engine.md#out-of-memory-and-partial-renders)). Mesa names a
+([split scenes](../internals/kernel/engine.md#split-scenes)). On SGX545 its depth word also has bit 20
+set and rows at least as long as the frame is wide; or the job has no depth word and no base, and
+then no draw may need the depth or stencil of an earlier one. Mesa names a
 continuation for every frame except a linear target whose row pitch suits neither of the texture
-unit's stride reads ([frames](../internals/mesa/frames.md#what-the-writer-builds)), or when
-`POULSBACK_NO_CONTINUATION` withholds it in a self-check build.
+unit's stride reads ([frames](../internals/mesa/frames.md#what-the-writer-builds)) or, on SGX545, a
+target in A8 or R8, or when `POULSBACK_NO_CONTINUATION` withholds it in a self-check build.
 
 Only clients idle at the moment of the reset go on.
 
@@ -420,8 +509,17 @@ Every client's address space maps the device's one 32 MiB parameter buffer, whos
 hands out again without clearing them. A crafted 3D job can therefore read parameter pages that
 another client's scene wrote, its transformed geometry.
 
-The parameter manager's tables, which every job can reach as well, are zeroed and reloaded before a
-TA job of another address space starts, so one client cannot leave another a corrupted table.
+The list of the free parameter pages is not shared: each address space has its own, and a job of
+another one cannot write to it.
+
+### A 3D job on SGX545 can take over another client's state
+
+The core keeps the state of the last draw from one job to the next. A crafted job that leaves state out
+draws with what another client's scene left there: its viewport, clip, output form and the address of
+its pixel program. That address leads to the job's own memory, never to the other client's; if the job
+has nothing there, it is lost and the driver
+[recovers the GPU](../architecture/lifetime.md#sgx-recovery). The driver's own frames
+[send all of it](../hardware/3d.md#draws-of-the-sgx545).
 
 ### PDS programs are not checked
 
@@ -509,7 +607,7 @@ the display when sleep began, and the next attempt usually works.
 | --- | --- | --- |
 | `held`, `engine`, `video`, `display` | An earlier GPU, video or display error in this boot left the hardware held: its state is unknown, so the driver keeps its memory and will not power it down ([HOLD](../architecture/lifetime.md)). | A reboot. Save the first error for a report ([troubleshooting](troubleshooting.md#collect-logs-for-a-report)). |
 | `s2idle`, `state` | The system selected suspend-to-idle (s2idle) or another sleep state than deep suspend (S3). The driver supports only S3 and hibernation. | [Select deep suspend](#select-deep-suspend). |
-| `board` | An Oak Trail board whose power ports the driver could not read at load, or whose graphics memory is laid out in a way the driver cannot suspend; or a Tunnel Creek board, where the driver does not support sleep. | Nothing on this board yet; on Oak Trail please [report it](troubleshooting.md#system-sleep-on-oak-trail). |
+| `board` | A Tunnel Creek board, where the driver does not support sleep; a [Cedar Trail](#cedar-trail) board, where no sleep has been tried; or an Oak Trail board whose power ports the driver could not read at load, or whose graphics memory is laid out in a way the driver cannot suspend. | Nothing on this board yet; on Oak Trail please [report it](troubleshooting.md#system-sleep-on-oak-trail). |
 | `busy` | A client's image was still on a display plane, or the GPU had more than 10 seconds of work queued, when sleep began. | Usually the next attempt; it is not kept. If it repeats, close the program that keeps the GPU busy. If every attempt is refused and the text consoles stay blank, the session most likely started over a graphical boot splash: remove `splash` from the [kernel command line](install.md#boot-and-check-the-stack) and reboot. |
 | `hdmi` | The HDMI output is lit on Oak Trail. | Turn it off first; the next attempt then suspends. |
 
@@ -569,6 +667,10 @@ Which cases refuse is not changed by any of this.
 
 These GL-legal texture forms get an honest error or a named refusal instead of pixels. Each refusal
 names the sampler form on stderr and skips the draw that needs it; the rest of the frame draws.
+
+The section describes GMA 500 and GMA 600. GMA 3600/3650 keeps textures of any size as they are, so
+what follows about sides that are not a power of two does not hold there; the
+[differences by core](../internals/mesa/resources.md#textures-by-core) are listed apart.
 
 A texture is **stored by rows** when it is a 1D, 2D or rectangle texture and one of these holds:
 
@@ -743,7 +845,7 @@ How each kind is read:
 | Why does a decoder reset appear in the log during video playback on a compositing desktop? | [MSVDX bit 26](../hardware/memory-bus.md#msvdx-bit-26-mtx-command-timeout): most likely memory contention with the 3D core (it is load-gated by compositing); the kernel resubmits the picture up to twice (for H.264, VC-1 and MPEG-4 only when the failed job starts its picture). A VC-1 picture can also fail with [another word](../internals/video/va-driver.md#vc-1-a-failed-picture-beside-3d); the kernel resubmits that once. A later part of a split picture, or a picture whose last resubmit fails too, fails with a decode error ([when the player copies](playback.md#when-the-player-copies)). |
 | Why is an RGB window composited on the [Q550](../devices/tablets/fujitsu-stylistic-q550.md#display) panel while HDMI is on? | The Oak Trail overlay shows XRGB8888 up to 960x1080, and on the panel only while HDMI is off ([overlay formats](../internals/kernel/overlay.md#formats)). |
 | Is a scaled fullscreen game shown without a composite pass? | On Poulsbo with Weston 16, wlroots 0.19 or later (labwc, sway) or mutter 46 or later, a game image of at most 960x1080: the overlay scales it ([a primary plane's scaled image](../internals/kernel/overlay.md#a-primary-planes-scaled-image)). Older wlroots composites it; Oak Trail and Tunnel Creek have no scaled primary. |
-| How many GL contexts can a process keep on one screen? | They share 3 MiB of shader code. A context between frames gives its cached code back when another needs room, and makes it again at its next frame. A new context is refused (`EGL_BAD_ALLOC`) only when the frames other contexts have open at that moment fill it; the kernel allows 64 contexts a file ([shader code shared between contexts](../internals/mesa/frames.md#shader-code-shared-between-contexts)). |
+| How many GL contexts can a process keep on one screen? | On GMA 500 and GMA 600 they share 3 MiB of shader code. A context between frames gives its cached code back when another needs room, and makes it again at its next frame. A new context is refused (`EGL_BAD_ALLOC`) only when the frames other contexts have open at that moment fill it; the kernel allows 64 contexts a file ([shader code shared between contexts](../internals/mesa/frames.md#shader-code-shared-between-contexts)). |
 | Does a fullscreen client learn when its page flip was not shown? | No. When the kernel cannot program a flip (the pipe was turned off, the display is held after an error, or the base update fails), the flip event still arrives: Present reports the frame as shown while the screen keeps the previous one ([flip sequence](../internals/xorg.md#flip-sequence)). |
 | Can a decoded picture be presented without another copy or draw? | [Video presentation limits](../internals/video/va-driver.md#known-presentation-limits). |
 | When can a client reuse a buffer after a failure? | [Resource lifetime](../architecture/lifetime.md) and [kernel execution](../internals/kernel/execution.md#the-loss). |

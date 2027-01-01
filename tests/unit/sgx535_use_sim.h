@@ -71,6 +71,7 @@ struct sgx535_sim {
         bool active[4];
         uint32_t value[4];
     } landing[14];
+    bool late[128]; /* the temporaries that the samples in flight read until the wdf (545) */
     /* Fetches in flight (ldad.fetch4): their registers hold FETCH_MARKER until the wdf. */
     unsigned fetches;
     struct {
@@ -78,9 +79,19 @@ struct sgx535_sim {
         bool pa, active[4];
         uint32_t value[4][4]; /* by pixel */
     } fetch[8];
+    /* What the phase's PHASE says of the next one (545): its place, its temporaries and what it
+     * waits for (7: none follows). */
+    struct {
+        uint32_t at, temps;
+        uint8_t wait;
+    } next;
+    bool buffered, sent; /* the outputs went to the vertex buffer; and then to the MTE (545) */
     char error[96];
 };
 
+/* The core whose words the model reads: 535, unless a test sets 545. The two differ in the float
+ * classes, a sample's DRC and unused source, a store's cache bit and the width of a branch. */
+extern unsigned sgx535_sim_core;
 /* The text of one instruction; false for words the model does not know. */
 bool sgx535_sim_text(uint32_t w0, uint32_t w1, char *text, size_t size);
 /* Runs to the instruction with END; false and sim->error on a word the model
@@ -100,6 +111,13 @@ bool sgx535_sim_text(uint32_t w0, uint32_t w1, char *text, size_t size);
 #define SGX535_SIM_FETCH_MARKER UINT32_C(0x7fc0fe7c)
 #define SGX535_SIM_SAMPLE_MARKER UINT32_C(0x7fc0beef)
 bool sgx535_sim_run(struct sgx535_sim *, const uint32_t *words, uint32_t instruction_count);
+/* The whole program: on 545 the chain of phases from instruction 0, each opened by a PHASE. No
+ * temporary or predicate goes from one to the next, and none has more than its PHASE says; the
+ * first one has TEMPS. No phase behind the first has a branch, none reads past pa95, and the second
+ * waits for the vertices' culling or the visibility test. *PHASES (or NULL) counts them. The first PHASE alone may name a place in the
+ * program, and no BA does: whoever places the program changes that one word. */
+bool sgx535_sim_run_phases(struct sgx535_sim *, const uint32_t *words, uint32_t instruction_count,
+                           uint32_t temps, unsigned *phases);
 /* An SA word as F32. */
 float sgx535_sim_f32(uint32_t bits);
 uint32_t sgx535_sim_bits(float value);

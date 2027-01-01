@@ -30,15 +30,18 @@ int main(void)
     uint32_t n, i;
     guarded.before = 0x31415926u;
     guarded.after = 0x27182818u;
-    CHECK(sgx535_vertex_use_project(4, &guarded.projection) == SGX535_VERTEX_USE_OK);
+    CHECK(sgx535_vertex_use_project(SGX_USE_SGX535, 4, &guarded.projection) ==
+          SGX535_VERTEX_USE_OK);
     CHECK(guarded.projection.instruction_count == 2);
     CHECK(!memcmp(guarded.projection.words, four, sizeof(four)));
-    CHECK(sgx535_vertex_use_project(17, &guarded.projection) == SGX535_VERTEX_USE_OK);
+    CHECK(sgx535_vertex_use_project(SGX_USE_SGX535, 17, &guarded.projection) ==
+          SGX535_VERTEX_USE_OK);
     CHECK(guarded.projection.instruction_count == 3);
     CHECK(!memcmp(guarded.projection.words, seventeen, sizeof(seventeen)));
     for (n = 1; n <= SGX535_VERTEX_USE_MAX_WORDS; n++) {
         uint32_t covered = 0, terminal;
-        CHECK(sgx535_vertex_use_project(n, &guarded.projection) == SGX535_VERTEX_USE_OK);
+        CHECK(sgx535_vertex_use_project(SGX_USE_SGX535, n, &guarded.projection) ==
+              SGX535_VERTEX_USE_OK);
         CHECK(guarded.projection.input_words == n);
         CHECK(guarded.projection.instruction_count == (n + 15u) / 16u + 1u);
         terminal = guarded.projection.instruction_count - 1u;
@@ -68,15 +71,30 @@ int main(void)
             CHECK(guarded.projection.words[i] == 0u);
         CHECK(guarded.before == 0x31415926u && guarded.after == 0x27182818u);
     }
+    /* for SGX545, whose vertex goes out in two phases */
+    static const uint32_t phases[] = {0x3u,        0xfa440200u, 0xa0000000u, 0x28a17001u,
+                                      0xa0000000u, 0xfb27d400u, 0u,          0xfa440700u,
+                                      0xa0200000u, 0xfb275400u};
+    CHECK(sgx535_vertex_use_project(SGX_USE_SGX545, 8, &guarded.projection) ==
+          SGX535_VERTEX_USE_OK);
+    CHECK(guarded.projection.instruction_count == 5);
+    CHECK(!memcmp(guarded.projection.words, phases, sizeof(phases)));
+    CHECK(sgx535_vertex_use_project(SGX_USE_SGX545, SGX535_VERTEX_USE_MAX_WORDS,
+                                    &guarded.projection) == SGX535_VERTEX_USE_OK);
+    CHECK(guarded.projection.instruction_count == SGX535_VERTEX_USE_MAX_INSTRUCTIONS);
+    CHECK(guarded.after == 0x27182818u);
     memset(&sentinel, 0x5a, sizeof(sentinel));
     saved = sentinel;
-    CHECK(sgx535_vertex_use_project(0, &sentinel) == SGX535_VERTEX_USE_RANGE);
+    CHECK(sgx535_vertex_use_project(SGX_USE_SGX535, 0, &sentinel) == SGX535_VERTEX_USE_RANGE);
     CHECK(!memcmp(&sentinel, &saved, sizeof(saved)));
-    CHECK(sgx535_vertex_use_project(129, &sentinel) == SGX535_VERTEX_USE_RANGE);
+    CHECK(sgx535_vertex_use_project(SGX_USE_SGX535, 129, &sentinel) == SGX535_VERTEX_USE_RANGE);
     CHECK(!memcmp(&sentinel, &saved, sizeof(saved)));
-    CHECK(sgx535_vertex_use_project(UINT32_MAX, &sentinel) == SGX535_VERTEX_USE_RANGE);
+    CHECK(sgx535_vertex_use_project(SGX_USE_SGX535, UINT32_MAX, &sentinel) ==
+          SGX535_VERTEX_USE_RANGE);
     CHECK(!memcmp(&sentinel, &saved, sizeof(saved)));
-    CHECK(sgx535_vertex_use_project(4, NULL) == SGX535_VERTEX_USE_INVALID);
+    CHECK(sgx535_vertex_use_project(SGX_USE_CORES, 4, &sentinel) == SGX535_VERTEX_USE_RANGE);
+    CHECK(!memcmp(&sentinel, &saved, sizeof(saved)));
+    CHECK(sgx535_vertex_use_project(SGX_USE_SGX535, 4, NULL) == SGX535_VERTEX_USE_INVALID);
     printf("PASS %u static vertex USE checks; no GPU execution\n", checks);
     return 0;
 }

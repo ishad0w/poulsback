@@ -10,10 +10,12 @@
 #include <errno.h>
 #include <string.h>
 
-/* The request on a CODE buffer of SIZE bytes, stored in BYTES unless that is NULL. drmIoctl's
- * result, with errno. As in the kernel, the words are read only once the request's fields are
- * checked. The kernel stores the pages before a refused one, this nothing. */
-static inline int code_write_model(struct poulsback_bo_code_write *w, uint8_t *bytes, uint64_t size)
+/* The request on a CODE buffer of SIZE bytes, stored in BYTES unless that is NULL, after the check
+ * by a core's RULES; NULL: unchecked. drmIoctl's result, with errno. As in the kernel, the words are
+ * read only once the request's fields are checked. The kernel stores the pages before a refused
+ * one, this nothing. */
+static inline int code_write_model(const struct poulsback_code_rules *rules,
+                                   struct poulsback_bo_code_write *w, uint8_t *bytes, uint64_t size)
 {
     if (w->abi != POULSBACK_BO_ABI || w->refused_offset || w->refused_word || w->reserved ||
         !w->size || ((w->offset | w->size) & 7u) || w->offset > size ||
@@ -22,7 +24,11 @@ static inline int code_write_model(struct poulsback_bo_code_write *w, uint8_t *b
         return -1;
     }
     const uint32_t *words = (const uint32_t *)(uintptr_t)w->data;
-    const uint32_t count = (uint32_t)(w->size / 8u), bad = poulsback_code_check(words, count);
+    const uint32_t count = (uint32_t)(w->size / 8u),
+                   bad = rules
+                             ? poulsback_code_check(rules, words, count, (uint32_t)(w->offset / 8u),
+                                                    (uint32_t)(size / 8u))
+                             : count;
     if (bad < count) {
         w->refused_offset = w->offset + bad * 8u;
         w->refused_word = words[2u * bad + 1u];

@@ -333,13 +333,14 @@ bool poulsback_link_limit(const char *refusal)
     /* Reasons as fs_nir.c, vertex_nir_adapter.c and poulsback_vertex.c spell them; every other
      * reason is a construct. */
     static const char *const limits[] = {
-        "instructions",          /* either stage's instruction count */
-        "phis",                  /* the fragment stage's registers for values across flow */
-        "registers",             /* the vertex stage's temporaries */
-        "constant registers",    /* the vertex stage's SA words */
-        "uniform words",         /* the fragment stage's constant buffer */
-        "more than 10 varyings", /* the fragment stage's inputs */
-        "more than 16 outputs",  /* the vertex stage's */
+        "instructions",           /* either stage's instruction count */
+        "phis",                   /* the fragment stage's registers for values across flow */
+        "registers",              /* the vertex stage's temporaries */
+        "constant registers",     /* the vertex stage's SA words */
+        "attributes on this GPU", /* the vertex stage's PA words, fewer on the SGX545 */
+        "uniform words",          /* the fragment stage's constant buffer */
+        "more than 10 varyings",  /* the fragment stage's inputs */
+        "more than 16 outputs",   /* the vertex stage's */
         "memory",
         "its instructions or temporaries do not fit one link", /* the vertex link trial */
     };

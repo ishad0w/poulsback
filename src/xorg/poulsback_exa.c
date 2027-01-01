@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-/* EXA in driver-pixmap mode: pixmap storage, CPU access and SUBMIT_2D jobs
+/* EXA in driver-pixmap mode: pixmap storage, CPU access and the jobs of X's fills and copies
  * (docs/internals/xorg.md#bo-pixmaps-and-exa; which route draws what:
  * docs/internals/mesa/index.md).
  *
@@ -11,6 +11,8 @@
 #include "poulsback_drv.h"
 #include "poulsback_copy.h"
 #include "poulsback_render.h"
+#include "poulsback_render_route.h"
+#include "poulsback_render_tile.h"
 #include "../../include/uapi/poulsback/poulsback_bo_uapi.h"
 #include "../../include/uapi/poulsback/poulsback_exec_uapi.h"
 #include "dix.h"
@@ -66,7 +68,10 @@ static struct {
     int alu;
     Bool masked;
     uint32_t pixel[2];
-    Bool cpu; /* a copy the CPU makes: no job, no surfaces */
+    Bool cpu;   /* a copy the CPU makes: no job, no surfaces */
+    Bool small; /* so until its rectangles together are the 3D core's, which begins the operation */
+    uint64_t px;
+    BoxRec box; /* the target's pixels between them */
 } op;
 
 static ScrnInfoPtr exa_scrn;
@@ -337,14 +342,21 @@ static Bool busy(struct poulsback_pixmap *priv)
     return priv->shared || poulsback_exa_queued(priv) || priv->pending;
 }
 
+/* Whether the open job may name PIXMAP: the core that will run it, the 3D core without a 2D one,
+ * reads and writes a surface of its size and pitch. */
 static Bool twod(PixmapPtr pixmap)
 {
     struct poulsback_pixmap *priv = exaGetPixmapDriverPrivate(pixmap);
+    const struct poulsback *pb = pb_of(xf86ScreenToScrn(pixmap->drawable.pScreen));
     int stride = pixmap->devKind;
-    return priv && priv->map && priv->bo_class == POULSBACK_BO_CLASS_2D &&
-           pixmap->drawable.bitsPerPixel == 32 &&
-           (pixmap->drawable.depth == 24 || pixmap->drawable.depth == 32) && stride > 0 &&
-           stride % POULSBACK_2D_STRIDE_ALIGN == 0 && stride <= (int)POULSBACK_2D_MAX_STRIDE &&
+    if (!priv || !priv->map || priv->bo_class != POULSBACK_BO_CLASS_2D ||
+        pixmap->drawable.bitsPerPixel != 32 ||
+        (pixmap->drawable.depth != 24 && pixmap->drawable.depth != 32))
+        return FALSE;
+    if (!pb->twod)
+        return poulsback_render_target_fits(pb->core, pixmap, priv);
+    return stride > 0 && stride % POULSBACK_2D_STRIDE_ALIGN == 0 &&
+           stride <= (int)POULSBACK_2D_MAX_STRIDE &&
            pixmap->drawable.width <= POULSBACK_2D_MAX_DIM &&
            pixmap->drawable.height <= POULSBACK_2D_MAX_DIM;
 }
@@ -443,16 +455,17 @@ static void transfer_on_cpu(const struct poulsback_2d_op *o)
         pixman_image_unref(to);
 }
 
-/* A refused job's operations, after the waits fb's access makes: by fb, Overs and turned copies by
- * pixman. A copy within one pixmap goes in the direction that reads before it writes. */
-static void draw_on_cpu(void)
+/* The open job's operations FIRST up to END, none of them on the GPU, after the waits fb's access
+ * makes: by fb, Overs and turned copies by pixman. A copy within one pixmap goes in the direction
+ * that reads before it writes. A dma-buf exported for a job that was not submitted goes back. */
+static void draw_on_cpu(uint32_t first, uint32_t end)
 {
     for (uint32_t i = 0; i < job.surface_count; i++) {
         struct poulsback_pixmap *priv = job.privs[i];
         if (priv->fd >= 0 && (priv->shared || priv->pending))
             wait_gpu(priv, TRUE);
     }
-    for (uint32_t i = 0; i < job.op_count; i++) {
+    for (uint32_t i = first; i < end; i++) {
         const struct poulsback_2d_op *o = &job.ops[i];
         FbStride stride = (FbStride)(job.surfaces[o->dst].stride / sizeof(FbBits));
         Bool same = o->src == o->dst;
@@ -468,6 +481,9 @@ static void draw_on_cpu(void)
                   (int)o->rect.width * 32, (int)o->rect.height, (int)o->rop, FB_ALLONES, 32,
                   same && o->src_x < o->rect.x, same && o->src_y < o->rect.y);
     }
+    for (uint32_t i = 0; i < job.surface_count; i++)
+        if (!job.privs[i]->pending)
+            poulsback_exa_idle(job.privs[i]);
 }
 
 /* VT switch's pair (no root clip, then the full one) exposes every window, so each client redraws.
@@ -497,7 +513,7 @@ void poulsback_exa_lost(struct poulsback *pb, int err)
 /* A held job's fence signals too, with -EIO, so an idle BO does not say that its pixels are right.
  * The context's snapshot (CONTEXT_FENCE) keeps an earlier job's error; ask here before trusting a
  * finished BO. A snapshot still running says nothing yet: the next SUBMIT_2D reports the loss.
- * Render's jobs are on its own context and not covered. */
+ * Render's jobs are on its own context (poulsback_render_jobs_failed). */
 Bool poulsback_exa_jobs_failed(struct poulsback *pb)
 {
     static unsigned long clean_jobs; /* jobs as of the last snapshot in which all had succeeded */
@@ -539,10 +555,11 @@ static Bool not_queued(int err)
            err == ENODEV || err == EBUSY || err == EIO;
 }
 
-/* Submits the open job. EIO, ENODEV and EBUSY turn 2D off; EINVAL, ENOENT and EOPNOTSUPP leave the
- * job to fb; ENOMEM and ENOSPC wait for the job's BOs, whose release returns kernel memory, and
- * retry once before fb. A job that may have been queued is pending and never drawn twice. */
-void poulsback_exa_flush(struct poulsback *pb)
+/* The open job to the 2D core. EIO, ENODEV and EBUSY turn 2D off; EINVAL, ENOENT and EOPNOTSUPP
+ * leave the job to fb; ENOMEM and ENOSPC wait for the job's BOs, whose release returns kernel
+ * memory, and retry once before fb. A job that may have been queued is pending and never drawn
+ * twice. */
+static void submit_2d(struct poulsback *pb)
 {
     struct poulsback_submit_2d args = {.abi = POULSBACK_EXEC_ABI,
                                        .bo_count = job.bo_count,
@@ -553,7 +570,7 @@ void poulsback_exa_flush(struct poulsback *pb)
                                        .ops = (uintptr_t)job.ops};
     int err = 0, unexported_err = 0;
     Bool submitted = FALSE; /* err is SUBMIT_2D's, not CONTEXT_CREATE's */
-    for (int attempt = 0; !unexported_err && job.op_count && pb->accel && attempt < 2; attempt++) {
+    for (int attempt = 0; !unexported_err && pb->accel && attempt < 2; attempt++) {
         if (attempt) {
             if (!retried_jobs++)
                 xf86Msg(X_WARNING, "%s: 2D job refused (%s): retried after a GPU wait, %s\n",
@@ -583,8 +600,7 @@ void poulsback_exa_flush(struct poulsback *pb)
         if (err != ENOSPC && err != ENOMEM)
             break;
     }
-    if (!job.op_count) {
-    } else if (pb->accel && (!err || (submitted && !not_queued(err)))) {
+    if (pb->accel && (!err || (submitted && !not_queued(err)))) {
         for (uint32_t i = 0; i < job.surface_count; i++)
             job.privs[i]->pending = TRUE;
         jobs++;
@@ -600,12 +616,44 @@ void poulsback_exa_flush(struct poulsback *pb)
         } else {
             capacity_ops += job.op_count;
         }
-        draw_on_cpu();
-        /* nothing of this job is on the GPU: a dma-buf exported for it goes back */
-        for (uint32_t i = 0; i < job.surface_count; i++)
-            if (!job.privs[i]->pending)
-                poulsback_exa_idle(job.privs[i]);
+        draw_on_cpu(0, job.op_count);
     }
+}
+
+static Bool same_run(const struct poulsback_2d_op *a, const struct poulsback_2d_op *b)
+{
+    return a->kind == b->kind && a->src == b->src && a->dst == b->dst && a->pixel == b->pixel;
+}
+
+/* The open job without a 2D core: the 3D core draws a run of copies between the same two pixmaps, or
+ * of one pixmap's fills with the same pixel, at a time, and fb what is known not to be submitted.
+ * Once CloseScreen has begun Render cannot look up a pixmap's record, which the job keeps for fb. */
+static void submit_3d(struct poulsback *pb)
+{
+    for (uint32_t first = 0, end; first < job.op_count; first = end) {
+        const struct poulsback_2d_op *o = &job.ops[first];
+        const Bool gpu = pb->accel && !pb->closing;
+        const PixmapPtr dst = job.pixmaps[o->dst];
+        for (end = first + 1; end < job.op_count && same_run(o, &job.ops[end]); end++)
+            ;
+        const uint32_t done =
+            !gpu ? 0
+            : o->kind == POULSBACK_2D_FILL
+                ? poulsback_render_fill(pb, dst, o, end - first, &jobs)
+                : poulsback_render_copy(pb, job.pixmaps[o->src], dst, o, end - first, &jobs);
+        job_ops += done;
+        if (first + done == end)
+            continue;
+        /* as in submit_2d, what a loss leaves is unaccelerated */
+        *(gpu && pb->accel ? &refused_ops : &unaccelerated_ops) += end - first - done;
+        draw_on_cpu(first + done, end);
+    }
+}
+
+void poulsback_exa_flush(struct poulsback *pb)
+{
+    if (job.op_count)
+        (pb->twod ? submit_2d : submit_3d)(pb);
     for (uint32_t i = 0; i < job.surface_count; i++)
         job.privs[i]->queued = FALSE;
     job.bo_count = job.surface_count = job.op_count = 0;
@@ -653,7 +701,11 @@ static void add(struct poulsback *pb, struct poulsback_2d_op o)
     }
 }
 
-/* A planemask fill is exact as two: each bit of the masked result r(D) is 0, 1, D or not D, so r(D)
+/* An idle pixmap's fill is the CPU's, which waits for nothing: the 3D core's too was measured slower
+ * at every size up to 512 x 512 (GMA 500). That core's program writes one word and reads none of the
+ * target's.
+ *
+ * A planemask fill is exact as two: each bit of the masked result r(D) is 0, 1, D or not D, so r(D)
  * = (D and A) xor B with B = r(0) and A = r(0) xor r(~0). */
 static Bool PrepareSolid(PixmapPtr pixmap, int alu, Pixel planemask, Pixel fg)
 {
@@ -661,8 +713,9 @@ static Bool PrepareSolid(PixmapPtr pixmap, int alu, Pixel planemask, Pixel fg)
     struct poulsback_pixmap *d = exaGetPixmapDriverPrivate(pixmap);
     Bool masked = !EXA_PM_IS_SOLID(&pixmap->drawable, planemask);
     uint32_t pm = (uint32_t)planemask, r0, r1;
-    if (!pb->accel || !twod(pixmap) ||
-        !(busy(d) || ((reads_dst(alu) || masked) && write_combined(d)))) {
+    const Bool reads = reads_dst(alu) || masked;
+    if (!pb->accel || !twod(pixmap) || (reads && !pb->twod) ||
+        !(busy(d) || (reads && write_combined(d)))) {
         solid_declined++;
         return FALSE;
     }
@@ -670,6 +723,10 @@ static Bool PrepareSolid(PixmapPtr pixmap, int alu, Pixel planemask, Pixel fg)
     op.alu = alu;
     op.masked = masked;
     op.pixel[0] = (uint32_t)fg;
+    if (!pb->twod) {
+        op.alu = GXcopy;
+        op.pixel[0] = gx(alu, (uint32_t)fg, 0);
+    }
     if (masked) {
         r0 = gx(alu, (uint32_t)fg, 0) & pm;
         r1 = (gx(alu, (uint32_t)fg, ~0u) & pm) | ~pm;
@@ -755,6 +812,7 @@ static Bool PrepareCopy(PixmapPtr src, PixmapPtr dst, int xdir, int ydir, int al
     (void)xdir;
     (void)ydir;
     if (!copies(pb, src, dst) || !EXA_PM_IS_SOLID(&dst->drawable, planemask) ||
+        (!pb->twod && alu != GXcopy) || /* Render's copy is GXcopy alone */
         (s->handle == d->handle && src != dst)) {
         copy_declined++;
         return FALSE;
@@ -773,7 +831,14 @@ static Bool PrepareCopy(PixmapPtr src, PixmapPtr dst, int xdir, int ydir, int al
     copy_taken++;
     op.alu = alu;
     op.masked = FALSE;
-    begin(pb, src, dst);
+    op.small = !pb->twod && !busy(s) && !busy(d);
+    if (op.small) {
+        op.src = src; /* write-combined, so without a postponed fill */
+        op.px = 0;
+        op.box = (BoxRec){dst->drawable.width, dst->drawable.height, 0, 0};
+    } else {
+        begin(pb, src, dst);
+    }
     return TRUE;
 }
 
@@ -784,7 +849,7 @@ static void *pixel_at(const struct poulsback_pixmap *priv, int pitch, int x, int
 
 static Bool streams(int width, int height);
 
-/* Before the CPU writes a rectangle of an idle WB pixmap: draws a postponed fill, without that
+/* Before the CPU writes a rectangle of an idle pixmap: draws a postponed fill, without that
  * rectangle when it is large or covers the fill. */
 static void write_on_cpu(PixmapPtr dst, int x, int y, int width, int height)
 {
@@ -812,11 +877,31 @@ static void copy_on_cpu(PixmapPtr src, PixmapPtr dst, int sx, int sy, int dx, in
     cpu_copies++;
 }
 
+/* Whether a small copy's rectangles, with one more at X, Y, are too many for the CPU. */
+static Bool outgrown(PixmapPtr dst, int x, int y, int width, int height)
+{
+    op.px += (uint64_t)width * (unsigned)height;
+    op.box = (BoxRec){min(op.box.x1, x), min(op.box.y1, y), max(op.box.x2, x + width),
+                      max(op.box.y2, y + height)};
+    const struct poulsback_render_rect touched = {.dx = op.box.x1,
+                                                  .dy = op.box.y1,
+                                                  .width = op.box.x2 - op.box.x1,
+                                                  .height = op.box.y2 - op.box.y1};
+    struct poulsback_render_band band =
+        poulsback_render_band_of(&touched, 1, dst->drawable.width, dst->drawable.height, 0);
+    poulsback_render_band_columns(&touched, 1, &band);
+    return poulsback_route_copy(op.px, (uint64_t)band.height * band.width);
+}
+
 static void Copy(PixmapPtr dst, int src_x, int src_y, int dst_x, int dst_y, int width, int height)
 {
     if (width <= 0 || height <= 0)
         return;
-    if (op.cpu) {
+    if (op.small && outgrown(dst, dst_x, dst_y, width, height)) {
+        op.small = FALSE;
+        begin(pb_of(xf86ScreenToScrn(dst->drawable.pScreen)), op.src, dst);
+    }
+    if (op.cpu || op.small) {
         copy_on_cpu(op.src, dst, src_x, src_y, dst_x, dst_y, width, height);
         return;
     }
@@ -833,7 +918,7 @@ static void DoneCopy(PixmapPtr dst)
 {
     (void)dst;
     op.src = op.dst = NULL;
-    op.cpu = FALSE;
+    op.cpu = op.small = FALSE;
 }
 
 /* A pixmap the CPU may read and write in place now, at cache speed. */
@@ -995,7 +1080,7 @@ static Bool maybe_shown(ScreenPtr screen, struct poulsback *pb, const uint32_t *
     return !known;
 }
 
-/* A promoted pixmap without a client's recent pixels goes back to a WB BO. The 2D core copies it
+/* A promoted pixmap without a client's recent pixels goes back to a WB BO. The GPU copies it
  * into a new pixmap's BO, which this one takes over with the job's fence, so nothing waits here;
  * the kernel keeps the released scanout BO until the job is done. FALSE, unchanged, while a CRTC
  * may show it or without memory. */
@@ -1041,7 +1126,7 @@ Bool poulsback_exa_demote_scanout(struct poulsback *pb, PixmapPtr pixmap, uint32
     return TRUE;
 }
 
-/* GetImage of a WC pixmap: the 2D core copies into a WB pixmap that the CPU reads. A socket
+/* GetImage of a WC pixmap: the GPU copies into a WB pixmap that the CPU reads. A socket
  * GetImage reads 64 KiB strips, so one copy takes up to four times the rows asked for and serves
  * the next strips while the source's generation is unchanged. Never for a client's buffer, whose
  * writes X does not see. The staging pixmap only grows and lives until the screen closes. */
@@ -1084,7 +1169,7 @@ static Bool DownloadFromScreen(PixmapPtr pixmap, int x, int y, int w, int h, cha
         }
         staged = NULL;
         if (staging && !twod(staging)) {
-            /* No 2D BO this time: the next request tries again. */
+            /* No BO for the job this time: the next request tries again. */
             dixDestroyPixmap(staging, 0);
             staging = NULL;
         }
@@ -1094,7 +1179,7 @@ static Bool DownloadFromScreen(PixmapPtr pixmap, int x, int y, int w, int h, cha
         copy_job(pb, pixmap, staging, x, y, w, rows);
         if (staging_priv->fd >= 0 && staging_priv->pending)
             wait_gpu(staging_priv, FALSE);
-        if (poulsback_exa_jobs_failed(pb))
+        if (pb->twod ? poulsback_exa_jobs_failed(pb) : poulsback_render_jobs_failed(pb))
             return FALSE; /* the copy may not have run: EXA reads the pixmap itself */
         staged = s;
         staged_generation = s->generation;
@@ -1518,8 +1603,8 @@ Bool poulsback_exa_init(ScreenPtr screen, struct poulsback *pb)
     pb->accel = !pb->lost;
     if (drmIoctl(pb->fd, DRM_IOCTL_PB_BO_INFO, &info))
         info.features = 0;
-    pb->twod_turn = (info.features & POULSBACK_BO_FEATURE_2D_TURN) != 0;
-    pb->twod_over = (info.features & POULSBACK_BO_FEATURE_2D_OVER) != 0;
+    pb->twod_turn = pb->twod && (info.features & POULSBACK_BO_FEATURE_2D_TURN);
+    pb->twod_over = pb->twod && (info.features & POULSBACK_BO_FEATURE_2D_OVER);
     if (pb->lost)
         xf86Msg(X_INFO, "%s: EXA: the GPU was lost in an earlier generation: 2D stays off\n",
                 POULSBACK_NAME);
@@ -1557,14 +1642,14 @@ void poulsback_exa_close_screen(ScreenPtr screen, struct poulsback *pb)
     screen->CreateGC = pb->create_gc;
     screen->CopyWindow = pb->copy_window;
     xf86Msg(X_INFO,
-            "%s: EXA: %lu 2D jobs (%lu operations), %lu retried; fb drew %lu refused, %lu "
+            "%s: EXA: %lu %s jobs (%lu operations), %lu retried; fb drew %lu refused, %lu "
             "refused after the retry and %lu unaccelerated operations; %lu staged GetImages "
             "(%lu from an earlier copy), %lu stippled fills; %lu CPU waits (%lu blocked, %lu "
             "on X's own BOs); %lu pixmaps moved to scanout memory, %lu back to WB (submitted in "
             "%llu us, largest %llu us)\n",
-            POULSBACK_NAME, jobs, job_ops, retried_jobs, refused_ops, capacity_ops,
-            unaccelerated_ops, downloads, staged_downloads, stipple_fills, waits, blocked,
-            own_waits, promotions, demotions, (unsigned long long)demote_us_total,
+            POULSBACK_NAME, jobs, pb->twod ? "2D" : "3D", job_ops, retried_jobs, refused_ops,
+            capacity_ops, unaccelerated_ops, downloads, staged_downloads, stipple_fills, waits,
+            blocked, own_waits, promotions, demotions, (unsigned long long)demote_us_total,
             (unsigned long long)demote_us_max);
     xf86Msg(
         X_INFO,

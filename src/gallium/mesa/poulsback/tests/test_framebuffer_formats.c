@@ -58,8 +58,10 @@ int __wrap_poulsback_context_slice_texture(struct pipe_resource *r, unsigned lev
 {
     const int e = __real_poulsback_context_slice_texture(r, level, t, capture, refusal);
     CHECK(!e);
-    reads[read_count++ % ARRAY_SIZE(reads)] = (struct read){
-        .words = {t->words[0], t->words[1]}, .result = t->form.result, .decode = t->form.decode};
+    reads[read_count++ % ARRAY_SIZE(reads)] =
+        (struct read){.words = {t->words.word[0], t->words.word[1]},
+                      .result = t->form.result,
+                      .decode = t->form.decode};
     return e;
 }
 

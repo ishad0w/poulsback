@@ -8,7 +8,7 @@
 #include "poulsback_texture.h"
 #include "sgx535_fs_nir.h"
 #include "sgx535_texture_layout.h"
-#include "sgx535_texture_words.h"
+#include "sgx_frame_core.h"
 #include "nir_builder.h"
 #include "util/u_blitter.h"
 #include "util/u_debug_cb.h"
@@ -247,7 +247,7 @@ static void *create_vs(struct pipe_context *p, const struct pipe_shader_state *v
             if (v->ir.nir->info.outputs_written & VARYING_BIT_PSIZ)
                 NIR_PASS(_, v->ir.nir, nir_lower_point_size, POULSBACK_POINT_SIZE_MIN,
                          POULSBACK_POINT_SIZE_MAX);
-            s->u.vs.gpu = poulsback_vertex_shader_create(v->ir.nir, &refusal);
+            s->u.vs.gpu = poulsback_vertex_shader_create(ctx(p)->core, v->ir.nir, &refusal);
             if (!s->u.vs.gpu) {
                 snprintf(s->u.vs.refusal, sizeof(s->u.vs.refusal),
                          "a vertex program the GPU path refused: %s", refusal ? refusal : "shader");
@@ -303,7 +303,7 @@ static void *create_fs(struct pipe_context *p, const struct pipe_shader_state *v
     s->u.fs.sprite_units = poulsback_nir_sprite_units(s->u.fs.nir);
     {
         const char *refusal;
-        s->u.fs.backend = poulsback_fragment_create(s->u.fs.nir, &refusal);
+        s->u.fs.backend = poulsback_fragment_create(c->core, s->u.fs.nir, &refusal);
         if (!s->u.fs.backend && caller->report_compile_error && poulsback_link_limit(refusal) &&
             refuse_link(c, s, caller, "fragment", refusal)) /* frees the NIR */
             return NULL;
@@ -530,14 +530,7 @@ int poulsback_context_depth_mip_finish(struct poulsback_context *c, bool submitt
         return 0;
     c->depth_mip.resolving = true;
     if (submitted) {
-        const bool finished =
-            fence && c->base.screen->fence_finish(c->base.screen, NULL, fence, OS_TIMEOUT_INFINITE);
-        const int error = fence ? poulsback_fence_error(fence) : 0;
-        if (error || !finished) {
-            if (fence)
-                (void)poulsback_fence_lost(fence, error ? error : -EIO);
-            e = -EIO;
-        }
+        e = fence ? poulsback_fence_wait(c->base.screen, fence) : -EIO;
         if (!e)
             e = poulsback_resource_stage_copy(&c->base, c->depth_mip.canonical, c->depth_mip.level,
                                               0, c->depth_mip.native, true, NULL);
@@ -1241,8 +1234,8 @@ static bool staged_read(struct poulsback_context *c, struct pipe_resource *r, un
 {
     struct poulsback_ws_image *image = NULL;
     enum poulsback_publication publication = POULSBACK_PUBLICATION_NOT;
-    if (usage != PIPE_MAP_READ || c->error || level || r->target != PIPE_TEXTURE_2D || !box ||
-        !box_inside(box, r) ||
+    if (usage != PIPE_MAP_READ || c->error || !poulsback_ws_render_has_2d(c->render) || level ||
+        r->target != PIPE_TEXTURE_2D || !box || !box_inside(box, r) ||
         (uint64_t)(unsigned)box->width * (unsigned)box->height < STAGED_READ_PIXELS ||
         poulsback_resource_image_acquire(r, &image))
         return false;
@@ -1428,6 +1421,35 @@ static bool mask_covers(enum pipe_format format, unsigned mask)
                ? (mask & util_format_get_mask(format)) == util_format_get_mask(format)
                : util_format_colormask_full(d, mask);
 }
+/* Whether B moves depth alone, or stencil alone, between maps of D24S8 words. X8 is no stencil. */
+static bool word_part(const struct pipe_blit_info *b)
+{
+    const enum pipe_format s8 = PIPE_FORMAT_Z24_UNORM_S8_UINT, x8 = PIPE_FORMAT_Z24X8_UNORM;
+    const enum pipe_format df = b->dst.format, sf = b->src.format;
+    return b->mask == PIPE_MASK_S
+               ? df == s8 && sf == s8
+               : b->mask == PIPE_MASK_Z && (df == s8 || df == x8) && (sf == s8 || sf == x8);
+}
+/* The stencil, or else the depth, of COUNT words; the other part of OUT stays. */
+static void part_row(uint8_t *out, const uint8_t *in, unsigned count, bool stencil)
+{
+    for (unsigned x = 0; x < count; x++, out += 4, in += 4)
+        if (stencil)
+            out[3] = in[3];
+        else
+            memcpy(out, in, 3);
+}
+/* TO without what S leaves out, and FROM without the texels of that. */
+static void scissored(const struct pipe_scissor_state *s, bool flip_x, bool flip_y,
+                      struct pipe_box *from, struct pipe_box *to)
+{
+    const int left = MAX2((int)s->minx - to->x, 0), top = MAX2((int)s->miny - to->y, 0),
+              right = MAX2(to->x + to->width - (int)s->maxx, 0),
+              bottom = MAX2(to->y + to->height - (int)s->maxy, 0);
+    from->x += flip_x ? right : left, from->y += flip_y ? bottom : top;
+    to->x += left, to->y += top;
+    from->width = to->width -= left + right, from->height = to->height -= top + bottom;
+}
 /* The CPU copy (docs/internals/mesa/index.md#cpu-routes); a false return has written nothing. A
  * texture in EMGD's layouts takes no 2D-core copy. */
 static bool cpu_copy(struct pipe_context *p, const struct pipe_blit_info *b)
@@ -1436,20 +1458,23 @@ static bool cpu_copy(struct pipe_context *p, const struct pipe_blit_info *b)
     const enum pipe_format df = b->dst.format, sf = b->src.format;
     struct pipe_box from = b->src.box, to = b->dst.box;
     const bool flip_x = (from.width < 0) != (to.width < 0),
-               flip_y = (from.height < 0) != (to.height < 0);
+               flip_y = (from.height < 0) != (to.height < 0),
+               part = word_part(b) && !(df == sf && mask_covers(df, b->mask));
+    struct pipe_blit_info unclipped = *b;
     struct pipe_transfer *t = NULL;
     uint8_t *copy, *map;
     size_t row, layer;
     unsigned rows, src_rows;
+    unclipped.scissor_enable = false;
     upright(&from);
     upright(&to);
     if (!dst || !src || dst->target == PIPE_BUFFER || src->target == PIPE_BUFFER ||
-        !unmodified(b) || b->render_condition_enable || dst->nr_samples > 1 ||
+        !unmodified(&unclipped) || b->render_condition_enable || dst->nr_samples > 1 ||
         src->nr_samples > 1 || from.width <= 0 || from.height <= 0 || from.depth <= 0 ||
         to.width != from.width || to.height != from.height || to.depth != from.depth ||
-        !cpu_view(df, dst) || !cpu_view(sf, src) || !mask_covers(df, b->mask))
+        !cpu_view(df, dst) || !cpu_view(sf, src) || !(part || mask_covers(df, b->mask)))
         return false;
-    if (df != sf) {
+    if (df != sf && !part) {
         const struct util_format_description *d = util_format_description(df),
                                              *s = util_format_description(sf);
         if (!d || !s || d->colorspace == UTIL_FORMAT_COLORSPACE_ZS ||
@@ -1458,9 +1483,14 @@ static bool cpu_copy(struct pipe_context *p, const struct pipe_blit_info *b)
             util_format_is_srgb(df) != util_format_is_srgb(sf) ||
             util_format_is_pure_integer(df) != util_format_is_pure_integer(sf))
             return false;
-    } else if ((flip_x || flip_y) &&
+    } else if ((flip_x || flip_y || b->scissor_enable) &&
                (util_format_get_blockwidth(df) != 1 || util_format_get_blockheight(df) != 1)) {
         return false;
+    }
+    if (b->scissor_enable) {
+        scissored(&b->scissor, flip_x, flip_y, &from, &to);
+        if (from.width <= 0 || from.height <= 0)
+            return true;
     }
     row = util_format_get_stride(df, (unsigned)from.width);
     rows = util_format_get_nblocksy(df, (unsigned)from.height);
@@ -1477,7 +1507,7 @@ static bool cpu_copy(struct pipe_context *p, const struct pipe_blit_info *b)
             const uint8_t *in =
                 map + z * t->layer_stride + (size_t)(flip_y ? rows - 1 - y : y) * t->stride;
             uint8_t *out = copy + z * layer + (size_t)y * row;
-            if (df == sf)
+            if (df == sf || part)
                 memcpy(out, in, row);
             else
                 ok = util_format_translate(df, out, (unsigned)row, 0, 0, sf, in,
@@ -1493,13 +1523,19 @@ static bool cpu_copy(struct pipe_context *p, const struct pipe_blit_info *b)
     if (map)
         p->texture_unmap(p, t);
     if (ok) {
-        map =
-            p->texture_map(p, dst, b->dst.level, PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE, &to, &t);
+        map = p->texture_map(p, dst, b->dst.level,
+                             PIPE_MAP_WRITE | (part ? PIPE_MAP_READ : PIPE_MAP_DISCARD_RANGE), &to,
+                             &t);
         ok = map != NULL;
         for (unsigned z = 0; ok && z < (unsigned)to.depth; z++)
-            for (unsigned y = 0; y < rows; y++)
-                memcpy(map + z * t->layer_stride + (size_t)y * t->stride,
-                       copy + z * layer + (size_t)y * row, row);
+            for (unsigned y = 0; y < rows; y++) {
+                uint8_t *out = map + z * t->layer_stride + (size_t)y * t->stride;
+                const uint8_t *in = copy + z * layer + (size_t)y * row;
+                if (part)
+                    part_row(out, in, (unsigned)to.width, b->mask == PIPE_MASK_S);
+                else
+                    memcpy(out, in, row);
+            }
         if (map)
             p->texture_unmap(p, t);
     }
@@ -1765,8 +1801,7 @@ const char *poulsback_context_utility_sample(const struct poulsback_context *c,
     if (poulsback_scene_color_swap_rb(target->format) ||
         poulsback_scene_color_swap_rb(c->fb.cbufs[0].format))
         return "an R8G8 target";
-    *out = (struct poulsback_frame_sample){{unit0->words[0], unit0->words[1], unit0->words[2]},
-                                           {0.0f, 1.0f, 0.0f, 1.0f}};
+    *out = (struct poulsback_frame_sample){unit0->words, {0.0f, 1.0f, 0.0f, 1.0f}};
     if (!b)
         return NULL;
     if (b->src.resource->target != PIPE_TEXTURE_2D || b->src.box.depth != 1 || b->src.box.z)
@@ -1824,16 +1859,14 @@ static bool depth_copy_within(struct poulsback_context *c, const struct pipe_bli
     struct pipe_blit_info pass = *info;
     pass.dst.resource = middle;
     pass.dst.box = info->src.box;
-    /* the frame open before the blit is submitted first, so that a drop counted below is one of
-     * the passes' own */
-    if (!c->error && poulsback_ws_render_draws(c->render))
-        poulsback_context_outcome(c, poulsback_context_flush_frame(c), POULSBACK_METRICS_BLIT);
-    const unsigned skipped = c->skipped, dropped = c->capacity[CAPACITY_DROP];
+    const unsigned dropped = c->capacity[CAPACITY_DROP];
     blitter_pass(c, &pass, true);
-    /* A first pass skipped or dropped leaves the temporary unwritten: the second is skipped too. */
-    if (!c->error && c->skipped == skipped && poulsback_ws_render_draws(c->render))
+    if (!c->error && !*c->blitter_refusal && poulsback_ws_render_draws(c->render))
         poulsback_context_outcome(c, poulsback_context_flush_frame(c), POULSBACK_METRICS_BLIT);
-    if (!c->error && c->skipped == skipped && c->capacity[CAPACITY_DROP] == dropped) {
+    /* A first pass skipped or dropped leaves the temporary unwritten: the second is not made. */
+    if (!*c->blitter_refusal && c->capacity[CAPACITY_DROP] != dropped)
+        *c->blitter_refusal = "a copy within one attachment whose first pass was dropped";
+    if (!c->error && !*c->blitter_refusal) {
         pass = *info;
         pass.src.resource = middle;
         pass.src.box = info->src.box;
@@ -1856,77 +1889,33 @@ static enum blitter_route blitter_route(struct poulsback_context *c,
 }
 
 /* A scaled, flipped or converting blit: Mesa's util_blitter, its draw on
- * this context's own state objects. */
-static bool blitter_blit(struct poulsback_context *c, const struct pipe_blit_info *info)
+ * this context's own state objects. False: no draw, or one refused for *WHY, and the CPU may
+ * copy. */
+static bool blitter_blit(struct poulsback_context *c, const struct pipe_blit_info *info,
+                         const char **why)
 {
     if (!c->blitter && !(c->blitter = util_blitter_create(&c->base)))
         return false;
     if (!util_blitter_is_blit_supported(c->blitter, info))
         return false;
     const enum blitter_route route = blitter_route(c, info);
-    if (route == ROUTE_WITHIN)
-        return depth_copy_within(c, info);
+    const char *refusal = NULL;
+    bool drawn = true;
     if (route == ROUTE_NONE)
         return false;
-    blitter_pass(c, info, route == ROUTE_PACKED);
-    return true;
-}
-
-/* BOX's stencil bytes of the Z24S8 planes of R, read into BYTES or, for a
- * WRITE, written from them, keeping depth. */
-static bool stencil_bytes(struct pipe_context *p, struct pipe_resource *r, unsigned level,
-                          const struct pipe_box *box, bool write, uint8_t *bytes)
-{
-    struct pipe_transfer *t = NULL;
-    uint8_t *map = p->texture_map(p, r, level,
-                                  write ? PIPE_MAP_READ | PIPE_MAP_WRITE : PIPE_MAP_READ, box, &t);
-    if (!map)
-        return false;
-    for (int y = 0; y < box->height; y++, bytes += box->width) {
-        uint8_t *stencil = map + (size_t)y * t->stride + 3u;
-        for (int x = 0; x < box->width; x++, stencil += 4) {
-            if (write)
-                *stencil = bytes[x];
-            else
-                bytes[x] = *stencil;
-        }
-    }
-    p->texture_unmap(p, t);
-    return true;
-}
-
-/* No draw writes stencil without shader stencil export. */
-static bool stencil_level(struct pipe_resource *r, struct pipe_screen *screen, unsigned level,
-                          const struct pipe_box *box)
-{
-    struct poulsback_depth_capture_description depth;
-    struct sgx535_texture_layout layout;
-    if (!r || r->screen != screen || level > r->last_level || level >= 32 ||
-        (r->target != PIPE_TEXTURE_1D && r->target != PIPE_TEXTURE_2D &&
-         r->target != PIPE_TEXTURE_RECT) ||
-        r->nr_samples > 1 || r->nr_storage_samples > 1 ||
-        r->format != PIPE_FORMAT_Z24_UNORM_S8_UINT || box->z || box->depth != 1 || box->x < 0 ||
-        box->y < 0 || box->width <= 0 || box->height <= 0 ||
-        (int64_t)box->x + box->width > MAX2(r->width0 >> level, 1u) ||
-        (int64_t)box->y + box->height > MAX2(r->height0 >> level, 1u))
-        return false;
-    return r->last_level ? !poulsback_resource_texture(r, &layout)
-                         : !poulsback_resource_depth_capture_description(r, &depth);
-}
-static bool stencil_copy(struct pipe_context *p, const struct pipe_blit_info *info)
-{
-    struct pipe_resource *d = info->dst.resource, *s = info->src.resource;
-    if (info->mask != PIPE_MASK_S || !copy_options(info) || info->render_condition_enable ||
-        info->src.format != PIPE_FORMAT_Z24_UNORM_S8_UINT || info->dst.format != info->src.format ||
-        !stencil_level(s, p->screen, info->src.level, &info->src.box) ||
-        !stencil_level(d, p->screen, info->dst.level, &info->dst.box))
-        return false;
-    uint8_t *bytes = malloc((size_t)info->dst.box.width * (size_t)info->dst.box.height);
-    const bool copied = bytes &&
-                        stencil_bytes(p, s, info->src.level, &info->src.box, false, bytes) &&
-                        stencil_bytes(p, d, info->dst.level, &info->dst.box, true, bytes);
-    free(bytes);
-    return copied;
+    /* the frame open before a copy of two passes is submitted first, so that what is skipped or
+     * dropped in them is their own; what it loses are draws, not the blit */
+    if (route == ROUTE_WITHIN && !c->error && poulsback_ws_render_draws(c->render))
+        poulsback_context_outcome(c, poulsback_context_flush_frame(c), POULSBACK_METRICS_DRAW);
+    c->blitter_refusal = &refusal;
+    if (route == ROUTE_WITHIN)
+        drawn = depth_copy_within(c, info);
+    else
+        blitter_pass(c, info, route == ROUTE_PACKED);
+    c->blitter_refusal = NULL;
+    if (refusal)
+        *why = refusal;
+    return c->error || (drawn && !refusal);
 }
 
 /* Every level is checked before the first job. */
@@ -1935,7 +1924,8 @@ static bool mipmap_spans(const struct sgx535_texture_layout *layout, unsigned wi
 {
     uint64_t offset = 0;
     const bool stride = layout->type == SGX535_TEXTYPE_STRIDE;
-    if ((!stride && (layout->type != SGX535_TEXTYPE_2D || width != height)) ||
+    /* (the passes know the order of a chain that is twiddled as a whole, not in tiles) */
+    if ((!stride && (layout->type != SGX535_TEXTYPE_2D || layout->tile || width != height)) ||
         layout->planes != 1 || layout->levels <= last || layout->width != width ||
         layout->height != height || layout->element_bytes != 4)
         return false;
@@ -1969,9 +1959,9 @@ static int mipmap_stride_forms(struct poulsback_context *c, struct pipe_resource
         e = -EOPNOTSUPP;
     for (unsigned level = base; !e && level <= last; level++) {
         const struct sgx535_texture_view view = {level, level, 0};
-        uint32_t words[3];
-        if (sgx535_texture_words(layout, &sampler, &view, (uint32_t)va, words) !=
-                SGX535_TEXTURE_OK ||
+        struct sgx_texture_words words;
+        if (sgx_frame_core_of(c->core)->texture_words(layout, &sampler, &view, (uint32_t)va,
+                                                      &words) != SGX535_TEXTURE_OK ||
             (level > base && poulsback_context_level_target(c, r, level, 0)))
             e = -EOPNOTSUPP;
     }
@@ -2304,6 +2294,9 @@ static bool blitter_reaches(const struct poulsback_context *c, const struct pipe
      * it */
     if (b->src.resource && (b->src.resource->width0 > 2048 || b->src.resource->height0 > 2048))
         return false;
+    /* nor has a destination over 2048 a frame, without the 2D core that moves the wide stage */
+    if ((r->width0 > 2048 || r->height0 > 2048) && !poulsback_ws_render_has_2d(c->render))
+        return false;
     if (!(b->mask & PIPE_MASK_RGBA))
         return true;
     if (!(r->bind & PIPE_BIND_RENDER_TARGET) || !poulsback_surface_form(&surface))
@@ -2313,10 +2306,12 @@ static bool blitter_reaches(const struct poulsback_context *c, const struct pipe
             return false;
     return true;
 }
+/* WHY: the reason where util_blitter has no draw; the reason of a refused draw stands for it. */
 static void blit_other(struct poulsback_context *c, const struct pipe_blit_info *info,
                        const char *why)
 {
-    if (!info || !((blitter_reaches(c, info) && blitter_blit(c, info)) || cpu_copy(&c->base, info)))
+    if (!info ||
+        !((blitter_reaches(c, info) && blitter_blit(c, info, &why)) || cpu_copy(&c->base, info)))
         blit_skip(c, why);
 }
 /* An unscaled whole-pixel copy is a 2D-core job in this context's order; the CPU does not wait. A
@@ -2344,8 +2339,7 @@ static void blit(struct pipe_context *p, const struct pipe_blit_info *info)
         return;
     }
     if (info && info->mask == PIPE_MASK_S) {
-        if (!stencil_copy(p, info))
-            blit_other(c, info, "a stencil blit neither util_blitter nor the CPU takes");
+        blit_other(c, info, "a stencil blit neither util_blitter nor the CPU takes");
         return;
     }
     /* a texture in EMGD's layouts: copied through the CPU */
@@ -2387,10 +2381,8 @@ static void fence_server_sync(struct pipe_context *p, struct pipe_fence_handle *
     pending_outcome(ctx(p), poulsback_context_pending_commit(ctx(p), NULL));
     (void)value;
     /* An unknown outcome is no completion: the context stops. */
-    if (!p->screen->fence_finish(p->screen, NULL, f, OS_TIMEOUT_INFINITE)) {
-        const int e = poulsback_fence_error(f);
-        fail(ctx(p), poulsback_fence_lost(f, e ? e : -EIO));
-    }
+    if (!p->screen->fence_finish(p->screen, NULL, f, OS_TIMEOUT_INFINITE))
+        fail(ctx(p), poulsback_fence_failure(f));
 }
 /* Unchanged, it keeps the open calls; changed, it ends them (ctx) and moves the serial. */
 static bool serial_state(struct poulsback_context *c, bool changed)
@@ -2463,7 +2455,7 @@ const struct poulsback_fragment_state *poulsback_context_fragment_state(struct p
     return k->ok ? &k->state : NULL;
 }
 int poulsback_context_draw_shape(struct poulsback_context *c, bool solid, bool flat, bool faces,
-                                 const poulsback_frame_shape **shape)
+                                 const struct poulsback_frame_shape **shape)
 {
     struct poulsback_packed_shape *k = &packed_now(c)->shape;
     const bool depth = c->scene_depth_target != NULL;
@@ -2473,11 +2465,13 @@ int poulsback_context_draw_shape(struct poulsback_context *c, bool solid, bool f
         k->depth != depth || k->unculled != unculled) {
         k->valid = true, k->solid = solid, k->flat = flat;
         k->clear = c->frame_clear, k->depth = depth, k->unculled = unculled;
-        k->status = poulsback_context_frame_shape(c, solid, flat,
-                                                  solid ? poulsback_template_uniforms : NULL,
-                                                  solid ? 4u : 0, false, &k->shape);
+        k->status = poulsback_context_frame_shape(c,
+                                                  solid  ? POULSBACK_FRAME_SOLID
+                                                  : flat ? POULSBACK_FRAME_FLAT
+                                                         : POULSBACK_FRAME_SMOOTH,
+                                                  poulsback_template_uniforms, false, &k->shape);
         if (unculled)
-            k->shape.scene.foreground.cull = SGX535_WINDOW_MESH_CULL_NONE;
+            k->shape.cull = POULSBACK_FRAME_CULL_NONE;
         k->refusal = c->refusal;
     }
     if (k->status)

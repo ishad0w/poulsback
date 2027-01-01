@@ -40,13 +40,14 @@ int sgx535_fs_constant(struct sgx535_fs_constant *table, uint32_t *count, uint32
     }
     return (int)i;
 }
-struct sgx535_fs_iteration sgx535_fs_use_issue(uint32_t issue, uint32_t components, uint32_t pa)
+struct sgx535_fs_iteration sgx535_fs_iterate(enum sgx535_fs_source source, uint32_t pa)
 {
-    return (struct sgx535_fs_iteration){.douti = 0xfu | issue << 12 | (components - 1u) << 22 |
-                                                 UINT32_C(1) << 24 | 3u << 26,
+    const uint8_t components = source == SGX535_FS_FROM_ZABS ? 3 : 4;
+    return (struct sgx535_fs_iteration){.source = (uint8_t)source,
+                                        .varying = SGX535_FS_NO_VARYING,
+                                        .components = components,
                                         .pa = (uint8_t)pa,
-                                        .dwords = (uint8_t)components,
-                                        .varying = SGX535_FS_NO_VARYING};
+                                        .dwords = components};
 }
 
 #define NO_REG 0xffu
@@ -89,7 +90,7 @@ static struct sgx535_use_operand reg(uint8_t bank, uint32_t number)
 }
 #define PA0 reg(SGX535_USE_PA, 0)
 #define O0 reg(SGX535_USE_O, 0)
-#define ONES reg(SGX535_USE_C, 56) /* all bits set: EMGD's COPY_INVERTED, c56 & ~src */
+#define ONES reg(SGX535_USE_C, 56) /* all bits set, for COPY_INVERTED: c56 & ~src */
 
 static enum sgx535_fs_status refuse(struct linker *l, const char *reason)
 {
@@ -99,9 +100,19 @@ static enum sgx535_fs_status refuse(struct linker *l, const char *reason)
 
 static bool put(struct linker *l, struct sgx535_use_instruction in)
 {
-    return sgx535_use_append(l->out->words, &l->out->instruction_count,
-                             sizeof(l->out->words) / sizeof(l->out->words[0]) / 2u,
-                             &in) == SGX535_USE_OK;
+    const uint32_t capacity = sizeof(l->out->words) / sizeof(l->out->words[0]) / 2u;
+    uint32_t *const count = &l->out->instruction_count;
+    uint32_t w[6];
+    in.core = l->body->core;
+    const enum sgx535_use_status status = sgx535_use_append(l->out->words, count, capacity, &in);
+    /* the copy of a modified operand to a temporary may take that one for its first step */
+    if (status == SGX535_USE_ERR_UNSUPPORTED && in.dst.bank == SGX535_USE_R &&
+        *count + 2u <= capacity && sgx535_use_clamp(&in, in.dst.number, w) == 2u) {
+        memcpy(l->out->words + 2u * *count, w, 4u * sizeof(w[0]));
+        *count += 2u;
+        return true;
+    }
+    return status == SGX535_USE_OK;
 }
 
 static int constant(struct linker *l, uint32_t what)
@@ -277,7 +288,7 @@ static bool pack(struct linker *l, struct sgx535_use_operand dst, bool end)
     return fogged_word(l, in, dst, end);
 }
 
-/* A masked write of pa0 into o0 (EMGD: max of pa0 with itself, factors unused). */
+/* A masked write of pa0 into o0 (the maximum of pa0 with itself, factors unused). */
 static bool masked(struct linker *l, uint8_t colormask)
 {
     /* SOPWM's write mask: A 0, B 1, G 2, R 3. */
@@ -357,7 +368,7 @@ static uint8_t substitute(uint8_t f, uint8_t target)
     return f;
 }
 
-/* One side times its factor by sop2wm, colour bytes then alpha (EMGD's premultiply): the target
+/* One side times its factor by sop2wm, colour bytes then alpha: the target
  * side as sop2wm T, X, o0, zero, F; the source side as sop2wm pa0, pa0, X, F, zero. X is the
  * operand the factor reads (the blend colour, the source or the target). */
 static bool premultiply(struct linker *l, struct sgx535_use_operand dst, bool target_side,
@@ -466,7 +477,7 @@ static enum sgx535_fs_status blend(struct linker *l, const struct sgx535_fs_epil
     for (unsigned c = 0; c < 2; c++) {
         if (eq[c] > SGX535_FS_EQ_MAX)
             return refuse(l, "blend equation");
-        /* min and max take no factors; sop2's are ONE then (EMGD). */
+        /* min and max take no factors; sop2's are ONE then. */
         if (eq[c] >= SGX535_FS_EQ_MIN)
             f[2u * c] = f[2u * c + 1u] = SGX535_FS_ONE;
         op[c] = eq[c] == SGX535_FS_EQ_ADD                ? OP_ADD
@@ -495,7 +506,7 @@ static enum sgx535_fs_status blend(struct linker *l, const struct sgx535_fs_epil
          (halves ? eq[0] == SGX535_FS_EQ_REVERSE_SUBTRACT : swap))) {
         /* Both sides times their factors, then ONE and ONE: the target side
          * into a temporary first (it may read the unmultiplied source), then
-         * the source in pa0 (EMGD's constant-colour form). */
+         * the source in pa0. */
         const uint8_t fd[2] = {f[1], f[3]}, fsrc[2] = {f[0], f[2]};
         int t = scratch(l);
         struct sgx535_use_operand factor = PA0;
@@ -624,15 +635,38 @@ static enum sgx535_fs_status colour(struct linker *l, const struct sgx535_fs_epi
 /* ---- punch-through and depth output ------------------------------------------------- */
 
 /* Phase 2 at the next even instruction (a nop between): the colour, which
- * phase 1 left packed in pa0 (EMGD's mov.end o0, pa0, or its sop2.end). */
+ * phase 1 left packed in pa0. A core with phases has it
+ * named by the program's first instruction, with temporaries of its own. */
 static enum sgx535_fs_status second_phase(struct linker *l, const struct sgx535_fs_epilogue_key *k)
 {
-    if ((l->out->instruction_count & 1u) &&
+    struct sgx535_fs_variant *v = l->out;
+    const uint32_t temps = v->temps;
+    enum sgx535_fs_status status = SGX535_FS_OK;
+    if ((v->instruction_count & 1u) &&
         !put(l, (struct sgx535_use_instruction){.opcode = SGX535_USE_NOP}))
         return SGX535_FS_ERR_LIMIT;
-    l->out->phase2 = l->out->instruction_count;
+    v->phase2 = v->instruction_count;
     l->in_pa0 = true;
-    return colour(l, k);
+    if (!sgx_use_target[l->body->core].phases)
+        return colour(l, k);
+    if (!put(l, (struct sgx535_use_instruction){.opcode = SGX535_USE_PHASE,
+                                                .wait = SGX535_USE_WAIT_LAST,
+                                                .end = !v->colormask}))
+        return SGX535_FS_ERR_LIMIT;
+    memset(l->busy, 0, sizeof(l->busy));
+    v->temps = 0;
+    if (v->colormask)
+        status = colour(l, k);
+    const struct sgx535_use_instruction first = {.core = l->body->core,
+                                                 .opcode = SGX535_USE_PHASE,
+                                                 .immediate = v->phase2,
+                                                 .temps = (uint8_t)v->temps,
+                                                 .wait = SGX535_USE_WAIT_PIXEL};
+    if (status == SGX535_FS_OK && sgx535_use_encode(&first, v->words) != SGX535_USE_OK)
+        status = SGX535_FS_ERR_LIMIT;
+    if (v->temps < temps)
+        v->temps = temps;
+    return status;
 }
 
 /* atst8 over pa0 under the short predicate PRED; the ISP state it feeds back is in S1 and S2. */
@@ -647,7 +681,7 @@ static bool atst8(struct linker *l, uint8_t pred, bool end, bool twosided,
                                                   .src = {PA0, s1, s2}});
 }
 
-/* discard: p1 = (kill == 0), and the feedback instruction runs only there (EMGD's p1 atst8);
+/* discard: p1 = (kill == 0), and the feedback instruction runs only there;
  * the body may have tested p1 itself. *PRED becomes p1 in the short predicate field. */
 static bool keep(struct linker *l, uint8_t *pred)
 {
@@ -720,10 +754,33 @@ bool sgx535_fs_zabs_fits(const struct sgx535_fs_program *program)
     return sgx535_fs_issues_fit(program->iteration_count + 1u, reads);
 }
 
+/* The PA of the pixel's own depth, z of the position that the body iterates or this adds; NO_REG
+ * without room for the issue. */
+static uint8_t position_depth(struct sgx535_fs_variant *v, const struct sgx535_fs_program *p)
+{
+    for (uint32_t i = 0; i < p->iteration_count; i++)
+        if (p->iteration[i].source == SGX535_FS_FROM_POSITION)
+            return (uint8_t)(p->iteration[i].pa + 2u);
+    if (!sgx535_fs_zabs_fits(p))
+        return NO_REG;
+    v->iteration[v->iteration_count++] = sgx535_fs_iterate(SGX535_FS_FROM_POSITION, v->primary);
+    v->primary += 4u;
+    return (uint8_t)(v->primary - 2u);
+}
+
+bool sgx535_fs_visibility(const struct sgx535_fs_program *program,
+                          const struct sgx535_fs_epilogue_key *key)
+{
+    return key->alpha_test || program->kill != NO_REG || program->kill_pred ||
+           program->writes_depth;
+}
+
 static enum sgx535_fs_status visibility(struct linker *l, const struct sgx535_fs_epilogue_key *k)
 {
     const struct sgx535_fs_program *p = l->body;
     struct sgx535_fs_variant *v = l->out;
+    const struct sgx_use_target *const target = &sgx_use_target[p->core];
+    const uint32_t start = target->phases; /* behind the PHASE */
     int f0 = constant(l, SGX535_FS_FEEDBACK0), f1 = constant(l, SGX535_FS_FEEDBACK1);
     int f2 = k->two_face ? constant(l, SGX535_FS_FEEDBACK2) : 0;
     int f3 = k->two_face ? constant(l, SGX535_FS_FEEDBACK3) : 0;
@@ -731,10 +788,18 @@ static enum sgx535_fs_status visibility(struct linker *l, const struct sgx535_fs
     int pair = 0; /* the first of two temporaries holding the face's words */
     if (f0 < 0 || f1 < 0 || f2 < 0 || f3 < 0)
         return SGX535_FS_ERR_LIMIT;
-    if (p->writes_depth) {
+    if (p->writes_depth || (k->not_triangle && target->lines_feed_depth)) {
         /* depthf.end DEPTH, STATE0, STATE1; DEPTH, cut to 0..1 by the body (fs_nir.c cut_depth), a
          * temporary or PA */
         struct sgx535_use_operand depth = p->depth;
+        if (!p->writes_depth) {
+            const uint8_t z = position_depth(v, p);
+            if (z == NO_REG) {
+                v->reason = "iterations";
+                return SGX535_FS_ERR_LIMIT;
+            }
+            depth = reg(SGX535_USE_PA, z);
+        }
         /* the packs write pa0 before DEPTHF reads it */
         if (depth.mod || (depth.bank != SGX535_USE_R && depth.bank != SGX535_USE_PA) ||
             (depth.bank == SGX535_USE_PA && !depth.number)) {
@@ -760,23 +825,23 @@ static enum sgx535_fs_status visibility(struct linker *l, const struct sgx535_fs
             pred = 2;
         }
         /* Pass type 5 is the only depth-output type, blended or not: the blend, logic op or
-         * mask runs in the colour phase, as EMGD links a depth-writing blended draw. A false
+         * mask runs in the colour phase. A false
          * predicate on depthf kills the pixel, as on atst8. */
         v->pass_type = 5;
         if (!put(l, (struct sgx535_use_instruction){.opcode = SGX535_USE_DEPTHF,
                                                     .pred = pred,
                                                     .end = 1,
+                                                    .twosided = k->two_sided,
                                                     .src = {depth, reg(SGX535_USE_SA, (uint32_t)f0),
                                                             reg(SGX535_USE_SA, (uint32_t)f1)}}))
             return SGX535_FS_ERR_LIMIT;
         return second_phase(l, k);
     }
-    /* Pass type 4: ZABS iterated last, pcoeff first in the program. pcoeff reads
+    /* Pass type 4: ZABS iterated last, pcoeff first in the program. Unless zabs_packed, pcoeff reads
      * the coefficients A, B, C at ZABS..ZABS+2 by role: src1 is the PA after A
-     * and src0 the one before it (EMGD's PCOEFF builder), so some PA must
+     * and src0 the one before it, so some PA must
      * precede ZABS. The issues land one after another from pa0 and ZABS takes
-     * the next PA, odd or even (EMGD counts the earlier issues as a running sum,
-     * with no alignment): a program with no iterated input gets a POSITION issue
+     * the next PA, odd or even: a program with no iterated input gets a POSITION issue
      * first, a gl_FragCoord program's layout. */
     if (!sgx535_fs_zabs_fits(p)) {
         v->reason = "iterations";
@@ -785,27 +850,30 @@ static enum sgx535_fs_status visibility(struct linker *l, const struct sgx535_fs
     {
         uint32_t zabs;
         if (!v->primary) {
-            v->iteration[v->iteration_count++] = sgx535_fs_use_issue(13, 4, 0);
+            v->iteration[v->iteration_count++] = sgx535_fs_iterate(SGX535_FS_FROM_POSITION, 0);
             v->primary = 4u;
         }
         zabs = v->primary;
-        v->iteration[v->iteration_count++] = sgx535_fs_use_issue(14, 3, zabs);
-        v->primary = zabs + 4u;
+        v->iteration[v->iteration_count++] = sgx535_fs_iterate(SGX535_FS_FROM_ZABS, zabs);
+        v->primary = zabs + (target->zabs_packed ? 3u : 4u);
         /* pcoeff shifts the body by one, so two branches in different pairs could come to share
          * one; a nop after it keeps the body's parity */
         const uint32_t shift = 1u + straddled_branches(v->words, v->instruction_count);
-        memmove(&v->words[2u * shift], &v->words[0], 2u * v->instruction_count * sizeof(uint32_t));
+        memmove(&v->words[2u * (start + shift)], &v->words[2u * start],
+                2u * (v->instruction_count - start) * sizeof(uint32_t));
         v->instruction_count += shift;
         if (shift == 2u &&
-            sgx535_use_encode(&(struct sgx535_use_instruction){.opcode = SGX535_USE_NOP},
-                              &v->words[2]) != SGX535_USE_OK)
+            sgx535_use_encode(
+                &(struct sgx535_use_instruction){.core = l->body->core, .opcode = SGX535_USE_NOP},
+                &v->words[2u * (start + 1u)]) != SGX535_USE_OK)
             return SGX535_FS_ERR_LIMIT;
         if (sgx535_use_encode(
-                &(struct sgx535_use_instruction){.opcode = SGX535_USE_PCOEFF,
-                                                 .src = {reg(SGX535_USE_PA, zabs - 1u),
-                                                         reg(SGX535_USE_PA, zabs + 1u),
-                                                         reg(SGX535_USE_SA, (uint32_t)f1)}},
-                v->words) != SGX535_USE_OK)
+                &(struct sgx535_use_instruction){
+                    .core = l->body->core,
+                    .opcode = SGX535_USE_PCOEFF,
+                    .src = {reg(SGX535_USE_PA, zabs - !target->zabs_packed),
+                            reg(SGX535_USE_PA, zabs + 1u), reg(SGX535_USE_SA, (uint32_t)f1)}},
+                &v->words[2u * start]) != SGX535_USE_OK)
             return SGX535_FS_ERR_LIMIT;
     }
     if (!keep(l, &pred) || !pack(l, PA0, false))
@@ -833,20 +901,20 @@ static enum sgx535_fs_status visibility(struct linker *l, const struct sgx535_fs
                             .src = {none, reg(SGX535_USE_SA, (uint32_t)words[i]), none}}))
                 return SGX535_FS_ERR_LIMIT;
     }
-    /* pcoeff and atst8 are never adjacent in EMGD's words: a move between */
-    if (v->instruction_count == 1 &&
+    /* pcoeff and atst8 are kept apart: a move between */
+    if (v->instruction_count == start + 1u &&
         !put(l, (struct sgx535_use_instruction){
                     .opcode = SGX535_USE_MOV, .skipinv = 1, .dst = PA0, .src = {none, PA0, none}}))
         return SGX535_FS_ERR_LIMIT;
     /* A stencil punch-through object that writes no colour is translucent: its second phase
      * leaves o0 as the pass loaded it. */
     v->pass_type = translucent(k) || (k->stencil_pt && !v->colormask) ? 2 : 4;
-    /* The stencil punch-through's atst8 has the two-sided option on every draw; the alpha test's,
-     * captured from EMGD, has not. Hypothesis: the option makes the ISP read the back face's
-     * operations from the words. */
+    /* Without the two-sided option both faces take the first one's operation from the words, with it
+     * each its own; measured for a pixel that passes. The stencil punch-through has the option on
+     * every draw, a program's own test where the faces differ. */
     if (k->two_face ? !atst8(l, 0, true, true, reg(SGX535_USE_R, (uint32_t)pair),
                              reg(SGX535_USE_R, (uint32_t)pair + 1u))
-                    : !atst8(l, pred, true, k->stencil_pt, reg(SGX535_USE_SA, (uint32_t)f0),
+                    : !atst8(l, pred, true, k->two_sided, reg(SGX535_USE_SA, (uint32_t)f0),
                              reg(SGX535_USE_SA, (uint32_t)f1)))
         return SGX535_FS_ERR_LIMIT;
     return second_phase(l, k);
@@ -876,6 +944,38 @@ static bool opaque_blend(const struct sgx535_fs_epilogue_key *k)
            k->rgb_eq == SGX535_FS_EQ_ADD && k->alpha_eq == SGX535_FS_EQ_ADD;
 }
 
+static uint32_t blocks(const struct sgx_use_target *target, uint32_t n)
+{
+    return sgx_use_task_blocks(n, target->temps_granule, target->temps_room);
+}
+/* The temporaries that OUT's task declares, which has BODY and needs OUT's: the number at which the
+ * pixels of a block wait least for each other's registers, among the next few that keep the blocks
+ * (docs/hardware/shaders.md#declared-temporaries). */
+static uint32_t declared_temps(const struct sgx535_fs_program *body,
+                               const struct sgx535_fs_variant *out)
+{
+    enum { BANKS = 16, WINDOW = 8 };
+    const struct sgx_use_target *target = &sgx_use_target[body->core];
+    const uint32_t unit = target->temps_unit, first = (out->temps + unit - 1u) & ~(unit - 1u);
+    uint32_t best = first, least = UINT32_MAX;
+    bool wait = target->sixteens_wait;
+    for (unsigned k = 0; k < BANKS; k++)
+        wait |= body->distance[k] != 0;
+    if (!first || body->per_instance || !wait) /* pixels in turn never do */
+        return first;
+    for (uint32_t n = first; n < first + WINDOW && n <= SGX535_FS_TEMPS; n += unit) {
+        /* in cycles of a block; at a multiple of 16 every instruction may wait for four */
+        uint32_t waits = n % BANKS ? 0 : out->instruction_count * 4u;
+        if (first % BANKS && blocks(target, n) != blocks(target, first))
+            break;
+        for (unsigned pixel = 0; pixel < 4u; pixel++)
+            waits += body->distance[pixel * n % BANKS];
+        if (waits < least)
+            least = waits, best = n;
+    }
+    return best;
+}
+
 enum sgx535_fs_status sgx535_fs_link(const struct sgx535_fs_program *body,
                                      const struct sgx535_fs_epilogue_key *key,
                                      struct sgx535_fs_variant *out)
@@ -890,9 +990,11 @@ enum sgx535_fs_status sgx535_fs_link(const struct sgx535_fs_program *body,
     if (POULSBACK_SELFCHECK &&
         (k.target > SGX535_FS_TARGET_RGB8 || k.colormask > 15u || k.blend > 1 || k.logic > 1 ||
          k.alpha_test > 1 || k.rounding > SGX535_FS_ROUND_TERMS || k.keep_tag > 1 ||
-         k.stencil_pt > 1 || k.two_face > 1 || k.alpha_translucent > 1))
+         k.stencil_pt > 1 || k.two_face > 1 || k.two_sided > 1 || k.alpha_translucent > 1 ||
+         k.not_triangle > 1))
         return SGX535_FS_ERR_ARGUMENT;
     memset(out, 0, sizeof(*out));
+    out->core = body->core;
     memcpy(out->words, body->words, 2u * body->instruction_count * sizeof(uint32_t));
     out->instruction_count = body->instruction_count;
     out->temps = body->temps;
@@ -918,11 +1020,12 @@ enum sgx535_fs_status sgx535_fs_link(const struct sgx535_fs_program *body,
         k.logic = 0;
     if (k.blend && opaque_blend(&k))
         k.blend = 0;
-    visible = k.alpha_test || body->kill != NO_REG || body->kill_pred || body->writes_depth;
+    visible = sgx535_fs_visibility(body, &k);
     /* A body with a visibility path is the stencil workaround already. */
-    if (visible)
+    if (visible || sgx_use_target[body->core].mask_holds_stencil)
         k.stencil_pt = 0;
     k.two_face &= k.stencil_pt;
+    k.two_sided |= k.stencil_pt;
     out->stencil_pt = k.stencil_pt;
     out->two_face = k.two_face;
     visible = visible || k.stencil_pt;
@@ -943,7 +1046,7 @@ enum sgx535_fs_status sgx535_fs_link(const struct sgx535_fs_program *body,
             return SGX535_FS_OK;
         }
     }
-    if (translucent_test) {
+    if (translucent_test && !sgx_use_target[body->core].verdict_with_depth) {
         status = alpha_translucent(&l, &k);
     } else if (visible) {
         /* SOPWM reads the blend colour from SA 0-63 only, the visibility test its words from SA
@@ -964,6 +1067,12 @@ enum sgx535_fs_status sgx535_fs_link(const struct sgx535_fs_program *body,
     }
     out->punchthrough = out->phase2 != 0;
     out->per_instance = body->per_instance;
+    out->temps = declared_temps(body, out);
+    if (status == SGX535_FS_OK &&
+        out->primary > sgx_use_target[body->core].attributes[out->constant_count > 64u]) {
+        out->reason = "primary attributes";
+        return SGX535_FS_ERR_LIMIT;
+    }
     return status;
 }
 

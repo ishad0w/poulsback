@@ -19,7 +19,8 @@ import tempfile
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from kernel_source import checked_input, digest, series_directory
+from build_targets import ARCHITECTURES
+from kernel_source import checked_input, digest, load_lock, series_directory
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -52,8 +53,17 @@ CCACHE_RUN = (
     'export PATH="/usr/lib/ccache:$PATH" && ccache --zero-stats >/dev/null && "$@"; status=$?;'
     ' ccache --show-stats --verbose >/out/ccache-stats.log; exit "$status"'
 )
+# The target whose image builds the kernel of every target of an architecture.
+KERNEL_TARGETS = {"i686": "debian-12-i386", "x86_64": "debian-12-amd64"}
 IMAGE_ROLES = ("image", "graphics_image", "xlibre_image", "apps_image")
 STAGES = ("all", "kernel", "userspace", "package", "release")
+
+
+def kernel_name(series, arch):
+    """What a matrix build calls an architecture's kernel of SERIES (its directory is linux-NAME). The
+    i686 one has the series alone, and no other's name begins with a series: the names are prefixes
+    of cache keys (.github/workflows/packages.yml)."""
+    return series if arch == "i686" else f"{arch}-{series}"
 
 
 def image_roles(target):
@@ -82,8 +92,9 @@ def apply_images(lock, path):
             inspect = ["docker", "image", "inspect", "--format", "{{json .}}", reference]
             found = subprocess.run(inspect, capture_output=True, text=True)
             if found.returncode:
+                platform = ARCHITECTURES[target["arch"]].platform
                 subprocess.run(
-                    ["docker", "pull", "--quiet", "--platform", "linux/386", reference],
+                    ["docker", "pull", "--quiet", "--platform", platform, reference],
                     check=True,
                     stdout=subprocess.DEVNULL,
                 )
@@ -141,6 +152,7 @@ def index_candidate(target, output, jobs):
             target["suite"],
             "/out/packages",
             "/out/candidate",
+            ARCHITECTURES[target["arch"]].debian,
         ],
         "apt-index.log",
     )
@@ -174,6 +186,15 @@ def index_candidate(target, output, jobs):
 def source_date(receipt):
     """Package timestamps follow the release's build time (debpkg, dpkg-deb)."""
     return f"SOURCE_DATE_EPOCH={int(datetime.fromisoformat(receipt['created_at']).timestamp())}"
+
+
+def target_env(target):
+    """What the build and package scripts read of TARGET: its architecture (tools/build_targets.py)
+    and whether its packages say how they share a system with another architecture's."""
+    return (
+        f"POULSBACK_ARCH={target['arch']}",
+        *(("POULSBACK_MULTI_ARCH=yes",) if target.get("multi_arch") else ()),
+    )
 
 
 # Targets whose distro packages no XLibre: the pinned server is built here and packaged with
@@ -276,7 +297,10 @@ def build_graphics(options, target, pin, driver, output, receipt):
         ["sh", "/out/driver/packaging/tools/build-mesa.sh", str(options.jobs)],
         "mesa-build.log",
         mounts=(f"type=bind,src={meson},dst=/tool/mesonbuild,readonly",),
-        env=(f"POULSBACK_MESA_LAYOUT={target.get('mesa_layout', 'glvnd')}",),
+        env=(
+            *target_env(target),
+            f"POULSBACK_MESA_LAYOUT={target.get('mesa_layout', 'glvnd')}",
+        ),
     )
     container(
         output,
@@ -291,7 +315,7 @@ def build_graphics(options, target, pin, driver, output, receipt):
             "/out/graphics",
         ],
         "graphics-build.log",
-        env=("XLIBRE_PKG_CONFIG_PATH=/out/xlibre/sdk/usr/lib/pkgconfig",),
+        env=(*target_env(target), "XLIBRE_PKG_CONFIG_PATH=/out/xlibre/sdk/usr/lib/pkgconfig"),
     )
     mesa_inputs = {
         **pin,
@@ -318,10 +342,7 @@ def build_apps(options, target, lock, output, receipt):
     libraries in its apps image (apps_images names one per application where its build
     dependencies would change the others' builds); installs into apps/<name>/root."""
     inputs = options.inputs.resolve()
-    cpu_flags = subprocess.check_output(
-        [sys.executable, "-I", "-B", str(output / "driver/tools/build_targets.py"), "cpu-flags"],
-        text=True,
-    ).strip()
+    cpu_flags = " ".join(ARCHITECTURES[target["arch"]].cpu_flags)
     receipt["apps"] = {}
     with tarfile.open(output / "apps-corresponding-source.tar", "x") as bundle:
         for name, version in sorted(target["apps"].items()):
@@ -403,7 +424,7 @@ def package_debian(options, target, output, receipt):
             receipt["versions"]["deb_kernel"],
         ],
         "graphics-packages.log",
-        env=(source_date(receipt),),
+        env=(source_date(receipt), *target_env(target)),
     )
     if (output / "apps").is_dir():
         # In the apps image: dpkg-shlibdeps reads the libraries the applications link.
@@ -431,7 +452,7 @@ def package_debian(options, target, output, receipt):
                 receipt["versions"]["deb_kernel"],
             ],
             "apps-packages.log",
-            env=(source_date(receipt),),
+            env=(source_date(receipt), *target_env(target)),
         )
     for package in [
         *(output / "apps-packages").glob("*.deb"),
@@ -488,9 +509,9 @@ def build_kernel(options):
         subprocess.run(["git", "-C", str(ROOT), "archive", revision], stdout=stream, check=True)
     subprocess.run(["tar", "-xf", str(driver_archive), "-C", str(driver)], check=True)
     lock = json.loads((driver / "packaging/release.lock.json").read_text())
-    kernel_image = options.kernel_image or lock["targets"]["debian-12-i386"]["image"]
+    kernel_image = options.kernel_image or lock["targets"][KERNEL_TARGETS[options.arch]]["image"]
     source_dir = series_directory(options.series, driver)
-    source = json.loads((source_dir / "sources.lock.json").read_text())
+    source = load_lock(source_dir, options.arch)
     versions = renderer.versions(timestamp, revision, source["version"])
     builder = kernel_builder(driver)
     # the release module never keeps POULSBACK_SELFCHECK, whatever the builder's environment;
@@ -500,6 +521,7 @@ def build_kernel(options):
         output,
         driver=driver,
         series=options.series,
+        arch=options.arch,
         selfcheck=False,
         release=versions["release"],
     )
@@ -528,6 +550,7 @@ def build_kernel(options):
     command = builder.build_command(
         Path("/out/driver"),
         "/out/driver/" + source_dir.relative_to(driver).as_posix(),
+        options.arch,
         receipt["kernel_release"],
         options.jobs,
         "/out/kernel",
@@ -639,10 +662,11 @@ def build_target(options, lock, target_name, output, kernel_output, kernel_recei
                 "/kernel",
                 "/out/packages",
                 str(renderer.load_spec()["kernel_uapi"]),
+                ARCHITECTURES[target["arch"]].debian,
             ],
             "kernel-packages.log",
             mounts=(f"type=bind,src={payload},dst=/kernel,readonly",),
-            env=(source_date(receipt),),
+            env=(source_date(receipt), *target_env(target)),
         )
     if not options.kernel_only:
         if parts != "package":
@@ -677,20 +701,31 @@ def build(options):
     )
     lock = json.loads((ROOT / "packaging/release.lock.json").read_text())
     options.image_digests = apply_images(lock, options.images) if options.images else {}
-    # The kernel builds in the Debian 12 image: the registry's when --images names it.
-    kernel_image = lock["targets"]["debian-12-i386"]["image"]
-    options.kernel_image = kernel_image if kernel_image in options.image_digests else None
-    if options.ccache and not options.kernel_image:
+    enabled = tuple(name for name, target in lock["targets"].items() if target.get("enabled", True))
+    if options.target and options.target not in lock["targets"]:
+        raise ValueError(f"Unknown target {options.target}")
+    # A disabled target is in no release; it still builds by name, outside the stages of one.
+    if options.target and options.target not in enabled and options.stage != "all":
+        raise ValueError(f"{options.target} is disabled in the release lock")
+    names = enabled if options.matrix else (options.target,) if options.target else ()
+    for name in names:
+        if not all(image_roles(lock["targets"][name]).values()):
+            raise ValueError(f"The release lock names no images of {name}: give --images")
+    if options.target:
+        options.arch = lock["targets"][options.target]["arch"]
+    architectures = {lock["targets"][name]["arch"] for name in names} or {options.arch}
+    # A kernel builds in its architecture's Debian 12 image: the registry's when --images names it.
+    kernel_images = {arch: lock["targets"][KERNEL_TARGETS[arch]]["image"] for arch in architectures}
+    kernel_images = {
+        arch: image if image in options.image_digests else None
+        for arch, image in kernel_images.items()
+    }
+    if options.ccache and not all(kernel_images.values()):
         raise ValueError("--ccache needs the Debian 12 images in --images (they hold ccache)")
     if options.stage != "all":
-        if options.target and options.target not in lock["targets"]:
-            raise ValueError(f"Unknown target {options.target}")
+        options.kernel_image = kernel_images[options.arch]
         return build_stage(options, lock)
-    enabled = tuple(name for name, target in lock["targets"].items() if target.get("enabled", True))
-    names = enabled if options.matrix else (options.target,)
-    if not options.matrix and options.target not in enabled:
-        raise ValueError(f"{options.target} is disabled in the release lock")
-    targets_by_series = {}
+    kernels = {}
     for name in names:
         target = lock["targets"][name]
         if options.kernel_only and target["format"] != "deb":
@@ -701,18 +736,21 @@ def build(options):
         for series in series_set:
             if series not in target["kernel_series"]:
                 raise ValueError(f"{name} does not support Linux {series}")
-            targets_by_series.setdefault(series, []).append(name)
+            kernels.setdefault((series, target["arch"]), []).append(name)
 
     output = options.output.resolve()
     if output.is_relative_to(ROOT) or output.is_relative_to(options.inputs.resolve()):
         raise ValueError("Use a new output directory outside the checkout and inputs")
     if options.matrix:
         output.mkdir(mode=0o700)
-    for series, targets in targets_by_series.items():
-        kernel_output = output / f"linux-{series}" if options.matrix else output
+    releases = {}
+    for (series, arch), targets in kernels.items():
+        kernel_output = output / f"linux-{kernel_name(series, arch)}" if options.matrix else output
         kernel_options = argparse.Namespace(**vars(options))
         kernel_options.output = kernel_output
         kernel_options.series = series
+        kernel_options.arch = arch
+        kernel_options.kernel_image = kernel_images[arch]
         receipt = build_kernel(kernel_options)
 
         def run_target(name):
@@ -721,7 +759,9 @@ def build(options):
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             list(pool.map(run_target, targets))
-        if options.matrix and not options.prepare_only:
+        releases.setdefault(series, (receipt, []))[1].extend(targets)
+    if options.matrix and not options.prepare_only:
+        for series, (receipt, targets) in releases.items():
             write_release(output, series, receipt, targets)
 
 
@@ -739,19 +779,19 @@ def write_release(output, series, receipt, targets):
 
 
 def build_stage(options, lock):
-    """One CI job's part of a --matrix build, in the same output layout: kernel (linux-SERIES),
-    userspace and package (TARGET-linux-SERIES), release (release-linux-SERIES.json)."""
+    """One CI job's part of a --matrix build, in the same output layout: kernel (linux-NAME, see
+    kernel_name), userspace and package (TARGET-linux-SERIES), release (release-linux-SERIES.json)."""
     output = options.output.resolve()
     output.mkdir(mode=0o700, exist_ok=True)
     series = options.series
-    kernel_output = output / f"linux-{series}"
+    kernel_output = output / f"linux-{kernel_name(series, options.arch)}"
     kernel_options = argparse.Namespace(**vars(options))
     kernel_options.output = kernel_output
     if options.stage == "kernel":
         build_kernel(kernel_options)
     elif options.stage == "userspace":
         # Only the driver tree and the release identity, prepared aside: the kernel is another
-        # job's, and a local run may already hold it in linux-SERIES.
+        # job's, and a local run may already hold it in linux-NAME.
         prepared = output / f".prepare-{options.target}-linux-{series}"
         kernel_options.output = prepared
         kernel_options.prepare_only = True
@@ -809,6 +849,12 @@ def main():
         help="One part of a matrix build, for CI jobs (needs --series and --build-epoch)",
     )
     parser.add_argument(
+        "--arch",
+        choices=tuple(ARCHITECTURES),
+        default="i686",
+        help="The kernel stage's architecture; elsewhere the target names it",
+    )
+    parser.add_argument(
         "--images", type=Path, help="Registry image references (packaging/images/images.py refs)"
     )
     parser.add_argument(
@@ -830,6 +876,8 @@ def main():
             parser.error("--matrix and explicit --target/--series are mutually exclusive")
     elif not (options.target and options.series):
         parser.error("Choose --matrix or give both --target and --series")
+    if options.arch != "i686" and options.stage != "kernel":
+        parser.error("--arch goes with the kernel stage only")
     if options.ccache and (
         not options.images or options.prepare_only or options.stage not in ("all", "kernel")
     ):

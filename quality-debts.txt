@@ -20,6 +20,7 @@
 # current hits in this format.
 #
 # Labels a debt may end at:
+#   display-fixtures       display functions no fixture runs yet, most of them Linux's own
 #   ddx-tests              functions of the X driver and its video drawing that no test calls yet
 #   gallium-tests          Gallium, compiler and raster functions that no test calls yet
 #   ddx-clones             regions the DDX shares with the Gallium driver or the raster code
@@ -28,7 +29,7 @@
 #   selfcheck-only         checks the product build compiles out (POULSBACK_SELFCHECK is 0 there)
 #   unused-tools           tools nothing runs: wire into a make target or delete
 #   SAME-TEXT              equal text with a different meaning (clones only)
-open: ddx-tests gallium-tests ddx-clones mesh-span-clones packet-emitter-clones selfcheck-only unused-tools SAME-TEXT
+open: display-fixtures ddx-tests gallium-tests ddx-clones mesh-span-clones packet-emitter-clones selfcheck-only unused-tools SAME-TEXT
 
 # test-only: product files only test builds compile
 
@@ -40,19 +41,41 @@ tools tools/render-logo.py unused-tools nothing runs it, or it serves only unuse
 # warning: warnings per file and flag
 
 # clones: cloned regions per file
+clones kernel/debug/sgx535_trace.h=1 SAME-TEXT the trace event's field list, against the SDVO connector's property list
 clones kernel/display/poulsback_atomic.c=1 SAME-TEXT a plane state's fields copied one by one, which the DDX's mode only resembles
+clones kernel/engine/poulsback_mk_ring.h=1 SAME-TEXT the microkernel's scratch page words, against register save structures
+clones kernel/gma500/gma_display.c=11 SAME-TEXT other registers in save and restore, other divisor limits; CRTC calls against encoder and Oak Trail ones
+clones kernel/gma500/intel_bios.c=3 SAME-TEXT two walks that keep other child devices; the order of the VBT blocks
+clones kernel/gma500/intel_bios.h=4 SAME-TEXT field lists of different VBT blocks
+clones kernel/gma500/intel_gmbus.c=2 SAME-TEXT clock line against data line, on the GMBUS driver's own register access and channel type
+clones kernel/gma500/intel_i2c.c=2 SAME-TEXT clock line against data line; each bus sets up its own line functions, name and delay
+clones kernel/gma500/mid_bios.c=2 SAME-TEXT r0 and r1 panel tables have different layouts; copies of different timing fields
+clones kernel/gma500/oaktrail.h=2 SAME-TEXT bit fields of different firmware table revisions
+clones kernel/gma500/oaktrail_crtc.c=6 SAME-TEXT SDVO search by VCO against LVDS search by dot clock; centred against full timings; the chip's own DPMS and mode set
+clones kernel/gma500/oaktrail_device.c=7 SAME-TEXT lists of different registers, saved or restored in the chip's order; plane against PLL shutdown
+clones kernel/gma500/oaktrail_lvds.c=2 SAME-TEXT encoder prepare against commit: the same declarations, opposite steps
+clones kernel/gma500/oaktrail_lvds_i2c.c=2 SAME-TEXT clock line against data line on the LPC GPIO port, whose bus has its own line functions and delay
+clones kernel/gma500/psb_device.c=3 SAME-TEXT save against restore, in the chip's order; plane against PLL shutdown
+clones kernel/gma500/psb_drv.c=3 SAME-TEXT PCI and ioctl table rows, driver callbacks
+clones kernel/gma500/psb_drv.h=5 SAME-TEXT register offsets against saved values, chip hooks and prototypes; vdc against aux and 8-bit against 16-bit access
+clones kernel/gma500/psb_intel_display.c=1 SAME-TEXT different timing registers and mode fields
+clones kernel/gma500/psb_intel_drv.h=1 SAME-TEXT the saved CRTC registers, against other structures of 32-bit words
+clones kernel/gma500/psb_intel_lvds.c=2 SAME-TEXT lists of different registers and timing fields
+clones kernel/gma500/psb_intel_sdvo.c=14 SAME-TEXT tables of commands, formats and TV modes; different timing fields, outputs, margins and properties
+clones kernel/gma500/psb_intel_sdvo_regs.h=3 SAME-TEXT field lists of different SDVO command arguments and replies
 clones kernel/integration/poulsback_chip_power.c=2 SAME-TEXT the panel sequencer's status read over MMIO and a PUnit island's over an I/O port, each with its own state, bound and message
+clones kernel/memory/poulsback_colour.h=1 SAME-TEXT page colour counters, against register save structures
+clones kernel/memory/poulsback_wcpool.h=1 SAME-TEXT write-combining pool counters, against register save structures
 clones src/gallium/mesa/poulsback/poulsback_context_state.c=1 packet-emitter-clones cloned with itself
 clones src/gallium/mesa/poulsback/poulsback_engine.h=1 packet-emitter-clones cloned with src/gallium/mesa/poulsback/poulsback_image.h
 clones src/gallium/mesa/poulsback/poulsback_image.c=2 packet-emitter-clones cloned with itself
 clones src/gallium/mesa/poulsback/poulsback_image.h=1 packet-emitter-clones cloned with src/gallium/mesa/poulsback/poulsback_engine.h
 clones src/gallium/mesa/poulsback/poulsback_resource.c=3 packet-emitter-clones cloned with itself, src/xorg/poulsback_exa.c
-clones src/raster/sgx535_background_object.c=1 mesh-span-clones cloned with src/xorg/poulsback_display.c
-clones src/raster/sgx535_engine121.c=2 mesh-span-clones cloned with itself
-clones src/raster/sgx535_scene.c=1 SAME-TEXT each row of the section table names another section's words, buffer and place
 clones src/raster/sgx535_texture_layout.c=2 packet-emitter-clones cloned with itself
-clones src/xorg/poulsback_display.c=2 ddx-clones cloned with itself, src/raster/sgx535_background_object.c
+clones src/va/poulsback_va.h=1 SAME-TEXT video counters, against register save structures
+clones src/xorg/poulsback_display.c=2 ddx-clones cloned with itself
 clones src/xorg/poulsback_exa.c=1 ddx-clones cloned with src/gallium/mesa/poulsback/poulsback_resource.c
+clones src/xorg/poulsback_present.c=1 SAME-TEXT the Present callbacks, against the kernel driver's
 
 # stale: names nothing defines
 
@@ -62,12 +85,123 @@ clones src/xorg/poulsback_exa.c=1 ddx-clones cloned with src/gallium/mesa/poulsb
 test-reach src/raster/poulsback_frame_gpu.c:poulsback_frame_quick_agrees selfcheck-only its one product call is under POULSBACK_SELFCHECK
 
 # coverage: live functions no host suite and no Gallium fixture executes (make coverage)
-coverage src/raster/poulsback_video_draw.c:draws ddx-tests needs a test that calls it, over stand-ins for the X server
-coverage src/raster/poulsback_video_draw.c:poulsback_video_draw_init ddx-tests needs a test that calls it, over stand-ins for the X server
-coverage src/raster/poulsback_video_draw.c:poulsback_video_draws ddx-tests needs a test that calls it, over stand-ins for the X server
+coverage kernel/gma500/backlight.c:gma_backlight_exit display-fixtures no host suite executes it
+coverage kernel/gma500/backlight.c:gma_backlight_get_brightness display-fixtures no host suite executes it
+coverage kernel/gma500/backlight.c:gma_backlight_update_status display-fixtures no host suite executes it
+coverage kernel/gma500/framebuffer.c:psb_fb_create display-fixtures no host suite executes it
+coverage kernel/gma500/framebuffer.c:psb_fbdev_vm_fault display-fixtures no host suite executes it
+coverage kernel/gma500/framebuffer.c:psb_modeset_init display-fixtures no host suite executes it
+coverage kernel/gma500/framebuffer.c:psb_setup_outputs display-fixtures no host suite executes it
+coverage kernel/gma500/gem.c:psb_gem_create display-fixtures no host suite executes it
+coverage kernel/gma500/gem.c:psb_gem_free_object display-fixtures no host suite executes it
+coverage kernel/gma500/gem.c:psb_gem_mm_fini display-fixtures no host suite executes it
+coverage kernel/gma500/gem.h:to_drm_psb_private display-fixtures no host suite executes it
+coverage kernel/gma500/gem.h:to_psb_gem_object display-fixtures no host suite executes it
+coverage kernel/gma500/gma_device.c:gma_get_core_freq display-fixtures no host suite executes it
+coverage kernel/gma500/gma_display.c:gma_best_encoder display-fixtures no host suite executes it
+coverage kernel/gma500/gma_display.c:gma_connector_attach_encoder display-fixtures no host suite executes it
+coverage kernel/gma500/gma_display.c:gma_crtc_destroy display-fixtures no host suite executes it
+coverage kernel/gma500/intel_bios.c:fill_detail_timing_data display-fixtures no host suite executes it
+coverage kernel/gma500/intel_bios.c:parse_driver_features display-fixtures no host suite executes it
+coverage kernel/gma500/intel_bios.c:parse_general_features display-fixtures no host suite executes it
+coverage kernel/gma500/intel_bios.c:parse_lfp_panel_data display-fixtures no host suite executes it
+coverage kernel/gma500/intel_bios.c:parse_sdvo_device_mapping display-fixtures no host suite executes it
+coverage kernel/gma500/intel_bios.c:parse_sdvo_panel_data display-fixtures no host suite executes it
+coverage kernel/gma500/intel_gmbus.c:get_clock display-fixtures no host suite executes it
+coverage kernel/gma500/intel_gmbus.c:get_data display-fixtures no host suite executes it
+coverage kernel/gma500/intel_gmbus.c:get_reserved display-fixtures no host suite executes it
+coverage kernel/gma500/intel_gmbus.c:gma_intel_gmbus_force_bit display-fixtures no host suite executes it
+coverage kernel/gma500/intel_gmbus.c:gma_intel_gmbus_set_speed display-fixtures no host suite executes it
+coverage kernel/gma500/intel_gmbus.c:gma_intel_i2c_reset display-fixtures no host suite executes it
+coverage kernel/gma500/intel_gmbus.c:gma_intel_setup_gmbus display-fixtures no host suite executes it
+coverage kernel/gma500/intel_gmbus.c:gmbus_func display-fixtures no host suite executes it
+coverage kernel/gma500/intel_gmbus.c:intel_gpio_create display-fixtures no host suite executes it
+coverage kernel/gma500/intel_gmbus.c:intel_i2c_quirk_xfer display-fixtures no host suite executes it
+coverage kernel/gma500/intel_gmbus.c:set_clock display-fixtures no host suite executes it
+coverage kernel/gma500/intel_gmbus.c:set_data display-fixtures no host suite executes it
+coverage kernel/gma500/intel_i2c.c:get_clock display-fixtures no host suite executes it
+coverage kernel/gma500/intel_i2c.c:get_data display-fixtures no host suite executes it
+coverage kernel/gma500/intel_i2c.c:gma_i2c_create display-fixtures no host suite executes it
+coverage kernel/gma500/intel_i2c.c:gma_i2c_destroy display-fixtures no host suite executes it
+coverage kernel/gma500/intel_i2c.c:set_clock display-fixtures no host suite executes it
+coverage kernel/gma500/intel_i2c.c:set_data display-fixtures no host suite executes it
+coverage kernel/gma500/mid_bios.c:mid_chip_setup display-fixtures no host suite executes it
+coverage kernel/gma500/mid_bios.c:mid_get_fuse_settings display-fixtures no host suite executes it
+coverage kernel/gma500/mid_bios.c:mid_get_vbt_data display-fixtures no host suite executes it
+coverage kernel/gma500/mid_bios.c:mid_get_vbt_data_r0 display-fixtures no host suite executes it
+coverage kernel/gma500/mid_bios.c:mid_get_vbt_data_r1 display-fixtures no host suite executes it
+coverage kernel/gma500/mid_bios.c:mid_get_vbt_data_r10 display-fixtures no host suite executes it
+coverage kernel/gma500/mid_bios.c:read_vbt_r0 display-fixtures no host suite executes it
+coverage kernel/gma500/mid_bios.c:read_vbt_r10 display-fixtures no host suite executes it
+coverage kernel/gma500/oaktrail_crtc.c:mrst_sdvo_find_best_pll display-fixtures no host suite executes it
+coverage kernel/gma500/oaktrail_device.c:oaktrail_backlight_init display-fixtures no host suite executes it
+coverage kernel/gma500/oaktrail_device.c:oaktrail_chip_setup display-fixtures no host suite executes it
+coverage kernel/gma500/oaktrail_device.c:oaktrail_output_init display-fixtures no host suite executes it
+coverage kernel/gma500/oaktrail_device.c:oaktrail_set_brightness display-fixtures no host suite executes it
+coverage kernel/gma500/oaktrail_lvds.c:oaktrail_lvds_commit display-fixtures no host suite executes it
+coverage kernel/gma500/oaktrail_lvds.c:oaktrail_lvds_dpms display-fixtures no host suite executes it
+coverage kernel/gma500/oaktrail_lvds.c:oaktrail_lvds_get_configuration_mode display-fixtures no host suite executes it
+coverage kernel/gma500/oaktrail_lvds.c:oaktrail_lvds_get_max_backlight display-fixtures no host suite executes it
+coverage kernel/gma500/oaktrail_lvds.c:oaktrail_lvds_prepare display-fixtures no host suite executes it
+coverage kernel/gma500/oaktrail_lvds_i2c.c:get_clock display-fixtures no host suite executes it
+coverage kernel/gma500/oaktrail_lvds_i2c.c:get_data display-fixtures no host suite executes it
+coverage kernel/gma500/oaktrail_lvds_i2c.c:oaktrail_lvds_i2c_init display-fixtures no host suite executes it
+coverage kernel/gma500/oaktrail_lvds_i2c.c:set_clock display-fixtures no host suite executes it
+coverage kernel/gma500/oaktrail_lvds_i2c.c:set_data display-fixtures no host suite executes it
+coverage kernel/gma500/opregion.c:psb_intel_opregion_init display-fixtures no host suite executes it
+coverage kernel/gma500/opregion.c:psb_intel_opregion_setup display-fixtures no host suite executes it
+coverage kernel/gma500/power.c:gma_power_begin display-fixtures no host suite executes it
+coverage kernel/gma500/power.c:gma_power_end display-fixtures no host suite executes it
+coverage kernel/gma500/power.c:gma_power_init display-fixtures no host suite executes it
+coverage kernel/gma500/power.c:gma_power_uninit display-fixtures no host suite executes it
+coverage kernel/gma500/psb_device.c:psb_chip_setup display-fixtures no host suite executes it
+coverage kernel/gma500/psb_device.c:psb_chip_teardown display-fixtures no host suite executes it
+coverage kernel/gma500/psb_device.c:psb_init_pm display-fixtures no host suite executes it
+coverage kernel/gma500/psb_device.c:psb_output_init display-fixtures no host suite executes it
+coverage kernel/gma500/psb_device.c:psb_power_up display-fixtures no host suite executes it
+coverage kernel/gma500/psb_drv.h:REGISTER_READ display-fixtures no host suite executes it
+coverage kernel/gma500/psb_drv.h:REGISTER_READ_AUX display-fixtures no host suite executes it
+coverage kernel/gma500/psb_drv.h:REGISTER_READ_WITH_AUX display-fixtures no host suite executes it
+coverage kernel/gma500/psb_drv.h:REGISTER_WRITE display-fixtures no host suite executes it
+coverage kernel/gma500/psb_drv.h:REGISTER_WRITE_AUX display-fixtures no host suite executes it
+coverage kernel/gma500/psb_drv.h:REGISTER_WRITE_WITH_AUX display-fixtures no host suite executes it
+coverage kernel/gma500/psb_drv.h:to_drm_psb_private display-fixtures no host suite executes it
+coverage kernel/gma500/psb_drv.h:to_intel_gmbus display-fixtures no host suite executes it
+coverage kernel/gma500/psb_drv.h:to_psb_gem_object display-fixtures no host suite executes it
+coverage kernel/gma500/psb_intel_display.c:gma_connector_clones display-fixtures no host suite executes it
+coverage kernel/gma500/psb_intel_display.c:psb_intel_crtc_clock_get display-fixtures no host suite executes it
+coverage kernel/gma500/psb_intel_display.c:psb_intel_crtc_init display-fixtures no host suite executes it
+coverage kernel/gma500/psb_intel_display.c:psb_intel_crtc_mode_get display-fixtures no host suite executes it
+coverage kernel/gma500/psb_intel_display.c:psb_intel_get_crtc_from_pipe display-fixtures no host suite executes it
+coverage kernel/gma500/psb_intel_drv.h:gma_attached_encoder display-fixtures no host suite executes it
+coverage kernel/gma500/psb_intel_lvds.c:psb_intel_lvds_set_brightness display-fixtures no host suite executes it
+coverage kernel/gma500/psb_intel_lvds.c:psb_lvds_i2c_set_brightness display-fixtures no host suite executes it
+coverage kernel/gma500/psb_intel_modes.c:psb_intel_ddc_get_modes display-fixtures no host suite executes it
+coverage kernel/gma500/psb_intel_sdvo.c:psb_intel_sdvo_check_supp_encode display-fixtures no host suite executes it
+coverage kernel/gma500/psb_intel_sdvo.c:psb_intel_sdvo_create_enhance_property display-fixtures no host suite executes it
+coverage kernel/gma500/psb_intel_sdvo.c:psb_intel_sdvo_create_enhance_property_lvds display-fixtures no host suite executes it
+coverage kernel/gma500/psb_intel_sdvo.c:psb_intel_sdvo_create_enhance_property_tv display-fixtures no host suite executes it
+coverage kernel/gma500/psb_intel_sdvo.c:psb_intel_sdvo_ddc_proxy_func display-fixtures no host suite executes it
+coverage kernel/gma500/psb_intel_sdvo.c:psb_intel_sdvo_debug_write display-fixtures no host suite executes it
+coverage kernel/gma500/psb_intel_sdvo.c:psb_intel_sdvo_get_capabilities display-fixtures no host suite executes it
+coverage kernel/gma500/psb_intel_sdvo.c:psb_intel_sdvo_get_ddc_modes display-fixtures no host suite executes it
+coverage kernel/gma500/psb_intel_sdvo.c:psb_intel_sdvo_get_edid display-fixtures no host suite executes it
+coverage kernel/gma500/psb_intel_sdvo.c:psb_intel_sdvo_get_input_pixel_clock_range display-fixtures no host suite executes it
+coverage kernel/gma500/psb_intel_sdvo.c:psb_intel_sdvo_get_lvds_modes display-fixtures no host suite executes it
+coverage kernel/gma500/psb_intel_sdvo.c:psb_intel_sdvo_get_target_addr display-fixtures no host suite executes it
+coverage kernel/gma500/psb_intel_sdvo.c:psb_intel_sdvo_guess_ddc_bus display-fixtures no host suite executes it
+coverage kernel/gma500/psb_intel_sdvo.c:psb_intel_sdvo_is_hdmi_connector display-fixtures no host suite executes it
+coverage kernel/gma500/psb_intel_sdvo.c:psb_intel_sdvo_read_byte display-fixtures no host suite executes it
+coverage kernel/gma500/psb_intel_sdvo.c:psb_intel_sdvo_read_response display-fixtures no host suite executes it
+coverage kernel/gma500/psb_intel_sdvo.c:psb_intel_sdvo_save display-fixtures no host suite executes it
+coverage kernel/gma500/psb_intel_sdvo.c:psb_intel_sdvo_select_ddc_bus display-fixtures no host suite executes it
+coverage kernel/gma500/psb_intel_sdvo.c:psb_intel_sdvo_set_avi_infoframe display-fixtures no host suite executes it
+coverage kernel/gma500/psb_intel_sdvo.c:psb_intel_sdvo_tv_create_property display-fixtures no host suite executes it
+coverage kernel/gma500/psb_intel_sdvo.c:psb_intel_sdvo_write_cmd display-fixtures no host suite executes it
+coverage kernel/gma500/psb_intel_sdvo.c:to_psb_intel_sdvo_connector display-fixtures no host suite executes it
+coverage kernel/gma500/psb_irq.c:gma_pipeconf display-fixtures no host suite executes it
+coverage kernel/gma500/psb_irq.c:gma_vdc_interrupt display-fixtures no host suite executes it
 coverage src/raster/poulsback_video_draw.c:poulsback_video_draws_covered ddx-tests needs a test that calls it, over stand-ins for the X server
-coverage src/raster/poulsback_video_draw.c:poulsback_video_fragment ddx-tests needs a test that calls it, over stand-ins for the X server
-coverage src/raster/poulsback_video_draw.c:poulsback_video_prepare ddx-tests needs a test that calls it, over stand-ins for the X server
 coverage src/xorg/poulsback_display.c:crtc_destroy ddx-tests needs a test that calls it, over stand-ins for the X server
 coverage src/xorg/poulsback_display.c:cursor_create ddx-tests needs a test that calls it, over stand-ins for the X server
 coverage src/xorg/poulsback_display.c:edid_blob ddx-tests needs a test that calls it, over stand-ins for the X server
@@ -113,8 +247,6 @@ coverage src/xorg/poulsback_exa.c:ScreenBlockHandler ddx-tests needs a test that
 coverage src/xorg/poulsback_exa.c:ScreenCreateGC ddx-tests needs a test that calls it, over stand-ins for the X server
 coverage src/xorg/poulsback_exa.c:WaitMarker ddx-tests needs a test that calls it, over stand-ins for the X server
 coverage src/xorg/poulsback_exa.c:flush_callback ddx-tests needs a test that calls it, over stand-ins for the X server
-coverage src/xorg/poulsback_exa.c:gx ddx-tests needs a test that calls it, over stand-ins for the X server
-coverage src/xorg/poulsback_exa.c:poulsback_exa_copies ddx-tests needs a test that calls it, over stand-ins for the X server
 coverage src/xorg/poulsback_exa.c:poulsback_exa_cpu_access ddx-tests needs a test that calls it, over stand-ins for the X server
 coverage src/xorg/poulsback_exa.c:poulsback_exa_set_front ddx-tests needs a test that calls it, over stand-ins for the X server
 coverage src/xorg/poulsback_exa.c:poulsback_exa_wrap_front ddx-tests needs a test that calls it, over stand-ins for the X server
@@ -129,24 +261,12 @@ coverage src/xorg/poulsback_present.c:refused ddx-tests needs a test that calls 
 coverage src/xorg/poulsback_render.c:ShapeTrapezoids ddx-tests needs a test that calls it, over stand-ins for the X server
 coverage src/xorg/poulsback_render.c:Trapezoids ddx-tests needs a test that calls it, over stand-ins for the X server
 coverage src/xorg/poulsback_render.c:Triangles ddx-tests needs a test that calls it, over stand-ins for the X server
-coverage src/xorg/poulsback_render.c:band_of ddx-tests needs a test that calls it, over stand-ins for the X server
-coverage src/xorg/poulsback_render.c:band_vertices ddx-tests needs a test that calls it, over stand-ins for the X server
-coverage src/xorg/poulsback_render.c:batch ddx-tests needs a test that calls it, over stand-ins for the X server
-coverage src/xorg/poulsback_render.c:draw_runs ddx-tests needs a test that calls it, over stand-ins for the X server
 coverage src/xorg/poulsback_render.c:fill_region ddx-tests needs a test that calls it, over stand-ins for the X server
-coverage src/xorg/poulsback_render.c:flush_gpu ddx-tests needs a test that calls it, over stand-ins for the X server
-coverage src/xorg/poulsback_render.c:fragment ddx-tests needs a test that calls it, over stand-ins for the X server
-coverage src/xorg/poulsback_render.c:gpu_wins ddx-tests needs a test that calls it, over stand-ins for the X server
-coverage src/xorg/poulsback_render.c:inside ddx-tests needs a test that calls it, over stand-ins for the X server
-coverage src/xorg/poulsback_render.c:inside_of ddx-tests needs a test that calls it, over stand-ins for the X server
-coverage src/xorg/poulsback_render.c:job_target ddx-tests needs a test that calls it, over stand-ins for the X server
 coverage src/xorg/poulsback_render.c:opaque_texels ddx-tests needs a test that calls it, over stand-ins for the X server
 coverage src/xorg/poulsback_render.c:poulsback_render_capture_fb ddx-tests needs a test that calls it, over stand-ins for the X server
 coverage src/xorg/poulsback_render.c:poulsback_render_close ddx-tests needs a test that calls it, over stand-ins for the X server
 coverage src/xorg/poulsback_render.c:poulsback_render_init ddx-tests needs a test that calls it, over stand-ins for the X server
 coverage src/xorg/poulsback_render.c:poulsback_render_screen_init ddx-tests needs a test that calls it, over stand-ins for the X server
-coverage src/xorg/poulsback_render.c:poulsback_render_video ddx-tests needs a test that calls it, over stand-ins for the X server
-coverage src/xorg/poulsback_render.c:render_constant ddx-tests needs a test that calls it, over stand-ins for the X server
 coverage src/xorg/poulsback_render.c:shape_unbounded ddx-tests needs a test that calls it, over stand-ins for the X server
 coverage src/xorg/poulsback_render.c:split_trapezoids ddx-tests needs a test that calls it, over stand-ins for the X server
 coverage src/xorg/poulsback_render.c:staged_copy ddx-tests needs a test that calls it, over stand-ins for the X server
@@ -154,13 +274,7 @@ coverage src/xorg/poulsback_render.c:staged_draw ddx-tests needs a test that cal
 coverage src/xorg/poulsback_render.c:staged_fallback ddx-tests needs a test that calls it, over stand-ins for the X server
 coverage src/xorg/poulsback_render.c:staged_held ddx-tests needs a test that calls it, over stand-ins for the X server
 coverage src/xorg/poulsback_render.c:staged_stage ddx-tests needs a test that calls it, over stand-ins for the X server
-coverage src/xorg/poulsback_render.c:texture ddx-tests needs a test that calls it, over stand-ins for the X server
-coverage src/xorg/poulsback_render.c:twin_operands ddx-tests needs a test that calls it, over stand-ins for the X server
-coverage src/xorg/poulsback_render.c:vertices ddx-tests needs a test that calls it, over stand-ins for the X server
-coverage src/xorg/poulsback_render.c:video_texel ddx-tests needs a test that calls it, over stand-ins for the X server
-coverage src/xorg/poulsback_video.c:GetPortAttribute ddx-tests needs a test that calls it, over stand-ins for the X server
 coverage src/xorg/poulsback_video.c:QueryImageAttributes ddx-tests needs a test that calls it, over stand-ins for the X server
-coverage src/xorg/poulsback_video.c:SetPortAttribute ddx-tests needs a test that calls it, over stand-ins for the X server
 coverage src/xorg/poulsback_video.c:poulsback_video_display_change ddx-tests needs a test that calls it, over stand-ins for the X server
 coverage src/xorg/poulsback_video.c:poulsback_video_enter_vt ddx-tests needs a test that calls it, over stand-ins for the X server
 coverage src/xorg/poulsback_video.c:poulsback_video_forget ddx-tests needs a test that calls it, over stand-ins for the X server

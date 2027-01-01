@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors */
 
-/* SGX interrupt routing between the engine and the stock gma500 handler. The engine sets the host's
+/* SGX interrupt routing between the engine and poulsback_sgx_service. The engine sets the host's
  * event enables and changes them as events move between the host and the microkernel; its handler
  * acknowledges only the events the host owns. */
 #ifndef POULSBACK_ENGINE_IRQ_H
@@ -18,10 +18,10 @@ void sgx535_engine_irq_unlock(unsigned long flags);
 int sgx535_engine_irq_bind_executor_locked(struct drm_device *,
 					   void (*handler)(struct drm_device *, u32, u32));
 void sgx535_engine_irq_unbind_executor_locked(struct drm_device *);
-/* For an event no engine takes: a loss of the source. The caller holds the lock around the stock
+/* For an event no engine takes: a loss of the source. The caller holds the lock around its
  * read and acknowledge. */
 void sgx535_engine_irq_capture_locked(struct drm_device *dev, u32 status1, u32 status2);
-/* True: the engine took the event and owns its acknowledge. False: the stock handler captures and
+/* True: the engine took the event and owns its acknowledge. False: the caller captures and
  * acknowledges it. */
 bool sgx535_engine_irq_route_locked(struct drm_device *, u32, u32);
 #endif

@@ -23,6 +23,30 @@
     "resident.use": {
       "bytes": 5624,
       "sha256": "e29b182f9d693223c0925b76bbca98ec6f45170b73d751ef92813339d49f7abc"
+    },
+    "sgx545/event.pds": {
+      "bytes": 40,
+      "sha256": "1cefc8c0c3c23c8391f703ede365794776de4b53b14861d5040b76ce00b17a91"
+    },
+    "sgx545/launch.pds": {
+      "bytes": 24,
+      "sha256": "1da1cdfa1c535c4e70002fd10f9e2d1ae75157229e5e45fc57fa2863151f0938"
+    },
+    "sgx545/resident-init2.use": {
+      "bytes": 144,
+      "sha256": "ee4ca27fe7b4752136552774a19ec1f25051fe61ece7adc45d7cc47d51290d03"
+    },
+    "sgx545/resident-main.use": {
+      "bytes": 2456,
+      "sha256": "e43c99ad3bf4bb6222bd5a2f4ca0fe14fcfb79485eed22c786d8c8fce5898a0c"
+    },
+    "sgx545/resident.pds": {
+      "bytes": 408,
+      "sha256": "7a979461f3b73013fc4356fc81fc820ecee7199d568e767cd641647392555813"
+    },
+    "sgx545/resident.use": {
+      "bytes": 2712,
+      "sha256": "0b5a4e27451cdb151c745802797f4eac5492982c47d80ac1792409e94d0fa39e"
     }
   },
   "schema": "poulsback-mk-manifest-v1"

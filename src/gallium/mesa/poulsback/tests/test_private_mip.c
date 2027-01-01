@@ -106,6 +106,8 @@ static bool depth_sampling, indices_live;
 static unsigned context_live;
 static bool slice_pipeline;
 static uint32_t pipeline_canonical, pipeline_staging, pipeline_scratch;
+static uint64_t pipeline_raw_address; /* the rendered mip's, and its rows of 2048 texels */
+static unsigned pipeline_mip_rows;
 static unsigned pipeline_stage_jobs, pipeline_raw_jobs, pipeline_raw_done, pipeline_raw_rows;
 /* The last slice's preserve program, the height it was last drawn with, and the raw rows of the mip
  * whose bands are not taken yet. */
@@ -115,7 +117,6 @@ static uint32_t band_height, band_rows_left;
 static uint32_t pipeline_query_mask;
 static int pipeline_frame_error;
 static unsigned pipeline_fail_job;
-static bool pipeline_export_error;
 static int pipeline_alloc_fail = -1;
 /* the refusal of pipeline_alloc_fail ends at the context's wait for its jobs: their storage */
 static bool pipeline_alloc_retire;
@@ -130,6 +131,7 @@ static bool engine_alloc;
 static bool depth_multi;
 static int copy_error;
 static unsigned copy_calls, scratch_allocs;
+static bool no_2d; /* the GPU has no 2D core */
 static bool copy_view_check;
 static bool copy_any; /* a 2D copy of any BOs (pending_clears) */
 static uint32_t copy_view_dst, copy_view_src;
@@ -239,30 +241,32 @@ static unsigned reserved_count, reserved_write_syncs;
 /* The next reservation export (DMA_BUF_IOCTL_EXPORT_SYNC_FILE) fails with this errno. */
 static int sync_export_errno;
 /* The fence system calls: sync-file exports of a job's syncobj (FD_FENCE marks their
- * descriptors), SYNC_IOC_FILE_INFO queries, polls without a timeout and the exports' closes. */
+ * descriptors), SYNC_IOC_FILE_INFO queries, syncobj waits without a timeout, the exports' closes
+ * and CONTEXT_STATUS (JOBS_SENT: the context's 3D and 2D jobs). */
 static bool fd_fence[FD_TABLE];
-static unsigned fence_exports, fence_queries, fence_polls, fence_closes;
+static unsigned fence_exports, fence_queries, fence_looks, fence_closes, fence_asks;
+static uint64_t jobs_sent[2];
 /* While set, a SUBMIT's job runs until a fence wait (pipeline_fence_finish) or the fixture ends
  * it: as the kernel's, it reserves the resource BOs it lists (the multi namespace's) and the
  * engine's depth scratch (JOB_SCRATCH, its last DEPTH BO) when it lists that, and its
  * completion is pending. JOB_LISTED: whether the last job listed JOB_WATCH. */
 static bool jobs_run, job_listed;
-/* The next SUBMIT's job alone runs until a fence wait (pipeline_fence_finish): every sync-file
- * exported of its syncobj (JOB_PENDING_SYNCOBJ) until then, listed in JOB_PENDING_FDS, is
- * pending. */
+/* The next SUBMIT's job alone runs until a fence wait (pipeline_fence_finish): its syncobj
+ * (JOB_PENDING_SYNCOBJ) is pending until then. */
 static bool job_pending_next;
 static uint32_t job_pending_syncobj;
+/* By syncobj: its last job was sent while JOBS_RUN was set and runs until jobs_finish. */
+static bool syncobj_runs[4096];
 /* The first SYNC_IOC_FILE_INFO query after the next fence wait (pipeline_fence_finish) fails with
  * this errno: a reap that reads its jobs right after the context's wait */
 static int wait_query_errno, query_errno;
-static int job_pending_fds[8];
-static unsigned job_pending_count;
 static uint32_t job_watch, job_scratch;
 /* The running jobs complete: their reservations end and their fences are done. */
 static void jobs_finish(void)
 {
     reserved_count = 0;
     memset(fd_pending, 0, sizeof(fd_pending));
+    memset(syncobj_runs, 0, sizeof(syncobj_runs));
 }
 static bool is_reserved(uint32_t handle)
 {
@@ -311,10 +315,33 @@ int drmGetNodeTypeFromFd(int fd)
     return kms_fixture_mode || video_kms ? DRM_NODE_PRIMARY : -1;
 }
 
+/* A job is sent: never with the syncobj of one that still runs, whose fence reads it. */
+static void job_sent(bool twod, uint32_t syncobj)
+{
+    CHECK(syncobj < ARRAY_SIZE(syncobj_runs) && syncobj != job_pending_syncobj &&
+          !syncobj_runs[syncobj]);
+    jobs_sent[twod]++;
+    syncobj_runs[syncobj] = jobs_run;
+    if (job_pending_next)
+        job_pending_syncobj = syncobj, job_pending_next = false;
+}
+/* Whether SYNCOBJ's job still runs; an error, of the job or of its status' query, has ended it. */
+static bool job_runs(uint32_t syncobj)
+{
+    if (syncobj == job_pending_syncobj || syncobj_runs[syncobj])
+        return true;
+    return !kms_fence_status && !kms_fence_query_error && (slot_pending || slot_busy);
+}
 int drmIoctl(int fd, unsigned long request, void *arg)
 {
     CHECK(fd >= 0);
     switch (request) {
+    case DRM_IOCTL_PB_GPU_INFO: {
+        struct poulsback_gpu_info *gpu = arg;
+        gpu->core_id = POULSBACK_GPU_CORE_SGX535;
+        gpu->caps = POULSBACK_GPU_CAP_ENGINE | (no_2d ? 0 : POULSBACK_GPU_CAP_2D);
+        return 0;
+    }
     case DRM_IOCTL_PB_DISPLAY_INFO:
         if (kms_fixture_mode && !kms_display_dark) {
             struct poulsback_display_info *info = arg;
@@ -514,7 +541,7 @@ int drmIoctl(int fd, unsigned long request, void *arg)
         struct poulsback_bo_code_write *w = arg;
         CHECK(engine_live && w->handle >= ENGINE_HANDLE && w->handle < MULTI_HANDLE);
         code_writes++;
-        const int refused = code_write_model(w, NULL, UINT64_C(0x80000));
+        const int refused = code_write_model(&poulsback_code_sgx535, w, NULL, UINT64_C(0x80000));
         CHECK(!refused);
         return 0;
     }
@@ -682,8 +709,7 @@ int drmIoctl(int fd, unsigned long request, void *arg)
             }
         }
         frame_submits++;
-        if (job_pending_next)
-            job_pending_syncobj = job->out_syncobj, job_pending_next = false;
+        job_sent(false, job->out_syncobj);
         submit_syncobjs[0] = MIN2(submit_syncobjs[0], job->out_syncobj);
         submit_syncobjs[1] = MAX2(submit_syncobjs[1], job->out_syncobj);
         if (slice_pipeline) {
@@ -691,8 +717,10 @@ int drmIoctl(int fd, unsigned long request, void *arg)
             bool canonical = false, staging = false, scratch = false;
             for (unsigned i = 0; i < job->bo_count; i++) {
                 if (bos[i].handle == pipeline_canonical) {
-                    CHECK(!bos[i].flags);
+                    /* without a 2D core the raw jobs write the volume itself */
+                    CHECK(!bos[i].flags || (no_2d && bos[i].flags == POULSBACK_SUBMIT_BO_WRITE));
                     canonical = true;
+                    scratch |= bos[i].flags != 0;
                 }
                 if (bos[i].handle == pipeline_staging) {
                     staging = true;
@@ -707,7 +735,8 @@ int drmIoctl(int fd, unsigned long request, void *arg)
             CHECK(staging);
             pipeline_query_mask |= job->query_mask;
             if (scratch) {
-                CHECK(canonical && job->continuation);
+                /* in place a mip under one texture row of 32 texels cannot be sampled as rows */
+                CHECK(canonical && (job->continuation || (no_2d && job->width < 32)));
                 CHECK(!job->query_mask);
                 pipeline_raw_jobs++;
             }
@@ -725,10 +754,26 @@ int drmIoctl(int fd, unsigned long request, void *arg)
         }
         return 0;
     }
+    case DRM_IOCTL_PB_CONTEXT_STATUS: {
+        struct poulsback_context_status *status = arg;
+        CHECK(status->abi == POULSBACK_EXEC_ABI && status->context == 200 && context_live &&
+              engine_features & POULSBACK_BO_FEATURE_CONTEXT_STATUS);
+        fence_asks++;
+        status->error = MIN2(kms_fence_status, 0);
+        if (!reserved_count)
+            status->done_3d = jobs_sent[0], status->done_2d = jobs_sent[1];
+        return 0;
+    }
     case DRM_IOCTL_SYNCOBJ_WAIT: {
         const struct drm_syncobj_wait *wait = arg;
+        CHECK(wait->count_handles == 1);
+        if (!wait->timeout_nsec) {
+            fence_looks++;
+            errno = ETIME;
+            return job_runs(*(const uint32_t *)(uintptr_t)wait->handles) ? -1 : 0;
+        }
         /* one wait without a deadline, only for a job that ends (a running one would block) */
-        CHECK(wait->count_handles == 1 && wait->timeout_nsec == INT64_MAX && slot_pending);
+        CHECK(wait->timeout_nsec == INT64_MAX && slot_pending);
         slot_pending = false;
         slot_waits++;
         return 0;
@@ -736,16 +781,7 @@ int drmIoctl(int fd, unsigned long request, void *arg)
     case DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD: {
         struct drm_syncobj_handle *h = arg;
         CHECK(h->flags == DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE);
-        if (slice_pipeline && pipeline_export_error) {
-            errno = EMFILE;
-            return -1;
-        }
-        const bool job_pending = job_pending_syncobj && h->handle == job_pending_syncobj;
-        h->fd = fd_names(fcntl(fd, F_DUPFD_CLOEXEC, 0), 0, jobs_run);
-        if (job_pending) {
-            CHECK(job_pending_count < ARRAY_SIZE(job_pending_fds));
-            job_pending_fds[job_pending_count++] = h->fd;
-        }
+        h->fd = fd_names(fcntl(fd, F_DUPFD_CLOEXEC, 0), 0, false);
         CHECK(h->fd >= 0);
         fence_exports++;
         if (h->fd < FD_TABLE)
@@ -757,8 +793,8 @@ int drmIoctl(int fd, unsigned long request, void *arg)
         const struct poulsback_submit_bo *bos = (void *)(uintptr_t)job->bos;
         const struct poulsback_2d_surface *surfaces = (void *)(uintptr_t)job->surfaces;
         const struct poulsback_2d_op *op = (void *)(uintptr_t)job->ops;
-        CHECK(job->abi == POULSBACK_EXEC_ABI && job->context == 200 && job->op_count == 1 &&
-              job->out_syncobj);
+        CHECK(!no_2d && job->abi == POULSBACK_EXEC_ABI && job->context == 200 &&
+              job->op_count == 1 && job->out_syncobj);
         if (slice_pipeline) {
             CHECK(job->bo_count == 2 && job->surface_count == 2 &&
                   bos[0].handle == pipeline_canonical && bos[1].handle == pipeline_scratch);
@@ -809,12 +845,7 @@ int drmIoctl(int fd, unsigned long request, void *arg)
                   op->rect.height == 8 && op->src_x == 1 && op->src_y == 2);
         }
         copy_calls++;
-        /* this copy runs until the pending list is cleared; a later copy on its syncobj exports
-         * sync-files of its own */
-        if (job_pending_next)
-            job_pending_syncobj = job->out_syncobj, job_pending_next = false;
-        else if (job->out_syncobj == job_pending_syncobj)
-            job_pending_syncobj = 0;
+        job_sent(true, job->out_syncobj);
         if (copy_error) {
             errno = copy_error;
             return -1;
@@ -826,6 +857,7 @@ int drmIoctl(int fd, unsigned long request, void *arg)
         CHECK(depth_sampling && (slice_pipeline || !context_live) &&
               context->abi == POULSBACK_EXEC_ABI && !context->flags);
         context_live++;
+        memset(jobs_sent, 0, sizeof(jobs_sent));
         context->handle = 200;
         return 0;
     }
@@ -868,21 +900,24 @@ __wrap_poulsback_fragment_draw(struct poulsback_fragment *f,
     return NULL;
 }
 
-struct poulsback_fragment *__real_poulsback_fragment_create_slice(uint32_t px, uint32_t py,
+struct poulsback_fragment *__real_poulsback_fragment_create_slice(enum sgx_use_core core,
+                                                                  uint32_t px, uint32_t py,
                                                                   uint32_t pz, uint32_t width,
                                                                   uint32_t height, uint32_t slice,
                                                                   bool preserve);
-struct poulsback_fragment *__wrap_poulsback_fragment_create_slice(uint32_t px, uint32_t py,
+struct poulsback_fragment *__wrap_poulsback_fragment_create_slice(enum sgx_use_core core,
+                                                                  uint32_t px, uint32_t py,
                                                                   uint32_t pz, uint32_t width,
                                                                   uint32_t height, uint32_t slice,
                                                                   bool preserve);
-struct poulsback_fragment *__wrap_poulsback_fragment_create_slice(uint32_t px, uint32_t py,
+struct poulsback_fragment *__wrap_poulsback_fragment_create_slice(enum sgx_use_core core,
+                                                                  uint32_t px, uint32_t py,
                                                                   uint32_t pz, uint32_t width,
                                                                   uint32_t height, uint32_t slice,
                                                                   bool preserve)
 {
     struct poulsback_fragment *f =
-        __real_poulsback_fragment_create_slice(px, py, pz, width, height, slice, preserve);
+        __real_poulsback_fragment_create_slice(core, px, py, pz, width, height, slice, preserve);
     if (preserve) {
         band_program = f;
         band_rows_left = MAX2(px * py * pz / 2048u, 1u);
@@ -895,15 +930,16 @@ static bool words_refused;
 enum sgx535_texture_status __real_sgx535_texture_words(const struct sgx535_texture_layout *,
                                                        const struct sgx535_texture_sampler *,
                                                        const struct sgx535_texture_view *, uint32_t,
-                                                       uint32_t[3]);
+                                                       struct sgx_texture_words *);
 enum sgx535_texture_status __wrap_sgx535_texture_words(const struct sgx535_texture_layout *,
                                                        const struct sgx535_texture_sampler *,
                                                        const struct sgx535_texture_view *, uint32_t,
-                                                       uint32_t[3]);
+                                                       struct sgx_texture_words *);
 enum sgx535_texture_status __wrap_sgx535_texture_words(const struct sgx535_texture_layout *layout,
                                                        const struct sgx535_texture_sampler *sampler,
                                                        const struct sgx535_texture_view *view,
-                                                       uint32_t address, uint32_t words[3])
+                                                       uint32_t address,
+                                                       struct sgx_texture_words *words)
 {
     if (!words_refused)
         return __real_sgx535_texture_words(layout, sampler, view, address, words);
@@ -997,34 +1033,14 @@ int drmPrimeHandleToFD(int fd, uint32_t handle, uint32_t flags, int *out)
     return *out < 0 ? -1 : 0;
 }
 
-/* A sync-file's status: a pending reservation is asked about only while a fixture reserves BOs */
+/* A sync-file's status: a pending reservation is asked about only while a fixture reserves BOs. A
+ * job's is exported once the job has ended. */
 static int fence_status(int fd)
 {
-    for (unsigned i = 0; i < job_pending_count; i++)
-        if (job_pending_fds[i] == fd)
-            return 0;
     return reserved_count && fd < FD_TABLE && fd_pending[fd] ? 0
            : kms_fence_status                                ? kms_fence_status
            : slot_pending || slot_busy                       ? 0
                                                              : 1;
-}
-/* A poll without a timeout answers as SYNC_IOC_FILE_INFO does: a pending fence is not readable,
- * a query error is an error event. A wait (a timeout) is the system call's. */
-int poll(struct pollfd *fds, nfds_t count, int timeout)
-{
-    int ready = 0;
-    if (timeout) {
-        const struct timespec t = {timeout / 1000, (long)(timeout % 1000) * 1000000};
-        return ppoll(fds, count, timeout < 0 ? NULL : &t, NULL);
-    }
-    fence_polls++;
-    for (nfds_t i = 0; i < count; i++) {
-        fds[i].revents = kms_fence_query_error     ? POLLERR
-                         : fence_status(fds[i].fd) ? (short)(fds[i].events & POLLIN)
-                                                   : 0;
-        ready += !!fds[i].revents;
-    }
-    return ready;
 }
 /* An export's close is counted; every close is the system call's. */
 int close(int fd)
@@ -1271,7 +1287,7 @@ static void user_swizzle_forms(struct pipe_screen *screen)
                                         .array_size = 1,
                                         .bind = PIPE_BIND_SAMPLER_VIEW};
         struct sgx535_texture_layout layout;
-        CHECK(poulsback_texture_layout(&t, &layout));
+        CHECK(poulsback_texture_layout(SGX_USE_SGX535, &t, &layout));
         expected_bytes = ((uint64_t)layout.size + 4095u) & ~UINT64_C(4095);
         struct pipe_resource *resource = screen->resource_create(screen, &t);
         CHECK(resource && live_bytes == expected_bytes);
@@ -1381,13 +1397,13 @@ static void private_x8_chain(struct pipe_screen *screen, const struct pipe_resou
     for (unsigned trilinear = 0; trilinear < 2; trilinear++) {
         chain_draw_words(screen, resource, PIPE_FORMAT_B8G8R8A8_UNORM, trilinear,
                          &drawn[1][trilinear]);
-        CHECK(!memcmp(drawn[0][trilinear].words, drawn[1][trilinear].words,
+        CHECK(!memcmp(&drawn[0][trilinear].words, &drawn[1][trilinear].words,
                       sizeof(drawn[0][trilinear].words)) &&
-              !memcmp(drawn[0][trilinear].lod_words, drawn[1][trilinear].lod_words,
+              !memcmp(&drawn[0][trilinear].lod_words, &drawn[1][trilinear].lod_words,
                       sizeof(drawn[0][trilinear].lod_words)) &&
-              (drawn[0][trilinear].words[1] >> 24 & 0x1fu) == SGX535_TEXFORMAT_B8G8R8A8 &&
-              (drawn[0][trilinear].words[1] >> 29) == SGX535_TEXTYPE_2D &&
-              drawn[0][trilinear].words[2] == GPU_VA);
+              (drawn[0][trilinear].words.word[1] >> 24 & 0x1fu) == SGX535_TEXFORMAT_B8G8R8A8 &&
+              (drawn[0][trilinear].words.word[1] >> 29) == SGX535_TEXTYPE_2D &&
+              drawn[0][trilinear].words.word[2] == GPU_VA);
     }
     pipe_resource_reference(&resource, NULL);
     CHECK(!live_bytes);
@@ -1427,11 +1443,11 @@ static void private_srgb_chain(struct pipe_screen *screen, const struct pipe_res
         CHECK(!memcmp(&srgb, &a8_layout, sizeof(srgb)));
         for (unsigned trilinear = 0; trilinear < 2; trilinear++) {
             chain_draw_words(screen, resource, formats[f], trilinear, &drawn);
-            CHECK(drawn.words[0] == (unorm[trilinear].words[0] | UINT32_C(1) << 27) &&
-                  !(unorm[trilinear].words[0] >> 27 & 1u) &&
-                  drawn.words[1] == unorm[trilinear].words[1] &&
-                  drawn.words[2] == unorm[trilinear].words[2] && drawn.words[2] == GPU_VA &&
-                  drawn.form.result == SGX535_FS_RESULT_U16X4 &&
+            CHECK(drawn.words.word[0] == (unorm[trilinear].words.word[0] | UINT32_C(1) << 27) &&
+                  !(unorm[trilinear].words.word[0] >> 27 & 1u) &&
+                  drawn.words.word[1] == unorm[trilinear].words.word[1] &&
+                  drawn.words.word[2] == unorm[trilinear].words.word[2] &&
+                  drawn.words.word[2] == GPU_VA && drawn.form.result == SGX535_FS_RESULT_U16X4 &&
                   drawn.form.storage == SGX535_FS_RESULT_U8X4 &&
                   drawn.form.decode == SGX535_FS_DECODE_NONE && !drawn.form.lod_select);
         }
@@ -1525,9 +1541,9 @@ static void offsets(struct pipe_resource *resource)
     CHECK(!poulsback_resource_storage_size(resource, &storage_size) && storage_size == BO_BYTES);
     const struct sgx535_texture_sampler sampler = {0};
     const struct sgx535_texture_view view = {.first_level = 11, .last_level = 11};
-    uint32_t words[3];
-    CHECK(sgx535_texture_words(&layout, &sampler, &view, GPU_VA, words) == SGX535_TEXTURE_OK);
-    CHECK(words[2] == UINT32_C(0xd1556550) && words[2] - GPU_VA + 4 <= BO_BYTES);
+    struct sgx_texture_words words;
+    CHECK(sgx535_texture_words(&layout, &sampler, &view, GPU_VA, &words) == SGX535_TEXTURE_OK);
+    CHECK(words.word[2] == UINT32_C(0xd1556550) && words.word[2] - GPU_VA + 4 <= BO_BYTES);
 }
 
 /* The samplers a padded cube meets and what each takes (sgx535_fs_padded), on form 3, one level,
@@ -1600,7 +1616,7 @@ static void view_forms(int fd)
                                                             : 0,
                                   .bind = PIPE_BIND_SAMPLER_VIEW};
         struct sgx535_texture_layout layout;
-        CHECK(poulsback_texture_layout(&t, &layout));
+        CHECK(poulsback_texture_layout(SGX_USE_SGX535, &t, &layout));
         expected_bytes = ((uint64_t)layout.size + 4095u) & ~UINT64_C(4095);
         CHECK(!poulsback_resource_domain_create(&screen, fd, &domain));
         struct pipe_resource *r = screen.resource_create(&screen, &t);
@@ -1667,7 +1683,7 @@ static void view_forms(int fd)
             const char *why = NULL;
             CHECK(!poulsback_context_textures_capture(&c, MESA_SHADER_FRAGMENT, 1, 0, &sample, &why,
                                                       &capture));
-            CHECK((sample.words[1] >> 29) == SGX535_TEXTYPE_CEM && !sample.form.wrap[0] &&
+            CHECK((sample.words.word[1] >> 29) == SGX535_TEXTYPE_CEM && !sample.form.wrap[0] &&
                   !sample.form.wrap[1] && !sample.form.wrap[2]);
             if (padded) {
                 /* a padded cube's USE form and the level sizes it reads: the words are the
@@ -1676,7 +1692,7 @@ static void view_forms(int fd)
                 CHECK(sample.form.padded_cube ==
                           (form == 4 ? SGX535_FS_PADDED_CHAIN : SGX535_FS_PADDED_REMAP) &&
                       sample.form.padded_levels == levels &&
-                      (sample.words[1] & 0xfffffu) == (4u << 16 | 4u));
+                      (sample.words.word[1] & 0xfffffu) == (4u << 16 | 4u));
                 for (unsigned l = 0; l < levels; l++) {
                     const float size = (float)(15u >> l), two_over = 2.0f / (float)(16u >> l);
                     CHECK(!memcmp(&sample.cube_scale[l][0], &size, 4) &&
@@ -1729,7 +1745,7 @@ static void view_forms(int fd)
                           ? !sample.form.padded_cube
                           : sample.form.padded_cube == SGX535_FS_PADDED_POT_CHAIN &&
                                 !sample.form.padded_levels && sample.form.padded_min == (k == 2) &&
-                                (sample.words[0] >> 21 & 63u) == 31u + (int)(8.0f * held[k]) &&
+                                (sample.words.word[0] >> 21 & 63u) == 31u + (int)(8.0f * held[k]) &&
                                 !memcmp(sample.lod, lod, sizeof(lod)));
                 /* log2 of half the 32 texels of a side */
                 uint32_t half_size = 0;
@@ -1795,11 +1811,11 @@ static void view_forms(int fd)
                     CHECK(!rc && sample.form.padded_cube == SGX535_FS_PADDED_POT_BASE &&
                           sample.form.padded_levels == levels &&
                           sample.form.padded_first == firsts[k] &&
-                          (sample.words[0] >> 17 & 15u) == 6u &&
-                          (sample.words[0] >> 21 & 63u) == 31u &&
-                          (sample.words[0] >> 9 & 1u) == (k == 5) &&
-                          (sample.words[1] & 0xffffu) == 5u &&
-                          (sample.words[1] >> 16 & 15u) == 5u &&
+                          (sample.words.word[0] >> 17 & 15u) == 6u &&
+                          (sample.words.word[0] >> 21 & 63u) == 31u &&
+                          (sample.words.word[0] >> 9 & 1u) == (k == 5) &&
+                          (sample.words.word[1] & 0xffffu) == 5u &&
+                          (sample.words.word[1] >> 16 & 15u) == 5u &&
                           !memcmp(sample.lod, lod, sizeof(lod)));
                     /* the size that gradients of the program's own are measured in is the first
                      * level's, from which their LOD counts; USE's own lambda has level 0's */
@@ -1877,7 +1893,7 @@ static unsigned depth_filter_capture(struct poulsback_context *c, struct pipe_re
     static const unsigned forms[] = {SGX535_FS_WRAP_REPEAT, SGX535_FS_WRAP_MIRRORED,
                                      SGX535_FS_WRAP_HW, SGX535_FS_WRAP_CLAMP,
                                      SGX535_FS_WRAP_BORDER};
-    uint32_t nearest_words[3] = {0};
+    struct sgx_texture_words nearest_words = {0};
     unsigned captured = 0;
     /* each filter pair uncompared, then compared (shadow2D); two different filters are a chain's of
      * one level, whose LOD chooses (fs_emit.c chain_levels_texture) */
@@ -1918,7 +1934,7 @@ static unsigned depth_filter_capture(struct poulsback_context *c, struct pipe_re
                         lod[4] = {0.0f, 0.0f, 15.0f, c->base.screen->caps.max_texture_lod_bias};
             CHECK(sample.form.depth_min_linear == min_linear &&
                   sample.form.depth_mag_linear == mag_linear && sample.form.depth_mip == 1u &&
-                  !memcmp(sample.level_words[0][0], sample.words, sizeof(sample.words)) &&
+                  !memcmp(&sample.level_words[0][0], &sample.words, sizeof(sample.words)) &&
                   !memcmp(sample.level_size[0], size, sizeof(size)) &&
                   !memcmp(sample.lod, lod, sizeof(lod)));
         }
@@ -1931,9 +1947,9 @@ static unsigned depth_filter_capture(struct poulsback_context *c, struct pipe_re
         CHECK(!memcmp(sample.border, (uint32_t[4]){border, border, border, 0x3f800000u},
                       sizeof(sample.border)));
         if (linear)
-            CHECK(!memcmp(sample.words, nearest_words, sizeof(nearest_words)));
+            CHECK(!memcmp(&sample.words, &nearest_words, sizeof(nearest_words)));
         else
-            memcpy(nearest_words, sample.words, sizeof(nearest_words));
+            nearest_words = sample.words;
         CHECK(!poulsback_context_texture_capture_release(&cap) && r->reference.count == refs);
         CHECK(!poulsback_sampler_states_bind(c->samplers, MESA_SHADER_FRAGMENT, 0, 1, NULL));
         CHECK(!poulsback_sampler_state_delete(c->samplers, state));
@@ -2091,7 +2107,7 @@ static void lod_bias_clamp(int fd)
                                         .bind = PIPE_BIND_SAMPLER_VIEW};
     struct sgx535_texture_layout layout;
     uint32_t bytes;
-    CHECK(poulsback_texture_layout(&description, &layout) &&
+    CHECK(poulsback_texture_layout(SGX_USE_SGX535, &description, &layout) &&
           poulsback_texture_storage_bytes(&layout, &bytes));
     expected_bytes = (bytes + 4095u) & ~UINT64_C(4095);
     CHECK(!poulsback_resource_domain_create(&screen, fd, &domain));
@@ -2125,7 +2141,7 @@ static void lod_bias_clamp(int fd)
         CHECK(!poulsback_sampler_views_bind(c.samplers, MESA_SHADER_FRAGMENT, 0, 1, 0, &view));
         CHECK(!poulsback_context_textures_capture(&c, MESA_SHADER_FRAGMENT, 1, 0, &sample, &why,
                                                   &capture));
-        CHECK((sample.words[0] >> 21 & 63u) == field[k]);
+        CHECK((sample.words.word[0] >> 21 & 63u) == field[k]);
         CHECK(!poulsback_context_texture_capture_release(&capture));
         /* the unit's kept words, into memory with other contents: a form without levels of its own
          * is written up to them, and no further */
@@ -2136,7 +2152,7 @@ static void lod_bias_clamp(int fd)
         CHECK(!poulsback_context_textures_capture(&c, MESA_SHADER_FRAGMENT, 1, 0, &again, &why,
                                                   &capture));
         CHECK(bytes_of == offsetof(struct poulsback_fragment_texture, level_words) &&
-              !memcmp(&again, &sample, bytes_of) && again.level_words[0][0][0] == 0xa5a5a5a5u);
+              !memcmp(&again, &sample, bytes_of) && again.level_words[0][0].word[0] == 0xa5a5a5a5u);
         CHECK(!poulsback_context_texture_capture_release(&capture));
         CHECK(!poulsback_sampler_views_bind(c.samplers, MESA_SHADER_FRAGMENT, 0, 0, 1, NULL));
         pipe_sampler_view_reference(&view, NULL);
@@ -2189,7 +2205,7 @@ static void color_lod_views_of(int fd, enum pipe_format format)
                               .bind = PIPE_BIND_SAMPLER_VIEW};
     struct sgx535_texture_layout layout;
     uint32_t bytes;
-    CHECK(poulsback_texture_layout(&d, &layout) &&
+    CHECK(poulsback_texture_layout(SGX_USE_SGX535, &d, &layout) &&
           poulsback_texture_storage_bytes(&layout, &bytes));
     expected_bytes = (bytes + 4095u) & ~UINT64_C(4095);
     CHECK(!poulsback_resource_domain_create(&screen, fd, &domain));
@@ -2234,16 +2250,16 @@ static void color_lod_views_of(int fd, enum pipe_format format)
         CHECK(sample.lod_rebase ==
               (cases[k].min >= 1.0f || (cases[k].min == .75f && !cases[k].form) ? 1u : 0u));
         if (cases[k].form) {
-            CHECK(sample.lod_words[2] == GPU_VA + layout.level_offset[cases[k].first]);
-            CHECK((sample.lod_words[0] >> 9 & 1u) == !cases[k].nearest);
-            CHECK((sample.lod_words[0] >> 21 & 63u) == 31u);
+            CHECK(sample.lod_words.word[2] == GPU_VA + layout.level_offset[cases[k].first]);
+            CHECK((sample.lod_words.word[0] >> 9 & 1u) == !cases[k].nearest);
+            CHECK((sample.lod_words.word[0] >> 21 & 63u) == 31u);
             CHECK(!memcmp(&sample.lod[1], &cases[k].min, sizeof(float)) &&
                   !memcmp(&sample.lod[2], &cases[k].max, sizeof(float)));
             if (k == 1)
-                CHECK(sample.words[2] == GPU_VA + layout.level_offset[1]);
+                CHECK(sample.words.word[2] == GPU_VA + layout.level_offset[1]);
             if (k == 2)
-                CHECK((sample.words[0] >> 17 & 15u) == 0u &&
-                      (sample.lod_words[0] >> 17 & 15u) != 0u);
+                CHECK((sample.words.word[0] >> 17 & 15u) == 0u &&
+                      (sample.lod_words.word[0] >> 17 & 15u) != 0u);
         }
         CHECK(!poulsback_context_texture_capture_release(&capture));
         CHECK(!poulsback_sampler_views_bind(c.samplers, MESA_SHADER_FRAGMENT, 0, 0, 1, NULL));
@@ -2338,7 +2354,7 @@ static void texture_words_key(int fd)
         struct poulsback_fragment_texture sample = {0};
         struct poulsback_texture_capture cap = {0};
         const char *why = NULL;
-        other.kept.t.words[0] ^= 1u;
+        other.kept.t.words.word[0] ^= 1u;
         if (!first && !same)
             ((unsigned char *)&other)[parts[i - 1u]] ^= 1u;
         if (!first)
@@ -2499,7 +2515,7 @@ static void stride_mip_linear_capture(int fd)
                                     .bind = PIPE_BIND_SAMPLER_VIEW};
     struct sgx535_texture_layout layout, pot_layout;
     uint32_t bytes;
-    CHECK(poulsback_texture_layout(&d, &layout) &&
+    CHECK(poulsback_texture_layout(SGX_USE_SGX535, &d, &layout) &&
           poulsback_texture_storage_bytes(&layout, &bytes));
     CHECK(sgx535_texture_layout_init(&pot_layout, SGX535_TEXTURE_2D, SGX535_TEXEL_B8G8R8A8_UNORM,
                                      128, 128, 1, 7, false) == SGX535_TEXTURE_OK);
@@ -2569,7 +2585,7 @@ static void stride_mip_linear_capture(int fd)
         if (single) {
             CHECK(!sample.form.stride_mip_linear && !sample.form.linear &&
                   !sample.form.stride_levels &&
-                  sample.words[2] == canonical_va + layout.level_offset[native_level]);
+                  sample.words.word[2] == canonical_va + layout.level_offset[native_level]);
             struct poulsback_texture_capture vcap = {0};
             struct poulsback_fragment_texture vertex[SGX535_VERTEX_SAMPLERS] = {{{0}}};
             CHECK(!poulsback_sampler_states_bind(c.samplers, MESA_SHADER_VERTEX, 0, 1, &state));
@@ -2577,8 +2593,8 @@ static void stride_mip_linear_capture(int fd)
             CHECK(!poulsback_context_textures_capture(&c, MESA_SHADER_VERTEX, 1, 0, vertex, &why,
                                                       &vcap));
             /* the same level, its size and format (the words before them name the mip levels) */
-            CHECK(vcap.count == 1 &&
-                  !memcmp(&vertex[0].words[1], &sample.words[1], 2u * sizeof(sample.words[1])));
+            CHECK(vcap.count == 1 && !memcmp(&vertex[0].words.word[1], &sample.words.word[1],
+                                             2u * sizeof(sample.words.word[1])));
             CHECK(!poulsback_context_texture_capture_release(&vcap));
             CHECK(!poulsback_sampler_views_bind(c.samplers, MESA_SHADER_VERTEX, 0, 0, 1, NULL));
             CHECK(!poulsback_sampler_states_bind(c.samplers, MESA_SHADER_VERTEX, 0, 1, NULL));
@@ -2595,23 +2611,25 @@ static void stride_mip_linear_capture(int fd)
                   sample.form.container_unit_lod ==
                       (scenario == 0 || scenario == 9 ? 3u : 0u) && /* clamps leave it whole */
                   !memcmp(sample.lod, lod, sizeof(lod)) &&
-                  (sample.words[1] >> 29) == SGX535_TEXTYPE_2D &&
-                  sample.words[2] == pot_va + pot_layout.level_offset[first] && capture.shadow[0] &&
-                  c.texture_unit[0].kept.shadow && (sample.words[0] >> 21 & 63u) == 31u);
+                  (sample.words.word[1] >> 29) == SGX535_TEXTYPE_2D &&
+                  sample.words.word[2] == pot_va + pot_layout.level_offset[first] &&
+                  capture.shadow[0] && c.texture_unit[0].kept.shadow &&
+                  (sample.words.word[0] >> 21 & 63u) == 31u);
             /* MIPMAPCLAMP (20:17) of the whole chain under a fractional MAX_LOD: USE's lambda
              * clamps it (to 2.5), not a view cut at level 2 */
             if (scenario == 0)
-                whole_clamp = sample.words[0] >> 17 & 15u, clamped = sample.words[0];
+                whole_clamp = sample.words.word[0] >> 17 & 15u, clamped = sample.words.word[0];
             /* the unit wraps S, whose 128 texels are the level's (REPEAT is mode 0) */
-            CHECK(scenario != 9 || sample.words[0] == (clamped & ~(7u << 6)));
-            CHECK(scenario != 8 || (sample.words[0] >> 17 & 15u) == whole_clamp);
+            CHECK(scenario != 9 || sample.words.word[0] == (clamped & ~(7u << 6)));
+            CHECK(scenario != 8 || (sample.words.word[0] >> 17 & 15u) == whole_clamp);
         } else {
             /* a filtered read resamples the chain's shadow, for good: its unit LOD a bias of
              * log2(P/N) below GL's */
             CHECK(!sample.form.stride_mip_linear && !sample.form.linear &&
                   !sample.form.stride_levels && sample.form.apron != SGX535_FS_APRON_CONTAINER &&
-                  (sample.words[1] >> 29) == SGX535_TEXTYPE_2D && capture.shadow[0] &&
-                  c.texture_unit[0].kept.shadow && (sample.words[0] >> 21 & 63u) == 31u + first);
+                  (sample.words.word[1] >> 29) == SGX535_TEXTYPE_2D && capture.shadow[0] &&
+                  c.texture_unit[0].kept.shadow &&
+                  (sample.words.word[0] >> 21 & 63u) == 31u + first);
         }
         /* a draw within one period reads the kept container by the unit's own words: only at the
          * unit's LOD, for the bound sampler, and never on an axis that USE mirrors */
@@ -2625,7 +2643,7 @@ static void stride_mip_linear_capture(int fd)
             CHECK(poulsback_context_container_direct(&direct) == (!single && !spatial));
             if (kept) {
                 CHECK(!memcmp(kept, &sample, sizeof(sample)));
-                CHECK(!memcmp(direct.words, sample.words, sizeof(sample.words)) &&
+                CHECK(!memcmp(&direct.words, &sample.words, sizeof(sample.words)) &&
                       direct.form.apron == SGX535_FS_APRON_NONE &&
                       !direct.form.container_unit_lod && !direct.form.wrap[0] &&
                       !direct.form.wrap[1]);
@@ -2715,7 +2733,7 @@ static void stride_mip_linear_capture(int fd)
         CHECK(!poulsback_context_textures_capture(&c, MESA_SHADER_FRAGMENT, 1, 0, &sample, &why,
                                                   &cap));
         CHECK(cap.count == 1 && cap.shadow[0] &&
-              sample.words[2] ==
+              sample.words.word[2] ==
                   GPU_VA + UINT64_C(0x400000) * (1 + changed_bo) + pot_layout.level_offset[0]);
         CHECK(!poulsback_context_texture_capture_release(&cap));
 
@@ -2783,13 +2801,13 @@ static void stride_mip_linear_capture(int fd)
         CHECK(!poulsback_context_textures_capture(&c, MESA_SHADER_FRAGMENT, 1, 0, &sample, &why,
                                                   &cap));
         CHECK(!poulsback_context_texture_capture_release(&cap));
-        const uint32_t moved = sample.words[2] + 0x10000u;
+        const uint32_t moved = sample.words.word[2] + 0x10000u;
         for (unsigned i = 0; i < POULSBACK_TEXTURE_CACHE_SIZE; i++) {
             c.texture_cache[i].kept.va += 0x10000u;
-            c.texture_cache[i].kept.t.words[2] = moved;
+            c.texture_cache[i].kept.t.words.word[2] = moved;
         }
         c.texture_unit[0].kept.va += 0x10000u;
-        c.texture_unit[0].kept.t.words[2] = moved;
+        c.texture_unit[0].kept.t.words.word[2] = moved;
         cap = (struct poulsback_texture_capture){0};
         struct poulsback_fragment_texture again = {0};
         CHECK(!poulsback_context_textures_capture(&c, MESA_SHADER_FRAGMENT, 1, 0, &again, &why,
@@ -2866,7 +2884,7 @@ static void stride_mip_linear_capture(int fd)
         const float expected_lod[] = {sampler.lod_bias, sampler.min_lod, sampler.max_lod, 3.875f};
         CHECK(!memcmp(sample.lod, expected_lod, sizeof(expected_lod)));
         for (unsigned level = first; level <= 7; level++) {
-            const uint32_t *words = sample.level_words[level - first][0];
+            const uint32_t *words = sample.level_words[level - first][0].word;
             CHECK(words[2] == canonical_va + layout.level_offset[level]);
             if (spatial) {
                 const float dims[] = {(float)MAX2(128u >> level, 1u),
@@ -2914,7 +2932,7 @@ static void stride_mip_linear_capture(int fd)
         CHECK(!poulsback_sampler_views_bind(c.samplers, MESA_SHADER_FRAGMENT, 0, 1, 0, &view));
         CHECK(!poulsback_context_textures_capture(&c, MESA_SHADER_FRAGMENT, 1, 0, &sample, &why,
                                                   &capture));
-        CHECK(capture.count == 1 && capture.shadow[0] && (sample.words[0] >> 21 & 63u) == 28u);
+        CHECK(capture.count == 1 && capture.shadow[0] && (sample.words.word[0] >> 21 & 63u) == 28u);
         /* a LOD of the read's own is no longer on the copy than on the texture */
         CHECK(sample.lod_copy == 3u);
         CHECK(!poulsback_context_texture_capture_release(&capture));
@@ -3038,7 +3056,7 @@ static void held_read(const struct poulsback_fragment_texture *t, unsigned first
             CHECK(poulsback_fragment_texture_constant(t, 1, k->kind, k->value, &sim.sa[c]));
         /* the model knows a level by its number, not by its address */
         if (k->kind == SGX535_FS_CONSTANT_TEXTURE_STRIDE_LEVEL)
-            sim.sa[c] = UINT32_C(0x7e000000) | (k->value >> 4 & 15u) << 4;
+            sim.sa[c] = UINT32_C(0x7e000000) | (k->value & 0xffu);
     }
     for (unsigned n = 0; n < 4; n++)
         for (unsigned c = 0; c < 2; c++)
@@ -3130,7 +3148,7 @@ static void clamped_lod_reads(int fd)
         capture_sampled(&c, chain, &s, d.format, 5, &t, &shadow);
         /* USE wraps, then filters; the unit filters at the edge */
         CHECK(!shadow && t.form.linear == (k & 1u) && !t.form.stride_levels);
-        CHECK((t.words[1] & 0xffffffu) == ((w - 1u) << 12 | (h - 1u)));
+        CHECK((t.words.word[1] & 0xffffffu) == ((w - 1u) << 12 | (h - 1u)));
         for (unsigned axis = 0; axis < 2; axis++) {
             uint32_t word;
             CHECK(poulsback_fragment_texture_constant(&t, 1, SGX535_FS_CONSTANT_TEXSIZE, axis,
@@ -3151,8 +3169,8 @@ static void clamped_lod_reads(int fd)
             .max_lod = filters[k].max};
         capture_sampled(&c, one, &s, d.format, 0, &t, &shadow);
         /* a filter that USE makes leaves NEAREST in the words */
-        const unsigned magnified = t.form.linear ? 1u : t.words[0] >> 12 & 3u,
-                       minified = t.form.linear ? 1u : t.words[0] >> 10 & 3u;
+        const unsigned magnified = t.form.linear ? 1u : t.words.word[0] >> 12 & 3u,
+                       minified = t.form.linear ? 1u : t.words.word[0] >> 10 & 3u;
         CHECK(!t.form.depth_levels);
         CHECK(magnified == (filters[k].minifies ? !mag : mag));
         CHECK(minified == (filters[k].magnifies ? mag : !mag));
@@ -3180,9 +3198,9 @@ static void clamped_lod_reads(int fd)
         capture_sampled(&c, chain, &s, d.format, 5, &both, &shadow);
         /* but LINEAR magnification where the words drop the MIN_LOD */
         const uint32_t kept = k & 1u && least[k / 2u / ARRAY_SIZE(wraps)] < 1 ? 1u << 12 : 0;
-        CHECK(shadow && (t.words[0] & 15u << 10) == kept && both.words[0] & 15u << 10 &&
-              !((t.words[0] ^ both.words[0]) & ~(15u << 10)) && t.words[1] == both.words[1] &&
-              t.words[2] == both.words[2]);
+        CHECK(shadow && (t.words.word[0] & 15u << 10) == kept && both.words.word[0] & 15u << 10 &&
+              !((t.words.word[0] ^ both.words.word[0]) & ~(15u << 10)) &&
+              t.words.word[1] == both.words.word[1] && t.words.word[2] == both.words.word[2]);
     }
     /* With a fraction in a clamp the second words name the whole copy, without the bias that takes
      * its larger texels back: USE's LOD is the texture's own. */
@@ -3203,8 +3221,8 @@ static void clamped_lod_reads(int fd)
         const float size[2] = {59, 33};
         capture_sampled(&c, chain, &s, d.format, 5, &t, &shadow);
         CHECK(shadow && t.form.fractional_lod_clamp == (cut[k / 2u].bias != 0.0f ? 2u : 1u));
-        CHECK(t.lod_words[2] == t.words[2]);
-        CHECK((t.lod_words[0] >> 21 & 63u) == 31u && (t.words[0] >> 21 & 63u) < 31u);
+        CHECK(t.lod_words.word[2] == t.words.word[2]);
+        CHECK((t.lod_words.word[0] >> 21 & 63u) == 31u && (t.words.word[0] >> 21 & 63u) < 31u);
         for (unsigned axis = 0; axis < 2; axis++) {
             uint32_t word;
             CHECK(poulsback_fragment_texture_constant(&t, 1, SGX535_FS_CONSTANT_TEXSIZE, axis,
@@ -3307,14 +3325,14 @@ static void clamped_lod_reads(int fd)
             .min_lod = whole[i].min,
             .max_lod = 1000};
         capture_sampled(&c, square, &s, d.format, 6, &t, &shadow);
-        CHECK(!shadow && (t.words[1] & 15u) == 6u - level &&
-              (t.words[1] >> 16 & 15u) == 6u - level);
+        CHECK(!shadow && (t.words.word[1] & 15u) == 6u - level &&
+              (t.words.word[1] >> 16 & 15u) == 6u - level);
         CHECK(t.lod_rebase == (level < 6u ? level : 0u));
         /* one filter where MIN_LOD leaves one, but the program's own where nothing holds MIN_LOD */
         const bool lost = whole[i].min > .5f && !level && mag,
                    one_filter = whole[i].min > (mag && !min ? .5f : 0.0f) && !lost;
-        CHECK((t.words[0] >> 10 & 3u) == min &&
-              (t.words[0] >> 12 & 3u) == (one_filter ? min : mag));
+        CHECK((t.words.word[0] >> 10 & 3u) == min &&
+              (t.words.word[0] >> 12 & 3u) == (one_filter ? min : mag));
     }
     /* A read at a LOD of its own takes the sampler's bias alone from a chain in rows, not what the
      * resampled copy's larger levels take off it. The words start at the level that GL reads at
@@ -3379,14 +3397,15 @@ static void clamped_lod_reads(int fd)
         if (t.lod_rebase != own[k].level || t.form.fractional_lod_clamp != own[k].clamp)
             fprintf(stderr, "own LOD %u: level %u for %u, clamp %u for %u\n", k, t.lod_rebase,
                     own[k].level, t.form.fractional_lod_clamp, own[k].clamp);
-        CHECK((t.words[1] >> 16 & 15u) == wide - own[k].level &&
-              (t.words[1] & 15u) == high - own[k].level && t.lod_rebase == own[k].level);
+        CHECK((t.words.word[1] >> 16 & 15u) == wide - own[k].level &&
+              (t.words.word[1] & 15u) == high - own[k].level && t.lod_rebase == own[k].level);
         CHECK(t.form.fractional_lod_clamp == own[k].clamp);
         CHECK(poulsback_fragment_texture_constant(&t, 1, SGX535_FS_CONSTANT_TEXTURE,
                                                   SGX535_FS_TEXTURE_EXPLICIT,
                                                   &word) == (own[k].clamp < 3u));
         if (own[k].clamp > 2u) { /* level 0 and no bias: MIN_LOD and the sampler's bias are USE's */
-            CHECK((t.lod_words[1] >> 16 & 15u) == wide && (t.lod_words[0] >> 21 & 63u) == 31u);
+            CHECK((t.lod_words.word[1] >> 16 & 15u) == wide &&
+                  (t.lod_words.word[0] >> 21 & 63u) == 31u);
             /* a half is GL's lower level, so the unit gets a LOD below it */
             const float hair = own[k].min == 3.5f ? 1.0f / 64.0f : 0.0f,
                         lod[3] = {own[k].bias, own[k].min - hair, own[k].min + 1.0f - hair};
@@ -3418,8 +3437,8 @@ static void clamped_lod_reads(int fd)
                                              .min_lod = .75f,
                                              .max_lod = 1000};
         capture_sampled(&c, cube, &s, d.format, 6, &t, &shadow);
-        CHECK(!shadow && (t.words[1] & 15u) == 6u && !(t.words[0] >> 10 & 3u));
-        CHECK(t.words[0] >> 12 & 3u && !t.form.padded_cube == k && t.form.padded_min == !k);
+        CHECK(!shadow && (t.words.word[1] & 15u) == 6u && !(t.words.word[0] >> 10 & 3u));
+        CHECK(t.words.word[0] >> 12 & 3u && !t.form.padded_cube == k && t.form.padded_min == !k);
     }
     /* Clamps that leave one of two filters and, under a LINEAR mip filter, a part of level 1: a
      * padded cube and a chain in rows wrapped in USE have no form that blends it in. */
@@ -3570,11 +3589,11 @@ static void clamped_lod_reads(int fd)
             const unsigned level = holds[i].held - 1u, w = 59u >> (level + sampled_first),
                            h = 33u >> (level + sampled_first);
             const float size[2] = {(float)w, (float)h};
-            CHECK((t.level_words[level][0][1] >> 12 & 0xfffu) == w - 1u);
+            CHECK((t.level_words[level][0].word[1] >> 12 & 0xfffu) == w - 1u);
             CHECK(!memcmp(t.level_size[level], size, sizeof(size)));
             struct sgx535_texture_layout layout;
             CHECK(!poulsback_resource_texture(bare[0], &layout));
-            CHECK(t.level_words[level][0][2] - t.level_words[0][0][2] ==
+            CHECK(t.level_words[level][0].word[2] - t.level_words[0][0].word[2] ==
                   layout.level_offset[level + sampled_first] - layout.level_offset[sampled_first]);
             held_read(&t, sampled_first, level, min);
         }
@@ -3704,7 +3723,7 @@ static void clamped_lod_reads(int fd)
         const char *why = try_sampled(&c, floats[way], &s, d.format, 5, &t, &shadow);
         CHECK(!why == (alike || way == 2 || !wide[i].refused));
         CHECK(!why || strstr(why, "RGBA32F or a mipmapped texture"));
-        CHECK(why || !(t.words[0] >> 10 & 15u));
+        CHECK(why || !(t.words.word[0] >> 10 & 15u));
         CHECK(way != 2 || t.form.padded_cube);
     }
     /* A view of a padded cube's first level has no other to start at. */
@@ -3781,12 +3800,12 @@ static void srgb_decode_words(int fd)
         struct poulsback_fragment_texture t;
         bool shadow;
         capture_sampled(&c, r, &s, d.format, 0, &t, &shadow);
-        CHECK(!shadow && t.words[0] >> 27 & 1u);
+        CHECK(!shadow && t.words.word[0] >> 27 & 1u);
         /* the 2D texture is decoded in USE under GL_LINEAR alone, in its own four taps */
         CHECK(t.form.decode ==
                   (r == cube || k == 7u ? SGX535_FS_DECODE_DEPENDENT : SGX535_FS_DECODE_NONE) &&
               t.form.decode_linear == (k == 7u));
-        const uint32_t filters = k & 4u ? 0 : t.words[0] & 15u << 10;
+        const uint32_t filters = k & 4u ? 0 : t.words.word[0] & 15u << 10;
         CHECK(k & 4u || filters == (min << 10 | mag << 12));
         CHECK(t.rows_bias == (k == 5u ? 1u : 0u)); /* 60 rows are 0.09 of a level short of 64 */
         for (uint32_t value = 0; value <= SGX535_FS_TEXTURE_EXPLICIT;
@@ -3795,7 +3814,7 @@ static void srgb_decode_words(int fd)
             CHECK(poulsback_fragment_texture_constant(&t, 1, SGX535_FS_CONSTANT_TEXTURE_DECODE,
                                                       value, &word));
             /* an explicit LOD gets back what two filters over rows took off the bias */
-            CHECK(word == ((t.words[0] & ~(1u << 27 | 15u << 10)) | filters) +
+            CHECK(word == ((t.words.word[0] & ~(1u << 27 | 15u << 10)) | filters) +
                               (value ? (uint32_t)t.rows_bias << 21 : 0u));
         }
     }
@@ -3867,8 +3886,8 @@ static void fractional_max_lod_levels(int fd)
                                         .bind = PIPE_BIND_SAMPLER_VIEW};
         const unsigned bytes = f ? 2u : 4u, bo = multi_next;
         struct sgx535_texture_layout layout;
-        CHECK(poulsback_texture_layout(&d, &layout) && layout.type == SGX535_TEXTYPE_2D &&
-              layout.levels == 6);
+        CHECK(poulsback_texture_layout(SGX_USE_SGX535, &d, &layout) &&
+              layout.type == SGX535_TEXTYPE_2D && layout.levels == 6);
         struct pipe_resource *r = screen.resource_create(&screen, &d);
         CHECK(r && multi_next == bo + 1u);
         const uint64_t va = GPU_VA + UINT64_C(0x400000) * (1u + bo);
@@ -3911,9 +3930,9 @@ static void fractional_max_lod_levels(int fd)
             struct poulsback_fragment_texture sample;
             bool shadow;
             capture_sampled(&c, r, &ss, formats[f], 5, &sample, &shadow);
-            const unsigned cap = clamp_level(sample.words[0], 6);
-            CHECK(!shadow && !sample.form.fractional_lod_clamp && sample.words[2] == va &&
-                  (sample.words[0] >> 9 & 1u) == 0u && cap == expected_last[m]);
+            const unsigned cap = clamp_level(sample.words.word[0], 6);
+            CHECK(!shadow && !sample.form.fractional_lod_clamp && sample.words.word[2] == va &&
+                  (sample.words.word[0] >> 9 & 1u) == 0u && cap == expected_last[m]);
             for (unsigned k = 0; k < ARRAY_SIZE(lambda); k++) {
                 const unsigned unit = MIN2(gl_nearest_level(lambda[k], 5), cap),
                                gl = gl_nearest_level(MIN2(lambda[k], max_lod[m]), 5);
@@ -3937,12 +3956,12 @@ static void fractional_max_lod_levels(int fd)
         const float clamped = MIN2(3.0f, lod_max), weight = clamped - floorf(clamped);
         const unsigned low = (unsigned)floorf(clamped), high = low + 1u;
         CHECK(!shadow && sample.form.fractional_lod_clamp && lod_max == 1.5f && lod_min == 0.0f &&
-              clamp_level(sample.words[0], 6) == 1u && (sample.lod_words[0] >> 9 & 1u) &&
-              (sample.lod_words[0] >> 17 & 15u) == 6u && sample.lod_words[1] == sample.words[1] &&
-              sample.lod_words[2] == va);
+              clamp_level(sample.words.word[0], 6) == 1u && (sample.lod_words.word[0] >> 9 & 1u) &&
+              (sample.lod_words.word[0] >> 17 & 15u) == 6u &&
+              sample.lod_words.word[1] == sample.words.word[1] && sample.lod_words.word[2] == va);
         /* both levels of the blend are inside the full-view words and contribute */
         CHECK(low == 1u && high == 2u && weight == 0.5f &&
-              high <= clamp_level(sample.lod_words[0], 6) && colour[low] != colour[high]);
+              high <= clamp_level(sample.lod_words.word[0], 6) && colour[low] != colour[high]);
         if (f == 1) {
             /* the R5G6B5 blend: each channel half level 1's, half level 2's */
             static const uint8_t shift[3] = {11, 5, 0}, width[3] = {5, 6, 5};
@@ -4024,8 +4043,8 @@ static void srgb_chain_copies(struct poulsback_context *c, const struct pipe_res
                     twin[k] = t;
                     continue;
                 }
-                CHECK(t.words[0] == (twin[k].words[0] | UINT32_C(1) << 27) &&
-                      t.words[1] == twin[k].words[1] &&
+                CHECK(t.words.word[0] == (twin[k].words.word[0] | UINT32_C(1) << 27) &&
+                      t.words.word[1] == twin[k].words.word[1] &&
                       !memcmp(t.lod, twin[k].lod, sizeof(t.lod)) &&
                       !memcmp(t.form.wrap, twin[k].form.wrap, sizeof(t.form.wrap)) &&
                       t.form.container_unit_lod == twin[k].form.container_unit_lod &&
@@ -4042,6 +4061,43 @@ static void srgb_chain_copies(struct poulsback_context *c, const struct pipe_res
             }
             pipe_resource_reference(&r, NULL);
         }
+    }
+}
+
+/* Where the words drop a MIN_LOD between 0.5 and 1, the program's LINEAR magnification stays, but
+ * not for compressed sRGB, whose texels USE decodes. The words of a cube always drop it, those of a
+ * 2D chain beside a LOD bias of -3 (room_ends). */
+static void compressed_srgb_magnified(struct poulsback_context *c)
+{
+    static const enum pipe_format formats[] = {PIPE_FORMAT_DXT1_RGBA, PIPE_FORMAT_DXT1_SRGBA};
+    const struct pipe_sampler_state s = {.wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+                                         .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+                                         .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+                                         .min_img_filter = PIPE_TEX_FILTER_NEAREST,
+                                         .mag_img_filter = PIPE_TEX_FILTER_LINEAR,
+                                         .min_mip_filter = PIPE_TEX_MIPFILTER_NEAREST,
+                                         .lod_bias = -3.0f,
+                                         .min_lod = 0.75f,
+                                         .max_lod = 1000.0f};
+    c->base.sampler_view_destroy = destroy_sampler_view;
+    for (unsigned i = 0; i < 2u * ARRAY_SIZE(formats); i++) {
+        const bool cube = i >= 2, srgb = i & 1u;
+        const struct pipe_resource d = {.target = cube ? PIPE_TEXTURE_CUBE : PIPE_TEXTURE_2D,
+                                        .format = formats[srgb],
+                                        .width0 = 32,
+                                        .height0 = 32,
+                                        .depth0 = 1,
+                                        .array_size = cube ? 6 : 1,
+                                        .last_level = 5,
+                                        .bind = PIPE_BIND_SAMPLER_VIEW};
+        struct pipe_resource *r = c->base.screen->resource_create(c->base.screen, &d);
+        struct poulsback_fragment_texture t;
+        bool shadow;
+        CHECK(r);
+        capture_sampled(c, r, &s, d.format, d.last_level, &t, &shadow);
+        CHECK((t.words.word[0] >> 10 & 15u) == (srgb ? 0u : (uint32_t)SGX535_FILTER_LINEAR << 2));
+        CHECK(t.form.decode == (srgb ? SGX535_FS_DECODE_ALWAYS : SGX535_FS_DECODE_NONE));
+        pipe_resource_reference(&r, NULL);
     }
 }
 
@@ -4140,7 +4196,7 @@ static void npot_pot_resample_unit(int fd)
     free(src);
 
     /* Verify framebuffer() disqualifies an eligible NPOT mipmapped texture cleanly. */
-    struct pipe_screen screen = {0};
+    struct pipe_screen screen = {.caps = {.max_texture_lod_bias = 3.875f}};
     struct poulsback_resource_domain *domain = NULL;
     const struct pipe_resource td = {.target = PIPE_TEXTURE_2D,
                                      .format = PIPE_FORMAT_B8G8R8A8_UNORM,
@@ -4379,8 +4435,8 @@ static void npot_pot_resample_unit(int fd)
              0x03fe0448u},
         };
         const uint32_t shadow_va = (uint32_t)(GPU_VA + UINT64_C(0x400000) * (1u + bo1));
-        CHECK(ftex1[0].words[0] == vreads[0].word0 && ftex1[0].words[1] == 0x0c050005u &&
-              ftex1[0].words[2] == shadow_va);
+        CHECK(ftex1[0].words.word[0] == vreads[0].word0 && ftex1[0].words.word[1] == 0x0c050005u &&
+              ftex1[0].words.word[2] == shadow_va);
         CHECK(!poulsback_sampler_views_bind(vc.samplers, MESA_SHADER_VERTEX, 0, 1, 0, &v_pot1));
         for (unsigned k = 0; k < ARRAY_SIZE(vreads); k++) {
             const struct pipe_sampler_state s_vs = {.wrap_s = vreads[k].wrap,
@@ -4403,11 +4459,11 @@ static void npot_pot_resample_unit(int fd)
                                                       &vcap1));
             CHECK(vcap1.count == 1 && vcap1.resource[0] == rpot1 && vcap1.shadow[0] &&
                   vcap1.image[0] == fcap1.image[0] && vcap1.shadow_gen[0] == fcap1.shadow_gen[0]);
-            CHECK(vtex1[0].words[0] == vreads[k].word0 && vtex1[0].words[1] == 0x0c050005u &&
-                  vtex1[0].words[2] == shadow_va);
+            CHECK(vtex1[0].words.word[0] == vreads[k].word0 &&
+                  vtex1[0].words.word[1] == 0x0c050005u && vtex1[0].words.word[2] == shadow_va);
             CHECK(!vtex1[0].form.linear && !vtex1[0].form.wrap[0] && !vtex1[0].form.wrap[1] &&
                   vtex1[0].form.result == SGX535_FS_RESULT_U8X4 && !vtex1[0].lod_cutoff);
-            CHECK(k || !memcmp(vtex1[0].words, ftex1[0].words, sizeof(vtex1[0].words)));
+            CHECK(k || !memcmp(&vtex1[0].words, &ftex1[0].words, sizeof(vtex1[0].words)));
             CHECK(!poulsback_context_texture_capture_release(&vcap1));
             CHECK(!poulsback_sampler_states_bind(vc.samplers, MESA_SHADER_VERTEX, 0, 1, NULL));
             CHECK(!poulsback_sampler_state_delete(vc.samplers, st_vs));
@@ -4497,8 +4553,8 @@ static void npot_pot_resample_unit(int fd)
                                                       &why565, &cap565) &&
                   cap565.shadow[0] && !ftex565[0].form.linear && !ftex565[0].form.wrap[0] &&
                   !ftex565[0].form.wrap[1]);
-            CHECK((ftex565[0].words[0] & 0x3c00u) == ((k & 2u) << 11 | (k & 1u) << 10) &&
-                  ftex565[0].words[1] >> 29 == SGX535_TEXTYPE_2D);
+            CHECK((ftex565[0].words.word[0] & 0x3c00u) == ((k & 2u) << 11 | (k & 1u) << 10) &&
+                  ftex565[0].words.word[1] >> 29 == SGX535_TEXTYPE_2D);
             CHECK(!poulsback_context_texture_capture_release(&cap565));
             CHECK(!poulsback_sampler_views_bind(vc.samplers, MESA_SHADER_FRAGMENT, 0, 0, 1, NULL));
             CHECK(!poulsback_sampler_states_bind(vc.samplers, MESA_SHADER_FRAGMENT, 0, 1, NULL));
@@ -4511,6 +4567,7 @@ static void npot_pot_resample_unit(int fd)
     }
 
     srgb_chain_copies(&vc, &t100);
+    compressed_srgb_magnified(&vc);
     poulsback_context_texture_units_release(&vc);
     CHECK(!poulsback_sampler_bank_close(vc.samplers) &&
           !poulsback_sampler_bank_destroy(vc.samplers));
@@ -4739,12 +4796,12 @@ static void apron_shadow(int fd)
             CHECK(cap.shadow[0] && tex[0].form.apron == 1 && !tex[0].form.linear &&
                   tex[0].form.wrap[0] == SGX535_FS_WRAP_REPEAT &&
                   tex[0].form.wrap[1] == SGX535_FS_WRAP_REPEAT &&
-                  (tex[0].words[1] & 0xffffffu) == (31u << 12 | 33u) && tex[0].width == 30u &&
+                  (tex[0].words.word[1] & 0xffffffu) == (31u << 12 | 33u) && tex[0].width == 30u &&
                   tex[0].stored_size[0] == 32u && tex[0].stored_size[1] == 34u);
         else if (k == 1)
             CHECK(!cap.shadow[0] && tex[0].form.apron == 2 && !tex[0].form.linear &&
                   tex[0].form.wrap[0] == SGX535_FS_WRAP_MIRRORED &&
-                  (tex[0].words[1] & 0xffffffu) == (29u << 12 | 31u));
+                  (tex[0].words.word[1] & 0xffffffu) == (29u << 12 | 31u));
         else /* REPEAT with a CLAMP_TO_EDGE axis: the USE filter, as before */
             CHECK(!cap.shadow[0] && !tex[0].form.apron && tex[0].form.linear);
         CHECK(!poulsback_context_texture_capture_release(&cap));
@@ -4755,7 +4812,7 @@ static void apron_shadow(int fd)
      * CLAMP_TO_EDGE binding. MIRRORED_REPEAT and a REPEAT with a CLAMP_TO_EDGE axis are no box
      * texture. The CLAMP_TO_EDGE binding, which the unit filters on the image as it is, is the
      * bias route's texture (docs/internals/mesa/resources.md#linear-coordinate-bias); none of the others is. */
-    uint32_t clamp_words[3] = {0};
+    struct sgx_texture_words clamp_words = {0};
     {
         struct pipe_sampler_state clamp = repeat;
         struct poulsback_texture_capture cap = {0};
@@ -4767,7 +4824,7 @@ static void apron_shadow(int fd)
         CHECK(!poulsback_sampler_states_bind(vc.samplers, MESA_SHADER_FRAGMENT, 0, 1, &st_clamp));
         CHECK(
             !poulsback_context_textures_capture(&vc, MESA_SHADER_FRAGMENT, 1u, 0, tex, &why, &cap));
-        memcpy(clamp_words, tex[0].words, sizeof(clamp_words));
+        clamp_words = tex[0].words;
         struct poulsback_sampler_binding b;
         uint32_t bw = 0, bh = 0;
         CHECK(!poulsback_sampler_binding_peek(vc.samplers, MESA_SHADER_FRAGMENT, 0, &b));
@@ -4804,13 +4861,13 @@ static void apron_shadow(int fd)
         if (k == 1)
             CHECK(cap.shadow[0] && tex[0].form.apron == 1 &&
                   tex[0].form.wrap[0] == SGX535_FS_WRAP_REPEAT &&
-                  (tex[0].words[1] & 0xffffffu) == (31u << 12 | 33u));
+                  (tex[0].words.word[1] & 0xffffffu) == (31u << 12 | 33u));
         else
             CHECK(!cap.shadow[0] && !tex[0].form.apron && !tex[0].form.linear &&
                   tex[0].form.wrap[0] == SGX535_FS_WRAP_HW &&
                   tex[0].form.wrap[1] == SGX535_FS_WRAP_HW &&
-                  (tex[0].words[1] & 0xffffffu) == (29u << 12 | 31u) && tex[0].width == 30u &&
-                  !memcmp(tex[0].words, clamp_words, sizeof(clamp_words)));
+                  (tex[0].words.word[1] & 0xffffffu) == (29u << 12 | 31u) && tex[0].width == 30u &&
+                  !memcmp(&tex[0].words, &clamp_words, sizeof(clamp_words)));
         CHECK(!poulsback_context_texture_capture_release(&cap));
     }
     struct pipe_transfer *tr = NULL;
@@ -4967,8 +5024,9 @@ static void apron_shadow(int fd)
                 CHECK(!poulsback_sampler_states_bind(c.samplers, stage, 0, 1, &bound));
                 CHECK(
                     !poulsback_context_textures_capture(&c, stage, 1, 0, &sample, &why, &capture));
-                CHECK(sample.words[1] >> 29 == SGX535_TEXTYPE_STRIDE && sample.rows_bias == taken &&
-                      (sample.words[0] >> 21 & 63u) == 31u - taken);
+                CHECK(sample.words.word[1] >> 29 == SGX535_TEXTYPE_STRIDE &&
+                      sample.rows_bias == taken &&
+                      (sample.words.word[0] >> 21 & 63u) == 31u - taken);
                 CHECK(!poulsback_context_texture_capture_release(&capture));
                 CHECK(!poulsback_sampler_states_bind(c.samplers, stage, 0, 1, NULL));
                 CHECK(!poulsback_sampler_state_delete(c.samplers, bound));
@@ -5008,8 +5066,8 @@ static void apron_shadow(int fd)
                 CHECK(!poulsback_sampler_states_bind(c.samplers, stage, 0, 1, &bound));
                 CHECK(
                     !poulsback_context_textures_capture(&c, stage, 1, 0, &sample, &why, &capture));
-                const bool linear =
-                    (sample.words[0] >> 10 & 3u) == 1u && (sample.words[0] >> 12 & 3u) == 1u;
+                const bool linear = (sample.words.word[0] >> 10 & 3u) == 1u &&
+                                    (sample.words.word[0] >> 12 & 3u) == 1u;
                 if (!linear || !red || two.min_mip_filter == PIPE_TEX_MIPFILTER_NONE)
                     CHECK(sample.form.apron ==
                           (linear ? SGX535_FS_APRON_BIAS : SGX535_FS_APRON_NONE));
@@ -5417,7 +5475,8 @@ static void twin_views(int fd)
                         .last_level = levels ? 2 : 0,
                         .bind = PIPE_BIND_SAMPLER_VIEW};
                     struct sgx535_texture_layout layout, original_layout;
-                    const bool laid_out = poulsback_texture_layout(&description, &layout);
+                    const bool laid_out =
+                        poulsback_texture_layout(SGX_USE_SGX535, &description, &layout);
                     if (laid_out) {
                         uint32_t bytes;
                         CHECK(poulsback_texture_storage_bytes(&layout, &bytes));
@@ -5445,7 +5504,7 @@ static void twin_views(int fd)
                     CHECK(!poulsback_sampler_states_bind(c.samplers, MESA_SHADER_FRAGMENT, 0, 1,
                                                          &state));
                     for (unsigned level = 0; level <= r->last_level; level++) {
-                        uint32_t words[3] = {0};
+                        struct sgx_texture_words words = {0};
                         for (unsigned mode = 0; mode < (f ? 2u : 4u); mode++) {
                             const unsigned view_srgb = mode & 1u;
                             const unsigned view_format = mode >= 2 ? 1u : f;
@@ -5477,12 +5536,12 @@ static void twin_views(int fd)
                                       sample.form.padded_cube == SGX535_FS_PADDED_POT_BASE &&
                                       sample.form.padded_first == level &&
                                       sample.form.padded_levels == level + 1u &&
-                                      (sample.words[1] & 0xffffu) == 5u);
+                                      (sample.words.word[1] & 0xffffu) == 5u);
                             else {
                                 CHECK(!ret && capture.count == 1 && capture.resource[0] == r);
-                                CHECK(sample.handle == HANDLE && sample.words[2] >= GPU_VA &&
-                                      (sample.words[1] >> 24 & 31u) == formats[f].native &&
-                                      (sample.words[0] >> 27 & 1u) == view_srgb);
+                                CHECK(sample.handle == HANDLE && sample.words.word[2] >= GPU_VA &&
+                                      (sample.words.word[1] >> 24 & 31u) == formats[f].native &&
+                                      (sample.words.word[0] >> 27 & 1u) == view_srgb);
                                 CHECK(sample.form.result ==
                                       (view_srgb ? SGX535_FS_RESULT_U16X4 : SGX535_FS_RESULT_U8X4));
                                 CHECK(sample.form.swizzle[0] == SGX535_FS_SWIZZLE_B &&
@@ -5491,10 +5550,10 @@ static void twin_views(int fd)
                                       sample.form.swizzle[3] == (alpha_one ? SGX535_FS_SWIZZLE_ONE
                                                                            : SGX535_FS_SWIZZLE_A));
                                 if (view_srgb)
-                                    CHECK((sample.words[0] ^ words[0]) == (1u << 27) &&
-                                          sample.words[1] == words[1] &&
-                                          sample.words[2] == words[2]);
-                                memcpy(words, sample.words, sizeof(words));
+                                    CHECK((sample.words.word[0] ^ words.word[0]) == (1u << 27) &&
+                                          sample.words.word[1] == words.word[1] &&
+                                          sample.words.word[2] == words.word[2]);
+                                words = sample.words;
                                 captures++;
                                 /* the same binding again: the unit's kept words */
                                 struct poulsback_texture_capture again = {0};
@@ -5809,7 +5868,7 @@ static void vertex_views(int fd)
 #undef NONE
     };
     const unsigned before_syncs = syncs, before_primes = primes;
-    uint32_t before[3] = {0};
+    struct sgx_texture_words before = {0};
     unsigned taken = 0;
     for (unsigned n = 0; n < ARRAY_SIZE(cases); n++) {
         struct pipe_screen screen = {.caps = {.max_texture_lod_bias = 16.0f}};
@@ -5825,7 +5884,7 @@ static void vertex_views(int fd)
                                             .last_level = cases[n].last_level,
                                             .bind = PIPE_BIND_SAMPLER_VIEW};
         struct sgx535_texture_layout layout;
-        if (poulsback_texture_layout(&description, &layout)) {
+        if (poulsback_texture_layout(SGX_USE_SGX535, &description, &layout)) {
             uint32_t bytes;
             CHECK(poulsback_texture_storage_bytes(&layout, &bytes));
             expected_bytes = bytes;
@@ -5886,13 +5945,13 @@ static void vertex_views(int fd)
                   vcap.image[0] && !vcap.depth[0] && !vcap.shadow[0]);
             /* each level's own words: its storage, nearest, without gamma or a mip filter */
             for (unsigned k = 0; vertex[UNIT].vertex_levels && k < cases[n].levels; k++)
-                CHECK(vertex[UNIT].level_words[k][0][2] == GPU_VA + layout.level_offset[k] &&
-                      !(vertex[UNIT].level_words[k][0][0] & (UINT32_C(1) << 27)) &&
+                CHECK(vertex[UNIT].level_words[k][0].word[2] == GPU_VA + layout.level_offset[k] &&
+                      !(vertex[UNIT].level_words[k][0].word[0] & (UINT32_C(1) << 27)) &&
                       vertex[UNIT].form.stride_levels == cases[n].levels);
             CHECK((cases[n].alone || cases[n].lod || vertex[UNIT].vertex_levels ||
-                   !memcmp(fragment[0].words, vertex[UNIT].words, sizeof(vertex[UNIT].words))) &&
+                   !memcmp(&fragment[0].words, &vertex[UNIT].words, sizeof(vertex[UNIT].words))) &&
                   (cases[n].alone || fragment[0].handle == vertex[UNIT].handle) &&
-                  vertex[UNIT].handle == HANDLE && vertex[UNIT].words[2] >= GPU_VA);
+                  vertex[UNIT].handle == HANDLE && vertex[UNIT].words.word[2] >= GPU_VA);
             /* a lambda in USE: the sampler's bias, MIN_LOD, MAX_LOD and the bias limit */
             if (cases[n].lod) {
                 const float lod[4] = {sampler.lod_bias, sampler.min_lod, sampler.max_lod, 16.0f};
@@ -5926,14 +5985,14 @@ static void vertex_views(int fd)
                     CHECK(!memcmp(&forms[u], &none, sizeof(none)));
             }
             if (cases[n].rebased)
-                CHECK(memcmp(vertex[UNIT].words, before, sizeof(before)));
+                CHECK(memcmp(&vertex[UNIT].words, &before, sizeof(before)));
             if (cases[n].same)
-                CHECK(!memcmp(vertex[UNIT].words, before, sizeof(before)));
+                CHECK(!memcmp(&vertex[UNIT].words, &before, sizeof(before)));
             if (cases[n].side)
                 CHECK(vertex[UNIT].width == cases[n].side &&
-                      vertex[UNIT].words[2] ==
+                      vertex[UNIT].words.word[2] ==
                           GPU_VA + layout.level_offset[util_logbase2(edge / cases[n].side)]);
-            memcpy(before, vertex[UNIT].words, sizeof(before));
+            before = vertex[UNIT].words;
             taken++;
         }
         /* a vertex unit is not kept in the fragment units' cache */
@@ -6086,7 +6145,7 @@ static void slice_owner_fixture(int fd)
                                               .last_level = 3,
                                               .bind = PIPE_BIND_SAMPLER_VIEW};
     struct sgx535_texture_layout layout;
-    CHECK(poulsback_texture_layout(&description, &layout));
+    CHECK(poulsback_texture_layout(SGX_USE_SGX535, &description, &layout));
     expected_bytes = ((uint64_t)layout.size + 4095u) & ~UINT64_C(4095);
     struct pipe_screen screen = {0};
     struct poulsback_resource_domain *domain;
@@ -6155,7 +6214,7 @@ static void concurrent_levels(int fd)
                                               .last_level = 3,
                                               .bind = PIPE_BIND_SAMPLER_VIEW};
     struct sgx535_texture_layout layout;
-    CHECK(poulsback_texture_layout(&description, &layout));
+    CHECK(poulsback_texture_layout(SGX_USE_SGX535, &description, &layout));
     expected_bytes = ((uint64_t)layout.size + 4095u) & ~UINT64_C(4095);
     struct pipe_screen screen = {0};
     struct poulsback_resource_domain *domain;
@@ -6206,7 +6265,8 @@ static void staging_hint_resources(int fd)
                              (texturing ? PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY : 0)};
                 struct sgx535_texture_layout layout;
                 struct poulsback_ws_layout image;
-                const bool laid_out = poulsback_texture_layout(&description, &layout);
+                const bool laid_out =
+                    poulsback_texture_layout(SGX_USE_SGX535, &description, &layout);
                 if (laid_out)
                     expected_bytes = ((uint64_t)layout.size + 4095u) & ~UINT64_C(4095);
                 else {
@@ -6290,7 +6350,7 @@ static void volume_border_capture(int fd)
                                                       .last_level = shape ? 1 : 0,
                                                       .bind = PIPE_BIND_SAMPLER_VIEW};
             struct sgx535_texture_layout layout;
-            CHECK(poulsback_texture_layout(&description, &layout));
+            CHECK(poulsback_texture_layout(SGX_USE_SGX535, &description, &layout));
             expected_bytes = ((uint64_t)layout.size + 4095u) & ~UINT64_C(4095);
             CHECK(!poulsback_resource_domain_create(&screen, fd, &domain));
             struct pipe_resource *r = screen.resource_create(&screen, &description);
@@ -6333,12 +6393,12 @@ static void volume_border_capture(int fd)
                                                               &sample, &why, &capture));
                     CHECK(capture.count == 1 && capture.resource[0] == r &&
                           sample.handle == HANDLE && sample.form.result == formats[f].result &&
-                          (sample.words[1] >> 29) == SGX535_TEXTYPE_3D &&
-                          sample.words[2] == GPU_VA + layout.level_offset[level]);
+                          (sample.words.word[1] >> 29) == SGX535_TEXTYPE_3D &&
+                          sample.words.word[2] == GPU_VA + layout.level_offset[level]);
                     for (unsigned k = 0; k < 3; ++k)
                         CHECK(sample.form.wrap[k] ==
                                   (mask >> k & 1u ? SGX535_FS_WRAP_BORDER : SGX535_FS_WRAP_HW) &&
-                              ((sample.words[0] >> (6u - 3u * k)) & 7u) ==
+                              ((sample.words.word[0] >> (6u - 3u * k)) & 7u) ==
                                   (mask >> k & 1u ? 2u : 0u));
                     CHECK(!poulsback_context_texture_capture_release(&capture));
                     CHECK(!poulsback_sampler_states_bind(c.samplers, MESA_SHADER_FRAGMENT, 0, 1,
@@ -6373,7 +6433,7 @@ static void volume_border_capture(int fd)
                     if (layout.planes == 1 && (!level || form != 3)) {
                         CHECK(!captured && capture.count == 1 && sample.form.linear &&
                               sample.depth == MAX2(dimensions[shape][2] >> level, 1u) &&
-                              ((sample.words[0] >> 10) & 15u) == 0);
+                              ((sample.words.word[0] >> 10) & 15u) == 0);
                         if (form >= 3)
                             CHECK(sample.form.wrap[0] == SGX535_FS_WRAP_HW &&
                                   sample.form.wrap[1] == SGX535_FS_WRAP_HW &&
@@ -6386,7 +6446,7 @@ static void volume_border_capture(int fd)
                          * on levels") */
                         CHECK(!captured && capture.count == 1 && !sample.form.linear &&
                               sample.form.wrap[2] == SGX535_FS_WRAP_HW &&
-                              (sample.words[0] & 7u) == SGX535_WRAP_CLAMP_TO_EDGE);
+                              (sample.words.word[0] & 7u) == SGX535_WRAP_CLAMP_TO_EDGE);
                         CHECK(!poulsback_context_texture_capture_release(&capture));
                     } else {
                         CHECK(captured == -EOPNOTSUPP && !capture.count);
@@ -6423,7 +6483,7 @@ static void padded_volume_capture(int fd)
                                               .last_level = 2,
                                               .bind = PIPE_BIND_SAMPLER_VIEW};
     struct sgx535_texture_layout layout;
-    CHECK(poulsback_texture_layout(&description, &layout));
+    CHECK(poulsback_texture_layout(SGX_USE_SGX535, &description, &layout));
     CHECK(layout.width == 16 && layout.height == 8 && layout.depth == 4 &&
           layout.logical_width == 9 && layout.logical_height == 7 && layout.logical_depth == 3);
     expected_bytes = ((uint64_t)layout.size + 4095u) & ~UINT64_C(4095);
@@ -6477,12 +6537,12 @@ static void padded_volume_capture(int fd)
             CHECK(!err && capture.count == 1 && sample.form.padded_volume &&
                   sample.form.linear == linear && sample.width == 9 && sample.height == 7 &&
                   sample.depth == 3 && sample.stored_size[0] == 16 && sample.stored_size[1] == 8 &&
-                  sample.stored_size[2] == 4 && (sample.words[1] >> 29) == SGX535_TEXTYPE_3D &&
-                  ((sample.words[0] >> 10) & 15u) == 0);
+                  sample.stored_size[2] == 4 && (sample.words.word[1] >> 29) == SGX535_TEXTYPE_3D &&
+                  ((sample.words.word[0] >> 10) & 15u) == 0);
             for (unsigned k = 0; k < 3; k++)
                 CHECK(sample.form.wrap[k] ==
                           (linear && axis[k] == 3 ? SGX535_FS_WRAP_CLAMP : forms[axis[k]]) &&
-                      ((sample.words[0] >> (6u - 3u * k)) & 7u) == 2u);
+                      ((sample.words.word[0] >> (6u - 3u * k)) & 7u) == 2u);
             CHECK(!poulsback_context_texture_capture_release(&capture));
             if (!mode) {
                 struct pipe_context writer = {.screen = &screen};
@@ -6529,7 +6589,7 @@ static void padded_volume_capture(int fd)
           upper_sample.width == 4 && upper_sample.height == 3 && upper_sample.depth == 1 &&
           upper_sample.stored_size[0] == 8 && upper_sample.stored_size[1] == 4 &&
           upper_sample.stored_size[2] == 2 &&
-          upper_sample.words[2] == GPU_VA + layout.level_offset[1]);
+          upper_sample.words.word[2] == GPU_VA + layout.level_offset[1]);
     CHECK(!poulsback_context_texture_capture_release(&upper_capture));
     CHECK(!poulsback_sampler_states_bind(c.samplers, MESA_SHADER_FRAGMENT, 0, 1, NULL));
     CHECK(!poulsback_sampler_state_delete(c.samplers, upper_state));
@@ -6559,7 +6619,7 @@ static void padded_volume_mixed_capture(int fd)
                                               .array_size = 1,
                                               .bind = PIPE_BIND_SAMPLER_VIEW};
     struct sgx535_texture_layout layout;
-    CHECK(poulsback_texture_layout(&description, &layout));
+    CHECK(poulsback_texture_layout(SGX_USE_SGX535, &description, &layout));
     expected_bytes = ((uint64_t)layout.size + 4095u) & ~UINT64_C(4095);
     CHECK(!poulsback_resource_domain_create(&screen, fd, &domain));
     struct pipe_resource *r = screen.resource_create(&screen, &description);
@@ -6628,7 +6688,7 @@ static void padded_volume_mixed_capture(int fd)
             if (kase == 8 || kase == 9) {
                 CHECK(!err[0] && !err[1] && sample[1].form.padded_volume == SGX535_FS_VOLUME_ALIKE);
                 CHECK(!memcmp(&sample[0].form, &sample[1].form, sizeof(sample[0].form)) &&
-                      !memcmp(sample[0].words, sample[1].words, sizeof(sample[0].words)));
+                      !memcmp(&sample[0].words, &sample[1].words, sizeof(sample[0].words)));
                 continue;
             }
             if (kase >= 4) {
@@ -6645,7 +6705,7 @@ static void padded_volume_mixed_capture(int fd)
             CHECK(sample[0].width == 9 && sample[0].height == 7 && sample[0].depth == 3 &&
                   sample[0].stored_size[0] == 16 && sample[0].stored_size[1] == 8 &&
                   sample[0].stored_size[2] == 4);
-            CHECK(!memcmp(sample[0].words, sample[1].words, sizeof(sample[0].words)));
+            CHECK(!memcmp(&sample[0].words, &sample[1].words, sizeof(sample[0].words)));
             for (unsigned k = 0; k < 3; k++)
                 CHECK(sample[0].form.wrap[k] == forms[axis[k]] &&
                       sample[1].form.wrap[k] == forms[axis[k]]);
@@ -6694,7 +6754,7 @@ static void padded_volume_mip_capture(int fd)
                                                   .last_level = shapes[shape][3] - 1u,
                                                   .bind = PIPE_BIND_SAMPLER_VIEW};
         struct sgx535_texture_layout layout;
-        CHECK(poulsback_texture_layout(&description, &layout));
+        CHECK(poulsback_texture_layout(SGX_USE_SGX535, &description, &layout));
         /* the U8 chain's last level sits two bytes past a word: its words name B8G8R8A8 */
         CHECK(!u8 || (layout.levels == 4 && (layout.level_offset[3] & 3u) == 2u));
         expected_bytes = ((uint64_t)layout.size + 4095u) & ~UINT64_C(4095);
@@ -6783,27 +6843,31 @@ static void padded_volume_mip_capture(int fd)
             for (unsigned k = 0; k < 3; k++)
                 CHECK(sample[0].form.wrap[k] == forms[axis[k]]);
             /* level 0: the equal-LINEAR read's words, which the sampler's own words repeat */
-            CHECK(!memcmp(sample[0].level_words[0][0], sample[1].words, sizeof(sample[1].words)) &&
-                  !memcmp(sample[0].words, sample[1].words, sizeof(sample[1].words)));
-            CHECK((sample[1].words[0] >> 9 & 0xfffu) == 0 &&
-                  (sample[1].words[0] >> 21 & 63u) == 31);
-            uint32_t want[SGX535_FS_MAX_VOLUME_LEVELS][3];
+            CHECK(
+                !memcmp(&sample[0].level_words[0][0], &sample[1].words, sizeof(sample[1].words)) &&
+                !memcmp(&sample[0].words, &sample[1].words, sizeof(sample[1].words)));
+            CHECK((sample[1].words.word[0] >> 9 & 0xfffu) == 0 &&
+                  (sample[1].words.word[0] >> 21 & 63u) == 31);
+            struct sgx_texture_words want[SGX535_FS_MAX_VOLUME_LEVELS] = {{{0}}};
             for (unsigned k = 0; k < levels; k++) {
                 const uint32_t w = MAX2(layout.width >> k, 1u), h = MAX2(layout.height >> k, 1u),
                                d = MAX2(layout.depth >> k, 1u);
-                want[k][0] = sample[1].words[0];
-                want[k][1] = (uint32_t)SGX535_TEXTYPE_3D << 29 | (sample[1].words[1] & 31u << 24) |
-                             (uint32_t)util_logbase2(w) << 16 | (uint32_t)util_logbase2(d) << 12 |
-                             (uint32_t)util_logbase2(h);
-                want[k][2] = GPU_VA + layout.level_offset[k];
-                CHECK(!memcmp(sample[0].level_words[k][0], want[k], sizeof(want[k])));
-                CHECK(!k || (want[k][1] != want[k - 1u][1] || want[k][2] != want[k - 1u][2]));
+                want[k].word[0] = sample[1].words.word[0];
+                want[k].word[1] = (uint32_t)SGX535_TEXTYPE_3D << 29 |
+                                  (sample[1].words.word[1] & 31u << 24) |
+                                  (uint32_t)util_logbase2(w) << 16 |
+                                  (uint32_t)util_logbase2(d) << 12 | (uint32_t)util_logbase2(h);
+                want[k].word[2] = GPU_VA + layout.level_offset[k];
+                CHECK(!memcmp(&sample[0].level_words[k][0], &want[k], sizeof(want[k])));
+                CHECK(!k || (want[k].word[1] != want[k - 1u].word[1] ||
+                             want[k].word[2] != want[k - 1u].word[2]));
                 levels_checked++;
             }
             if (!kase && shape == 0)
-                CHECK(want[1][1] ==
-                          (want[0][1] & ~UINT32_C(0xfffff)) + (5u << 16 | 6u << 12 | 5u) &&
-                      want[1][2] == GPU_VA + 0x200000u && (want[6][1] & 0xfffffu) == 1u << 12);
+                CHECK(want[1].word[1] ==
+                          (want[0].word[1] & ~UINT32_C(0xfffff)) + (5u << 16 | 6u << 12 | 5u) &&
+                      want[1].word[2] == GPU_VA + 0x200000u &&
+                      (want[6].word[1] & 0xfffffu) == 1u << 12);
             captures++;
         }
         CHECK(!poulsback_sampler_views_bind(c.samplers, MESA_SHADER_FRAGMENT, 0, 0, 1, NULL));
@@ -6844,7 +6908,7 @@ static void padded_volume_baselevels(int fd)
                                                       .last_level = dimensions[shape][3],
                                                       .bind = PIPE_BIND_SAMPLER_VIEW};
             struct sgx535_texture_layout layout;
-            CHECK(poulsback_texture_layout(&description, &layout));
+            CHECK(poulsback_texture_layout(SGX_USE_SGX535, &description, &layout));
             expected_bytes = ((uint64_t)layout.size + 4095u) & ~UINT64_C(4095);
             struct pipe_screen screen = {.caps = {.max_texture_lod_bias = 31.0f / 8.0f}};
             struct poulsback_resource_domain *domain;
@@ -6903,10 +6967,10 @@ static void padded_volume_baselevels(int fd)
                                       sample.stored_size[2] == u_minify(layout.depth, base));
                                 unsigned address = GPU_VA + layout.level_offset[base];
                                 const bool wide_last = address & 3u;
-                                CHECK(sample.words[2] == (wide_last ? address - 2u : address));
-                                CHECK((sample.words[1] >> 29) == SGX535_TEXTYPE_3D &&
-                                      ((sample.words[0] >> 9) & 1u) == 0 &&
-                                      ((sample.words[0] >> 10) & 15u) == 0);
+                                CHECK(sample.words.word[2] == (wide_last ? address - 2u : address));
+                                CHECK((sample.words.word[1] >> 29) == SGX535_TEXTYPE_3D &&
+                                      ((sample.words.word[0] >> 9) & 1u) == 0 &&
+                                      ((sample.words.word[0] >> 10) & 15u) == 0);
                                 /* The parent's32x32x6 chain, selected at B1..5:
                                  * original offsets and DOUTT1 physical axes. */
                                 if (!format && shape == 1) {
@@ -6915,9 +6979,9 @@ static void padded_volume_baselevels(int fd)
                                     static const uint32_t dimensions[] = {0x2c042004u, 0x2c031003u,
                                                                           0x2c020002u, 0x2c010001u,
                                                                           0x2c000000u};
-                                    CHECK(sample.words[2] == GPU_VA + offset[base - 1u] &&
-                                          sample.words[1] == dimensions[base - 1u]);
-                                    CHECK(sample.words[0] ==
+                                    CHECK(sample.words.word[2] == GPU_VA + offset[base - 1u] &&
+                                          sample.words.word[1] == dimensions[base - 1u]);
+                                    CHECK(sample.words.word[0] ==
                                           (lod ? UINT32_C(0x07c00092) : UINT32_C(0x00000092)));
                                 }
                                 if (!format && !shape && base == 1)
@@ -7069,18 +7133,19 @@ static void float_row_check(struct poulsback_context *c, struct pipe_resource *r
               layout->planes == 2u + 2u * k->format);
         CHECK(sample[0].form.linear == use && sample[0].form.wrap[0] == form[0] &&
               sample[0].form.wrap[1] == form[1] && !sample[0].form.wrap[2]);
-        CHECK(((sample[0].words[0] >> 10) & 15u) == (use ? 0u : k->min | k->mag << 2) &&
-              ((sample[0].words[0] >> 6) & 7u) == mode[0] &&
-              ((sample[0].words[0] >> 3) & 7u) == mode[1]);
-        CHECK((sample[0].words[1] >> 29) == (stride ? SGX535_TEXTYPE_STRIDE : SGX535_TEXTYPE_2D) &&
-              sample[0].words[2] == GPU_VA + layout->level_offset[k->first_level]);
+        CHECK(((sample[0].words.word[0] >> 10) & 15u) == (use ? 0u : k->min | k->mag << 2) &&
+              ((sample[0].words.word[0] >> 6) & 7u) == mode[0] &&
+              ((sample[0].words.word[0] >> 3) & 7u) == mode[1]);
+        CHECK((sample[0].words.word[1] >> 29) ==
+                  (stride ? SGX535_TEXTYPE_STRIDE : SGX535_TEXTYPE_2D) &&
+              sample[0].words.word[2] == GPU_VA + layout->level_offset[k->first_level]);
         if (stride && k->mip == PIPE_TEX_MIPFILTER_NEAREST) {
             uint32_t storage = 0;
             CHECK(poulsback_texture_storage_bytes(layout, &storage));
             CHECK(sample[0].form.stride_levels == r->last_level + 1u);
             for (unsigned level = 0; level <= r->last_level; level++)
                 for (unsigned plane = 0; plane < layout->planes; plane++) {
-                    const uint32_t *words = sample[0].level_words[level][plane];
+                    const uint32_t *words = sample[0].level_words[level][plane].word;
                     const uint32_t offset =
                         plane * layout->plane_bytes + layout->level_offset[level];
                     CHECK(words[2] == GPU_VA + offset);
@@ -7119,10 +7184,10 @@ static void float_row_check(struct poulsback_context *c, struct pipe_resource *r
                   !memcmp(vertex[UNIT].form.wrap, sample[0].form.wrap, 3) &&
                   (vertex[UNIT].lod_use ||
                    /* two filters over rows take their distance off a fragment read's bias alone */
-                   (vertex[UNIT].words[0] ==
-                        sample[0].words[0] + ((uint32_t)sample[0].rows_bias << 21) &&
-                    !memcmp(vertex[UNIT].words + 1, sample[0].words + 1,
-                            sizeof(sample[0].words) - sizeof(sample[0].words[0])))));
+                   (vertex[UNIT].words.word[0] ==
+                        sample[0].words.word[0] + ((uint32_t)sample[0].rows_bias << 21) &&
+                    !memcmp(&vertex[UNIT].words.word[1], &sample[0].words.word[1],
+                            sizeof(sample[0].words) - sizeof(sample[0].words.word[0])))));
             CHECK(forms[UNIT].expand && forms[UNIT].texel == results[k->format] &&
                   forms[UNIT].linear == sample[0].form.linear);
         }
@@ -7150,7 +7215,7 @@ static void float_row_check(struct poulsback_context *c, struct pipe_resource *r
         if (magnified)
             CHECK(!vertex[UNIT].vertex_levels && forms[UNIT].linear && !forms[UNIT].levels &&
                   forms[UNIT].texel == results[k->format] &&
-                  vertex[UNIT].words[2] == GPU_VA + layout->level_offset[k->first_level]);
+                  vertex[UNIT].words.word[2] == GPU_VA + layout->level_offset[k->first_level]);
         else
             CHECK(vertex[UNIT].vertex_levels && vertex[UNIT].form.stride_levels == levels &&
                   forms[UNIT].expand && forms[UNIT].texel == results[k->format] &&
@@ -7160,10 +7225,10 @@ static void float_row_check(struct poulsback_context *c, struct pipe_resource *r
                   !forms[UNIT].linear);
         for (unsigned level = 0; level < levels && !magnified; level++)
             for (unsigned p = 0; p < layout->planes; p++)
-                CHECK(vertex[UNIT].level_words[level][p][2] ==
+                CHECK(vertex[UNIT].level_words[level][p].word[2] ==
                           GPU_VA + layout->level_offset[k->first_level + level] +
                               p * layout->plane_bytes &&
-                      !((vertex[UNIT].level_words[level][p][0] >> 10) & 15u));
+                      !((vertex[UNIT].level_words[level][p].word[0] >> 10) & 15u));
         CHECK(!poulsback_context_texture_capture_release(&vertex_capture));
         CHECK(!poulsback_sampler_views_bind(c->samplers, MESA_SHADER_VERTEX, UNIT, 0, 1, NULL));
         CHECK(!poulsback_sampler_states_bind(c->samplers, MESA_SHADER_VERTEX, UNIT, 1, NULL));
@@ -7237,7 +7302,7 @@ static void float_filter_capture(int fd)
                                                       .bind = PIPE_BIND_SAMPLER_VIEW};
             struct sgx535_texture_layout layout;
             uint32_t bytes;
-            CHECK(poulsback_texture_layout(&description, &layout) &&
+            CHECK(poulsback_texture_layout(SGX_USE_SGX535, &description, &layout) &&
                   poulsback_texture_storage_bytes(&layout, &bytes));
             expected_bytes = ((uint64_t)bytes + 4095u) & ~UINT64_C(4095);
             CHECK(!poulsback_resource_domain_create(&screen, fd, &domain));
@@ -7330,7 +7395,7 @@ static void u8_last_level_capture(int fd)
                                                       .last_level = last,
                                                       .bind = PIPE_BIND_SAMPLER_VIEW};
             struct sgx535_texture_layout layout;
-            CHECK(poulsback_texture_layout(&description, &layout));
+            CHECK(poulsback_texture_layout(SGX_USE_SGX535, &description, &layout));
             CHECK(layout.level_offset[last] % 4u == 2u);
             expected_bytes = ((uint64_t)layout.size + 4095u) & ~UINT64_C(4095);
             CHECK(!poulsback_resource_domain_create(&screen, fd, &domain));
@@ -7377,16 +7442,18 @@ static void u8_last_level_capture(int fd)
                 CHECK(!poulsback_context_textures_capture(&c, MESA_SHADER_FRAGMENT, 1, 0, &sample,
                                                           &why, &capture));
                 CHECK(capture.count == 1 && capture.resource[0] == r && sample.handle == HANDLE);
-                CHECK(sample.words[2] == GPU_VA + layout.level_offset[level] - (wide ? 2u : 0u));
-                CHECK((sample.words[1] >> 29) ==
+                CHECK(sample.words.word[2] ==
+                      GPU_VA + layout.level_offset[level] - (wide ? 2u : 0u));
+                CHECK((sample.words.word[1] >> 29) ==
                       (r->target == PIPE_TEXTURE_3D ? SGX535_TEXTYPE_3D : SGX535_TEXTYPE_2D));
-                CHECK((sample.words[1] >> 24 & 31u) ==
+                CHECK((sample.words.word[1] >> 24 & 31u) ==
                       (wide ? SGX535_TEXFORMAT_B8G8R8A8 : SGX535_TEXFORMAT_U8));
                 CHECK(sample.form.result == (wide ? SGX535_FS_RESULT_U8X4 : SGX535_FS_RESULT_U8));
                 /* U8's CHANREPLICATE; the 1x1 B8G8R8A8 texel is one level without a mip filter */
-                CHECK((sample.words[0] >> 30 & 1u) == !wide);
+                CHECK((sample.words.word[0] >> 30 & 1u) == !wide);
                 if (wide)
-                    CHECK((sample.words[0] >> 17 & 15u) == 15u && !(sample.words[0] >> 9 & 1u));
+                    CHECK((sample.words.word[0] >> 17 & 15u) == 15u &&
+                          !(sample.words.word[0] >> 9 & 1u));
                 CHECK(!memcmp(sample.form.swizzle, formats[f].swizzle, 4));
                 if (!rebase)
                     CHECK(sample.width == MAX2(shapes[shape].size[0] >> level, 1u) &&
@@ -7428,9 +7495,9 @@ static void stipple_capture(int fd)
     const struct sgx535_texture_sampler repeat = {
         .wrap = {SGX535_WRAP_REPEAT, SGX535_WRAP_REPEAT, SGX535_WRAP_CLAMP_TO_EDGE}};
     const struct sgx535_texture_view view = {0};
-    uint32_t words[3];
-    CHECK(poulsback_texture_layout(&description, &layout));
-    CHECK(sgx535_texture_words(&layout, &repeat, &view, GPU_VA + layout.level_offset[0], words) ==
+    struct sgx_texture_words words;
+    CHECK(poulsback_texture_layout(SGX_USE_SGX535, &description, &layout));
+    CHECK(sgx535_texture_words(&layout, &repeat, &view, GPU_VA + layout.level_offset[0], &words) ==
           SGX535_TEXTURE_OK);
     expected_bytes = ((uint64_t)layout.size + 4095u) & ~UINT64_C(4095);
     CHECK(!poulsback_resource_domain_create(&screen, fd, &domain));
@@ -7442,7 +7509,8 @@ static void stipple_capture(int fd)
     const char *why = NULL;
     CHECK(!poulsback_context_stipple_capture(&c, &sample, &why, &capture));
     CHECK(capture.count == 1 && capture.resource[0] == r && sample.handle == HANDLE &&
-          sample.width == 32 && sample.height == 32 && !memcmp(sample.words, words, sizeof(words)));
+          sample.width == 32 && sample.height == 32 &&
+          !memcmp(&sample.words, &words, sizeof(words)));
     CHECK(sample.form.result == SGX535_FS_RESULT_U8 && !sample.form.stride_levels);
     for (unsigned k = 0; k < 3; ++k)
         CHECK(sample.form.wrap[k] == SGX535_FS_WRAP_HW);
@@ -7466,7 +7534,7 @@ static void stipple_capture(int fd)
 static void rgb5_alias(int fd)
 {
     const enum pipe_format formats[] = {PIPE_FORMAT_B5G5R5A1_UNORM, PIPE_FORMAT_B5G5R5X1_UNORM};
-    uint32_t words[3] = {0};
+    struct sgx_texture_words words = {0};
     struct poulsback_ws_target first = {0};
     struct sgx535_texture_layout first_layout = {0};
     CHECK(!poulsback_scene_color_opaque(formats[0]) && poulsback_scene_color_opaque(formats[1]));
@@ -7485,7 +7553,7 @@ static void rgb5_alias(int fd)
                                                   .bind = PIPE_BIND_SAMPLER_VIEW |
                                                           PIPE_BIND_RENDER_TARGET};
         struct sgx535_texture_layout layout;
-        CHECK(poulsback_texture_layout(&description, &layout));
+        CHECK(poulsback_texture_layout(SGX_USE_SGX535, &description, &layout));
         expected_bytes = ((uint64_t)layout.size + 4095u) & ~UINT64_C(4095);
         CHECK(!poulsback_resource_domain_create(&screen, fd, &domain));
         struct pipe_resource *r = screen.resource_create(&screen, &description);
@@ -7526,15 +7594,15 @@ static void rgb5_alias(int fd)
         struct poulsback_ws_target target = {0};
         CHECK(!poulsback_context_target_place(&c, &target));
         if (!i) {
-            memcpy(words, sample.words, sizeof(words));
+            words = sample.words;
             first = target;
             first_layout = layout;
         } else {
-            CHECK(!memcmp(words, sample.words, sizeof(words)) &&
+            CHECK(!memcmp(&words, &sample.words, sizeof(words)) &&
                   !memcmp(&first, &target, sizeof(first)) &&
                   !memcmp(&first_layout, &layout, sizeof(layout)));
             printf("RGB5 alias native words %08x %08x %08x target-format %u layout-size %u\n",
-                   words[0], words[1], words[2], target.format, layout.size);
+                   words.word[0], words.word[1], words.word[2], target.format, layout.size);
             printf("RGB5 alias layout bytes ");
             for (unsigned n = 0; n < sizeof(layout); ++n)
                 printf("%02x", (unsigned)((const uint8_t *)&layout)[n]);
@@ -7584,7 +7652,7 @@ static void contiguous_targets(int fd)
                 struct sgx535_texture_layout layout, after;
                 unsigned refused_width[SGX535_TEXTURE_MAX_LEVELS],
                     refused_height[SGX535_TEXTURE_MAX_LEVELS], refused = 0;
-                CHECK(poulsback_texture_layout(&t, &layout));
+                CHECK(poulsback_texture_layout(SGX_USE_SGX535, &t, &layout));
                 expected_bytes = ((uint64_t)layout.size + 4095u) & ~UINT64_C(4095);
                 CHECK(!poulsback_resource_domain_create(&screen, fd, &domain));
                 struct pipe_resource *r = screen.resource_create(&screen, &t);
@@ -7654,7 +7722,7 @@ static void contiguous_targets(int fd)
                                                               PIPE_BIND_RENDER_TARGET};
                     struct sgx535_texture_layout image_layout;
                     struct poulsback_ws_layout linear;
-                    if (poulsback_texture_layout(&one, &image_layout))
+                    if (poulsback_texture_layout(SGX_USE_SGX535, &one, &image_layout))
                         expected_bytes = ((uint64_t)image_layout.size + 4095u) & ~UINT64_C(4095);
                     else {
                         CHECK(poulsback_texture_linear_layout(&one, 0, &linear));
@@ -7697,7 +7765,7 @@ static void padded_cube_targets(int fd)
                                     .last_level = 5,
                                     .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET};
     struct sgx535_texture_layout layout;
-    CHECK(poulsback_texture_layout(&t, &layout) && layout.width == 64u &&
+    CHECK(poulsback_texture_layout(SGX_USE_SGX535, &t, &layout) && layout.width == 64u &&
           layout.logical_width == 50u);
     expected_bytes = ((uint64_t)layout.size + 4095u) & ~UINT64_C(4095);
     CHECK(!poulsback_resource_domain_create(&screen, fd, &domain));
@@ -7864,7 +7932,7 @@ static void target_channels(int fd)
                                         .last_level = i ? 1 : 0,
                                         .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET};
         struct sgx535_texture_layout layout;
-        CHECK(poulsback_texture_layout(&t, &layout));
+        CHECK(poulsback_texture_layout(SGX_USE_SGX535, &t, &layout));
         expected_bytes = ((uint64_t)layout.size + 4095u) & ~UINT64_C(4095);
         CHECK(!poulsback_resource_domain_create(&screen, fd, &domain));
         struct pipe_resource *r = screen.resource_create(&screen, &t);
@@ -8140,6 +8208,14 @@ static void context_callbacks(struct poulsback_context *c)
     server_unknown = true;
     p->fence_server_sync(p, server_fence, 0);
     CHECK(server_waits == 2 && c->error == -EPROTO);
+    poulsback_fence_reference(&server_fence, NULL);
+    /* so does one that found no descriptor for the result, but the GPU is not lost for that */
+    struct poulsback_lost_view shortage;
+    poulsback_lost_view_init(&shortage);
+    c->error = 0;
+    server_fence = poulsback_fence_create_signalled();
+    p->fence_server_sync(p, server_fence, 0);
+    CHECK(server_waits == 3 && c->error == -EMFILE && !poulsback_lost(&shortage));
     server_unknown = false;
     poulsback_fence_reference(&server_fence, NULL);
     c->error = 0;
@@ -8488,10 +8564,10 @@ static void cpu_blits(int fd)
     }
     CHECK(!c.blit_refusal);
 
-    /* Pairs the CPU does not do: a DXT destination, a part of the channels, a
-     * scaled box, a view that is not the resource's (a BGRA8 texture as RGBA8
-     * would be written in the view's channel order), a destination box its
-     * level does not have, a texture copy between two formats (a raw copy). */
+    /* Pairs the CPU does not do: pixels into DXT blocks, a scissor over a copy
+     * of such blocks, a part of the channels, a scaled box, a view that is not
+     * the resource's (a BGRA8 texture as RGBA8 would be written in the view's
+     * channel order), a destination box its level does not have, a texture copy between two formats (a raw copy). */
     {
         struct pipe_resource *window = cpu_make(&screen, PIPE_FORMAT_B8G8R8A8_UNORM, WINDOW_W,
                                                 WINDOW_H, 0, PIPE_BIND_SAMPLER_VIEW);
@@ -8513,6 +8589,23 @@ static void cpu_blits(int fd)
         struct pipe_blit_info info =
             cpu_blit_info(dxt, PIPE_FORMAT_DXT1_RGB, 0, &block, window, &flipped16);
         cpu_refused(&c, &info, sizeof(blocks));
+        {
+            struct pipe_resource *from =
+                cpu_make(&screen, PIPE_FORMAT_DXT1_RGB, 16, 16, 0, PIPE_BIND_SAMPLER_VIEW);
+            memset(blocks, 0x3c, sizeof(blocks));
+            cpu_write(p, from, 0, &block, blocks);
+            info = cpu_blit_info(dxt, PIPE_FORMAT_DXT1_RGB, 0, &block, from, &block);
+            info.scissor_enable = true;
+            info.scissor = (struct pipe_scissor_state){.maxx = 8, .maxy = 8};
+            cpu_refused(&c, &info, sizeof(blocks));
+            info.scissor_enable = false;
+            c.blit_refusal = NULL;
+            p->blit(p, &info); /* whole blocks are copied */
+            uint8_t *after = cpu_read(p, dxt, 0, &block);
+            CHECK(!c.blit_refusal && !memcmp(after, blocks, 16 * 16 / 2));
+            free(after);
+            screen.resource_destroy(&screen, from);
+        }
         info = cpu_blit_info(rgba, PIPE_FORMAT_B8G8R8A8_UNORM, 3, &level3, window, &flipped8);
         info.mask = PIPE_MASK_R;
         cpu_refused(&c, &info, sizeof(pixels));
@@ -8637,9 +8730,8 @@ static void cpu_blits(int fd)
         screen.resource_destroy(&screen, rect);
     }
 
-    /* The Z24S8 planes of a window's depth into a depth texture, flipped; a
-     * stencil-only blit of the pair is skipped (no stencil writer, and the CPU
-     * copy keeps depth only with both planes). */
+    /* The Z24S8 planes of a window's depth into a depth texture, flipped; then their stencil
+     * alone, which keeps the texture's depth. */
     {
         enum { SW = 80, SH = 48, DW = 64, DH = 32, SX = 4, SY = 45 };
         struct pipe_resource *zs =
@@ -8675,7 +8767,14 @@ static void cpu_blits(int fd)
         free(got);
         cpu_write(p, tex, 0, &to, sentinel);
         info.mask = PIPE_MASK_S;
-        cpu_refused(&c, &info, sizeof(uint32_t) * DW * DH);
+        p->blit(p, &info);
+        CHECK(!c.blit_refusal && !c.error);
+        got = (uint32_t *)cpu_read(p, tex, 0, &to);
+        for (unsigned y = 0; y < DH; y++)
+            for (unsigned x = 0; x < DW; x++)
+                CHECK(got[y * DW + x] ==
+                      ((words[(SY - 1 - y) * SW + SX + x] & 0xff000000u) | 0xa5a5a5u));
+        free(got);
         free(words);
         free(sentinel);
         screen.resource_destroy(&screen, zs);
@@ -8930,7 +9029,7 @@ static void sampled_write_rename(int fd)
         /* a draw after the write takes the new storage's words; the frame holds both */
         rename_draw(&c, &second);
         CHECK(c.frame_texture_count == 2 && c.frame_image[1] == now &&
-              memcmp(first.words, second.words, sizeof(first.words)));
+              memcmp(&first.words, &second.words, sizeof(first.words)));
         /* drawn again, it renames again: a level of the chain, or the one level */
         const unsigned level = last ? 2u : 0u;
         const struct pipe_box small = {.width = PW, .height = PH, .depth = 1};
@@ -8957,8 +9056,8 @@ static void sampled_write_rename(int fd)
         rename_next_frame(&c);
         rename_draw(&c, &next);
         CHECK(c.frame_texture_count == 1 && poulsback_resource_current_image(r, c.frame_image[0]) &&
-              memcmp(first.words, next.words, sizeof(next.words)) &&
-              memcmp(second.words, next.words, sizeof(next.words)));
+              memcmp(&first.words, &next.words, sizeof(next.words)) &&
+              memcmp(&second.words, &next.words, sizeof(next.words)));
         /* the frame's target and an open transfer keep their storage */
         CHECK(!poulsback_resource_image_acquire(r, &now));
         rename_flushes = 0;
@@ -9042,7 +9141,7 @@ static void sampled_write_rename(int fd)
         CHECK(!rename_flushes && !poulsback_resource_current_image(r, shadow));
         rename_draw(&c, &second);
         CHECK(c.frame_texture_count == 2 && c.frame_image[1] != shadow &&
-              memcmp(first.words, second.words, sizeof(first.words)));
+              memcmp(&first.words, &second.words, sizeof(first.words)));
         c.frame = false;
         CHECK(!poulsback_context_textures_release(&c));
         rename_unbind(&c, &view, state);
@@ -9320,7 +9419,7 @@ static void sampled_shadow_fresh(int fd)
     CHECK(c.frame_texture_count == 1 && fresh != held &&
           poulsback_resource_current_image(r, fresh) &&
           !poulsback_resource_current_image(r, held) &&
-          memcmp(first.words, second.words, sizeof(first.words)));
+          memcmp(&first.words, &second.words, sizeof(first.words)));
     uint8_t *kept = image_bytes(held, bytes);
     CHECK(!memcmp(old, kept, bytes));
     CHECK(shadow_now(r, false, &now, &now_bytes) == fresh && now_bytes == bytes);
@@ -9496,7 +9595,7 @@ static void refused_copy_again(int fd)
             rename_draw(&c, &with);
             CHECK(multi_next == made + 1u && with.form.apron == cases[k].apron);
             CHECK(with.handle != without.handle &&
-                  memcmp(with.words, without.words, sizeof(with.words)));
+                  memcmp(&with.words, &without.words, sizeof(with.words)));
             rename_next_frame(&c);
             memset(&again, 0, sizeof(again)); /* a capture writes only the words a texture has */
             rename_draw(&c, &again);
@@ -9637,7 +9736,7 @@ static void sampled_shadow_retire(int fd)
     struct poulsback_ws_image *fresh = c.frame_image[1];
     CHECK(c.frame_texture_count == 2 && fresh != held &&
           poulsback_resource_current_image(r, fresh) && multi_next == bo + 1u &&
-          memcmp(first.words, second.words, sizeof(first.words)));
+          memcmp(&first.words, &second.words, sizeof(first.words)));
     uint8_t *got = NULL;
     CHECK(shadow_now(r, false, &got, &size) == fresh && size == bytes);
     for (unsigned y = 0; y < PH; y++)
@@ -10134,7 +10233,8 @@ static void shadow_spares(int fd)
 }
 
 /* Prepares and draws VERTICES, as the contexts do. */
-static int engine_draw(struct poulsback_ws_render *render, const poulsback_frame_shape *shape,
+static int engine_draw(struct poulsback_ws_render *render,
+                       const struct poulsback_frame_shape *shape,
                        const struct poulsback_frame_vertices *vertices)
 {
     const struct poulsback_frame_prepare item = {.shape = shape,
@@ -10191,14 +10291,14 @@ static void engine_callbacks(int fd, bool unknown)
     CHECK(!poulsback_fence_completion(fence, &completion) && completion == 1);
     poulsback_fence_reference(&fence, NULL);
     CHECK(!poulsback_ws_render_reap(render));
-    poulsback_frame_shape shape = {0};
+    struct poulsback_frame_shape shape = {0};
     struct poulsback_frame_vertices vertices = {0};
     CHECK(poulsback_ws_render_draw(render, &shape, &vertices) == -EINVAL &&
           !poulsback_ws_render_draws(render));
     /* Preparation must allocate the no-depth scratch before it discovers the invalid item plan. */
     shape.no_depth = true;
-    shape.scene.foreground.width = 64;
-    shape.scene.foreground.height = 64;
+    shape.width = 64;
+    shape.height = 64;
     const struct poulsback_frame_prepare item = {.shape = &shape};
     const struct poulsback_frame_space space = {0};
     scratch_check = true;
@@ -10210,20 +10310,9 @@ static void engine_callbacks(int fd, bool unknown)
     static const uint32_t triangle[][4] = {{0x41000000u, 0x41000000u, 0, 0x3f800000u},
                                            {0x42000000u, 0x41000000u, 0, 0x3f800000u},
                                            {0x41000000u, 0x42000000u, 0, 0x3f800000u}};
-    struct sgx535_window_mesh_request *mesh = &shape.scene.foreground;
-    mesh->width = 64;
-    mesh->version = SGX535_WINDOW_MESH_CLIP_VERSION;
-    mesh->profile = SGX535_WINDOW_MESH_PROFILE;
-    mesh->core_id = SGX535_ENGINE121_CORE_ID;
-    mesh->revision = SGX535_ENGINE121_REVISION;
-    mesh->order = SGX535_WINDOW_MESH_DEINDEXED;
-    mesh->interpolation = SGX535_WINDOW_MESH_NO_INPUT;
-    mesh->uniforms = colour;
-    mesh->uniform_word_count = 4;
-    shape.version = SGX535_DEPTH_WINDOW_MESH_GL_WINDOW_VERSION;
-    shape.format = SGX535_DEPTH_D24S8;
-    shape.scene.version = SGX535_WINDOW_MESH_GL_WINDOW_BACKGROUND_VERSION;
-    shape.scene.packed_background_argb = 0xff102030u;
+    memcpy(shape.colour, colour, sizeof(shape.colour));
+    shape.no_depth = false;
+    shape.clear_argb = 0xff102030u;
     vertices = (struct poulsback_frame_vertices){.count = 3, .clip = triangle[0]};
     CHECK(!engine_draw(render, &shape, &vertices) && poulsback_ws_render_draws(render) == 1);
     vertices.count = 2;
@@ -10492,11 +10581,11 @@ static void packed_depth_chains(int fd, unsigned format, bool oned)
                         const struct sgx535_texture_sampler nearest = {
                             .wrap = {SGX535_WRAP_CLAMP_TO_EDGE, SGX535_WRAP_CLAMP_TO_EDGE,
                                      SGX535_WRAP_CLAMP_TO_EDGE}};
-                        uint32_t words[3];
+                        struct sgx_texture_words words;
                         const uint32_t va = GPU_VA + 0x400000u * multi_next;
-                        CHECK(sgx535_texture_words(&layout, &nearest, &v, va, words) ==
+                        CHECK(sgx535_texture_words(&layout, &nearest, &v, va, &words) ==
                               SGX535_TEXTURE_OK);
-                        CHECK(!memcmp(t.level_words[k][0], words, sizeof(words)) &&
+                        CHECK(!memcmp(&t.level_words[k][0], &words, sizeof(words)) &&
                               !memcmp(t.level_size[k], size, sizeof(size)));
                     }
                     CHECK(t.width == MAX2(r->width0 >> first, 1u) &&
@@ -10721,7 +10810,6 @@ static bool pipeline_fence_finish(struct pipe_screen *screen, struct pipe_contex
         pipeline_alloc_fail = -1;
     if (jobs_run) /* the wait */
         jobs_finish();
-    job_pending_count = 0;
     job_pending_syncobj = 0;
     const bool done = !poulsback_fence_completion(fence, &status) && status == 1;
     query_errno = wait_query_errno;
@@ -10752,7 +10840,19 @@ static void pipeline_roles(struct poulsback_context *c)
     CHECK(!poulsback_resource_image_acquire(c->scene_target, &image));
     CHECK(!poulsback_ws_image_gpu(image, &pipeline_staging, &address));
     CHECK(!poulsback_ws_image_unref(image));
-    pipeline_scratch = MULTI_HANDLE + multi_next - 1u;
+    pipeline_scratch = no_2d ? UINT_MAX : MULTI_HANDLE + multi_next - 1u;
+}
+/* The volume a slice pipeline renders into, and where its raw jobs write without a 2D core. */
+static void pipeline_volume(struct pipe_resource *r, unsigned level)
+{
+    struct poulsback_ws_image *image = NULL;
+    struct sgx535_texture_layout layout;
+    CHECK(!poulsback_resource_image_acquire(r, &image));
+    CHECK(!poulsback_ws_image_gpu(image, &pipeline_canonical, &pipeline_raw_address));
+    CHECK(!poulsback_ws_image_unref(image));
+    CHECK(!poulsback_resource_texture(r, &layout));
+    pipeline_raw_address += layout.level_offset[level];
+    pipeline_mip_rows = MAX2(layout.level_bytes[level] / (2048u * 4u), 1u);
 }
 
 /* Mixed framebuffers over laid-out colour (the context's binding, placement, copy and load
@@ -10826,8 +10926,8 @@ static void mixed_laid_out(int fd)
         const char *refusal = NULL;
         CHECK(!poulsback_context_target_texture_capture(&c, &texture, &refusal, &capture) &&
               texture.width == side && texture.height == side &&
-              (texture.words[1] >> 16 & 15u) == (unsigned)__builtin_ctz(side) &&
-              (texture.words[1] & 15u) == (unsigned)__builtin_ctz(side));
+              (texture.words.word[1] >> 16 & 15u) == (unsigned)__builtin_ctz(side) &&
+              (texture.words.word[1] & 15u) == (unsigned)__builtin_ctz(side));
         CHECK(!poulsback_context_texture_capture_release(&capture));
         /* and that load draw's plan is the same over a stack that holds zeros or anything else */
         struct poulsback_load_plan plan[2];
@@ -10971,22 +11071,28 @@ static void mixed_laid_out(int fd)
     puts("mixed laid-out colour: twiddled levels, copied level, load words, volume slice PASS");
 }
 
-/* Real context binding, import, scissored clear submission and resolve; the
- * ioctl model does not rasterize, so simulate the native depth change. */
-static bool depth_mip_lost_fence(struct pipe_screen *s, struct pipe_context *p,
-                                 struct pipe_fence_handle *f, uint64_t timeout)
+/* The jobs fail during the wait. */
+static bool lost_in_wait(struct pipe_screen *screen, struct pipe_context *context,
+                         struct pipe_fence_handle *fence, uint64_t timeout)
 {
-    (void)s;
-    (void)p;
-    (void)f;
-    (void)timeout;
+    kms_fence_status = -EIO;
+    return pipeline_fence_finish(screen, context, fence, timeout);
+}
+
+/* A wait that finds no descriptor for the result. */
+static bool unread_wait(struct pipe_screen *s, struct pipe_context *p, struct pipe_fence_handle *f,
+                        uint64_t timeout)
+{
+    (void)s, (void)p, (void)f, (void)timeout;
     return false;
 }
 
 /* depth_mip_pipeline's split continuation is refused for capacity at every SUBMIT */
 static bool depth_mip_refused;
 
-/* COLOUR: the colour attachment's width, 0 for none; one narrower than the level's 8 makes a mixed
+/* Real context binding, import, scissored clear submission and resolve; the ioctl model does not
+ * rasterize, so simulate the native depth change.
+ * COLOUR: the colour attachment's width, 0 for none; one narrower than the level's 8 makes a mixed
  * framebuffer whose depth level still stages whole. */
 static void depth_mip_pipeline(int fd, enum pipe_format format, bool lost, bool split, bool oned,
                                unsigned colour_width)
@@ -11114,7 +11220,7 @@ static void depth_mip_pipeline(int fd, enum pipe_format format, bool lost, bool 
         return; /* the child exits; the dropped frame's split part still holds the scratch */
     }
     if (lost)
-        screen.fence_finish = depth_mip_lost_fence;
+        screen.fence_finish = lost_in_wait;
     if (lost) {
         poulsback_lost_view_init(&c.lost);
         CHECK(poulsback_context_flush_frame(&c) == -EIO && c.depth_mip.active);
@@ -12092,6 +12198,100 @@ static void own_image_jobs(int fd)
     multi_memory = -1;
     frame_submits = previous;
 }
+/* Without a 2D core (docs/internals/mesa/index.md#cpu-routes) an unscaled copy is util_blitter's, a
+ * raster-only job where it covers its destination, or the CPU's where no draw reaches, and a large
+ * read of a write-combined image takes no stage. SUBMIT_2D is never called. */
+static void copies_without_2d(int fd)
+{
+    struct pipe_screen screen = {.fence_reference = pipeline_fence_reference,
+                                 .fence_finish = pipeline_fence_finish,
+                                 .is_format_supported = mip_format_supported};
+    struct poulsback_resource_domain *domain;
+    const unsigned previous = frame_submits;
+    multi_memory = memfd_create("poulsback-no-2d", MFD_CLOEXEC);
+    CHECK(multi_memory >= 0 && !ftruncate(multi_memory, 256 << 20));
+    no_2d = multi_bo = depth_sampling = engine_alloc = frame_addresses = true;
+    multi_next = multi_live = 0;
+    multi_end = 0;
+    const uint64_t starts[] = {0x60000000u, 0x20000000u, 0x40000000u,
+                               0x50000000u, 0x70000000u, 0x34000000u};
+    memcpy(frame_va, starts, sizeof(frame_va));
+    CHECK(!poulsback_resource_domain_create(&screen, fd, &domain));
+    glsl_type_singleton_init_or_ref();
+    poulsback_nir_screen_init(&screen);
+    struct pipe_context *p = poulsback_context_create(&screen, NULL, 0);
+    CHECK(p);
+    engine_alloc = false;
+    enum { W = 512, H = 64, WIDE = 2944 };
+    const unsigned binds = PIPE_BIND_SHARED | PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW;
+    const enum pipe_format format = PIPE_FORMAT_B8G8R8A8_UNORM;
+    multi_flags_or = POULSBACK_BO_CPU_WC;
+    struct pipe_resource *src = cpu_make(&screen, format, W, H, 0, binds);
+    multi_flags_or = 0;
+    struct pipe_resource *dst = cpu_make(&screen, format, W, H, 0, binds);
+    struct pipe_resource *wide = cpu_make(&screen, format, WIDE, H, 0, binds);
+    static uint32_t texels[WIDE * H];
+    for (unsigned i = 0; i < ARRAY_SIZE(texels); i++)
+        texels[i] = 0x9e3779b9u * i;
+    const struct pipe_box all = {.width = W, .height = H, .depth = 1};
+    const struct pipe_box every = {.width = WIDE, .height = H, .depth = 1};
+    const struct pipe_box part = {.x = 8, .y = 4, .width = 64, .height = 32, .depth = 1};
+    cpu_write(p, src, 0, &all, texels);
+    cpu_write(p, wide, 0, &every, texels);
+    const unsigned made = multi_next;
+    uint32_t *got = (uint32_t *)cpu_read(p, src, 0, &all);
+    CHECK(!memcmp(got, texels, (size_t)W * H * 4u) && multi_next == made);
+    free(got);
+    engine_alloc = true;
+    copy_context = ctx(p);
+    copy_jobs = copy_loads = 0;
+    unsigned raster_only = raster_only_submits;
+    struct pipe_blit_info info = cpu_blit_info(dst, format, 0, &all, src, &all);
+    p->blit(p, &info);
+    CHECK(!ctx(p)->error && !ctx(p)->blit_refusal && copy_jobs == 1 && !copy_loads &&
+          raster_only_submits == raster_only + 1u);
+    raster_only = raster_only_submits;
+    info = cpu_blit_info(dst, format, 0, &part, src, &part);
+    p->blit(p, &info);
+    p->flush(p, NULL, 0);
+    CHECK(!ctx(p)->error && !ctx(p)->blit_refusal && copy_jobs == 2 &&
+          raster_only_submits == raster_only);
+    copy_context = NULL;
+    /* a window over 2048 read back has no sampler form */
+    const struct pipe_box far = {.x = WIDE - 64, .y = 16, .width = 64, .height = 32, .depth = 1};
+    const unsigned jobs = frame_submits;
+    info = cpu_blit_info(dst, format, 0, &part, wide, &far);
+    p->blit(p, &info);
+    CHECK(!ctx(p)->error && !ctx(p)->blit_refusal && frame_submits == jobs);
+    got = (uint32_t *)cpu_read(p, dst, 0, &part);
+    for (int y = 0; y < part.height; y++)
+        CHECK(!memcmp(got + y * part.width, texels + (far.y + y) * WIDE + far.x,
+                      (size_t)part.width * 4u));
+    free(got);
+    /* nor is it a frame's target */
+    info = cpu_blit_info(wide, format, 0, &far, src, &part);
+    p->blit(p, &info);
+    CHECK(!ctx(p)->error && !ctx(p)->blit_refusal && frame_submits == jobs);
+    got = (uint32_t *)cpu_read(p, wide, 0, &far);
+    for (int y = 0; y < far.height; y++)
+        CHECK(!memcmp(got + y * far.width, texels + (part.y + y) * W + part.x,
+                      (size_t)far.width * 4u));
+    free(got);
+    engine_alloc = false;
+    pipe_resource_reference(&wide, NULL);
+    pipe_resource_reference(&dst, NULL);
+    pipe_resource_reference(&src, NULL);
+    p->destroy(p);
+    glsl_type_singleton_decref();
+    CHECK(!poulsback_resource_domain_destroy(domain) && !multi_live && !engine_live &&
+          !context_live && !indices_live);
+    no_2d = multi_bo = depth_sampling = engine_alloc = frame_addresses = false;
+    CHECK(!close(multi_memory));
+    multi_memory = -1;
+    frame_submits = previous;
+    printf("no 2D core: copies by util_blitter and the CPU, reads without a stage\n");
+}
+
 static bool use_is(const struct poulsback_frame_use *u, bool whole, bool zs, int32_t x0, int32_t y0,
                    int32_t x1, int32_t y1)
 {
@@ -13425,8 +13625,8 @@ static void tiled_window_zs(int fd)
  * split) and the open frame is its last part. 1: the destroy's flush submits it, the slice resolves
  * and nothing stays. 2: SUBMIT refuses that part for capacity; it is dropped by name and counted,
  * and the destroy resolves the slice from its published part. 3: SUBMIT refuses the slice's raw job
- * too; the slice is given up, the texture keeps the bytes from before it (only the copy job writes
- * them) and is no longer the slice's. Nothing stays in either. 4: a volume of two raw bands; the
+ * too; the slice is given up, the texture keeps the bytes from before it (no job wrote them) and is
+ * no longer the slice's. Nothing stays in either. 4: a volume of two raw bands; the
  * destroy's flush submits the last part and the first band, SUBMIT refuses the second band to that
  * flush and to the destroy's own resolve, and the slice is given up after the queued band's job
  * ended: by name, counted once, without a copy, and nothing stays. 5: the context has stopped (an
@@ -13477,13 +13677,8 @@ static void kept_frame_destroy(int fd, unsigned published)
             {.texture = volume, .format = volume->format, .first_layer = 4, .last_layer = 4}}};
     const union pipe_color_union grey = {.f = {0.5f, 0.5f, 0.5f, 1.0f}};
     p->set_framebuffer_state(p, &fb);
-    if (published) { /* the storage that the binding moved the volume to */
-        struct poulsback_ws_image *image = NULL;
-        uint64_t address;
-        CHECK(!poulsback_resource_image_acquire(volume, &image));
-        CHECK(!poulsback_ws_image_gpu(image, &pipeline_canonical, &address));
-        CHECK(!poulsback_ws_image_unref(image));
-    }
+    if (published) /* the storage that the binding moved the volume to */
+        pipeline_volume(volume, 0);
     p->clear(p, PIPE_CLEAR_COLOR0, 0xf, 0, NULL, &grey, 1.0, 0);
     CHECK(!c->error && c->frame && c->slice);
     if (published) {
@@ -13544,7 +13739,7 @@ static void kept_frame_destroy(int fd, unsigned published)
             else if (published == 3)
                 CHECK(submit_refusals == 4 && !pipeline_raw_jobs && copy_calls == copies);
             else
-                CHECK(!submit_refusals && pipeline_raw_done && copy_calls == copies + 1u);
+                CHECK(!submit_refusals && pipeline_raw_done && copy_calls == copies + !no_2d);
         }
         /* resolved or given up, the volume has no owner left */
         CHECK(!poulsback_resource_slice_access(volume, &foreign));
@@ -13906,7 +14101,7 @@ static void slice_frame_unended(int fd)
         struct pipe_resource *lost_zs = refused_frame(p, &fb);
         const unsigned lost_reclaims = c->capacity[CAPACITY_RECLAIM],
                        lost_drops = c->capacity[CAPACITY_DROP];
-        screen.fence_finish = depth_mip_lost_fence;
+        screen.fence_finish = unread_wait;
         pipeline_alloc_refusals = 0;
         pipeline_alloc_bound = 1;
         p->flush(p, NULL, 0);
@@ -14183,12 +14378,12 @@ static void slice_frame_unended(int fd)
 
 /* The fence system calls a job costs: four jobs run at
  * once, as a lava frame's do, and each is followed by its own flush and REAPS empty flushes,
- * every one of which reaps the context's jobs (as a buffer write or creation does). Each job
- * exports one sync-file and closes it once, at the context's destroy (the slot's reference);
- * while the jobs run, a reap polls them once together and asks no status (the engine's ring asks
- * its oldest job's once at each of the three wraps that grow it to four frame slots), and their
- * completion is asked once a job, at the first reap after they end. */
-static void fence_syscalls(int fd)
+ * every one of which reaps the context's jobs (as a buffer write or creation does). COUNTED: the
+ * kernel counts the context's jobs, so a reap asks it once for all of them and no job makes a
+ * sync-file. Otherwise a reap looks at each running job's own fence, and a job exports one sync-file
+ * and closes it, at the first reap after its end. The engine's ring asks its oldest job once more at
+ * each of the three wraps that grow it to four frame slots. */
+static void fence_syscalls(int fd, bool counted)
 {
     enum { JOBS = 4, REAPS = 4 };
     struct pipe_screen screen = {.fence_reference = pipeline_fence_reference,
@@ -14223,33 +14418,36 @@ static void fence_syscalls(int fd)
     const struct pipe_scissor_state quad = {.minx = 0, .miny = 0, .maxx = 16, .maxy = 16};
     p->set_framebuffer_state(p, &fb);
     jobs_run = true;
-    const unsigned exports = fence_exports, queries = fence_queries, polls = fence_polls,
-                   fence_closed = fence_closes;
+    const unsigned exports = fence_exports, queries = fence_queries, looks = fence_looks,
+                   asks = fence_asks, fence_closed = fence_closes;
     for (unsigned job = 0; job < JOBS; job++) {
         p->clear(p, PIPE_CLEAR_COLOR0, 0xf, 0, &quad, &grey, 1.0, 0);
         for (unsigned reap = 0; reap <= REAPS; reap++)
             p->flush(p, NULL, 0);
         CHECK(!c->error && !c->frame && frame_submits == previous + job + 1 && reserved_count);
     }
-    const unsigned running[3] = {fence_exports - exports, fence_queries - queries,
-                                 fence_polls - polls};
+    const unsigned running[2] = {fence_looks - looks, fence_asks - asks};
+    CHECK(fence_exports == exports && fence_queries == queries);
     jobs_finish();
     p->flush(p, NULL, 0);
-    const unsigned ended[2] = {fence_queries - queries, fence_polls - polls};
+    const unsigned ended[3] = {fence_looks - looks - running[0], fence_asks - asks - running[1],
+                               fence_exports - exports};
     jobs_run = false;
     p->set_framebuffer_state(p, &empty);
     pipe_resource_reference(&colour, NULL);
     p->destroy(p);
-    const unsigned closed = fence_closes - fence_closed;
-    printf("fence syscalls for %u jobs, %u reaps each: %u SUBMIT, %u exports, %u closes; "
-           "running %u FILE_INFO, %u polls; after the end %u FILE_INFO, %u polls\n",
-           JOBS, REAPS + 1, frame_submits - previous, running[0], closed, running[1], running[2],
-           ended[0] - running[1], ended[1] - running[2]);
-    /* while the jobs run: no status query but the ring's three growth probes, one poll a reap;
-     * after the end one query a job and one poll */
-    CHECK(running[0] == JOBS && closed == JOBS && running[1] == JOBS - 1u &&
-          running[2] == JOBS * (REAPS + 1));
-    CHECK(ended[0] - running[1] == JOBS && ended[1] - running[2] == 1);
+    printf("fence syscalls for %u jobs, %u reaps each, %s: running %u looks, %u CONTEXT_STATUS; "
+           "after the end %u looks, %u CONTEXT_STATUS, %u exports\n",
+           JOBS, REAPS + 1, counted ? "counted" : "not counted", running[0], running[1], ended[0],
+           ended[1], ended[2]);
+    CHECK(fence_exports - exports == ended[2] && fence_queries - queries == ended[2] &&
+          fence_closes - fence_closed == ended[2] && frame_submits == previous + JOBS);
+    if (counted)
+        CHECK(!running[0] && running[1] == JOBS * (REAPS + 1) + JOBS - 1u && !ended[0] &&
+              ended[1] == 1 && !ended[2]);
+    else
+        CHECK(running[0] == (1u + 2u + 3u + 4u) * (REAPS + 1) + JOBS - 1u && !running[1] &&
+              ended[0] == JOBS && !ended[1] && ended[2] == JOBS);
     glsl_type_singleton_decref();
     CHECK(!poulsback_resource_domain_destroy(domain) && !multi_live && !engine_live &&
           !context_live && !indices_live);
@@ -14282,13 +14480,6 @@ enum loss_reader {
     LOSS_UNCOUNTED,
     LOSS_READERS
 };
-/* The jobs fail during the wait. */
-static bool lost_in_wait(struct pipe_screen *screen, struct pipe_context *context,
-                         struct pipe_fence_handle *fence, uint64_t timeout)
-{
-    kms_fence_status = -EIO;
-    return pipeline_fence_finish(screen, context, fence, timeout);
-}
 static void reaped_loss(int fd, enum loss_reader reader)
 {
     struct pipe_screen screen = {.fence_reference = pipeline_fence_reference,
@@ -14573,6 +14764,12 @@ int __wrap_poulsback_frame_end(struct poulsback_frame_writer *w,
     if (!pipeline_writer)
         pipeline_writer = w;
     pipeline_ends += w == pipeline_writer;
+    /* a raw band in place: its rows of the mip */
+    if (slice_pipeline && no_2d && target->handle == pipeline_canonical)
+        CHECK(!target->twiddled && !target->format &&
+              target->gpu_va ==
+                  pipeline_raw_address +
+                      (uint64_t)(pipeline_raw_rows % pipeline_mip_rows) * target->stride);
     return refusal ? refusal : __real_poulsback_frame_end(w, target, depth, job);
 }
 /* The actual context path prepares and submits its three jobs. Fake ioctls inspect
@@ -14634,9 +14831,7 @@ static void slice_pipeline_case(int fd, unsigned size, unsigned level, unsigned 
     /* the storage that the binding moved the volume to */
     struct poulsback_ws_image *image = NULL;
     uint64_t address;
-    CHECK(!poulsback_resource_image_acquire(r, &image));
-    CHECK(!poulsback_ws_image_gpu(image, &pipeline_canonical, &address));
-    CHECK(!poulsback_ws_image_unref(image));
+    pipeline_volume(r, level);
     if (fault >= 8)
         pipeline_alloc_fail = (int)(fault - 8u);
     const char *const reason = fragment_refusal ? fragment_refusal
@@ -14668,7 +14863,7 @@ static void slice_pipeline_case(int fd, unsigned size, unsigned level, unsigned 
     CHECK(!poulsback_resource_image_acquire(c.scene_target, &image));
     CHECK(!poulsback_ws_image_gpu(image, &pipeline_staging, &address));
     CHECK(!poulsback_ws_image_unref(image));
-    pipeline_scratch = MULTI_HANDLE + multi_next - 1u;
+    pipeline_scratch = no_2d ? UINT_MAX : MULTI_HANDLE + multi_next - 1u;
     CHECK(poulsback_resource_slice_access(r, &foreign) == -EBUSY);
     struct pipe_transfer *transfer = NULL;
     const struct pipe_box box = {.width = 1, .height = 1, .depth = 1};
@@ -14728,7 +14923,6 @@ static void slice_pipeline_case(int fd, unsigned size, unsigned level, unsigned 
         pipeline_frame_error = fault <= 2 ? ENOSPC : EFAULT;
     }
     copy_error = fault == 3 ? ENOSPC : fault == 6 ? EFAULT : 0;
-    pipeline_export_error = fault == 7;
     /* a texture the frame samples: its hold, which names the texture's handle for the job */
     const struct pipe_resource held_description = {.target = PIPE_TEXTURE_2D,
                                                    .format = PIPE_FORMAT_B8G8R8A8_UNORM,
@@ -14773,7 +14967,7 @@ static void slice_pipeline_case(int fd, unsigned size, unsigned level, unsigned 
     } else {
         pipeline_alloc_fail = unended ? 0 : -1;
         if (pipeline_lost) {
-            screen.fence_finish = depth_mip_lost_fence;
+            screen.fence_finish = lost_in_wait;
             poulsback_lost_view_init(&c.lost);
         }
         e = poulsback_context_flush_frame(&c);
@@ -15007,7 +15201,7 @@ static void slice_pipeline_case(int fd, unsigned size, unsigned level, unsigned 
     /* the frame whose own job was refused twice was dropped: its slice made no raw or copy job
      * unless a part of it was published before */
     const bool dropped = fault == 1 && !operation && !(pending && split);
-    CHECK(pipeline_stage_jobs >= (split ? 2u : 1u) && (copy_calls || dropped));
+    CHECK(pipeline_stage_jobs >= (split ? 2u : 1u) && (copy_calls || dropped || no_2d));
     /* each batch queued every band once, a refused one too, after its retry; together the bands
      * cover the scratch's rows */
     const unsigned batches = sampled ? 4u : dropped ? 0u : operation && !still_refused ? 2u : 1u;
@@ -15045,6 +15239,8 @@ static void slice_pipeline_fixture(int fd)
                 slice_pipeline_case(fd, size, level, layer, 0, pass == 1, pass == 2);
             }
     for (unsigned fault = 1; fault <= 9; fault++) {
+        if (fault == 7)
+            continue;
         if (fault <= 3) {
             slice_pipeline_case(fd, 8, 0, 4, fault, false, false);
             continue;
@@ -15085,6 +15281,30 @@ static void slice_pipeline_fixture(int fd)
     slice_pipeline_case(fd, 8, 0, 4, 0, false, false);
     words_refused = true;
     slice_pipeline_case(fd, 8, 0, 4, 0, false, false);
+    /* without a 2D core: the same pipeline less its copy (faults 3 and 6 are the copy's) */
+    no_2d = true;
+    slice_pipeline_case(fd, 1, 0, 0, 0, false, true);
+    slice_pipeline_case(fd, 128, 0, 127, 0, true, true);
+    slice_pipeline_case(fd, 128, 0, 127, 2, false, false);
+    slice_pipeline_case(fd, 8, 0, 7, 0, false, true);
+    slice_pipeline_case(fd, 6, 1, 2, 0, false, true);
+    slice_pipeline_case(fd, 8, 3, 0, 0, false, false);
+    slice_pipeline_case(fd, 8, 0, 4, 1, false, false);
+    slice_pipeline_case(fd, 8, 0, 4, 2, false, false);
+    for (unsigned allocation = 0; allocation < 11; allocation++)
+        slice_pipeline_case(fd, 8, 0, 4, 8u + allocation, false, false);
+    for (unsigned fault = 4; fault <= 5; fault++) {
+        const pid_t held = fork();
+        CHECK(held >= 0);
+        if (!held) {
+            slice_pipeline_case(fd, 8, 0, 4, fault, false, false);
+            _exit(0);
+        }
+        int held_status;
+        CHECK(waitpid(held, &held_status, 0) == held && WIFEXITED(held_status) &&
+              !WEXITSTATUS(held_status));
+    }
+    no_2d = false;
     puts(
         "slice pipeline: real three-job frame path, POT/NPOT mips/slices/load/split, refusal retry and HOLD");
 }
@@ -15303,12 +15523,11 @@ static void staged_reads(int fd)
     CHECK(copy_calls == ++made && !c.error && job_pending_syncobj);
     slot_pending = true;
     uint32_t *beside = (uint32_t *)cpu_read(p, wc, 0, &moved);
-    CHECK(copy_calls == ++made && kms_job_waits == ++waits && !c.error && job_pending_count == 1 &&
+    CHECK(copy_calls == ++made && kms_job_waits == ++waits && !c.error && job_pending_syncobj &&
           staged_dst == MULTI_HANDLE + stage_bo + 1 &&
           beside[31 * 128 + 127] == texels[231 * W + 227] &&
           poulsback_ws_render_reap(c.render) == -EBUSY);
     free(beside);
-    job_pending_count = 0;
     job_pending_syncobj = 0;
     CHECK(!poulsback_ws_render_reap(c.render));
     /* -EBUSY reads directly, the context running: an open CPU map of the image (the staged
@@ -15512,13 +15731,13 @@ static void plane_imports_fixture(int fd)
     /* the sampled words: the plane's address, the explicit pitch (DOUTT0 bit 31, pitch/4 - 1),
      * a U8 read of Y as (r, 0, 0, 1), a U88 read of UV as (r, g, 0, 1) */
     CHECK(!plane_words(&screen, first, &words) && words.handle == PLANE_HANDLE);
-    CHECK(words.words[0] >> 31 && (words.words[0] & 0x1ffu) == 511u &&
-          (words.words[2] & ~3u) == GPU_VA && words.form.result == SGX535_FS_RESULT_U8);
+    CHECK(words.words.word[0] >> 31 && (words.words.word[0] & 0x1ffu) == 511u &&
+          (words.words.word[2] & ~3u) == GPU_VA && words.form.result == SGX535_FS_RESULT_U8);
     CHECK(words.form.swizzle[0] == SGX535_FS_SWIZZLE_R &&
           words.form.swizzle[1] == SGX535_FS_SWIZZLE_ZERO &&
           words.form.swizzle[3] == SGX535_FS_SWIZZLE_ONE);
     CHECK(!plane_words(&screen, second, &words) && words.handle == PLANE_HANDLE);
-    CHECK(words.words[0] >> 31 && (words.words[2] & ~3u) == GPU_VA + UV &&
+    CHECK(words.words.word[0] >> 31 && (words.words.word[2] & ~3u) == GPU_VA + UV &&
           words.form.result == SGX535_FS_RESULT_U88 &&
           words.form.swizzle[1] == SGX535_FS_SWIZZLE_G);
     /* sampled only: no CPU map, view or export */
@@ -15648,7 +15867,7 @@ static void plane_imports_fixture(int fd)
     CHECK(holder);
     struct pipe_resource *shared = screen.resource_from_handle(&screen, &uv, &huv, 0);
     CHECK(shared && !plane_words(&screen, shared, &words) &&
-          (words.words[2] & ~3u) == GPU_VA + UV && words.form.result == SGX535_FS_RESULT_U88);
+          (words.words.word[2] & ~3u) == GPU_VA + UV && words.form.result == SGX535_FS_RESULT_U88);
     screen.resource_destroy(&screen, shared);
     CHECK(plane_closes == 8);
     screen.resource_destroy(&screen, holder);
@@ -15726,8 +15945,8 @@ static void egl_image_storage_planes(int fd)
         struct poulsback_fragment_texture words;
         CHECK(!view_words(&screen, image, &view, &words));
         CHECK(creates == allocations && plane_imports == imports_before + 1);
-        CHECK(words.handle == PLANE_HANDLE && words.words[0] >> 31 &&
-              (words.words[2] & ~3u) == GPU_VA + layers[k].offset &&
+        CHECK(words.handle == PLANE_HANDLE && words.words.word[0] >> 31 &&
+              (words.words.word[2] & ~3u) == GPU_VA + layers[k].offset &&
               words.form.result == layers[k].result &&
               !memcmp(words.form.swizzle, layers[k].swizzle, 4));
         screen.resource_destroy(&screen, image);
@@ -15921,13 +16140,14 @@ static void padded_rgb_imports(int fd)
                       !own_shadow);
                 CHECK(!image_words(&screen, r, cases[i].format, wraps[k], linear, &words, &shadow));
                 CHECK(words.width == w && words.height == h &&
-                      words.form.result == SGX535_FS_RESULT_U8X4 && !(words.words[0] >> 31));
+                      words.form.result == SGX535_FS_RESULT_U8X4 && !(words.words.word[0] >> 31));
                 /* the unit's sampler state and the USE form are those of our own image */
-                CHECK(words.words[0] == ordinary.words[0] && words.words[1] == ordinary.words[1] &&
+                CHECK(words.words.word[0] == ordinary.words.word[0] &&
+                      words.words.word[1] == ordinary.words.word[1] &&
                       !memcmp(&words.form, &ordinary.form, sizeof(words.form)));
                 if (cases[i].natural) {
-                    CHECK(!shadow && words.handle == PLANE_HANDLE && words.words[2] == GPU_VA &&
-                          multi_live == before);
+                    CHECK(!shadow && words.handle == PLANE_HANDLE &&
+                          words.words.word[2] == GPU_VA && multi_live == before);
                     for (uint32_t y = 0; y < h; y += h - 1u)
                         for (uint32_t x = 0; x < w; x += w - 1u) {
                             uint32_t texel;
@@ -15936,7 +16156,7 @@ static void padded_rgb_imports(int fd)
                         }
                 } else {
                     CHECK(shadow && words.handle != PLANE_HANDLE);
-                    copy_matches(words.words, w, h, UINT32_C(0x80000000), NULL, 0, mask);
+                    copy_matches(words.words.word, w, h, UINT32_C(0x80000000), NULL, 0, mask);
                 }
             }
         if (!cases[i].natural) {
@@ -16028,10 +16248,9 @@ static void padded_rgb_imports(int fd)
     multi_memory = -1;
 }
 
-/* Such an import as a render target. The frame writer ends a linear frame only at its own pitch, so
- * a target with wider rows is refused before a frame opens, beside a wider depth attachment (a
- * mixed framebuffer) too: its clear is skipped and named, and the context goes on to draw into the
- * next target. */
+/* Such an import as a render target. One with wider rows is refused before a frame opens, beside a
+ * wider depth attachment (a mixed framebuffer) too: its clear is skipped and named, and the context
+ * goes on to draw into the next target. */
 static void padded_target(int fd)
 {
     static const struct {
@@ -17526,6 +17745,7 @@ int main(void)
     x8_mipmap_jobs(fd);
     cover_copy_jobs(fd);
     own_image_jobs(fd);
+    copies_without_2d(fd);
     frame_use_glue(fd);
     pending_clears(fd);
     depth_entry_parts(fd, PIPE_FORMAT_Z24X8_UNORM);
@@ -17535,13 +17755,22 @@ int main(void)
     kept_frame_destroy(fd, 0);
     for (unsigned published = 1; published <= 6; published++)
         kept_frame_destroy(fd, published);
+    no_2d = true;
+    for (unsigned published = 1; published <= 6; published++)
+        kept_frame_destroy(fd, published);
+    no_2d = false;
     slice_frame_unended(fd);
-    fence_syscalls(fd);
-    for (unsigned reader = 0; reader < LOSS_READERS; reader++) {
+    fence_syscalls(fd, false);
+    engine_features |= POULSBACK_BO_FEATURE_CONTEXT_STATUS;
+    fence_syscalls(fd, true);
+    engine_features &= ~POULSBACK_BO_FEATURE_CONTEXT_STATUS;
+    for (unsigned way = 0; way < 2u * LOSS_READERS; way++) {
         const pid_t loss = fork();
         CHECK(loss >= 0);
         if (!loss) {
-            reaped_loss(fd, (enum loss_reader)reader);
+            if (way >= LOSS_READERS)
+                engine_features |= POULSBACK_BO_FEATURE_CONTEXT_STATUS;
+            reaped_loss(fd, (enum loss_reader)(way % LOSS_READERS));
             _exit(0);
         }
         int loss_status;

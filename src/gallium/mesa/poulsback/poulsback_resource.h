@@ -8,6 +8,7 @@
 #include <stdbool.h>
 #include <errno.h>
 #include "sgx535_draw_mask.h"
+#include "sgx535_use_encode.h"
 
 struct pipe_box;
 struct pipe_scissor_state;
@@ -23,9 +24,9 @@ struct pipe_fence_handle;
  * (docs/internals/mesa/resources.md#rendering-into-volume-slices). begin waits for another thread's
  * open transfer, as poulsback_resource_image_acquire does; from then on until end the volume keeps
  * its storage. access returns 0 without a writer, 1 when the caller is the writer, -EBUSY for
- * another one and -EIO for a held outcome. end drops the writer, after the copy into the volume or
- * without one: until that copy only the staging and scratch images are written. A held writer
- * stays. */
+ * another one and -EIO for a held outcome. end drops the writer, after the volume's last job or
+ * without one. With a scratch image the volume keeps its old texels until the copy, else (without a
+ * 2D core) some of the slice's rows are new. A held writer stays. */
 int poulsback_resource_slice_begin(struct pipe_resource *, struct pipe_context *);
 int poulsback_resource_slice_access(struct pipe_resource *, struct pipe_context *);
 void poulsback_resource_slice_hold(struct pipe_resource *, struct pipe_context *);
@@ -50,12 +51,13 @@ int poulsback_resource_depth_capture_description(struct pipe_resource *,
                                                  struct poulsback_depth_capture_description *out);
 /* A reference to the depth resource's planes, which the caller drops with poulsback_ws_depth_unref.
  * The first use makes them: one D24S8 layout for Z16, Z24X8 and Z24S8, of which Z16 is a view that
- * a CPU map converts. *OUT must be NULL and stays so on failure. A refused allocation may be tried
- * again; once RENDER is in error the failure is kept, and every later call returns it. -EOPNOTSUPP
- * for a wide window depth, which has no planes. */
+ * a CPU map converts, or on a core with stencil_apart (sgx_frame_core.h) floats for all three. *OUT
+ * must be NULL and stays so on failure. A refused allocation may be tried again; once RENDER is in
+ * error the failure is kept, and every later call returns it. -EOPNOTSUPP for a wide window depth,
+ * which has no planes. */
 int poulsback_resource_depth_acquire(struct pipe_resource *, struct poulsback_ws_render *,
                                      struct poulsback_ws_depth **);
-/* Whether the depth planes are tiled (poulsback_ws_depth_create_tiled) or would be made so. The GPU
+/* Whether the depth planes are tiled (POULSBACK_WS_DEPTH_TILED) or would be made so. The GPU
  * depth copy refuses a tiled source. */
 bool poulsback_resource_depth_tiled(struct pipe_resource *);
 /* For a use that reads the depth planes as rows: planes made later are linear. TRUE when tiled
@@ -85,6 +87,8 @@ int poulsback_resource_domain_create(struct pipe_screen *, int fd,
 /* -EBUSY while resources or transfers remain. */
 int poulsback_resource_domain_destroy(struct poulsback_resource_domain *);
 int poulsback_resource_domain_error(struct poulsback_resource_domain *);
+/* The core whose words the screen's textures, programs and frames need. */
+enum sgx_use_core poulsback_resource_core(struct pipe_screen *);
 /* Buffer storage and upload counts for the metrics. FALSE, reading nothing, when another thread
  * holds the domain's lock: it never waits. */
 struct poulsback_slab_stats;
@@ -266,10 +270,12 @@ void poulsback_resource_reclaim(struct pipe_screen *);
  * is the domain's. */
 int poulsback_resource_shadow_retire(struct pipe_resource *, struct poulsback_ws_image *const *held,
                                      uint32_t count, uint64_t budget, uint64_t *charged);
-/* A POT copy of an NPOT stride chain, each level resampled, or of a one-level POT stride image or
- * texture. *OUT is a reference the caller drops with poulsback_ws_image_unref; *OUT_GEN changes
- * with the shadow's storage. Texels written since the last call are refreshed first, on the CPU.
- * -EOPNOTSUPP: no shadow. -EAGAIN: no memory for one now, as for the copies below. */
+/* A twiddled copy of a texture in rows: a POT one of an NPOT stride chain, each level resampled, or
+ * one of a one-level image or texture at its own size, with POT sides where the core needs them
+ * (struct poulsback_texture_facts). *OUT is a reference the caller drops with
+ * poulsback_ws_image_unref; *OUT_GEN changes with the shadow's storage. Texels written since the
+ * last call are refreshed first, on the CPU. -EOPNOTSUPP: no shadow. -EAGAIN: no memory for one
+ * now, as for the copies below. */
 int poulsback_resource_pot_acquire(struct pipe_resource *, struct sgx535_texture_layout *out_layout,
                                    uint64_t *out_gen, struct poulsback_ws_image **);
 /* The POT chain with each level copied unscaled into its level's top-left corner and its edge
@@ -295,6 +301,7 @@ int poulsback_resource_copy_acquire(struct pipe_resource *, uint64_t frame,
                                     struct poulsback_ws_image **);
 /* No shadow for the resource from now on. */
 void poulsback_resource_shadow_disqualify(struct pipe_resource *);
+bool poulsback_resource_shadow_disqualified(const struct pipe_resource *);
 /* Levels written without a transfer, by GPU mipmap generation for one: their shadow is refreshed
  * before its next use. */
 void poulsback_resource_shadow_dirty(struct pipe_resource *, unsigned first_level,

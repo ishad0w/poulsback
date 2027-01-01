@@ -17,7 +17,14 @@
  * to 32 texels. Levels follow each other with no padding; a mipmapped texture stores the whole
  * chain down to 1x1 (EMGD allocates it whatever the uploaded levels). Cube faces follow in GL order
  * (+X, -X, +Y, -Y, +Z, -Z), each with all its levels. RGBA16F and RGBA32F are split into 2 or 4
- * planes, each a complete texture of one F1616 or F32 element, 64-byte aligned. */
+ * planes, each a complete texture of one F1616 or F32 element, 64-byte aligned.
+ *
+ * An SGX545 has the same levels, faces, planes and rows, but twiddles only the inside of a tile: a
+ * level is rows of square tiles, their side the level's least side (a volume's depth counts, too)
+ * rounded up to a power of two, at most 16 texels, and is padded to whole tiles. So any size has
+ * levels, faces and slices, and nothing is padded to a power of two. The step from face to face is a
+ * multiple of 4 bytes there, which a small chain of 1- or 2-byte texels is not; a single level of
+ * 1x1 has its faces one texel apart. */
 
 #define SGX535_TEXTURE_MAX_LEVELS 12u /* 2048 down to 1 */
 #define SGX535_TEXTURE_MAX_SIZE 2048u /* 2D and cube */
@@ -43,6 +50,7 @@ enum sgx535_texel_format {
     SGX535_TEXEL_U8U8,
     SGX535_TEXEL_R16G16B16A16_FLOAT,
     SGX535_TEXEL_R32G32B32A32_FLOAT,
+    SGX535_TEXEL_R32_FLOAT, /* an SGX545's depth */
     SGX535_TEXEL_DXT1,
     SGX535_TEXEL_DXT3,
     SGX535_TEXEL_DXT5,
@@ -56,6 +64,8 @@ enum sgx535_texture_type {
     SGX535_TEXTYPE_CEM = 2,
     SGX535_TEXTYPE_STRIDE = 3
 };
+/* An SGX545's rows, whose pitch the words hold; a layout has SGX535_TEXTYPE_STRIDE. */
+#define SGX545_TEXTYPE_ROWS 6u
 
 enum sgx535_texture_hw_format {
     SGX535_TEXFORMAT_U8 = 0,
@@ -72,11 +82,20 @@ enum sgx535_texture_hw_format {
     SGX535_TEXFORMAT_DXT5 = 22
 };
 
+/* An SGX545's numbers where they are others; the high bit names its second bank of formats. */
+enum sgx545_texture_hw_format {
+    SGX545_TEXFORMAT_BANK = 32,
+    SGX545_TEXFORMAT_DXT1 = SGX545_TEXFORMAT_BANK + 8,
+    SGX545_TEXFORMAT_DXT3 = SGX545_TEXFORMAT_BANK + 9,
+    SGX545_TEXFORMAT_DXT5 = SGX545_TEXFORMAT_BANK + 10
+};
+
 struct sgx535_texture_layout {
     enum sgx535_texture_target target;
     enum sgx535_texel_format format;
     enum sgx535_texture_type type;
-    enum sgx535_texture_hw_format hw_format;
+    uint32_t tile;       /* the largest side of an SGX545's tiles in texels; 0 on an SGX535 */
+    uint8_t hw_format;   /* enum sgx535_texture_hw_format, enum sgx545_texture_hw_format */
     bool chan_replicate; /* DOUTT0 CHANREPLICATE: U8 and U88 */
     /* A stride surface whose row pitch (level_pitch[0]) is not the implicit one: its words carry
      * the pitch (DOUTT0 STRIDE). */
@@ -98,7 +117,8 @@ struct sgx535_texture_layout {
     uint32_t level_bytes[SGX535_TEXTURE_MAX_LEVELS];
     uint32_t level_pitch[SGX535_TEXTURE_MAX_LEVELS]; /* stride row bytes, 0 when twiddled */
     uint32_t face_bytes;  /* the cube face step: a face's levels (2048-byte aligned
-                           * for a mipmapped cube above 8x8, above 16x16 at 1 byte) */
+                           * for a mipmapped cube above 8x8, above 16x16 at 1 byte;
+                           * below, an SGX545's is 4-byte aligned) */
     uint32_t plane_bytes; /* the plane step */
     uint32_t size;        /* bytes of storage */
     /* An encoded texture: FORMAT's levels hold these DXT blocks decoded, the blocks kept after them
@@ -151,6 +171,18 @@ enum sgx535_texture_status sgx535_texture_layout_encoded(struct sgx535_texture_l
  * multiple of 4 bytes, at least a row of texels, at most 16 KiB and at most 8192 texels (the TAG's
  * pixel limit). Refused: formats of several planes or blocks, and sizes above the limits. */
 enum sgx535_texture_status sgx535_texture_layout_pitched(struct sgx535_texture_layout *layout,
+                                                         enum sgx535_texel_format format,
+                                                         uint32_t width, uint32_t height,
+                                                         uint32_t pitch);
+
+/* The same for an SGX545. Its layouts are never padded (the logical size is the stored one), and it
+ * samples DXT blocks at any size, so it needs no encoded layout. Refused: sizes above the limits, a
+ * cube with unlike sides, rows of DXT blocks. A pitch may be up to 32 KiB. */
+enum sgx535_texture_status
+sgx545_texture_layout_init(struct sgx535_texture_layout *layout, enum sgx535_texture_target target,
+                           enum sgx535_texel_format format, uint32_t width, uint32_t height,
+                           uint32_t depth, uint32_t last_level, bool stride);
+enum sgx535_texture_status sgx545_texture_layout_pitched(struct sgx535_texture_layout *layout,
                                                          enum sgx535_texel_format format,
                                                          uint32_t width, uint32_t height,
                                                          uint32_t pitch);

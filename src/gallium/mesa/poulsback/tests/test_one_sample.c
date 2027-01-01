@@ -109,7 +109,7 @@ static void bind_state(struct pipe_screen *screen, struct pipe_context *p, const
     p->set_min_samples(p, s->min);
 }
 struct packed {
-    poulsback_frame_shape shape;
+    struct poulsback_frame_shape shape;
     struct poulsback_fragment_state fragment;
 };
 /* A clear and a triangle over a colour and a depth buffer, or the triangle alone over a colour
@@ -164,7 +164,7 @@ int main(void)
             {.mask = UINT_MAX, .declared = 1, .to_one = true, .skipped = true}};
         struct packed whole, one;
         drawn((struct samples){.mask = UINT_MAX}, clear, &whole);
-        CHECK(whole.shape.scene.foreground.width == 64);
+        CHECK(whole.shape.width == 64);
         for (unsigned i = 0; i < ARRAY_SIZE(alike); i++) {
             drawn(alike[i], clear, &one);
             CHECK(!memcmp(&whole.shape, &one.shape, sizeof(one.shape)) &&

@@ -1,11 +1,12 @@
 name: Packages (Build & Test)
 
-# The install packages of every enabled target in packaging/release.lock.json, after each merge that
-# changes what goes into them (docs/development/building.md#packages-on-github). One run: plan, the
-# build images that are missing from the registry (packaging/images/), the kernel once per series
-# beside each target's userspace, then per target packaging, lint and an install into a clean
-# container. Artifacts keep packaging/build.py --matrix's layout; nothing is published. Candidates
-# carry throwaway test keys: signing with release keys belongs to a publishing step.
+# The install packages of every enabled target in packaging/release.lock.json, after each merge
+# that changes what goes into them (docs/development/building.md#packages-on-github). One run:
+# plan, the build images that are missing from the registry (packaging/images/), the kernel once
+# per series and architecture beside each target's userspace, then per target packaging, lint and
+# an install into a clean container. Artifacts keep packaging/build.py --matrix's layout; nothing
+# is published. Candidates carry throwaway test keys: signing with release keys belongs to a
+# publishing step.
 on:
   push:
     branches: [main]
@@ -55,6 +56,8 @@ jobs:
     outputs:
       cells: ${{ steps.plan.outputs.cells }}
       series: ${{ steps.plan.outputs.series }}
+      kernels: ${{ steps.plan.outputs.kernels }}
+      kernel_of: ${{ steps.plan.outputs.kernel_of }}
       epoch: ${{ steps.plan.outputs.epoch }}
       release_id: ${{ steps.plan.outputs.release_id }}
       missing: ${{ steps.plan.outputs.missing }}
@@ -115,6 +118,7 @@ jobs:
           retention-days: 90
 
   kernel:
+    name: kernel (${{ matrix.name }})
     needs: [plan, images]
     # A target whose images failed fails at its pull; the others still build.
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.images.result != 'cancelled' }}
@@ -124,8 +128,9 @@ jobs:
       contents: read
       packages: read
     strategy:
+      fail-fast: false
       matrix:
-        series: ${{ fromJSON(needs.plan.outputs.series) }}
+        include: ${{ fromJSON(needs.plan.outputs.kernels) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -135,13 +140,13 @@ jobs:
         with:
           path: build/inputs
           key: release-inputs-${{ hashFiles('kernel/linux/*/sources.lock.json', 'src/gallium/graphics.lock.json', 'packaging/release.lock.json', 'tools/check-tools.lock.json') }}
-      # The compiler cache of the newest run of this series that finished; each run saves its own
+      # The compiler cache of this kernel's newest run that finished; each run saves its own
       # (1 GB at most, GitHub evicts the least recently used past 10 GB a repository).
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: build/ccache
-          key: kernel-ccache-${{ matrix.series }}-${{ github.run_id }}
-          restore-keys: kernel-ccache-${{ matrix.series }}-
+          key: kernel-ccache-${{ matrix.name }}-${{ github.run_id }}
+          restore-keys: kernel-ccache-${{ matrix.name }}-
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         # Pulls need credentials only while the repository (and so its packages) is private.
         if: github.event.repository.private
@@ -152,32 +157,35 @@ jobs:
       - name: Build the kernel
         env:
           REGISTRY: ${{ needs.plan.outputs.registry }}
+          KERNEL: ${{ matrix.name }}
+          TARGET: ${{ matrix.target }}
           SERIES: ${{ matrix.series }}
+          ARCH: ${{ matrix.arch }}
           EPOCH: ${{ needs.plan.outputs.epoch }}
         run: |
           python3 -I -B tools/check-inputs.py release --inputs build/inputs
-          python3 -I -B packaging/images/images.py refs --registry "$REGISTRY" --target debian-12-i386 > build/images.json
+          python3 -I -B packaging/images/images.py refs --registry "$REGISTRY" --target "$TARGET" > build/images.json
           mkdir -p build/ccache
           echo 'max_size = 1G' > build/ccache/ccache.conf
-          python3 -I -B packaging/build.py --stage kernel --series "$SERIES" --build-epoch "$EPOCH" \
+          python3 -I -B packaging/build.py --stage kernel --series "$SERIES" --arch "$ARCH" --build-epoch "$EPOCH" \
             --images build/images.json --inputs build/inputs --output "$RUNNER_TEMP/out" --jobs "$(( $(nproc) < 16 ? $(nproc) : 16 ))" \
             --ccache build/ccache
-          tar --zstd -cf "$RUNNER_TEMP/kernel-$SERIES.tar.zst" -C "$RUNNER_TEMP/out" "linux-$SERIES"
+          tar --zstd -cf "$RUNNER_TEMP/kernel-$KERNEL.tar.zst" -C "$RUNNER_TEMP/out" "linux-$KERNEL"
       - name: Compiler cache statistics
         if: always()
         env:
-          SERIES: ${{ matrix.series }}
-        run: cat "$RUNNER_TEMP/out/linux-$SERIES/ccache-stats.log" || true
+          KERNEL: ${{ matrix.name }}
+        run: cat "$RUNNER_TEMP/out/linux-$KERNEL/ccache-stats.log" || true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: kernel-${{ matrix.series }}
-          path: ${{ runner.temp }}/kernel-${{ matrix.series }}.tar.zst
+          name: kernel-${{ matrix.name }}
+          path: ${{ runner.temp }}/kernel-${{ matrix.name }}.tar.zst
           retention-days: 1
           compression-level: 0
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
-          name: logs-kernel-${{ matrix.series }}
+          name: logs-kernel-${{ matrix.name }}
           path: ${{ runner.temp }}/out/**/*.log
           retention-days: 7
       # Containers that run as root leave files the runner cannot remove; a persistent runner keeps them.
@@ -256,7 +264,8 @@ jobs:
 
   package:
     needs: [plan, kernel, userspace]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.kernel.result == 'success' }}
+    # A target whose kernel failed fails at its download; those of the other architecture still build.
+    if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON('["success", "failure"]'), needs.kernel.result) }}
     runs-on: ${{ vars.RUNS_ON && fromJSON(vars.RUNS_ON) || 'ubuntu-24.04' }}
     timeout-minutes: 120
     permissions:
@@ -282,7 +291,7 @@ jobs:
         env:
           NODE_OPTIONS: --disable-warning=DEP0005  # v8 calls Buffer(): actions/download-artifact#484
         with:
-          name: kernel-${{ matrix.series }}
+          name: kernel-${{ fromJSON(needs.plan.outputs.kernel_of)[env.CELL] }}
           path: ${{ runner.temp }}/in
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         env:

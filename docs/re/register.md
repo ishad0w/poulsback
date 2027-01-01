@@ -12,6 +12,9 @@ units and limits. Each claim carries one of four evidence marks:
 
 An ID never changes. An `-H` ID began as a hypothesis; its evidence column holds the class it has.
 
+The claims about the SGX545 and about Cedarview, Cedar Trail's display controller, have
+[a page of their own](register-sgx545.md).
+
 See the [evidence methods](methods.md) and
 [source profiles](sources.md).
 
@@ -55,6 +58,7 @@ and device.
 | <a id="hw-addr-008--edm-protected-pages"></a>HW-ADDR-008 | EDM-protected pages | T | [Address domains](../hardware/memory.md#resident-program-protection) |
 | <a id="hw-addr-009--read-only-pages"></a>HW-ADDR-009 | Read-only pages: the PTE bit's meaning | H | [Address domains](../hardware/memory.md#read-only-pages) |
 | <a id="hw-addr-010--fault-causes"></a>HW-ADDR-010 | Fault status bit 14 set: no valid page | T | [Address domains](../hardware/memory.md#fault-causes) |
+| <a id="hw-addr-011"></a>HW-ADDR-011 | Aperture base without a BAR | S | [Address domains](../hardware/memory.md#display-aperture) |
 | <a id="hw-addr-h001"></a>HW-ADDR-H001 | Fault status bit 14 clear with a requester bit set: the page refused the access | H | [Address domains](../hardware/memory.md#fault-causes) |
 | <a id="hw-2d-001--rectangle-sizes"></a>HW-2D-001 | Rectangle sizes and ROP coverage | T | [Native 2D](../hardware/2d.md#rectangle-execution) |
 | <a id="hw-2d-002--signed-stride"></a>HW-2D-002 | Signed stride and encoder bounds | S | [Native 2D](../hardware/2d.md#general-raster-interface) |
@@ -116,6 +120,7 @@ and device.
 | <a id="hw-shader-018--movc-tests"></a>HW-SHADER-018 | MOVC's and TEST's four tests of special values | T | [Compiler](../internals/compiler/fragment.md#comparisons) |
 | <a id="hw-shader-019--min-and-max"></a>HW-SHADER-019 | MIN and MAX of zeros of either sign, denormals and a NaN | T | [Compiler](../internals/compiler/fragment.md#the-usses-arithmetic) |
 | <a id="hw-shader-020--per-instance-pixels-with-a-second-phase"></a>HW-SHADER-020 | Per-instance pixels with a second phase | T | [Vertex fetch and output](findings/vertex-fetch-and-output.md#per-instance-mode-with-a-second-phase) |
+| <a id="hw-shader-021--declared-temporaries"></a>HW-SHADER-021 | The number of temporaries a task declares changes a program's speed, most at multiples of 16 | T | [Shaders](../hardware/shaders.md#declared-temporaries) |
 | <a id="hw-shader-h002"></a>HW-SHADER-H002 | Local loads in flight and the pipe register | H | [Compiler](../internals/compiler/vertex.md#vertex-ir-local-memory) |
 | <a id="hw-shader-h003"></a>HW-SHADER-H003 | An absolute `stad.skipinv.bpcache` in uniform flow from every pixel instance on both pipes to one dword stores without a fault or hang, and the CPU reads the value through a snooped write-back page after the job's fence | H | [Compiler](../internals/compiler/index.md#truncation-reports) |
 | <a id="hw-shader-h004"></a>HW-SHADER-H004 | A texture read takes its coordinates, LOD and gradients at issue | H | [Compiler](../internals/compiler/fragment.md#fmad-fusion-and-reads) |
@@ -169,6 +174,7 @@ and device.
 | <a id="hw-disp-004"></a>HW-DISP-004 | Dell frame-counter boundary | T | [Display](../hardware/display.md#scanout-mapping-and-retirement) |
 | <a id="hw-disp-005"></a>HW-DISP-005 | Dell plane-base latch | T | [Display](../hardware/display.md#scanout-mapping-and-retirement) |
 | <a id="hw-disp-006"></a>HW-DISP-006 | Plane transitions on a running pipe | B | [Display](../hardware/display.md#pipes-and-planes) |
+| <a id="hw-disp-007"></a>HW-DISP-007 | Framebuffer bounds | S | [Display](../hardware/display.md#pipes-and-planes) |
 
 ### Display overlay
 
@@ -274,6 +280,6 @@ chapter owns the bit-26 gaps.
 
 ## Maintaining this reference
 
-Keep the claim ID, anchor and one primary source class with each row. Update
+Keep the claim ID, anchor and evidence marks with each row. Update
 the owner page for a change to conditions, units or evidence scope. Give a
 proposed cause a separate hypothesis entry and testable prediction.

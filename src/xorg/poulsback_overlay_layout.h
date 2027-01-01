@@ -23,6 +23,10 @@ enum poulsback_overlay_image {
 /* The plane's source limit. */
 #define POULSBACK_OVERLAY_MAX_WIDTH 1920u  /* HW-OVL-003 */
 #define POULSBACK_OVERLAY_MAX_HEIGHT 1088u /* HW-OVL-003 */
+/* Its largest downscale in 16.16 fixed point, as the kernel checks it
+ * (docs/internals/kernel/overlay.md#formats): below 4.0, beside an SGX545 exactly 2.0. */
+#define POULSBACK_OVERLAY_DOWNSCALE ((4u << 16) - 1)
+#define POULSBACK_OVERLAY_DOWNSCALE_SGX545 (2u << 16)
 
 /* A client's image, as QueryImageAttributes answers. NV12 has a luma plane and an interleaved
  * chroma plane of half its rows, both rows of the even width padded to four bytes. */
@@ -84,17 +88,17 @@ enum poulsback_overlay_fallback {
     POULSBACK_OVERLAY_UNUSABLE,
     /* The source is over the plane's limit. */
     POULSBACK_OVERLAY_TOO_LARGE,
-    /* The visible part is under the plane's minimum or downscales 4 times or more. */
+    /* The visible part is under the plane's minimum or over its downscale. */
     POULSBACK_OVERLAY_SCALE,
 };
 
 /* Places PUT of an image of IMAGE_W x IMAGE_H: on the one CRTC the destination reaches (PIN < 0),
  * or on CRTC PIN (XV_PIPE) whatever else it reaches. The destination is clipped to the CRTC and the
- * source cut in proportion. */
+ * source cut in proportion. DOWNSCALE is the plane's largest. */
 enum poulsback_overlay_fallback poulsback_overlay_place(const struct poulsback_video_put *put,
                                                         unsigned image_w, unsigned image_h,
                                                         const struct poulsback_overlay_crtc *crtcs,
-                                                        unsigned n, int pin,
+                                                        unsigned n, int pin, uint32_t downscale,
                                                         struct poulsback_overlay_place *out);
 
 /* QueryImageAttributes' answer for PBS1, a VA surface in place (poulsback_pbs1.h): the size is the

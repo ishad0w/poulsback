@@ -64,8 +64,6 @@ def main():
     for name, path in PROJECT.items():
         if pin(path) != pin(stage / name):
             raise ValueError("current source differs from compiled stage: " + name)
-    if pin(ROOT / 'kernel/linux/6.1/gma500.patch') != report['integration_patch']:
-        raise ValueError("current integration patch differs from compiled stage")
     output.mkdir()
     raw = (stage / 'gem.c').read_bytes()
     extracted = b'/* Exact compiled-stage production bodies; CPU mocks only. */\n'
@@ -87,7 +85,6 @@ def main():
             Path(__file__),
             ROOT / 'tools/kernel_fixture.py',
             ROOT / 'tests/kernel/test_legacy_gem.c',
-            ROOT / 'kernel/linux/6.1/gma500.patch',
             *PROJECT.values(),
             build / 'report.json',
             stage / 'gem.c',

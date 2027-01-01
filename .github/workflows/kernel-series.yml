@@ -1,9 +1,9 @@
 name: Kernel series
 
-# `make check-series` for each kernel series that is not packaged, in the i386 check image
-# (docs/development/tests.md, "Other kernel series"); check.yml covers the packaged one. It runs for
-# a pull request that touches what the module or its checks are built from, under check.yml's rules:
-# a read-only token, no secrets, and the variables CHECK_ON_DEMAND and RUNS_ON.
+# `make check-series` for each kernel series, i686 and x86_64, in the check image of the architecture
+# (docs/development/tests.md, "Other kernel series"); check.yml covers the packaged one on i686. It
+# runs for a pull request that touches what the module or its checks are built from, under
+# check.yml's rules: a read-only token, no secrets, and the variables CHECK_ON_DEMAND and RUNS_ON.
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, labeled]
@@ -19,7 +19,7 @@ on:
       - src/video/**
       - src/xorg/poulsback_drv.c
       - tests/kernel/**
-      - tests/project/test_kernel_patch.py
+      - tests/project/test_kernel_display.py
       - tools/build-*.py
       - tools/build_targets.py
       - tools/check-display-*.py
@@ -45,23 +45,30 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        series: ["6.6", "6.12", "6.18", "7.3"]
+        arch: ["i686", "x86_64"]
+        series: ["6.1", "6.6", "6.12", "6.18", "7.3"]
+        exclude:
+          - {arch: "i686", series: "6.1"}
+        include:
+          - {arch: "i686", platform: "linux/386"}
+          - {arch: "x86_64", platform: "linux/amd64"}
     runs-on: ${{ vars.RUNS_ON && fromJSON(vars.RUNS_ON) || 'ubuntu-latest' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # check.yml's image, which main's runs of it keep in the cache.
+      # On i686 check.yml's image, which main's runs of it keep in the cache; the x86_64 one is cached
+      # for the pull request only.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: image
         with:
           path: build/ci/check-image.tar
-          key: check-image-${{ hashFiles('tools/ci/check-image.sh') }}
+          key: check-image-${{ matrix.arch }}-${{ hashFiles('tools/ci/check-image.sh') }}
       - name: Build the check image
         if: steps.image.outputs.cache-hit != 'true'
         run: |
-          tools/ci/check-image.sh poulsback-check
+          tools/ci/check-image.sh poulsback-check ${{ matrix.arch }}
           mkdir -p build/ci
           docker save poulsback-check --output build/ci/check-image.tar
       - name: Load the check image
@@ -71,7 +78,8 @@ jobs:
       - name: make check-series
         run: |
           make fetch-series SERIES=${{ matrix.series }}
-          docker run --rm --platform linux/386 --network none --pids-limit 256 \
+          docker run --rm --platform ${{ matrix.platform }} --network none --pids-limit 256 \
             --security-opt seccomp=unconfined --user "$(id -u):$(id -g)" --env HOME=/tmp \
             --volume "$PWD:$PWD" --workdir "$PWD" poulsback-check \
-            setarch i686 make check-series SERIES=${{ matrix.series }} JOBS="$(nproc)"
+            setarch ${{ matrix.arch }} make check-series ARCH=${{ matrix.arch }} \
+            SERIES=${{ matrix.series }} JOBS="$(nproc)"

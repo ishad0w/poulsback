@@ -88,8 +88,15 @@ uint32_t poulsback_render_clip(const struct poulsback_render_rect *rect, uint32_
     return n;
 }
 
+/* [FROM, TO) of a span of LIMIT pixels rounded out to whole groups of STEP. */
+static void whole_groups(int step, int limit, int *from, int *to)
+{
+    *from -= *from % step;
+    *to = lesser(limit, (*to + step - 1) / step * step);
+}
+
 struct poulsback_render_band poulsback_render_band_of(const struct poulsback_render_rect *rect,
-                                                      uint32_t count, int height, int oy)
+                                                      uint32_t count, int width, int height, int oy)
 {
     int top = height, bottom = 0;
     for (uint32_t i = 0; i < count; i++) {
@@ -97,21 +104,35 @@ struct poulsback_render_band poulsback_render_band_of(const struct poulsback_ren
         bottom = greater(bottom, lesser(rect[i].dy - oy + rect[i].height, height));
     }
     if (top >= bottom)
-        return (struct poulsback_render_band){0, (uint32_t)height};
-    top -= top % POULSBACK_RENDER_BAND_ROWS;
-    bottom = lesser(height, (bottom + POULSBACK_RENDER_BAND_ROWS - 1) / POULSBACK_RENDER_BAND_ROWS *
-                                POULSBACK_RENDER_BAND_ROWS);
-    return (struct poulsback_render_band){top, (uint32_t)(bottom - top)};
+        top = 0, bottom = height;
+    whole_groups(POULSBACK_RENDER_BAND_ROWS, height, &top, &bottom);
+    return (struct poulsback_render_band){0, top, (uint32_t)width, (uint32_t)(bottom - top)};
+}
+
+void poulsback_render_band_columns(const struct poulsback_render_rect *rect, uint32_t count,
+                                   struct poulsback_render_band *band)
+{
+    const int width = (int)band->width;
+    int left = width, right = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        left = lesser(left, greater(rect[i].dx, 0));
+        right = greater(right, lesser(rect[i].dx + rect[i].width, width));
+    }
+    if (left >= right)
+        return;
+    whole_groups(POULSBACK_RENDER_BAND_COLUMNS, width, &left, &right);
+    band->x = left;
+    band->width = (uint32_t)(right - left);
 }
 
 void poulsback_render_vertices(const struct poulsback_render_rect *rect,
-                               const struct poulsback_render_band *band, int ox, int oy, int width,
+                               const struct poulsback_render_band *band, int ox, int oy,
                                const float size[2][2], float out[6][8])
 {
     static const unsigned corner[6][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 0}, {1, 1}, {0, 1}};
     for (unsigned v = 0; v < 6; v++) {
         const int x = (int)corner[v][0] * rect->width, y = (int)corner[v][1] * rect->height;
-        out[v][0] = 2.0f * (float)(rect->dx - ox + x) / (float)width - 1.0f;
+        out[v][0] = 2.0f * (float)(rect->dx - ox - band->x + x) / (float)band->width - 1.0f;
         out[v][1] = 1.0f - 2.0f * (float)(rect->dy - oy - band->y + y) / (float)band->height;
         out[v][2] = 0;
         out[v][3] = 1;

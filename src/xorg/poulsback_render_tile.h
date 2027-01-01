@@ -39,25 +39,33 @@ uint32_t poulsback_render_clip(const struct poulsback_render_rect *rect, uint32_
                                struct poulsback_render_rect *out,
                                struct poulsback_render_box *touched);
 
-/* A job's rows: HEIGHT of them from Y. A job loads and stores every tile of its target, so it
- * targets only the rows its rectangles touch, in whole groups of POULSBACK_RENDER_BAND_ROWS at full
- * width. */
+/* A job's box of its target. A job loads and stores every tile of its frame, so the frame is only
+ * the rows its rectangles touch, in whole groups of POULSBACK_RENDER_BAND_ROWS, at full width or in
+ * whole groups of POULSBACK_RENDER_BAND_COLUMNS: rows of the frame writer's textures and targets
+ * begin and end at 32 pixels. */
 #define POULSBACK_RENDER_BAND_ROWS 32
+#define POULSBACK_RENDER_BAND_COLUMNS 32
 struct poulsback_render_band {
-    int y;
-    uint32_t height;
+    int x, y;
+    uint32_t width, height;
 };
 
-/* The band of the first COUNT rectangles in a target of HEIGHT rows whose row 0 is the rectangles'
- * row OY; the whole target when none meets it. */
+/* The band, at full width, of the first COUNT rectangles in a WIDTH x HEIGHT target whose row 0 is
+ * the rectangles' row OY; the whole target when none meets it. */
 struct poulsback_render_band poulsback_render_band_of(const struct poulsback_render_rect *rect,
-                                                      uint32_t count, int height, int oy);
+                                                      uint32_t count, int width, int height,
+                                                      int oy);
 
-/* RECT's two triangles in BAND of a target WIDTH wide whose origin is the rectangles' OX, OY: per
- * vertex the clip position x, y, z, w, then TC0 and TC1 normalised by SIZE[t][axis] (0 for an
- * absent sampler). */
+/* Cuts such a BAND to the columns that the first COUNT rectangles, in the target's own coordinates,
+ * touch; none: it stays. */
+void poulsback_render_band_columns(const struct poulsback_render_rect *rect, uint32_t count,
+                                   struct poulsback_render_band *band);
+
+/* RECT's two triangles in BAND of a target whose origin is the rectangles' OX, OY: per vertex the
+ * clip position x, y, z, w, then TC0 and TC1 normalised by SIZE[t][axis] (0 for an absent
+ * sampler). */
 void poulsback_render_vertices(const struct poulsback_render_rect *rect,
-                               const struct poulsback_render_band *band, int ox, int oy, int width,
+                               const struct poulsback_render_band *band, int ox, int oy,
                                const float size[2][2], float out[6][8]);
 
 /* What a composite drawn through a stage asks of the driver. */

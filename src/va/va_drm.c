@@ -109,6 +109,7 @@ static bool drm_probe_info(void *user, int drm_fd, struct pb_va_info *out)
 {
     const struct pb_va_drm_syscalls *sys = sys_of(user);
     struct poulsback_video_info info = {.abi = POULSBACK_VIDEO_ABI};
+    struct poulsback_gpu_info gpu = {.abi = POULSBACK_GPU_INFO_ABI};
     const uint32_t needed = POULSBACK_VIDEO_CAP_RESET_GEN | POULSBACK_VIDEO_CAP_SUBMIT_LIMITS;
     if (drm_fd < 0 || !out)
         return false;
@@ -137,7 +138,11 @@ static bool drm_probe_info(void *user, int drm_fd, struct pb_va_info *out)
     out->codec_caps = pb_va_codec_caps_from_info(info.caps);
     out->max_msgs = info.max_msgs;
     out->max_cmd_bytes = info.max_cmd_bytes;
-    return true;
+    /* A kernel from before the query (EINVAL) drives only GPUs with the 2D core. After any other
+     * error the core is unknown, and what is right for one is wrong for the other. */
+    const int e = drm_ioctl_retry(sys, drm_fd, DRM_IOCTL_PB_GPU_INFO, &gpu);
+    out->no_2d_core = !e && !(gpu.caps & POULSBACK_GPU_CAP_2D);
+    return !e || e == -EINVAL;
 }
 
 /* False on failure, with nothing left. */
@@ -178,6 +183,12 @@ static bool drm_bo_alloc(void *user, int drm_fd, uint32_t size, bool wc, struct 
 {
     return bo_create(sys_of(user), drm_fd, size, wc ? POULSBACK_BO_CPU_WC : 0u,
                      POULSBACK_BO_CLASS_GENERAL, true, out);
+}
+
+static bool drm_bo_alloc_image(void *user, int drm_fd, uint32_t size, struct pb_va_bo *out)
+{
+    return bo_create(sys_of(user), drm_fd, size, POULSBACK_BO_CPU_WC, POULSBACK_BO_CLASS_2D, true,
+                     out);
 }
 
 /* A vaPutSurface target is of the 2D class, which the X server's copy reads, and is never mapped
@@ -614,6 +625,7 @@ static const struct pb_va_ops default_drm_ops = {
     drm_context_2d_create,
     drm_context_2d_destroy,
     drm_copy_2d,
+    drm_bo_alloc_image,
 };
 
 const struct pb_va_ops *pb_va_drm_ops(void)

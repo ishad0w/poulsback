@@ -22,8 +22,7 @@
 #include "sgx535_vertex.h"
 #include "sgx535_isp_words.h"
 #include "sgx535_pixel_pds.h"
-#include "sgx535_background_object.h"
-#include "sgx535_texture_words.h"
+#include "sgx_frame_core.h"
 #include "dix.h"
 #include "picturestr.h"
 #include "fb.h"
@@ -58,10 +57,12 @@ struct poulsback_render {
     struct poulsback_frame_gpu_program vertex;
     struct poulsback_frame_fragment fragment;
     uint32_t constants[SGX535_FS_MAX_CONSTANTS], generation;
+    uint32_t solid; /* a solid source's a8r8g8b8 */
+    enum sgx_use_core core;
     PicturePtr picture[3];
     PixmapPtr sampled[RENDER_SAMPLERS], target;
     struct sgx535_texture_layout layout[RENDER_SAMPLERS];
-    uint32_t texture[RENDER_SAMPLERS][3];
+    struct sgx_texture_words texture[RENDER_SAMPLERS];
     /* The collected rectangles, or a staged tile's parts of them while it draws. */
     struct poulsback_render_rect *rect, rects[POULSBACK_FRAME_WINDOW_DRAWS],
         parts[POULSBACK_FRAME_WINDOW_DRAWS];
@@ -74,10 +75,14 @@ struct poulsback_render {
     struct poulsback_pixmap *stage_priv;
     unsigned long staged_tiles, staged_quads;
     uint32_t count;
-    Bool active, held;
+    Bool active, held, unknown; /* UNKNOWN: held for a job that may be on the GPU */
     unsigned long prepared, submitted, completed, quads, masked, refused;
-    /* Xv's jobs, outside the counters above. */
-    unsigned long video_jobs;
+    unsigned long outside; /* draws whose source the texture unit may not read whole */
+    /* Jobs of draw_quads, outside the counters above, and those of them that are a copy alone. */
+    unsigned long quad_jobs, copy_jobs;
+    /* The next job is rect[0] alone, the source's words onto the target's pixels, which may be
+     * among those it reads where the core orders its tiles (copy_alone). */
+    Bool alone;
     /* The 2D core's operation for the composite being collected, SUBMIT_2D's kind (0: the 3D core
      * draws) and flags. */
     uint32_t twod, twod_flags;
@@ -215,13 +220,16 @@ static uint8_t repeat_mode(PicturePtr p)
     return p->repeatType == RepeatPad ? SGX535_RENDER_PAD : SGX535_RENDER_NORMAL;
 }
 
-/* The background object loads the target by its stride, hence the limits on the pitch. */
-static Bool target_fits(PixmapPtr pixmap, const struct poulsback_pixmap *d)
+/* The background object loads the target by its stride, hence the limits on the pitch, and through
+ * the texture unit, hence the least address (texture()). */
+Bool poulsback_render_target_fits(enum sgx_use_core core, PixmapPtr pixmap,
+                                  const struct poulsback_pixmap *d)
 {
     return d && d->map && d->gpu_va && d->gpu_va <= UINT32_MAX &&
+           d->gpu_va >= sgx_frame_core_of(core)->texture_from &&
            pixmap->drawable.bitsPerPixel == 32 &&
            (uint32_t)pixmap->devKind ==
-               sgx535_background_stride_load_pitch(pixmap->drawable.width, pixmap->drawable.height);
+               poulsback_frame_load_pitch(pixmap->drawable.width, pixmap->drawable.height);
 }
 
 /* A target over the 3D core's size that the 2D core can copy. */
@@ -280,11 +288,14 @@ static Bool CheckComposite(int op, PicturePtr src, PicturePtr mask, PicturePtr d
     return composite_ok(op, src, mask, dst) || turned_copy(op, src, mask, dst);
 }
 
-/* PIXMAP's texture words as FORMAT. U8U8 reads an 8-bit pixmap as byte pairs (NV12's interleaved
- * chroma): half as many texels, at the pixmap's own pitch. */
-static Bool texture(PixmapPtr pixmap, enum sgx535_texel_format format,
-                    struct sgx535_texture_layout *layout, uint32_t words[3])
+/* PIXMAP's texture words as FORMAT, those of R's core. U8U8 reads an 8-bit pixmap as byte pairs
+ * (NV12's interleaved chroma): half as many texels, at the pixmap's own pitch. A client's buffer of
+ * the general class may lie where the core's texture unit loses bits of an address: fb draws from
+ * it. X's own pixmaps never do. */
+static Bool texture(struct poulsback_render *r, PixmapPtr pixmap, enum sgx535_texel_format format,
+                    struct sgx535_texture_layout *layout, struct sgx_texture_words *words)
 {
+    const struct sgx_frame_core *core = sgx_frame_core_of(r->core);
     struct poulsback_pixmap *priv = exaGetPixmapDriverPrivate(pixmap);
     const struct sgx535_texture_sampler sampler = {
         .wrap = {SGX535_WRAP_CLAMP_TO_EDGE, SGX535_WRAP_CLAMP_TO_EDGE, SGX535_WRAP_CLAMP_TO_EDGE}};
@@ -292,15 +303,22 @@ static Bool texture(PixmapPtr pixmap, enum sgx535_texel_format format,
     const Bool pair = format == SGX535_TEXEL_U8U8;
     if (!priv || !priv->map || !priv->gpu_va || priv->gpu_va > UINT32_MAX || !priv->handle ||
         pixmap->devKind <= 0 || (pair && pixmap->drawable.bitsPerPixel != 8) ||
-        (pair ? sgx535_texture_layout_pitched(layout, format, pixmap->drawable.width / 2u,
-                                              pixmap->drawable.height, (uint32_t)pixmap->devKind)
-              : sgx535_texture_layout_init(layout, SGX535_TEXTURE_2D, format,
-                                           pixmap->drawable.width, pixmap->drawable.height, 1, 0,
-                                           true)) != SGX535_TEXTURE_OK ||
+        (pair ? core->texture_rows(layout, format, pixmap->drawable.width / 2u,
+                                   pixmap->drawable.height, (uint32_t)pixmap->devKind)
+              : core->texture_layout(layout, SGX535_TEXTURE_2D, format, pixmap->drawable.width,
+                                     pixmap->drawable.height, 1, 0, true)) != SGX535_TEXTURE_OK ||
         layout->level_pitch[0] != (uint32_t)pixmap->devKind || layout->size > priv->size)
         return FALSE;
+    if (priv->gpu_va < core->texture_from) {
+        if (!r->outside++)
+            xf86Msg(X_INFO,
+                    "%s: Render: the texture unit may not reach a client's buffer at 0x%08x: fb "
+                    "draws from it\n",
+                    POULSBACK_NAME, (unsigned)priv->gpu_va);
+        return FALSE;
+    }
     poulsback_exa_settle(pixmap);
-    return sgx535_texture_words(layout, &sampler, &view, (uint32_t)priv->gpu_va, words) ==
+    return core->texture_words(layout, &sampler, &view, (uint32_t)priv->gpu_va, words) ==
            SGX535_TEXTURE_OK;
 }
 
@@ -317,7 +335,7 @@ static struct render_program *program(struct poulsback_render *r, int op,
     p = calloc(1, sizeof(*p));
     if (!p)
         return NULL;
-    if (!poulsback_video_program(key, &epilogue, &p->variant)) {
+    if (!poulsback_video_program(r->core, key, &epilogue, &p->variant)) {
         free(p);
         return NULL;
     }
@@ -339,8 +357,7 @@ static bool render_constant(void *user, const struct sgx535_fs_constant *c, uint
     switch (c->kind) {
     case SGX535_FS_CONSTANT_UNIFORM: {
         static const uint8_t shift[4] = {16, 8, 0, 24};
-        const uint32_t color = r->picture[0]->pSourcePict->solidFill.color;
-        float value = (float)(color >> shift[c->value] & 0xffu) / 255.0f;
+        float value = (float)(r->solid >> shift[c->value] & 0xffu) / 255.0f;
         memcpy(out, &value, sizeof(value));
         return true;
     }
@@ -367,7 +384,7 @@ static Bool fragment(struct poulsback_render *r)
             struct poulsback_pixmap *priv = exaGetPixmapDriverPrivate(r->sampled[t]);
             bos[count++] = priv->handle;
         }
-    const struct poulsback_video_sources src = {.words = (const uint32_t (*)[3])r->texture,
+    const struct poulsback_video_sources src = {.words = r->texture,
                                                 .samplers = RENDER_SAMPLERS,
                                                 .bos = bos,
                                                 .bo_count = count,
@@ -459,9 +476,9 @@ static Bool prepare_composite(int op, PicturePtr src, PicturePtr mask, PicturePt
         begin_twod(r, src, dst, src_pixmap, dst_pixmap, must_gpu, FALSE);
         return TRUE;
     }
-    const Bool staged = !target_fits(dst_pixmap, d) && target_stages(dst_pixmap, d);
-    if ((!staged && !target_fits(dst_pixmap, d)) || (src->pDrawable && !src_pixmap) ||
-        (mask && !mask_pixmap))
+    const Bool fits = poulsback_render_target_fits(r->core, dst_pixmap, d);
+    const Bool staged = !fits && target_stages(dst_pixmap, d);
+    if ((!staged && !fits) || (src->pDrawable && !src_pixmap) || (mask && !mask_pixmap))
         return FALSE;
     /* A promoted root buffer that is busy still goes by size: what keeps it busy is mostly X's own
      * 2D copies, and fb waits for them in PrepareAccess. */
@@ -472,13 +489,7 @@ static Bool prepare_composite(int op, PicturePtr src, PicturePtr mask, PicturePt
         if (!sampled[t])
             continue;
         struct poulsback_pixmap *p = exaGetPixmapDriverPrivate(sampled[t]);
-        if (!p || p->handle == d->handle ||
-            !texture(sampled[t],
-                     (t == 1 || key.source == SGX535_RENDER_A8) &&
-                             sampled[t]->drawable.bitsPerPixel == 8
-                         ? SGX535_TEXEL_U8
-                         : SGX535_TEXEL_B8G8R8A8_UNORM,
-                     &r->layout[t], r->texture[t]))
+        if (!p || p->handle == d->handle)
             return FALSE;
         must_gpu |= (p->flags & POULSBACK_BO_CPU_WC) || operand_busy(p);
         in_job |= poulsback_exa_queued(p);
@@ -499,9 +510,18 @@ static Bool prepare_composite(int op, PicturePtr src, PicturePtr mask, PicturePt
         r->declined++; /* measured: fb is faster at every size */
         return FALSE;
     }
-    /* The batch is a job of its own: X's open 2D job goes first only when it names an operand. */
+    /* The batch is a job of its own: X's open 2D job goes first only when it names an operand, and
+     * before the samplers are set, which it uses itself without a 2D core. */
     if (in_job)
         poulsback_exa_flush(pb);
+    for (unsigned t = 0; t < 2; t++)
+        if (sampled[t] && !texture(r, sampled[t],
+                                   (t == 1 || key.source == SGX535_RENDER_A8) &&
+                                           sampled[t]->drawable.bitsPerPixel == 8
+                                       ? SGX535_TEXEL_U8
+                                       : SGX535_TEXEL_B8G8R8A8_UNORM,
+                                   &r->layout[t], &r->texture[t]))
+            return FALSE;
     if (!pb->accel || !(r->coverage = r->program = program(r, op, &key)))
         return FALSE;
     if (!r->engine && poulsback_engine_create(pb->fd, &r->engine))
@@ -510,6 +530,8 @@ static Bool prepare_composite(int op, PicturePtr src, PicturePtr mask, PicturePt
     r->target = dst_pixmap;
     r->staged = staged;
     r->picture[0] = src, r->picture[1] = mask, r->picture[2] = dst;
+    if (key.source == SGX535_RENDER_SOLID)
+        r->solid = src->pSourcePict->solidFill.color;
     if (!fragment(r))
         return FALSE;
     poulsback_exa_settle(dst_pixmap);
@@ -538,8 +560,8 @@ static Bool PrepareComposite(int op, PicturePtr src, PicturePtr mask, PicturePtr
     return FALSE;
 }
 
-/* The template builds the common window state only; each draw replaces its programs. */
-static void shape(uint32_t width, uint32_t height, poulsback_frame_shape *s)
+/* The shape's state is the window's only; each draw brings its own programs. */
+static void shape(uint32_t width, uint32_t height, struct poulsback_frame_shape *s)
 {
     poulsback_video_shape(width, height, s);
 }
@@ -552,16 +574,16 @@ static void vertices(const struct poulsback_render *r, const struct poulsback_re
         if (r->sampled[t])
             size[t][0] = (float)r->layout[t].width, size[t][1] = (float)r->layout[t].height;
     poulsback_render_vertices(rect, band, r->stage_on ? r->stage_x : 0,
-                              r->stage_on ? r->stage_y : 0, job_target(r)->drawable.width, size,
-                              output);
+                              r->stage_on ? r->stage_y : 0, size, output);
 }
 
-/* The rows a job renders, from COUNT rectangles. A staged tile's are the stage's, from the tile's
- * origin. */
+/* The rows a job renders, from COUNT rectangles, at full width. A staged tile's are the stage's,
+ * from the tile's origin. */
 static struct poulsback_render_band band_of(const struct poulsback_render *r, uint32_t first,
                                             uint32_t count)
 {
-    return poulsback_render_band_of(&r->rect[first], count, job_target(r)->drawable.height,
+    const DrawablePtr target = &job_target(r)->drawable;
+    return poulsback_render_band_of(&r->rect[first], count, target->width, target->height,
                                     r->stage_on ? r->stage_y : 0);
 }
 
@@ -577,27 +599,82 @@ static void band_vertices(void *user, uint32_t i, float out[6][POULSBACK_VIDEO_D
     vertices(q->r, &q->r->rect[q->first + i], &q->band, out);
 }
 
-static int batch(struct poulsback *pb, uint32_t first, uint32_t *count,
-                 enum poulsback_publication *publication)
+/* The quads of a job from FIRST on, at most *COUNT and in *COUNT those that fit, as the open frame's
+ * draws in *BAND of the target. */
+static int batch_draws(struct poulsback *pb, uint32_t first, uint32_t *count,
+                       struct poulsback_render_band *band)
 {
     struct poulsback_render *r = pb->render;
-    poulsback_frame_shape s;
+    struct poulsback_frame_shape s;
     struct poulsback_frame_gpu_draw draw;
     struct band_quads quads = {r, first};
     int error;
     poulsback_video_draw_init(&r->vertex, &r->fragment, &draw);
     for (;;) {
         quads.band = band_of(r, first, *count);
-        shape(job_target(r)->drawable.width, quads.band.height, &s);
+        /* Without a 2D core X's copies are such jobs, most of them a window's. A composite's stay
+         * at full width, which the route table's prices were measured with, and so does Xv beside a
+         * 2D core. */
+        if (!r->active && !pb->twod)
+            poulsback_render_band_columns(&r->rect[first], *count, &quads.band);
+        shape(quads.band.width, quads.band.height, &s);
         error = poulsback_video_prepare(r->engine, &s, &draw, *count);
         if (error != POULSBACK_PREPARE_NO_FIT || *count == 1)
             break;
         *count /= 2;
     }
-    if (error)
-        return error;
-    const struct poulsback_render_band band = quads.band;
-    error = poulsback_video_draws(r->engine, &s, &draw, *count, band_vertices, &quads);
+    *band = quads.band;
+    return error ? error
+                 : poulsback_video_draws(r->engine, &s, &draw, *count, band_vertices, &quads);
+}
+
+/* Whether the WIDTH x HEIGHT boxes at SX, SY and at X, Y of one pixmap share a pixel. */
+static bool copy_overlaps(int sx, int sy, int x, int y, int width, int height)
+{
+    return abs(sx - x) < width && abs(sy - y) < height;
+}
+
+/* The order of the tiles that reads each pixel of Q before it is written, 0 where none is both. The
+ * rows go against the move, and in a row the columns do. */
+static uint32_t copy_order(const struct poulsback_render *r, const struct poulsback_render_rect *q)
+{
+    const int sx = (int)q->tc[0][0][0], sy = (int)q->tc[0][0][1];
+    if (r->sampled[0] != r->target || !copy_overlaps(sx, sy, q->dx, q->dy, q->width, q->height))
+        return 0;
+    return POULSBACK_FRAME_ORDERED | (q->dx > sx ? POULSBACK_FRAME_FROM_RIGHT : 0u) |
+           (q->dy > sy ? POULSBACK_FRAME_FROM_BOTTOM : 0u);
+}
+
+/* A copy alone as a job that has no draw and writes the copy's pixels only
+ * (docs/internals/xorg.md#without-a-2d-core). */
+static struct poulsback_frame_copy copy_of(const struct poulsback_render *r,
+                                           struct poulsback_render_band *band)
+{
+    const struct poulsback_render_rect *q = &r->rect[0];
+    const struct sgx535_texture_layout *from = &r->layout[0];
+    const struct poulsback_pixmap *source = exaGetPixmapDriverPrivate(r->sampled[0]);
+    const float w = (float)from->width, h = (float)from->height;
+    *band = (struct poulsback_render_band){q->dx, q->dy, (uint32_t)q->width, (uint32_t)q->height};
+    return (struct poulsback_frame_copy){.sample = {.words = r->texture[0],
+                                                    .uv = {q->tc[0][0][0] / w, q->tc[0][1][0] / w,
+                                                           q->tc[0][0][1] / h, q->tc[0][1][1] / h}},
+                                         .source = source->handle,
+                                         .width = band->width,
+                                         .height = band->height,
+                                         .order = copy_order(r, q)};
+}
+
+static int batch(struct poulsback *pb, uint32_t first, uint32_t *count,
+                 enum poulsback_publication *publication)
+{
+    struct poulsback_render *r = pb->render;
+    struct poulsback_render_band band;
+    struct poulsback_frame_copy copy = {0};
+    int error = 0;
+    if (r->alone)
+        copy = copy_of(r, &band);
+    else
+        error = batch_draws(pb, first, count, &band);
     const PixmapPtr job = job_target(r);
     struct poulsback_pixmap *d = exaGetPixmapDriverPrivate(job);
     /* Every operand gets its dma-buf before the job is submitted (poulsback_exa_export). */
@@ -617,29 +694,32 @@ static int batch(struct poulsback *pb, uint32_t first, uint32_t *count,
             poulsback_exa_idle(d);
         return error;
     }
-    const uint64_t skip = (uint64_t)band.y * (uint32_t)job->devKind;
+    const uint64_t skip = (uint64_t)band.y * (uint32_t)job->devKind + (uint32_t)band.x * 4u;
     const struct poulsback_engine_buffer target = {.handle = d->handle,
                                                    .stride = (uint32_t)job->devKind,
                                                    .gpu_va = d->gpu_va + skip,
-                                                   .size = d->size - skip};
+                                                   .size = d->size - skip,
+                                                   .column = (uint32_t)band.x};
     struct pipe_fence_handle *completion = NULL;
-    if (!error)
-        error = poulsback_engine_submit(r->engine, &target, NULL, &completion, publication);
-    /* Xv's jobs have their own counter. */
-    const Bool video = r->program->key.source >= SGX535_RENDER_YUV_PLANAR;
-    if (*publication != POULSBACK_PUBLICATION_NOT && !video)
+    error = r->alone
+                ? poulsback_engine_submit_copy(r->engine, &copy, &target, &completion, publication)
+                : poulsback_engine_submit(r->engine, &target, NULL, &completion, publication);
+    if (*publication != POULSBACK_PUBLICATION_NOT && r->active)
         r->submitted++;
     poulsback_fence_reference(&completion, NULL);
-    if (!error) {
+    if (*publication != POULSBACK_PUBLICATION_NOT) {
         /* X does not wait: the BOs' fences order later 2D jobs and CPU accesses, and a job that
-         * fails shows as -EIO at a later slot wait. */
+         * fails shows as -EIO at a later slot wait. One of unknown outcome may still run. */
         for (unsigned t = 0; t < RENDER_SAMPLERS; t++)
             if (r->sampled[t])
                 ((struct poulsback_pixmap *)exaGetPixmapDriverPrivate(r->sampled[t]))->pending =
                     TRUE;
         d->pending = TRUE;
-        if (video) {
-            r->video_jobs++;
+    }
+    if (!error) {
+        if (!r->active) {
+            r->quad_jobs++;
+            r->copy_jobs += r->alone;
         } else {
             r->completed++;
             r->quads += *count;
@@ -650,9 +730,13 @@ static int batch(struct poulsback *pb, uint32_t first, uint32_t *count,
             r->inside_quads += r->program != r->coverage ? *count : 0;
         }
         d->generation++;
-        POULSBACK_TRACE("Render: submitted variant %llu op %u mask %u, %u quads\n",
-                        (unsigned long long)(uintptr_t)r->program, (unsigned)r->program->op,
-                        r->program->key.mask, *count);
+        if (r->alone)
+            POULSBACK_TRACE("Render: submitted a copy without a draw, %u x %u at %d, %d\n",
+                            copy.width, copy.height, band.x, band.y);
+        else
+            POULSBACK_TRACE("Render: submitted variant %llu op %u mask %u, %u quads\n",
+                            (unsigned long long)(uintptr_t)r->program, (unsigned)r->program->op,
+                            r->program->key.mask, *count);
     }
     return error;
 }
@@ -840,8 +924,8 @@ static Bool gpu_wins(struct poulsback_render *r, uint32_t total)
 }
 
 /* Submits rectangles FIRST up to TOTAL and returns the end of those drawn. The rest are known not
- * to be submitted, and the caller may draw them another way, unless r->held is set: then the GPU's
- * state is unknown until a reboot. */
+ * to be submitted, and the caller may draw them another way, unless r->unknown is set: the batch
+ * after the drawn ones may be on the GPU. r->held: the GPU is lost and the engine stays. */
 static uint32_t flush_gpu(struct poulsback *pb, uint32_t first, uint32_t total)
 {
     struct poulsback_render *r = pb->render;
@@ -865,6 +949,7 @@ static uint32_t flush_gpu(struct poulsback *pb, uint32_t first, uint32_t total)
                 poulsback_engine_abort(r->engine);
             } else {
                 r->held = TRUE;
+                r->unknown = publication != POULSBACK_PUBLICATION_NOT;
                 poulsback_exa_lost(pb, error < 0 ? -error : EIO);
             }
             break;
@@ -932,7 +1017,8 @@ static Bool stage_of(struct poulsback_render *r, PixmapPtr target, int width, in
     height = min((height + 63) & ~63, POULSBACK_VIDEO_TARGET_MAX);
     r->stage = screen->CreatePixmap(screen, width, height, target->drawable.depth, 0);
     r->stage_priv = r->stage ? exaGetPixmapDriverPrivate(r->stage) : NULL;
-    if (r->stage_priv && target_fits(r->stage, r->stage_priv) && poulsback_exa_copies(r->stage))
+    if (r->stage_priv && poulsback_render_target_fits(r->core, r->stage, r->stage_priv) &&
+        poulsback_exa_copies(r->stage))
         return TRUE;
     if (r->stage)
         dixDestroyPixmap(r->stage, 0);
@@ -1112,45 +1198,53 @@ static enum sgx535_texel_format video_texel(uint8_t source, unsigned t)
     return source == SGX535_RENDER_YUV_PLANAR ? SGX535_TEXEL_U8 : SGX535_TEXEL_B8G8R8A8_UNORM;
 }
 
-/* An Xv frame: QUADS onto TARGET with the video program for SOURCE and MATRIX, from the pixmaps its
- * samplers read (PLANES; NULL: unused). No route table, as the CPU has no conversion. Returns how
- * many leading quads were drawn: the rest are known not to be submitted, or the GPU was lost and
- * acceleration is off. *JOBS counts the jobs accepted. */
-uint32_t poulsback_render_video(struct poulsback *pb, uint8_t source, uint8_t matrix,
-                                PixmapPtr const planes[POULSBACK_VIDEO_PLANES], PixmapPtr target,
-                                const struct poulsback_video_quad *quad, uint32_t count,
-                                unsigned long *jobs)
+/* Whether one job can read QUAD's pixels in SOURCE and write them in TARGET: both hold them, and no
+ * pixel is read and written, or CORE orders the job's tiles (copy_order). */
+static Bool copy_alone(enum sgx_use_core core, PixmapPtr source, PixmapPtr target,
+                       const struct poulsback_video_quad *q)
+{
+    const int sx = (int)q->tc[0][0], sy = (int)q->tc[0][1];
+    return sx >= 0 && sy >= 0 && q->x >= 0 && q->y >= 0 && q->width > 0 && q->height > 0 &&
+           q->width <= source->drawable.width - sx && q->height <= source->drawable.height - sy &&
+           q->width <= target->drawable.width - q->x &&
+           q->height <= target->drawable.height - q->y &&
+           (source != target || sgx_frame_core_of(core)->orders_tiles ||
+            !copy_overlaps(sx, sy, q->x, q->y, q->width, q->height));
+}
+
+/* QUADS onto TARGET with KEY's program and PictOpSrc, from the pixmaps its samplers read (PLANES;
+ * NULL: unused), outside a composite and with no route table. X's open job must not name an operand.
+ * Returns how many leading quads were drawn, as flush_gpu does. *JOBS counts the jobs accepted.
+ * COPIES: the quads hand on the words of planes[0] as they are; one of them alone needs no draw. */
+static uint32_t draw_quads(struct poulsback *pb, const struct sgx535_render_key *key, Bool copies,
+                           PixmapPtr const planes[RENDER_SAMPLERS], PixmapPtr target,
+                           const struct poulsback_video_quad *quad, uint32_t count,
+                           unsigned long *jobs)
 {
     struct poulsback_render *r = pb->render;
     struct poulsback_pixmap *d = exaGetPixmapDriverPrivate(target);
-    const struct sgx535_render_key key = {.op = SGX535_RENDER_SRC,
-                                          .source = source,
-                                          .source_repeat = SGX535_RENDER_PAD,
-                                          .target_opaque = 1,
-                                          .matrix = matrix};
     uint32_t first = 0;
-    if (!r || !pb->accel || r->held || !target_fits(target, d))
+    if (!r || !pb->accel || r->held || !poulsback_render_target_fits(r->core, target, d))
         return 0;
-    Bool in_job = poulsback_exa_queued(d); /* an operand X's open 2D job names */
+    const Bool alone = copies && count == 1 && copy_alone(r->core, planes[0], target, quad);
     for (unsigned t = 0; t < RENDER_SAMPLERS; t++) {
         if (!planes[t])
             continue;
         struct poulsback_pixmap *p = exaGetPixmapDriverPrivate(planes[t]);
-        if (!p || p->handle == d->handle ||
-            !texture(planes[t], video_texel(source, t), &r->layout[t], r->texture[t]))
+        /* copy_alone has compared the places in one pixmap, not in two that share a buffer */
+        if (!p || (p->handle == d->handle && !(alone && planes[t] == target)) ||
+            !texture(r, planes[t], video_texel(key->source, t), &r->layout[t], &r->texture[t]))
             return 0;
-        in_job |= poulsback_exa_queued(p);
     }
-    if (in_job)
-        poulsback_exa_flush(pb);
     poulsback_exa_settle(target);
-    if (!pb->accel || !(r->program = program(r, PictOpSrc, &key)))
+    if (!alone && !(r->program = program(r, PictOpSrc, key)))
         return 0;
     if (!r->engine && poulsback_engine_create(pb->fd, &r->engine))
         return 0;
     memcpy(r->sampled, planes, sizeof(r->sampled));
     r->target = target;
-    if (fragment(r)) {
+    r->alone = alone;
+    if (alone || fragment(r)) {
         while (first < count) {
             const uint32_t n = min(count - first, POULSBACK_FRAME_WINDOW_DRAWS);
             for (uint32_t i = 0; i < n; i++) {
@@ -1159,9 +1253,9 @@ uint32_t poulsback_render_video(struct poulsback *pb, uint8_t source, uint8_t ma
                     .dx = q->x, .dy = q->y, .width = q->width, .height = q->height};
                 memcpy(r->rects[i].tc[0], q->tc, sizeof(q->tc));
             }
-            const unsigned long accepted = r->video_jobs;
+            const unsigned long accepted = r->quad_jobs;
             const uint32_t drawn = flush_gpu(pb, 0, n);
-            *jobs += r->video_jobs - accepted;
+            *jobs += r->quad_jobs - accepted;
             first += drawn;
             if (drawn < n)
                 break;
@@ -1169,7 +1263,116 @@ uint32_t poulsback_render_video(struct poulsback *pb, uint8_t source, uint8_t ma
     }
     memset(r->sampled, 0, sizeof(r->sampled));
     r->target = NULL;
+    r->alone = FALSE;
     return first;
+}
+
+static Bool in_open_job(PixmapPtr pixmap)
+{
+    const struct poulsback_pixmap *priv = pixmap ? exaGetPixmapDriverPrivate(pixmap) : NULL;
+    return priv && poulsback_exa_queued(priv);
+}
+
+uint32_t poulsback_render_video(struct poulsback *pb, uint8_t source, uint8_t matrix,
+                                PixmapPtr const planes[POULSBACK_VIDEO_PLANES], PixmapPtr target,
+                                const struct poulsback_video_quad *quad, uint32_t count,
+                                unsigned long *jobs)
+{
+    const struct sgx535_render_key key = {.op = SGX535_RENDER_SRC,
+                                          .source = source,
+                                          .source_repeat = SGX535_RENDER_PAD,
+                                          .target_opaque = 1,
+                                          .matrix = matrix};
+    Bool in_job = in_open_job(target);
+    for (unsigned t = 0; t < RENDER_SAMPLERS; t++)
+        in_job |= in_open_job(planes[t]);
+    if (in_job)
+        poulsback_exa_flush(pb);
+    return draw_quads(pb, &key, FALSE, planes, target, quad, count, jobs);
+}
+
+/* A box of WIDTH x HEIGHT at X, Y from the texels at SX, SY. */
+static struct poulsback_video_quad copy_quad(const struct poulsback_2d_rect *box, int x, int y,
+                                             int sx, int sy)
+{
+    const int width = (int)box->width, height = (int)box->height;
+    return (struct poulsback_video_quad){
+        x, y, width, height, {{(float)sx, (float)sy}, {(float)(sx + width), (float)(sy + height)}}};
+}
+
+uint32_t poulsback_render_copy(struct poulsback *pb, PixmapPtr src, PixmapPtr dst,
+                               const struct poulsback_2d_op *ops, uint32_t count,
+                               unsigned long *jobs)
+{
+    /* The word goes over whole: an ARGB source onto a target with alpha, whatever the depths. */
+    static const struct sgx535_render_key key = {
+        .op = SGX535_RENDER_SRC, .source = SGX535_RENDER_ARGB, .source_repeat = SGX535_RENDER_PAD};
+    struct poulsback_render *r = pb->render;
+    struct poulsback_video_quad quad[POULSBACK_2D_MAX_OPS];
+    uint32_t done = 0;
+    if (!r)
+        return 0;
+    if (src != dst) {
+        for (uint32_t i = 0; i < count; i++)
+            quad[i] =
+                copy_quad(&ops[i].rect, ops[i].rect.x, ops[i].rect.y, ops[i].src_x, ops[i].src_y);
+        done =
+            draw_quads(pb, &key, TRUE, (PixmapPtr[RENDER_SAMPLERS]){src}, dst, quad, count, jobs);
+    } else {
+        /* A copy that reads pixels it writes goes through the stage, unless the core orders a job's
+         * tiles. Each one goes before the next, which may read what it wrote. */
+        for (; done < count; done++) {
+            const struct poulsback_2d_op *o = &ops[done];
+            quad[0] = copy_quad(&o->rect, o->rect.x, o->rect.y, o->src_x, o->src_y);
+            if (copy_alone(r->core, dst, dst, &quad[0])) {
+                if (!draw_quads(pb, &key, TRUE, (PixmapPtr[RENDER_SAMPLERS]){dst}, dst, quad, 1,
+                                jobs))
+                    break;
+                continue;
+            }
+            quad[0] = copy_quad(&o->rect, 0, 0, o->src_x, o->src_y);
+            quad[1] = copy_quad(&o->rect, o->rect.x, o->rect.y, 0, 0);
+            if (!stage_of(r, dst, (int)o->rect.width, (int)o->rect.height) ||
+                !draw_quads(pb, &key, TRUE, (PixmapPtr[RENDER_SAMPLERS]){dst}, r->stage, &quad[0],
+                            1, jobs) ||
+                !draw_quads(pb, &key, TRUE, (PixmapPtr[RENDER_SAMPLERS]){r->stage}, dst, &quad[1],
+                            1, jobs))
+                break;
+        }
+    }
+    return r->unknown ? count : done;
+}
+
+uint32_t poulsback_render_fill(struct poulsback *pb, PixmapPtr dst,
+                               const struct poulsback_2d_op *ops, uint32_t count,
+                               unsigned long *jobs)
+{
+    /* The word goes over whole, as in a copy. */
+    static const struct sgx535_render_key key = {.op = SGX535_RENDER_SRC,
+                                                 .source = SGX535_RENDER_SOLID};
+    struct poulsback_render *r = pb->render;
+    struct poulsback_video_quad quad[POULSBACK_2D_MAX_OPS];
+    if (!r)
+        return 0;
+    for (uint32_t i = 0; i < count; i++)
+        quad[i] = copy_quad(&ops[i].rect, ops[i].rect.x, ops[i].rect.y, 0, 0);
+    r->solid = ops->pixel;
+    const uint32_t done =
+        draw_quads(pb, &key, FALSE, (PixmapPtr[RENDER_SAMPLERS]){NULL}, dst, quad, count, jobs);
+    return r->unknown ? count : done;
+}
+
+Bool poulsback_render_jobs_failed(struct poulsback *pb)
+{
+    struct poulsback_render *r = pb->render;
+    if (pb->lost || !r || !r->engine)
+        return pb->lost;
+    const int error = poulsback_engine_idle(r->engine);
+    if (error) {
+        r->held = TRUE;
+        poulsback_exa_lost(pb, -error);
+    }
+    return error != 0;
 }
 
 /* A shape's mask is zero outside the shape, so an operator for which a zero source still changes
@@ -1560,7 +1763,8 @@ Bool poulsback_render_init(struct poulsback *pb, ExaDriverPtr exa)
         r = calloc(1, sizeof(*r));
         if (!r)
             return FALSE;
-        if (sgx535_vertex_passthrough(8, &r->vertex_code) != SGX535_VERTEX_OK) {
+        r->core = pb->core;
+        if (sgx535_vertex_passthrough(r->core, 8, &r->vertex_code) != SGX535_VERTEX_OK) {
             free(r);
             return FALSE;
         }
@@ -1568,7 +1772,8 @@ Bool poulsback_render_init(struct poulsback *pb, ExaDriverPtr exa)
                                                          .words = r->vertex_code.words,
                                                          .instruction_count =
                                                              r->vertex_code.instruction_count,
-                                                         .temps = r->vertex_code.temps};
+                                                         .temps = r->vertex_code.temps,
+                                                         .core = r->core};
         r->rect = r->rects;
         pb->render = r;
     }
@@ -1584,6 +1789,7 @@ void poulsback_render_close(struct poulsback *pb)
     struct poulsback_render *r = pb->render;
     if (!r)
         return;
+    const unsigned builds = r->engine ? poulsback_engine_state_builds(r->engine) : 0;
     int status = r->held ? 0 : 1;
     int error = r->engine && !r->held ? poulsback_engine_destroy(r->engine, &status) : 0;
     xf86Msg(X_INFO,
@@ -1611,8 +1817,15 @@ void poulsback_render_close(struct poulsback *pb)
             POULSBACK_NAME, r->inside_quads, r->inside_kept);
     xf86Msg(X_INFO, "%s: Render on the 2D core: %lu Overs, %lu turned copies\n", POULSBACK_NAME,
             r->twod_quads[1], r->twod_quads[0]);
-    xf86Msg(X_INFO, "%s: Render runs: %lu more runs where a flush changed its inside reads\n",
-            POULSBACK_NAME, r->runs);
+    if (r->outside)
+        xf86Msg(X_INFO,
+                "%s: Render sources: %lu draws from a buffer outside the texture unit's reach\n",
+                POULSBACK_NAME, r->outside);
+    xf86Msg(
+        X_INFO,
+        "%s: Render runs: %lu more runs where a flush changed its inside reads; %lu jobs without "
+        "a draw; %u frame states built\n",
+        POULSBACK_NAME, r->runs, r->copy_jobs, builds);
     xf86Msg(X_INFO, "%s: Render stage: %lu tiles of targets over 2048, %lu GPU quads\n",
             POULSBACK_NAME, r->staged_tiles, r->staged_quads);
     /* EXA's privates are gone, so the stage's pixmap cannot be destroyed; its BO goes here. */

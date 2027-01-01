@@ -62,11 +62,12 @@ For missing credit or suspected notice removal, contact Alex at
 | Project-authored source marked `MIT` | Root MIT licence and the file's copyright notice. |
 | Kernel implementation and fixture files listed below | The files declare `GPL-2.0-only`. Retain each file’s copyright and licence notices. |
 | External Linux/KMS and Mesa sources | Their own per-file licences and notices. |
-| [Debian's kernel configuration](kernel/linux/6.1/config/debian-6.1.0-54-686-pae.config) and the resolved configurations (each series' `config/i686-pae.config`) derived from it | Debian's `linux` 6.1.190-1 686-pae configuration, unchanged; GPL-2.0, the terms of the `debian/` files of Debian's `linux` source package. |
+| Debian's kernel configurations for [686-pae](kernel/linux/6.1/config/debian-6.1.0-54-686-pae.config) and [amd64](kernel/linux/6.1/config/debian-6.1.0-54-amd64.config) and the resolved configurations derived from them (each series' `config/i686-pae.config`, and 6.1's `config/x86_64.config`) | Debian's `linux` 6.1.190-1 configurations, unchanged; GPL-2.0, the terms of the `debian/` files of Debian's `linux` source package. |
 | [kernel.org release key](kernel/linux/6.1/kernel.org-release.asc) | The public OpenPGP key that checks the Linux archive; kernel.org's, not under the project licence. |
 | [`src/xorg/poulsback_display.c`](src/xorg/poulsback_display.c) | MIT; parts follow xf86-video-modesetting's `drmmode_display.c`, whose Red Hat and NVIDIA copyright and permission notice the file keeps. |
 | [`kernel/display/poulsback_hdmi.c`](kernel/display/poulsback_hdmi.c) | MIT; parts follow Linux gma500's `oaktrail_hdmi.c`, whose Intel copyright and permission notice the file keeps. |
 | [`kernel/display/poulsback_display_gate.c`](kernel/display/poulsback_display_gate.c), [`kernel/integration/poulsback_sleep.c`](kernel/integration/poulsback_sleep.c) | MIT; parts follow Linux gma500's `power.c`, whose Intel copyright and permission notice the files keep. |
+| [`kernel/engine/poulsback_sgx.c`](kernel/engine/poulsback_sgx.c) | GPL-2.0-only; the reset and the event acknowledge follow Linux gma500's `psb_drv.c` and `psb_irq.c`, whose Intel and Tungsten Graphics copyright the file keeps. |
 | [`src/va/codec_vc1.c`](src/va/codec_vc1.c), [`src/va/codec_h264.c`](src/va/codec_h264.c), [`src/va/codec_mpeg4.c`](src/va/codec_mpeg4.c), [`src/va/codec_mpeg2.c`](src/va/codec_mpeg2.c) | MIT; the register packing and command order, and in `codec_vc1.c` the intensity-compensation state, follow AOSP `psb_video`'s decoders of the same codecs (`src/mrst/psb_*.c`), whose Intel and Imagination Technologies copyright and permission notice the files keep. |
 | [`src/video/msvdx_cmd.c`](src/video/msvdx_cmd.c) | MIT; the DMA profile table follows AOSP `psb_video`'s `src/psb_cmdbuf.c`, whose Intel and Imagination Technologies copyright and permission notice the file keeps. |
 
@@ -76,6 +77,8 @@ the three test files are CPU fixtures of those sources. The declarations identif
 file, and
 `tools/check-project.py` keeps this list equal to them.
 
+- `kernel/Kbuild`
+- `kernel/Kconfig`
 - `kernel/compat/poulsback_compat.h`
 - `kernel/compat/poulsback_sched_compat.h`
 - `kernel/cpu/poulsback_cpu_power_control.c`
@@ -98,6 +101,8 @@ file, and
 - `kernel/engine/poulsback_engine.h`
 - `kernel/engine/poulsback_file.c`
 - `kernel/engine/poulsback_file.h`
+- `kernel/engine/poulsback_gpu.c`
+- `kernel/engine/poulsback_gpu.h`
 - `kernel/engine/poulsback_job.h`
 - `kernel/engine/poulsback_mk.c`
 - `kernel/engine/poulsback_mk.h`
@@ -105,12 +110,52 @@ file, and
 - `kernel/engine/poulsback_mk_ring.h`
 - `kernel/engine/poulsback_scene.c`
 - `kernel/engine/poulsback_scene.h`
+- `kernel/engine/poulsback_sched_resv.h`
+- `kernel/engine/poulsback_sgx.c`
+- `kernel/engine/poulsback_sgx.h`
 - `kernel/engine/poulsback_sgx_regs.h`
 - `kernel/engine/poulsback_submit.c`
 - `kernel/gem/poulsback_bo.c`
 - `kernel/gem/poulsback_bo.h`
 - `kernel/gem/poulsback_gem_object.c`
 - `kernel/gem/poulsback_gem_object.h`
+- `kernel/gma500/backlight.c`
+- `kernel/gma500/cdv_device.c`
+- `kernel/gma500/cdv_device.h`
+- `kernel/gma500/cdv_intel_display.c`
+- `kernel/gma500/fbdev.c`
+- `kernel/gma500/fbdev_6_1.c`
+- `kernel/gma500/framebuffer.c`
+- `kernel/gma500/framebuffer.h`
+- `kernel/gma500/gem.c`
+- `kernel/gma500/gem.h`
+- `kernel/gma500/gma_device.c`
+- `kernel/gma500/gma_device.h`
+- `kernel/gma500/gma_display.c`
+- `kernel/gma500/gma_display.h`
+- `kernel/gma500/gtt.c`
+- `kernel/gma500/gtt.h`
+- `kernel/gma500/intel_bios.c`
+- `kernel/gma500/intel_bios.h`
+- `kernel/gma500/intel_i2c.c`
+- `kernel/gma500/mid_bios.c`
+- `kernel/gma500/mid_bios.h`
+- `kernel/gma500/oaktrail.h`
+- `kernel/gma500/oaktrail_crtc.c`
+- `kernel/gma500/oaktrail_device.c`
+- `kernel/gma500/oaktrail_lvds.c`
+- `kernel/gma500/psb_device.c`
+- `kernel/gma500/psb_device.h`
+- `kernel/gma500/psb_drv.c`
+- `kernel/gma500/psb_drv.h`
+- `kernel/gma500/psb_intel_display.c`
+- `kernel/gma500/psb_intel_drv.h`
+- `kernel/gma500/psb_intel_lvds.c`
+- `kernel/gma500/psb_intel_modes.c`
+- `kernel/gma500/psb_intel_reg.h`
+- `kernel/gma500/psb_irq.c`
+- `kernel/gma500/psb_irq.h`
+- `kernel/gma500/psb_reg.h`
 - `kernel/integration/poulsback_chip_power.c`
 - `kernel/integration/poulsback_chip_power.h`
 - `kernel/integration/poulsback_engine_power.c`
@@ -129,6 +174,7 @@ file, and
 - `kernel/video/poulsback_msvdx_hw.c`
 - `kernel/video/poulsback_msvdx_hw.h`
 - `kernel/video/poulsback_msvdx_hw_io.h`
+- `kernel/video/poulsback_msvdx_platform.h`
 - `kernel/video/poulsback_msvdx_regs.h`
 - `kernel/video/poulsback_video.c`
 - `kernel/video/poulsback_video.h`
@@ -136,15 +182,16 @@ file, and
 - `tests/kernel/test_poulsback_colour.c`
 - `tests/kernel/test_poulsback_wcpool.c`
 
-The Linux integration patch of each kernel series (`gma500.patch` in
-[`kernel/linux/`](kernel/linux/)) and combined kernel modules retain the applicable GPL
-conditions. The gma500 files it changes keep their own notices: most are `GPL-2.0-only`, while
-`power.c`, `power.h`, `opregion.c`, `opregion.h`, `intel_gmbus.c`, `oaktrail_lvds_i2c.c` and
-`psb_intel_sdvo.c` carry MIT-style permission notices (Intel's, and also Dave Airlie's for
-`intel_gmbus.c` and `psb_intel_sdvo.c`, and ATRON electronic's for `oaktrail_lvds_i2c.c`), which
-their patched versions retain. Separable MIT files keep their grants.
-`MODULE_LICENSE("GPL")` is kernel metadata, not a source licence. The [GPLv2
-text](LICENSES/GPL-2.0-only.txt) and [Linux syscall exception](LICENSES/Linux-syscall-note.txt)
+Combined kernel modules retain the applicable GPL conditions. The files of `kernel/gma500/` are
+copies of Linux's gma500 driver, changed in 2026 by ishad0w and the poulsback contributors, and keep
+their own notices: most are `GPL-2.0-only`, while `power.c`, `power.h`, `opregion.c`, `opregion.h`,
+`intel_gmbus.c`, `cdv_intel_crt.c`, `cdv_intel_hdmi.c`, `oaktrail_lvds_i2c.c`, `psb_intel_sdvo.c` and
+`psb_intel_sdvo_regs.h` carry MIT-style permission notices (Intel's, and also Dave Airlie's for
+`intel_gmbus.c` and `psb_intel_sdvo.c`, and ATRON electronic's for `oaktrail_lvds_i2c.c`).
+The Linux patch of each kernel series (`x86_64-eg20t.patch` in [`kernel/linux/`](kernel/linux/))
+changes Kconfig files of Linux alone and stays under their licence, GPL-2.0-only.
+Separable MIT files keep their grants. `MODULE_LICENSE("GPL")` is kernel metadata, not a source
+licence. The [GPLv2 text](LICENSES/GPL-2.0-only.txt) and [Linux syscall exception](LICENSES/Linux-syscall-note.txt)
 are included.
 
 The raster and video sources under `src/` are MIT, and so are the userspace static
@@ -167,8 +214,7 @@ where the file’s own declaration specifies it.
 ## Project compiler and raster code
 
 [Pixel-event construction](src/raster/sgx535_pixel_event.c), its
-[scene](src/raster/sgx535_scene.c) and
-[PBE surface](src/raster/sgx535_pbe_state.c) consumers and their project fixtures
+[frame emitter](src/raster/sgx535_frame_emit.c) consumer and their project fixtures
 use the project MIT grant. This covers these implementations; third-party binaries
 and external source files retain their own terms.
 
@@ -199,9 +245,8 @@ The kernel image and headers packages carry the same kind of written offer in th
 `/usr/share/licenses/<package>/copyright` outside Debian): for at least three years from the date a
 package version was published, any third party gets, for no more than the cost of physically
 performing source distribution, a complete machine-readable copy of its corresponding source (the
-upstream Linux release archive, the Poulsback integration patch and driver sources, the kernel
-configuration and the build scripts), on request to Alex <alex@kmn.io> naming the package and its
-version.
+upstream Linux release archive, the Poulsback driver sources and Linux patch, the kernel configuration
+and the build scripts), on request to Alex <alex@kmn.io> naming the package and its version.
 
 The GPL version 2 text is included as [GPL-2.0-only](LICENSES/GPL-2.0-only.txt) and
 [GPL-2.0-or-later](LICENSES/GPL-2.0-or-later.txt).
@@ -293,7 +338,11 @@ loads none. Closed material used for comparison stays outside the tree and the
 packages; the tree carries project-authored explanations, the identities (names,
 versions, sizes and some hashes) of the artifacts they describe, and short register,
 command, message and PDS program words observed on our devices, each piece under a hundred
-bytes, some of them expected values in unit tests. The main vendor drivers and other
+bytes, some of them expected values in unit tests. For the SGX545 it also carries instruction
+and word formats, register values and the order of steps that were read in Intel's closed drivers
+for Cedar Trail by static analysis, without running them, among them the 40 start-up writes in
+[`sgx545_engine.c`](src/raster/sgx545_engine.c). The [claims](docs/re/register-sgx545.md) that rest
+on those drivers carry the mark **B**. The main vendor drivers and other
 vendor material studied, Intel's EMGD releases among them, are listed with their licence and use in
 [EMGD versions and their use](docs/re/sources.md#emgd-versions-and-their-use) and
 [other vendor material](docs/re/sources.md#other-vendor-material). During development,

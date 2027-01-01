@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
-/* Executes psb_intel_sdvo_init with its output setup from a series' gma500.patch: each of its
+/* Executes psb_intel_sdvo_init with its output setup from kernel/gma500: each of its
  * steps fails in turn, on a device with every output. A failed init leaves no connector that
  * names the freed encoder (psb_setup_outputs reads every connector's encoder), no allocation
  * and no DDC adapter, and keeps another encoder's connector. And its VGA detection: 6.1's poll
@@ -79,7 +79,6 @@ struct i2c_algorithm {
 struct i2c_adapter {
     void *owner, *algo_data;
     int nr;
-    unsigned int class; /* to Linux 6.6 */
     char name[I2C_NAME_SIZE];
     bool added;
     const struct i2c_algorithm *algo;
@@ -88,12 +87,18 @@ struct i2c_adapter {
         void *parent;
     } dev;
 };
+/* kernel/compat/poulsback_compat.h's: a word for the I2C core only. */
+static void poulsback_i2c_class_ddc(struct i2c_adapter *adapter)
+{
+    (void)adapter;
+}
 struct drm_display_mode {
     int clock, hdisplay, hsync_start, hsync_end, htotal, vdisplay, vsync_start, vsync_end, vtotal;
     int crtc_hdisplay, crtc_hblank_start, crtc_hblank_end, crtc_hsync_start, crtc_hsync_end;
     int crtc_vdisplay, crtc_vblank_start, crtc_vblank_end, crtc_vsync_start, crtc_vsync_end;
     u32 flags;
 };
+typedef const struct drm_display_mode poulsback_checked_mode; /* the compat header's */
 struct edid {
     u8 input;
 };
@@ -166,7 +171,6 @@ struct intel_gmbus {
 #define GMBUS_RATE_1MHZ (3 << 8)
 struct drm_psb_private {
     struct drm_device dev;
-    u32 hotplug_supported_mask;
     struct sdvo_device_mapping sdvo_mappings[2];
     struct intel_gmbus *gmbus;
 };
@@ -332,9 +336,6 @@ static int psb_intel_sdvo_set_property(struct drm_connector *connector,
     (void)value;
     return 0;
 }
-#if LINUX_SERIES < 612
-#define psb_intel_sdvo_get_target_addr psb_intel_sdvo_get_slave_addr
-#endif
 static u8 psb_intel_sdvo_get_target_addr(struct drm_device *dev, int sdvo_reg)
 {
     (void)dev;

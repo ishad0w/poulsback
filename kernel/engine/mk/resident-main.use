@@ -9,10 +9,15 @@
 ; any of that work asked for one. The job chain's code is at the end of the file: it
 ; runs from the second USE code page (0xe0001000), so the hot path stays in the first.
 ;
+; `.core NAME` starts lines for one core alone, `.core all` ends them (tools/check-mk.py). The
+; SGX545's image leaves out what works on registers that core has not or has elsewhere: the 2D
+; core's jobs, the hang sample and the job chain, whose commands it counts as unknown. A program
+; starts with a phase word there, and its tasks hold their addresses themselves.
+;
 ; Inputs (event.pds): pa0 = IR0 (bit 14 0x4000 2D complete);
 ;   pa1 = IR1 (bit 4 0x10 pixel end, bit 8 0x100 host kick, bit 9 0x200 TA finished,
 ;   bit 22 0x400000 3D memory free).
-; Secondary attributes (loaded once at init from the control page, kept across tasks):
+; Secondary attributes (SGX535: loaded once at init from the control page, kept across tasks):
 ;   sa1 = ring control VA 0xe0400100, sa2 = ring slots VA 0xe0400200,
 ;   sa3 = scratch page VA 0xe0401000, sa6 = 2D payload base 0xe0404000,
 ;   sa7 = 3D/action payload base 0xe0408000. A command's payload slot is flags & 0x3000
@@ -65,14 +70,27 @@
 ; Register operands are dword indices: str #77[0x0134] writes byte offset 0x134.
 ;
 ; Wait budgets: every register-poll loop (one ldr + wdf + 7 ALU/branch instructions)
-; gives up after 0x40000 iterations. Measured 576.5 ns per iteration on Dell and LOOX
-; (SGX535 rev 121; 16384-iteration calibration against a NOP): ~151 ms, above the
-; host's 100 ms register wait and below its 200 ms synchronous MK wait and 2 s job
-; timeout, so the MK never outlives a host that already gave up. The budget is per
+; gives up after 0x40000 iterations: below the host's 200 ms synchronous MK wait and 2 s job
+; timeout on both cores. SGX535 rev 121: 576.5 ns per iteration on Dell and LOOX
+; (16384-iteration calibration against a NOP), ~151 ms, also above the host's 100 ms register
+; wait. SGX545: 208 ns in a like loop, ~55 ms.
+; The MK never outlives a host that already gave up. The budget is per
 ; loop, not per command. A timeout ends at act_abort_timeout.
+.core sgx535
 mov.wm1 r10, sa1
 mov.wm1 r11, sa2
 mov.wm1 r12, sa3
+.core sgx545
+phas.wait7 #0, #0
+nop
+; A raster's two end events start a task each. All tasks change the same words (r3d_events, the
+; ring, the pending Phase 2), so each holds mutex 0 from here to its last fence. No client's
+; shader may name a mutex.
+lock #0
+limm r10, #0xe0400100
+limm r11, #0xe0400200
+limm r12, #0xe0401000
+.core all
 limm r13, #0
 limm r14, #1
 
@@ -171,11 +189,18 @@ imae.u r7, r14.lo, #1.lo, r7, u32
 ; r7 = the new r3d_done_seq: with an entry in the job chain's FIFO (r4 head,
 ; r6 tail) the chain decides first and publishes it; an empty FIFO stays in this
 ; page. A completion that started no chained job raises SW_EVENT.
+.core sgx535
 ldad.bpcache r4, [r12, #48], drc0
 ldad.bpcache r6, [r12, #49], drc0
 wdf drc0
 xor.tzero p0, r4, r6
 !p0 br chain_at_r3d
+.core sgx545
+; The host may see the new count at once and set r3d_events for the next raster:
+; this task's zero must be in memory before.
+idf drc0, st
+wdf drc0
+.core all
 r3d_seq_store:
 or r13, r13, r14
 stad.bpcache [r12, #21], r7
@@ -201,6 +226,7 @@ limm r7, #0
 br pkt_loop
 
 check_2d_events:
+.core sgx535
 ; Hardware EV_TWOD_COMPLETE (0xa58 bit 27 -> IR0 bit 14 = 0x4000).
 ; Complete multi-op 2D job once BLIT_STATUS count reaches twod_target and !TWOD_BUSY,
 ; coalesce SW_EVENT, and immediately chain the next queued 2D job from scratch->twod_q.
@@ -276,6 +302,7 @@ mov.wm1 r7, r1
 mov.wm1 r16, r2
 limm r22, #1
 br twod_launch
+.core all
 
 ; Command ring: only on a host kick (IR1 bit 8). Drain every slot up to write_idx.
 enter_ring:
@@ -305,8 +332,13 @@ p0 br cmd_ok
 
 xor.tzero p0, r0, #2
 !p0 br check_ping
+.core sgx535
 ldr r5, #4[0x010], drc0
 ldr r6, #5[0x014], drc0
+.core sgx545
+ldr r5, #7[0x01c], drc0
+ldr r6, #8[0x020], drc0
+.core all
 wdf drc0
 stad.bpcache [r12, #3], r5
 stad.bpcache [r12, #4], r6
@@ -327,6 +359,7 @@ br cmd_ok
 ; payload in a 2D slot. Start it now if no MK 2D job is active, else queue it in the
 ; 2D FIFO.
 check_twod:
+.core sgx535
 xor.tzero p0, r0, #4
 !p0 br check_actions
 and r4, r1, #0x3000
@@ -429,6 +462,7 @@ or.tnz p0, r22, r22
 p0 br enter_ring
 mov.wm1 r2, r16
 br cmd_ok
+.core all
 
 ; EXEC_ACTIONS (5): arg0 = sequence, arg1 = quad count, quads in a 3D/action slot.
 ; Runs a host-built packet list synchronously (partial-render steps); the host waits
@@ -439,7 +473,11 @@ xor.tzero p0, r0, #5
 mov.wm1 r16, r2
 mov.wm1 r17, r3
 and r4, r1, #0x3000
+.core sgx535
 mov.wm1 r5, sa7
+.core sgx545
+limm r5, #0xe0408000
+.core all
 or r5, r5, r4
 limm r22, #0
 limm r7, #0
@@ -447,6 +485,7 @@ br pkt_loop
 
 ; HWR_SAMPLE (6): record TA, 3D and 2D progress signatures.
 check_hwr:
+.core sgx535
 xor.tzero p0, r0, #6
 !p0 br check_ta3d
 ldr r0, #457[0x0724], drc0
@@ -462,6 +501,7 @@ stad.bpcache [r12, #13], r7
 imae.u r8, r14.lo, #1.lo, r8, u32
 stad.bpcache [r12, #14], r8
 br cmd_ok
+.core all
 
 ; EXEC_TA3D (7): arg0 = Phase 1 quads, arg1 = Phase 2 quads, both in one action slot.
 check_ta3d:
@@ -469,7 +509,11 @@ xor.tzero p0, r0, #7
 !p0 br check_pipe_ta3d
 ; Event-driven standalone TA -> 3D: store Phase 2 slice, kick TA, retire immediately.
 and r4, r1, #0x3000
+.core sgx535
 mov.wm1 r5, sa7
+.core sgx545
+limm r5, #0xe0408000
+.core all
 or r5, r5, r4
 imae.u r6, r2.lo, #16.lo, r5, u32
 limm r4, #0
@@ -488,10 +532,18 @@ br pkt_loop
 ; ARM_NEXT_3D (8): the host already set up TA(N+1) beside 3D(N).
 check_pipe_ta3d:
 xor.tzero p0, r0, #8
+.core sgx535
 !p0 br check_chain
+.core sgx545
+!p0 br cmd_unknown
+.core all
 ; Pipelined TA(N+1) -> 3D(N+1): slot[0]=arm0xa58+TA_KICK, slot[1..arg0]=Phase 2, arg1=wait_r3d_seq.
 and r4, r1, #0x3000
+.core sgx535
 mov.wm1 r5, sa7
+.core sgx545
+limm r5, #0xe0408000
+.core all
 or r5, r5, r4
 imae.u r6, r14.lo, #16.lo, r5, u32
 limm r4, #0
@@ -550,7 +602,7 @@ wdf drc0
 and r6, r6, r1
 xor.tzero p0, r6, r2
 p0 br pkt_next
-; Budget 0x40000 iterations (~151 ms, see the header).
+; Budget 0x40000 iterations (see the header).
 limm r4, #0x40000
 xor.tzero p0, r18, r4
 p0 br act_abort_timeout
@@ -671,7 +723,7 @@ ldad.bpcache r15, [r10, #0], drc0
 wdf drc0
 br loop
 
-; End of task: kicks_served++, fence, then one SW_EVENT if r13 bit 0 is set.
+; End of task, the one way out: kicks_served++, fence, then one SW_EVENT if r13 bit 0 is set.
 done:
 ldad.bpcache r5, [r12, #1], drc0
 wdf drc0
@@ -679,6 +731,9 @@ imae.u r5, r14.lo, #1.lo, r5, u32
 stad.bpcache [r12, #1], r5
 idf drc0, st
 wdf drc0
+.core sgx545
+release #0
+.core all
 and.tnz p0, r13, r14
 !p0 br finish
 limm r0, #0x4000
@@ -687,6 +742,7 @@ str #75, r0
 finish:
 nop.end
 
+.core sgx535
 ; Job chain (CHAIN_TA3D, op 9; docs/hardware/microkernel.md "Job chain"). The FIFO's
 ; entries are {Phase 1 VA, Phase 1 quads | Phase 2 quads << 16, the r3d_done_seq to
 ; start at, flags}, flags = the host's id << 16 | its payload slot | its cancel
@@ -932,3 +988,4 @@ or r13, r13, r14
 xor.tzero p0, r22, #5
 p0 br r3d_seq_store
 br cmd_ok
+.core all

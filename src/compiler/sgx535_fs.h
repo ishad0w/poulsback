@@ -31,16 +31,6 @@
 #define SGX535_FS_MAX_DEPTH 32u          /* nested IF and loops */
 #define SGX535_FS_MAX_MEMORY_WORDS 4096u /* a program's read-only arrays, in F32 dwords */
 
-/* BR's 12-bit signed displacement is relative to the branch instruction. */
-static inline bool sgx535_fs_branch_displacement(uint32_t from, uint32_t to, uint32_t *encoded)
-{
-    int64_t delta = (int64_t)to - (int64_t)from;
-    if (!encoded || delta < -2048 || delta > 2047)
-        return false;
-    *encoded = (uint32_t)delta & 0xfffu;
-    return true;
-}
-
 enum sgx535_fs_op {
     SGX535_FS_CONST = 0, /* imm: F32 bits; index 1 (compile_spilling): made in a temporary */
     SGX535_FS_INPUT,     /* index: varying, comp: component */
@@ -127,7 +117,7 @@ struct sgx535_fs_instruction {
     uint8_t comp;   /* INPUT, TEXC component; TEX form */
     uint8_t dim;    /* TEX: coordinates, 1-3 */
     uint8_t mod[4]; /* per source: SGX535_USE_NEG | SGX535_USE_ABS */
-    uint8_t use;    /* the backend's: a TEX the pixel PDS has no issue left for */
+    uint8_t use;    /* a TEX in the program: no early read is left or takes its coordinate */
     uint16_t index;
     uint16_t src[4];
     uint32_t imm;
@@ -185,7 +175,7 @@ enum sgx535_fs_result {
     SGX535_FS_RESULT_U8,    /* byte 0 (CHANREPLICATE): L8, A8, I8 */
     SGX535_FS_RESULT_U88,   /* bytes 0, 1: L8A8 */
     SGX535_FS_RESULT_U16,   /* the low half, 0-65535: depth16 */
-    SGX535_FS_RESULT_F32,   /* one F32: depth24, stored as F32 */
+    SGX535_FS_RESULT_F32,   /* one F32: normalized depth, stored as F32 */
     SGX535_FS_RESULT_F16X4, /* two F1616 planes, R G then B A, low half first: RGBA16F */
     SGX535_FS_RESULT_F32X4, /* four F32 planes: RGBA32F */
     SGX535_FS_RESULT_D24S8, /* one dword of a D24S8 depth plane read as B8G8R8A8: the depth in
@@ -329,13 +319,14 @@ enum sgx535_fs_interp {
 struct sgx535_fs_varying {
     uint8_t interp, components; /* components 1-4; 0: not read */
     /* 0: F32 through a TC issue; 10 or 11: four U8 in one PA dword through
-     * the V0 or V1 issue (USECOLFLOAT clear, USEFORMAT INT8), EMGD's colour form,
+     * the V0 or V1 issue (USECOLFLOAT clear, USEFORMAT INT8),
      * R, G, B, A in bytes 2, 1, 0, 3 (the order V0's F32 form showed; the packed forms' device
      * read-backs agree, docs/internals/compiler/fragment.md#packed-col0) */
     uint8_t packed;
 };
 enum { SGX535_FS_PACKED_V0 = 10, SGX535_FS_PACKED_V1 = 11 };
 struct sgx535_fs_key {
+    uint8_t core; /* enum sgx_use_core; the epilogue is linked for the body's */
     struct sgx535_fs_varying varying[SGX535_FS_MAX_VARYINGS];
     struct sgx535_fs_sampler sampler[SGX535_FS_MAX_SAMPLERS];
     /* Bit v: F32 varying v lies in [0, 1] and may feed COLOR0 as UNORM8 bytes, within two steps of
@@ -447,7 +438,7 @@ enum sgx535_fs_constant_kind {
      * lambda adds for its size */
     SGX535_FS_CONSTANT_TEXSIZE,
     SGX535_FS_CONSTANT_LITERAL, /* value: the bits */
-    /* value: sampler << 4 | plane << 2 | word (DOUTT0-2), | SGX535_FS_TEXTURE_EXPLICIT */
+    /* value: sampler << 4 | plane << 2 | word, | SGX535_FS_TEXTURE_EXPLICIT */
     SGX535_FS_CONSTANT_TEXTURE,
     SGX535_FS_CONSTANT_FRAG_Y,     /* the target's height: y = height - y */
     SGX535_FS_CONSTANT_FRAG_YSIGN, /* -1.0 */
@@ -537,15 +528,25 @@ struct sgx535_fs_work {
 bool sgx535_fs_compute(const struct sgx535_fs_work *,
                        uint32_t value[SGX535_FS_MAX_INPUTS + SGX535_FS_MAX_STEPS]);
 
-enum { SGX535_FS_NO_VARYING = 0xff }; /* a texture read, the position or the depth */
-/* One pixel PDS issue: a varying iterated for the USE, or a non-dependent texture read. DOUTI
- * fields: docs/re/findings/interpolation-pack-contract.md. */
+enum { SGX535_FS_NO_VARYING = 0xff }; /* the position or the depth */
+/* What an iteration interpolates: a texture coordinate, SGX535_FS_FROM_TC + its number (up to 9),
+ * or one of the others. */
+enum sgx535_fs_source {
+    SGX535_FS_FROM_PACKED_V0, /* a packed varying's colour, one U8 dword */
+    SGX535_FS_FROM_PACKED_V1,
+    SGX535_FS_FROM_POSITION,
+    SGX535_FS_FROM_ZABS,
+    SGX535_FS_FROM_TC,
+};
+/* One pixel PDS issue: SOURCE iterated for the USE, perspective correct, or a non-dependent texture
+ * read at SOURCE, projected. sgx535_pixel_pds_douti() writes its word. */
 struct sgx535_fs_iteration {
-    uint32_t douti;      /* without USELASTISSUE/TEXLASTISSUE; the PDS builder adds them */
-    uint8_t sampler : 7; /* the texture read's sampler */
-    uint8_t texture : 1;
+    uint8_t source;     /* enum sgx535_fs_source */
+    uint8_t varying;    /* the key's, or SGX535_FS_NO_VARYING */
+    uint8_t components; /* interpolated for the USE */
+    uint8_t interp;     /* enum sgx535_fs_interp */
+    uint8_t texture, sampler;
     uint8_t pa, dwords; /* where the result lands */
-    uint8_t varying;    /* the varying iterated for the USE, or SGX535_FS_NO_VARYING */
 };
 
 enum sgx535_fs_status {
@@ -567,8 +568,11 @@ enum sgx535_fs_color_form {
     SGX535_FS_COLOR_F16,
 };
 struct sgx535_fs_program {
+    uint8_t core; /* enum sgx_use_core */
     uint32_t words[SGX535_FS_MAX_WORDS];
     uint32_t instruction_count, temps, primary;
+    /* the multiply-adds that read a temporary and a constant N mod 16 above it (declared_temps) */
+    uint16_t distance[16];
     /* What a pixel runs that takes both sides of each if and every round of each loop up to its
      * bound (LOOP's index), an instruction that waits for memory (a local access's, a fetch's from
      * the draw's copy) counted as four. Compares two forms of a program. */
@@ -583,7 +587,7 @@ struct sgx535_fs_program {
     uint8_t writes_depth, kill, uses_derivatives;
     uint8_t per_instance;
     uint8_t outer_guard; /* per-pixel flow with an if round its loops */
-    uint8_t kill_pred;   /* p1 holds the passing condition (EMGD's discard form) */
+    uint8_t kill_pred;   /* p1 holds the passing condition */
     /* A read in uniform flow takes the coordinate's gradients there, for a level or a filter that
      * USE makes: a variant without that flow is far shorter. Not told of a container's read; one
      * at a LOD of its own takes none. */
@@ -779,9 +783,8 @@ sgx535_fs_sop2(struct sgx535_use_operand src1, struct sgx535_use_operand src2, c
 /* N free temporaries in a row among the first LIMIT of BUSY, now marked busy, with HIGH raised past
  * them; the first, or -1. */
 int sgx535_fs_temps(bool *busy, unsigned limit, uint32_t *high, unsigned n);
-/* A perspective, gouraud DOUTI of USEISSUE 13 (position) or 14 (ZABS), COMPONENTS dwords into
- * PA. */
-struct sgx535_fs_iteration sgx535_fs_use_issue(uint32_t issue, uint32_t components, uint32_t pa);
+/* The position's four or ZABS's three F32 components into PA. */
+struct sgx535_fs_iteration sgx535_fs_iterate(enum sgx535_fs_source source, uint32_t pa);
 
 /* An output variant. Discard and depth output come from the body; the alpha reference and the ISP
  * state are SA data, not variants. */
@@ -839,16 +842,28 @@ struct sgx535_fs_epilogue_key {
      * so the program picks FEEDBACK0 and 1 or FEEDBACK2 and 3 by the face. Ignored where stencil_pt
      * is. */
     uint8_t two_face;
+    /* The faces' stencil functions or operations differ, their reference and masks do not: the
+     * program's own visibility test hands back both faces' words, and its instruction says so.
+     * Ignored on a program without such a test
+     * (docs/internals/compiler/fragment.md#stencil-operations-of-two-faces). */
+    uint8_t two_sided;
     /* The alpha test changes colour only (poulsback_fragment_alpha_translucent), so it needs no ISP
      * feedback: a translucent object whose failing pixels store the target back. Ignored on a body
      * with discard or depth output and on a key with a blend or logic op
      * (docs/internals/compiler/fragment.md#translucent-alpha-test). */
     uint8_t alpha_translucent;
+    /* A line or point. On a core with lines_feed_depth its discard or alpha test feeds back the
+     * depth that it has anyway; other cores ignore the bit
+     * (docs/internals/compiler/fragment.md#depth-output). */
+    uint8_t not_triangle;
 };
 /* A zero colour mask, the logic op NOOP, or the blend ZERO, ONE with the add equation. */
 bool sgx535_fs_epilogue_no_color(const struct sgx535_fs_epilogue_key *key);
 /* The instructions an opaque link adds to PROGRAM's body for COLOR0, but for a pack's moves. */
 uint32_t sgx535_fs_color_instructions(const struct sgx535_fs_program *program);
+/* Whether PROGRAM decides on its pixel under KEY: a discard, an alpha test or a depth output. */
+bool sgx535_fs_visibility(const struct sgx535_fs_program *program,
+                          const struct sgx535_fs_epilogue_key *key);
 /* Whether KEY never reads COLOR0's alpha (sgx535_fs_key alpha_dead). */
 bool sgx535_fs_alpha_dead(const struct sgx535_fs_epilogue_key *key);
 /* The value of SGX535_FS_CONSTANT_EPILOGUE. */
@@ -873,6 +888,7 @@ enum sgx535_fs_epilogue_word {
 struct sgx535_fs_variant {
     uint32_t words[SGX535_FS_MAX_WORDS + 2u * SGX535_FS_MAX_EPILOGUE];
     uint32_t instruction_count, temps, primary;
+    uint8_t core; /* enum sgx_use_core, whose words these are */
     uint32_t iteration_count, constant_count;
     struct sgx535_fs_iteration iteration[SGX535_FS_MAX_ITERATIONS];
     struct sgx535_fs_constant constant[SGX535_FS_MAX_CONSTANTS];
@@ -881,11 +897,13 @@ struct sgx535_fs_variant {
     uint8_t pass_type;
     uint8_t punchthrough; /* DOUTU1 PUNCHTHROUGH PHASE1 */
     /* Punch-through and depth feedback run in two phases: the words up to the visibility test, then
-     * from instruction phase2 (even, so 16-byte aligned) the colour write; DOUTU1 EXE1 names it. 0:
-     * one phase. */
+     * from instruction phase2 (even, so 16-byte aligned) the colour write; DOUTU1 EXE1 names it, or
+     * on a core with phases the program's first instruction. 0: one phase. */
     uint32_t phase2;
     uint8_t colormask; /* effective ISP byte enables; zero may still need a pixel task */
     uint8_t no_color;  /* no colour or visibility effect: omit the pixel task */
+    /* the first phase's pixels run one after another, each with branches of its own: the task's
+     * word says so (DOUTU1 bit 26, or the task word of a core with phases) */
     uint8_t per_instance;
     uint8_t stencil_pt; /* the key's bit took effect */
     uint8_t two_face;   /* the key's bit took effect */

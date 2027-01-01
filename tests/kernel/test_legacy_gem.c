@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-/* Exact compiled GEM bodies; explicit CPU policy mocks, no MMIO/PAT/page table.
+/* Exact compiled GEM bodies of kernel/gma500/gem.c; explicit CPU policy mocks, no MMIO/PAT/page table.
  * Caller/module, full-owner retention and cleanup order are separate witnesses. */
 #include <assert.h>
 #include <stdbool.h>
@@ -13,7 +13,7 @@
 #include <limits.h>
 
 typedef uint32_t u32;
-typedef uint64_t u64;
+typedef unsigned long long u64;
 struct page {
     unsigned int identity;
 };
@@ -54,8 +54,7 @@ struct psb_gem_object {
     bool stolen, mmapping;
     struct page **pages;
     struct list_head poulsback_hold_link;
-    bool poulsback_held, poulsback_module_ref;
-    bool poulsback_pages_module_ref, poulsback_freeing, poulsback_put_after_free;
+    bool poulsback_held, poulsback_pages_module_ref, poulsback_freeing, poulsback_put_after_free;
     int poulsback_display_pins;
 };
 #define LIST_HEAD(name) struct list_head name = {&name, &name}
@@ -130,6 +129,12 @@ static bool try_module_get(void *p)
         return false;
     model.refs++;
     return true;
+}
+static void __module_get(void *p)
+{
+    (void)p;
+    model.gets++;
+    model.refs++;
 }
 static void module_put(void *p)
 {
@@ -336,7 +341,7 @@ static void discard_cpu_hold(struct psb_gem_object *p)
 }
 static void check_held(struct psb_gem_object *p)
 {
-    CHECK(p->poulsback_held && p->poulsback_module_ref && !p->poulsback_pages_module_ref);
+    CHECK(p->poulsback_held && !p->poulsback_pages_module_ref);
     CHECK(p->resource.live && psb_gem_retained(&device) && device.refs == 2);
     CHECK(model.refs == 2 && model.losses && !model.pages_put && !model.resource_release &&
           !model.frees);
@@ -460,7 +465,9 @@ int main(void)
     final_free(p);
     CHECK(model.frees == 1 && model.resource_release == 1 && !model.puts);
 
+    /* In the module's exit too, the held object takes its reference. */
     p = new_owner(true);
+    model.going = true;
     model.begin_error = -EBUSY;
     psb_gem_unpin(p);
     check_held(p);

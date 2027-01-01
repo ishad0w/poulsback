@@ -190,9 +190,16 @@ int poulsback_ws_depth_ref(struct poulsback_ws_depth *);
 int poulsback_ws_depth_unref(struct poulsback_ws_depth *);
 /* A failed creation with an unknown outcome (-EFAULT, -EIO) holds the render. Jobs load and store a
  * TILED depth's planes in 32x32 tiles (sgx535_zls_tiles.h) until a CPU map makes them linear for
- * good. */
-int poulsback_ws_depth_create_tiled(struct poulsback_ws_render *, uint32_t width, uint32_t height,
-                                    bool tiled, struct poulsback_ws_depth **);
+ * good. FLOATS and FLOATS_STENCIL are those of a core with stencil_apart (sgx_frame_core.h),
+ * without and with a stencil plane. */
+enum poulsback_ws_depth_form {
+    POULSBACK_WS_DEPTH_ROWS,
+    POULSBACK_WS_DEPTH_TILED,
+    POULSBACK_WS_DEPTH_FLOATS,
+    POULSBACK_WS_DEPTH_FLOATS_STENCIL
+};
+int poulsback_ws_depth_create(struct poulsback_ws_render *, uint32_t width, uint32_t height,
+                              enum poulsback_ws_depth_form, struct poulsback_ws_depth **);
 bool poulsback_ws_depth_tiled(const struct poulsback_ws_depth *);
 /* Pixels of the planes. */
 struct poulsback_ws_box {
@@ -200,8 +207,10 @@ struct poulsback_ws_box {
 };
 /* The planes for the CPU, for a map of BOX that writes or only reads: D24S8 words, depth in the low
  * 24 bits, rows of *STRIDE bytes for the width rounded up to 32. -EBUSY while a job holds them or
- * they are mapped. While a kept job or an open chain names the tiled planes, the map is a linear
- * copy, of which only BOX is written back, and the planes stay tiled. */
+ * they are mapped. Floats are converted into a copy, and back in BOX: a depth that the CPU leaves
+ * as it is keeps its float, or a later EQUAL test would fail. While a kept job or an open chain
+ * names the tiled planes, the map is a linear copy, of which only BOX is written back, and the
+ * planes stay tiled. */
 int poulsback_ws_depth_cpu_access(struct poulsback_ws_depth *, bool write,
                                   const struct poulsback_ws_box *box, void **address,
                                   uint32_t *stride);
@@ -218,9 +227,9 @@ int poulsback_ws_render_reap(struct poulsback_ws_render *);
 void poulsback_ws_render_loss_noted(struct poulsback_ws_render *);
 /* The per-draw calls below are poulsback_engine.h's for the render's open frame. They take no lock,
  * so only the render's own context calls them. */
-int poulsback_ws_render_draw(struct poulsback_ws_render *, const poulsback_frame_shape *,
+int poulsback_ws_render_draw(struct poulsback_ws_render *, const struct poulsback_frame_shape *,
                              const struct poulsback_frame_vertices *);
-int poulsback_ws_render_draw_gpu(struct poulsback_ws_render *, const poulsback_frame_shape *,
+int poulsback_ws_render_draw_gpu(struct poulsback_ws_render *, const struct poulsback_frame_shape *,
                                  const struct poulsback_frame_gpu_draw *);
 int poulsback_ws_render_stream(struct poulsback_ws_render *, uint32_t bytes, uint32_t alignment,
                                void **cpu, uint64_t *address, uint32_t *handle);
@@ -277,11 +286,14 @@ void poulsback_ws_render_utility(struct poulsback_ws_render *, bool utility);
 bool poulsback_ws_render_utility_open(struct poulsback_ws_render *);
 /* SAMPLED also loads the colour, through the slot's background object. */
 int poulsback_ws_render_load(struct poulsback_ws_render *, bool sampled);
+/* poulsback_frame_offset of the open frame. */
+void poulsback_ws_render_offset(struct poulsback_ws_render *, const uint32_t words[3]);
 uint32_t poulsback_ws_render_draws(struct poulsback_ws_render *);
 /* Whether a refused flush left the render its frame: the job the engine keeps for a resubmission,
  * or an open frame with draws. Only for the owning context. */
 bool poulsback_ws_render_frame_kept(const struct poulsback_ws_render *);
 bool poulsback_ws_render_nostore_split(const struct poulsback_ws_render *);
+bool poulsback_ws_render_has_2d(const struct poulsback_ws_render *);
 int poulsback_ws_render_prepare(struct poulsback_ws_render *, const struct poulsback_frame_space *,
                                 const struct poulsback_frame_prepare *, uint32_t count);
 /* poulsback_engine_query: the slot's eight counts are valid once its frame's fence has
@@ -339,7 +351,7 @@ int poulsback_ws_render_copy_views(struct poulsback_ws_render *, struct poulsbac
                                    struct pipe_fence_handle **completion,
                                    enum poulsback_publication *publication);
 int poulsback_ws_render_draw_gpu_pair(struct poulsback_ws_render *,
-                                      const poulsback_frame_shape *const shape[2],
+                                      const struct poulsback_frame_shape *const shape[2],
                                       const struct poulsback_frame_gpu_draw draw[2]);
 
 #endif

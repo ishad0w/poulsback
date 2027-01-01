@@ -72,28 +72,30 @@ static void keep_words(struct fragment_words *k, const struct poulsback_frame_fr
     for (uint32_t i = 0; i < 2u * f->instruction_count; i++)
         k->word[i] = f->words[i];
 }
-int __real_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *, const poulsback_frame_shape *,
+int __real_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *,
+                                        const struct poulsback_frame_shape *,
                                         const struct poulsback_frame_gpu_draw *);
-int __wrap_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *, const poulsback_frame_shape *,
+int __wrap_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *,
+                                        const struct poulsback_frame_shape *,
                                         const struct poulsback_frame_gpu_draw *);
 int __wrap_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *r,
-                                        const poulsback_frame_shape *shape,
+                                        const struct poulsback_frame_shape *shape,
                                         const struct poulsback_frame_gpu_draw *draw)
 {
     singles++;
-    single = shape->scene.foreground.cull;
+    single = shape->cull;
     memcpy(single_isp, draw->fragment->isp, sizeof(single_isp));
     keep_words(&single_words, draw->fragment);
     return __real_poulsback_ws_render_draw_gpu(r, shape, draw);
 }
 int __real_poulsback_ws_render_draw_gpu_pair(struct poulsback_ws_render *,
-                                             const poulsback_frame_shape *const[2],
+                                             const struct poulsback_frame_shape *const[2],
                                              const struct poulsback_frame_gpu_draw[2]);
 int __wrap_poulsback_ws_render_draw_gpu_pair(struct poulsback_ws_render *,
-                                             const poulsback_frame_shape *const[2],
+                                             const struct poulsback_frame_shape *const[2],
                                              const struct poulsback_frame_gpu_draw[2]);
 int __wrap_poulsback_ws_render_draw_gpu_pair(struct poulsback_ws_render *r,
-                                             const poulsback_frame_shape *const shape[2],
+                                             const struct poulsback_frame_shape *const shape[2],
                                              const struct poulsback_frame_gpu_draw draw[2])
 {
     const struct state *fs = context->bound[FS];
@@ -102,7 +104,7 @@ int __wrap_poulsback_ws_render_draw_gpu_pair(struct poulsback_ws_render *r,
     pair_loops = loops ? *loops : (struct sgx535_loop_draw){0};
     pairs++;
     for (unsigned i = 0; i < 2; i++) {
-        pair[i] = shape[i]->scene.foreground.cull;
+        pair[i] = shape[i]->cull;
         memcpy(pair_isp[i], draw[i].fragment->isp, sizeof(pair_isp[i]));
         keep_words(&pair_words[i], draw[i].fragment);
     }
@@ -611,7 +613,7 @@ int main(void)
     draw(p, PIPE_FACE_FRONT, FILL, FILL);
     CHECK(singles == 1 && !pairs);
     const uint32_t back = single;
-    CHECK(front == SGX535_WINDOW_MESH_CULL_CW && back == SGX535_WINDOW_MESH_CULL_CCW);
+    CHECK(front == POULSBACK_FRAME_CULL_CW && back == POULSBACK_FRAME_CULL_CCW);
     draw(p, PIPE_FACE_NONE, LINE, FILL);
     CHECK(pairs == 1 && pair[0] == front && pair[1] == back);
     draw(p, PIPE_FACE_NONE, FILL, LINE);

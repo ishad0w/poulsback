@@ -3,8 +3,9 @@
 
 /* The conversions behind a Z16 resource's CPU map (poulsback_resource.c): a read
  * rounds each D24S8 word's depth to 16 bits, a write rounds back and keeps the
- * stencil byte. The source is included for its static functions. The map itself,
- * on a fake depth BO, is test_private_mip.c's. */
+ * stencil byte; and those of a float depth, as the SGX545 stores it. The source is
+ * included for its static functions. The map itself, on a fake depth BO, is
+ * test_private_mip.c's. */
 #include "poulsback_resource.c"
 #include <math.h>
 #include <stdio.h>
@@ -55,6 +56,10 @@ static void scalar(void)
     for (unsigned i = 0; i < ARRAY_SIZE(named); i++)
         CHECK(z16_of_z24(z24_of_z16((uint16_t)named[i])) == named[i]);
     /* a clear to 1.0 stores all ones; one to 0.5 stores either half-way depth */
+    for (uint32_t z24 = 0; z24 <= Z24_MAX; z24++)
+        CHECK(z24_of_float(float_of_z24(z24)) == z24);
+    CHECK(float_of_z24(0) == 0.0f && float_of_z24(Z24_MAX) == 1.0f);
+    CHECK(!z24_of_float(-1.0f) && !z24_of_float(NAN) && z24_of_float(2.0f) == Z24_MAX);
     CHECK(z16_of_z24(Z24_MAX) == 0xffff && z24_of_z16(0xffff) == Z24_MAX && !z24_of_z16(0));
     CHECK(abs((int)z16_of_z24(0x7fffff) - 0x8000) <= 1 &&
           abs((int)z16_of_z24(0x800000) - 0x8000) <= 1);

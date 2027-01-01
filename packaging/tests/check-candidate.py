@@ -21,10 +21,13 @@ from pathlib import Path
 import plistlib
 import re
 import subprocess
+import sys
 import tarfile
 import tempfile
 import zlib
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+from build_targets import ARCHITECTURES  # noqa: E402
 
 LOCK = Path(__file__).resolve().parents[1] / "release.lock.json"
 SPEC = Path(__file__).resolve().parents[1] / "packages.json"
@@ -36,7 +39,8 @@ ARCHIVE = re.compile(r"\.(tar(\.[a-z0-9]+)?|tgz|tbz2?|txz|zip|7z|deb|rpm|xbps|gp
 GENERATED = re.compile(
     r"^(\.config|Module\.symvers|System\.map|arch/x86/boot/bzImage|include/(generated|config)/.*|arch/[^/]+/include/generated/.*"
     r"|(.*/)?\.[^/]+\.cmd|.*\.o|scripts/.*\.(lex\.c|tab\.[ch])"
-    r"|scripts/mod/(devicetable-offsets\.[hs]|elfconfig\.h)|scripts/module\.lds)$"
+    r"|scripts/mod/(devicetable-offsets\.[hs]|elfconfig\.h)|scripts/module\.lds"
+    r"|tools/objtool/objtool)$"
 )
 # Third-party development headers a package may ship (the XLibre server SDK).
 THIRD_PARTY_HEADERS = ("usr/include/xorg/",)
@@ -53,14 +57,15 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def deb_packages(candidate, suite, keyring):
-    """Follow the signed chain InRelease -> Packages -> .deb; return {deb: fields}."""
+def deb_packages(candidate, suite, arch, keyring):
+    """Follow the signed chain InRelease -> Packages of Debian's ARCH -> .deb; return {deb: fields}."""
     dists = candidate / "dists" / suite
     subprocess.run(["gpgv", "--quiet", "--keyring", keyring, dists / "InRelease"], check=True)
     release = (dists / "InRelease").read_text()
     sums = {name: sha for sha, name in re.findall(r"^ ([0-9a-f]{64}) +\d+ (\S+)$", release, re.M)}
-    index = dists / "main/binary-i386/Packages"
-    if sums.get("main/binary-i386/Packages") != digest(index):
+    name = f"main/binary-{arch}/Packages"
+    index = dists / name
+    if sums.get(name) != digest(index):
         raise ValueError("Packages index differs from the signed Release")
     packages = {}
     for stanza in index.read_text().strip().split("\n\n"):
@@ -489,7 +494,8 @@ def main():
     if digest(key) != args.key_sha256:
         raise ValueError("Candidate public key differs from the package producer pin")
     if form == "deb":
-        packages = deb_packages(candidate, target["suite"], key)
+        arch = ARCHITECTURES[target["arch"]].debian
+        packages = deb_packages(candidate, target["suite"], arch, key)
     elif form == "xbps":
         packages = xbps_packages(candidate, key)
     elif form == "apk":

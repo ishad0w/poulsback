@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-/* CPU copies between write-back buffers. */
+/* CPU copies between write-back buffers; small ones out of write-combined memory too. */
 #ifndef POULSBACK_COPY_H
 #define POULSBACK_COPY_H
 

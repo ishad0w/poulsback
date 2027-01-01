@@ -2,10 +2,18 @@
 ; SPDX-License-Identifier: MIT
 ;
 ; Primary PDS: start one USE task (24 temporaries) at {target}, the DOUTU word
-; tools/check-mk.py fills in; used for init steps 1 and 2.
+; tools/check-mk.py fills in; used for init steps 1 and 2 (SGX545: its one step).
+.core sgx535
 .datawords 12
+.core sgx545
+.datawords 4
+.core all
 .data ds0[0] = {target}
+.core sgx535
 .data ds0[1] = 0xc4000000
+.core sgx545
+.data ds0[1] = 2
+.core all
 .data ds1[0] = 0
 movs doutu, ds0[0], ds0[1], ds1[0], ds1[1]
 halt

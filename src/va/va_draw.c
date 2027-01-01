@@ -12,9 +12,8 @@
 #include "poulsback_engine.h"
 #include "poulsback_fence.h"
 #include "poulsback_video_draw.h"
-#include "sgx535_texture_layout.h"
-#include "sgx535_texture_words.h"
 #include "sgx535_vertex.h"
+#include "sgx_frame_core.h"
 
 #include <errno.h>
 #include <stdlib.h>
@@ -49,13 +48,20 @@ static const struct sgx535_fs_variant *program(struct pb_va_draw_state *st, bool
                                           .matrix =
                                               bt709 ? SGX535_RENDER_BT709 : SGX535_RENDER_BT601};
     if (!p->ready)
-        p->ready = poulsback_video_program(&key, &pb_va_epilogue, &p->variant);
+        p->ready = poulsback_video_program(poulsback_engine_core(st->engine), &key, &pb_va_epilogue,
+                                           &p->variant);
     return p->ready ? &p->variant : NULL;
 }
 
-/* DOUTT0-2 of a plane view: Y as U8 or UV as U8U8, clamped to its edge. */
-static bool view_words(bool chroma, uint32_t width, uint32_t height, uint32_t pitch, uint64_t base,
-                       bool linear, uint32_t words[3])
+static const struct sgx_frame_core *frame_core(const struct pb_va_draw_state *st)
+{
+    return sgx_frame_core_of(poulsback_engine_core(st->engine));
+}
+
+/* The texture words of a plane view: Y as U8 or UV as U8U8, clamped to its edge. */
+static bool view_words(const struct sgx_frame_core *core, bool chroma, uint32_t width,
+                       uint32_t height, uint32_t pitch, uint64_t base, bool linear,
+                       struct sgx_texture_words *words)
 {
     struct sgx535_texture_layout layout;
     const uint8_t filter = linear ? SGX535_FILTER_LINEAR : SGX535_FILTER_NEAREST;
@@ -65,15 +71,16 @@ static bool view_words(bool chroma, uint32_t width, uint32_t height, uint32_t pi
         .mag_filter = filter};
     const struct sgx535_texture_view view = {0};
     return base <= UINT32_MAX &&
-           sgx535_texture_layout_pitched(&layout, chroma ? SGX535_TEXEL_U8U8 : SGX535_TEXEL_U8,
-                                         width, height, pitch) == SGX535_TEXTURE_OK &&
-           sgx535_texture_words(&layout, &sampler, &view, (uint32_t)base, words) ==
+           core->texture_rows(&layout, chroma ? SGX535_TEXEL_U8U8 : SGX535_TEXEL_U8, width, height,
+                              pitch) == SGX535_TEXTURE_OK &&
+           core->texture_words(&layout, &sampler, &view, (uint32_t)base, words) ==
                SGX535_TEXTURE_OK;
 }
 
-static bool plane_words(const struct pb_va_draw *d, bool chroma, uint32_t words[3])
+static bool plane_words(const struct pb_va_draw_state *st, const struct pb_va_draw *d, bool chroma,
+                        struct sgx_texture_words *words)
 {
-    return view_words(chroma, chroma ? (d->src_width + 1u) / 2u : d->src_width,
+    return view_words(frame_core(st), chroma, chroma ? (d->src_width + 1u) / 2u : d->src_width,
                       chroma ? (d->src_height + 1u) / 2u : d->src_height, d->src_stride,
                       (uint64_t)d->src_gpu_va + (chroma ? d->chroma_offset : 0u), d->linear, words);
 }
@@ -112,7 +119,7 @@ static int draw_job(struct pb_va_draw_state *st, const struct quads *q,
                     const struct poulsback_engine_buffer *target,
                     enum poulsback_publication *publication)
 {
-    poulsback_frame_shape s;
+    struct poulsback_frame_shape s;
     struct poulsback_frame_gpu_draw draw;
     poulsback_video_draw_init(&st->vertex, &st->fragment, &draw);
     poulsback_video_shape(q->width, q->height, &s);
@@ -170,39 +177,38 @@ static int run(struct pb_va_draw_state *st, job_fn fn, const void *arg)
     }
 }
 
-static struct pb_va_draw_state *state_create(void)
+static int state_ready(int drm_fd, void **state)
 {
-    struct pb_va_draw_state *st = calloc(1, sizeof(*st));
-    if (!st)
-        return NULL;
-    if (sgx535_vertex_passthrough(POULSBACK_VIDEO_DRAW_FLOATS, &st->vertex_code) !=
-        SGX535_VERTEX_OK) {
-        free(st);
-        return NULL;
-    }
+    struct pb_va_draw_state *st = *state;
+    if (!st && !(*state = st = calloc(1, sizeof(*st))))
+        return -ENOMEM;
+    if (st->held)
+        return -EIO;
+    /* It refuses a core that the driver does not know. */
+    const int ret = st->engine ? 0 : poulsback_engine_create(drm_fd, &st->engine);
+    if (ret)
+        return ret;
+    if (st->vertex.id)
+        return 0;
+    const enum sgx_use_core core = poulsback_engine_core(st->engine);
+    if (sgx535_vertex_passthrough(core, POULSBACK_VIDEO_DRAW_FLOATS, &st->vertex_code) !=
+        SGX535_VERTEX_OK)
+        return -EINVAL;
     st->vertex =
         (struct poulsback_frame_gpu_program){.id = (uintptr_t)st,
                                              .words = st->vertex_code.words,
                                              .instruction_count = st->vertex_code.instruction_count,
-                                             .temps = st->vertex_code.temps};
-    return st;
-}
-
-static int state_ready(int drm_fd, void **state)
-{
-    struct pb_va_draw_state *st = *state;
-    if (!st && !(*state = st = state_create()))
-        return -ENOMEM;
-    if (st->held)
-        return -EIO;
-    return st->engine ? 0 : poulsback_engine_create(drm_fd, &st->engine);
+                                             .temps = st->vertex_code.temps,
+                                             .core = core};
+    return 0;
 }
 
 static int fragment_run(struct pb_va_draw_state *st, const struct sgx535_fs_variant *v,
-                        uint32_t texture[2][3], const uint32_t *handle, job_fn fn, const void *arg)
+                        const struct sgx_texture_words texture[2], const uint32_t *handle,
+                        job_fn fn, const void *arg)
 {
     const struct poulsback_video_sources src = {
-        .words = (const uint32_t (*)[3])texture, .samplers = 2, .bos = handle, .bo_count = 1};
+        .words = texture, .samplers = 2, .bos = handle, .bo_count = 1};
     if (!poulsback_video_fragment(v, (uintptr_t)v, ++st->generation, &src, st->constants,
                                   &st->fragment))
         return -EINVAL;
@@ -212,7 +218,7 @@ static int fragment_run(struct pb_va_draw_state *st, const struct sgx535_fs_vari
 int pb_va_draw_nv12(void *user, int drm_fd, void **state, const struct pb_va_draw *d)
 {
     struct pb_va_draw_state *st = *state;
-    uint32_t texture[2][3];
+    struct sgx_texture_words texture[2];
     (void)user;
     if (!d->clip_count || d->clip_count > POULSBACK_FRAME_WINDOW_DRAWS)
         return -EINVAL;
@@ -221,7 +227,7 @@ int pb_va_draw_nv12(void *user, int drm_fd, void **state, const struct pb_va_dra
         return ready;
     st = *state;
     const struct sgx535_fs_variant *v = program(st, d->bt709);
-    if (!v || !plane_words(d, false, texture[0]) || !plane_words(d, true, texture[1]))
+    if (!v || !plane_words(st, d, false, &texture[0]) || !plane_words(st, d, true, &texture[1]))
         return -EINVAL;
     return fragment_run(st, v, texture, &d->src_handle, job, d);
 }
@@ -244,16 +250,19 @@ static const struct sgx535_fs_variant *bob_program(struct pb_va_draw_state *st, 
     if (!p->ready) {
         struct sgx535_render_ir ir;
         p->ready = pb_va_bob_ir(chroma, &ir) == SGX535_FS_OK &&
-                   poulsback_video_program_ir(&ir, &pb_va_epilogue, &p->variant);
+                   poulsback_video_program_ir(poulsback_engine_core(st->engine), &ir,
+                                              &pb_va_epilogue, &p->variant);
     }
     return p->ready ? &p->variant : NULL;
 }
 
 /* The field view: every second row at twice the pitch. */
-static bool bob_words(const struct bob_pass *p, uint32_t words[3])
+static bool bob_words(const struct pb_va_draw_state *st, const struct bob_pass *p,
+                      struct sgx_texture_words *words)
 {
-    return view_words(p->chroma, p->plane.view_width, p->plane.view_height, p->plane.view_pitch,
-                      (uint64_t)p->d->src_gpu_va + p->plane.view_offset, false, words);
+    return view_words(frame_core(st), p->chroma, p->plane.view_width, p->plane.view_height,
+                      p->plane.view_pitch, (uint64_t)p->d->src_gpu_va + p->plane.view_offset, false,
+                      words);
 }
 
 static int bob_job(struct pb_va_draw_state *st, const void *arg,
@@ -286,7 +295,7 @@ int pb_va_draw_bob(void *user, int drm_fd, void **state, const struct pb_va_bob_
 {
     struct bob_pass p[2];
     const struct sgx535_fs_variant *v[2];
-    uint32_t texture[2][2][3];
+    struct sgx_texture_words texture[2][2];
     (void)user;
     if (d->src_handle == d->dst_handle)
         return -EINVAL;
@@ -300,9 +309,9 @@ int pb_va_draw_bob(void *user, int drm_fd, void **state, const struct pb_va_bob_
         p[c] = (struct bob_pass){.d = d, .chroma = c != 0};
         v[c] = bob_program(st, p[c].chroma);
         if (!v[c] || !pb_va_bob_plane(&d->job, p[c].chroma, &p[c].plane) ||
-            p[c].plane.target_offset >= d->dst_size || !bob_words(&p[c], texture[c][0]))
+            p[c].plane.target_offset >= d->dst_size || !bob_words(st, &p[c], &texture[c][0]))
             return -EINVAL;
-        memcpy(texture[c][1], texture[c][0], sizeof(texture[c][0]));
+        texture[c][1] = texture[c][0];
     }
     for (unsigned c = 0; c < 2; c++) {
         const int error = fragment_run(st, v[c], texture[c], &d->src_handle, bob_job, &p[c]);

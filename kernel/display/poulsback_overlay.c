@@ -36,6 +36,7 @@
 #include "poulsback_island.h"
 #include "poulsback_overlay.h"
 #include "poulsback_overlay_regs.h"
+#include "poulsback_vm_layout.h"
 #include "psb_intel_reg.h"
 #include "sgx535_source_epoch.h"
 
@@ -76,12 +77,12 @@ struct ovl_image {
  * wait for a load blocks another pipe's flips.
  *
  * A session (active) lasts while an image is mapped or the overlay is on. It owns the window, a
- * display user, a power reference and a module reference, and except on Poulsbo the register page's
- * GTT slot.
+ * display user, a power reference and a module reference, and on Oak Trail and Tunnel Creek the
+ * register page's GTT slot. On Cedarview the first session takes the slot, and the page stays in it.
  *
  * held: an outcome the driver cannot know (a load that never came, a refused store). Nothing is
  * written or unmapped until an island cycle; without one the page, window, images and session stay
- * for the boot. */
+ * for the boot. Off and not held, no load is pending: a session ends only then. */
 struct poulsback_overlay {
 	struct drm_plane plane;
 	struct drm_property *colorkey, *brightness, *contrast, *saturation;
@@ -90,6 +91,7 @@ struct poulsback_overlay {
 	struct mutex lock;
 	bool active, on, held, buffer1, stuck, borrowed;
 	u32 pipe, ovadd, images, early;
+	u32 max_clock; /* kHz, the dot clock */
 	struct list_head retiring;
 	/* Counts of OVADD writes: all, the last one DOVSTA showed loaded, and the last rewrite of a
 	 * missed load. At most one load is pending. */
@@ -161,6 +163,14 @@ static void __iomem *ovl_mmio(struct poulsback_overlay *o)
 	return to_drm_psb_private(o->plane.dev)->vdc_reg;
 }
 
+/* OVADD keeps the register page's address after a session. Off for a second, Cedarview's engine took
+ * no word of it over without a write, which does not prove that it reads nothing there: the page
+ * stays in its slot, and off, it turns nothing on. */
+static bool ovl_page_stays(const struct poulsback_overlay *o)
+{
+	return o->chip == POULSBACK_OVERLAY_CEDARVIEW;
+}
+
 static void ovl_hold(struct poulsback_overlay *o, int ret)
 {
 	o->held = true;
@@ -175,6 +185,7 @@ static void ovl_hold(struct poulsback_overlay *o, int ret)
 static u32 ovl_pipe_frame(struct poulsback_overlay *o, u32 pipe, u32 *conf, u32 *stat)
 {
 	void __iomem *mmio = ovl_mmio(o);
+	u32 high;
 
 	*conf = ioread32(mmio + (pipe ? PIPEBCONF : PIPEACONF));
 	if (stat)
@@ -183,8 +194,11 @@ static u32 ovl_pipe_frame(struct poulsback_overlay *o, u32 pipe, u32 *conf, u32 
 		return 0;
 	if (stat)
 		*stat = ioread32(mmio + (pipe ? PIPEBSTAT : PIPEASTAT));
-	return (ioread32(mmio + (pipe ? PIPEBFRAMEHIGH : PIPEAFRAMEHIGH)) & PIPE_FRAME_HIGH_MASK)
-		       << 8 |
+	high = ioread32(mmio + (pipe ? PIPEBFRAMEHIGH : PIPEAFRAMEHIGH)) & PIPE_FRAME_HIGH_MASK;
+	/* Cedarview's whole counter. */
+	if (to_drm_psb_private(o->plane.dev)->ops->max_vblank_count == PIPE_FRAME_HIGH_MASK)
+		return high;
+	return high << 8 |
 	       ioread32(mmio + (pipe ? PIPEBFRAMEPIXEL : PIPEAFRAMEPIXEL)) >> PIPE_FRAME_LOW_SHIFT;
 }
 
@@ -220,7 +234,10 @@ static int ovl_missed(struct poulsback_overlay *o)
 			o->written, ktime_us_delta(ktime_get(), o->write_time),
 			again ? "rewritten, holding" : "writing it again", dovsta, ovadd, pipe,
 			o->on ? "on" : "off", o->pipe, conf[0], stat[0], conf[1], stat[1],
-			frame[pipe], frame[pipe] - o->write_frame, o->missed);
+			frame[pipe],
+			(frame[pipe] - o->write_frame) &
+				to_drm_psb_private(o->plane.dev)->ops->max_vblank_count,
+			o->missed);
 	if (!again) {
 		iowrite32(o->ovadd | 1, ovl_mmio(o) + OVL_OVADD);
 		ioread32(ovl_mmio(o) + OVL_OVADD);
@@ -459,6 +476,29 @@ static int ovl_off(struct poulsback_overlay *o)
 	return ret;
 }
 
+/* Under lock: the register page into its GTT slot, or the scratch page (NULL) in its place. The
+ * engine loads whatever stands at OVADD, so the page counts as mapped only once its entry reads
+ * back. */
+static int ovl_slot_store(struct poulsback_overlay *o, struct page **page)
+{
+	struct drm_device *dev = o->plane.dev;
+	struct drm_psb_private *p = to_drm_psb_private(dev);
+	u32 entry = (o->slot.start - p->gtt_mem->start) >> PAGE_SHIFT;
+	int ret, idx;
+
+	ret = poulsback_display_enter(&o->window, &idx);
+	if (ret)
+		return ret;
+	ret = poulsback_display_gtt_store(dev, o->window.epoch, 0, &o->slot, page, NULL);
+	if (!ret && page &&
+	    ioread32(p->gtt_map + entry) !=
+		    psb_gtt_mask_pte(page_to_pfn(*page), PSB_MMU_CACHED_MEMORY)) {
+		ret = POULSBACK_ERRSITE(-EIO);
+		(void)poulsback_display_gtt_store(dev, o->window.epoch, 0, &o->slot, NULL, NULL);
+	}
+	return poulsback_display_exit(&o->window, idx, ret);
+}
+
 /* Under lock. Power comes first, so no window exists unpowered. */
 static int ovl_session(struct poulsback_overlay *o)
 {
@@ -466,7 +506,7 @@ static int ovl_session(struct poulsback_overlay *o)
 	struct drm_psb_private *p = to_drm_psb_private(dev);
 	struct sgx535_epoch_snapshot epoch;
 	u32 offset;
-	int ret, idx;
+	int ret;
 
 	sgx535_epoch_snapshot(&epoch);
 	if (!epoch.bound || epoch.loss)
@@ -486,20 +526,18 @@ static int ovl_session(struct poulsback_overlay *o)
 		/* A physical address on Poulsbo. */
 		o->ovadd = (u32)page_to_phys(o->page);
 	} else {
-		/* A 64 KiB-aligned GTT offset on Oak Trail and Tunnel Creek. */
-		o->slot = (struct resource){};
-		ret = psb_gtt_allocate_resource(p, &o->slot, "poulsback-overlay-registers",
-						PAGE_SIZE, SZ_64K, false, &offset);
-		if (ret)
-			goto window;
-		ret = poulsback_display_enter(&o->window, &idx);
-		if (!ret)
-			ret = poulsback_display_exit(
-				&o->window, idx,
-				poulsback_display_gtt_store(dev, o->window.epoch, 0, &o->slot,
-							    &o->page, NULL));
+		/* A 64 KiB-aligned GTT offset on every other chip. */
+		if (!o->slot.parent) {
+			o->slot = (struct resource){};
+			ret = psb_gtt_allocate_resource(p, &o->slot, "poulsback-overlay-registers",
+							PAGE_SIZE, SZ_64K, false, &offset);
+			if (ret)
+				goto window;
+		}
+		ret = ovl_slot_store(o, &o->page);
 		if (ret) {
-			release_resource(&o->slot);
+			if (!ovl_page_stays(o))
+				release_resource(&o->slot);
 			goto window;
 		}
 		o->ovadd = o->slot.start - p->gtt_mem->start;
@@ -536,15 +574,10 @@ static int ovl_begin(struct poulsback_overlay *o)
 static void ovl_end(struct poulsback_overlay *o)
 {
 	struct drm_device *dev = o->plane.dev;
-	int ret = 0, idx;
+	int ret;
 
-	if (o->chip != POULSBACK_OVERLAY_POULSBO) {
-		ret = poulsback_display_enter(&o->window, &idx);
-		if (!ret)
-			ret = poulsback_display_exit(
-				&o->window, idx,
-				poulsback_display_gtt_store(dev, o->window.epoch, 0, &o->slot, NULL,
-							    NULL));
+	if (o->chip != POULSBACK_OVERLAY_POULSBO && !ovl_page_stays(o)) {
+		ret = ovl_slot_store(o, NULL);
 		if (ret) {
 			ovl_hold(o, ret);
 			return;
@@ -750,7 +783,8 @@ static int ovl_debugfs_show(struct seq_file *f, void *unused)
 {
 	static const char *const chips[] = {[POULSBACK_OVERLAY_POULSBO] = "poulsbo",
 					    [POULSBACK_OVERLAY_OAKTRAIL] = "oaktrail",
-					    [POULSBACK_OVERLAY_TUNNEL_CREEK] = "tunnel-creek"};
+					    [POULSBACK_OVERLAY_TUNNEL_CREEK] = "tunnel-creek",
+					    [POULSBACK_OVERLAY_CEDARVIEW] = "cedarview"};
 	static const u32 words[] = {
 		POULSBACK_OVL_OCMD,	 POULSBACK_OVL_OCONFIG,	  POULSBACK_OVL_OBUF_0Y,
 		POULSBACK_OVL_OBUF_0U,	 POULSBACK_OVL_OSTRIDE,	  POULSBACK_OVL_DWINPOS,
@@ -1026,7 +1060,10 @@ bool poulsback_overlay_retained(struct drm_device *dev)
  * unless it kept the device. An overlay still on, or a session still active after the state's image
  * is let go, is held: its register page, window, images and module reference stay for the boot and
  * only the plane goes. No module unload starts while a session exists, unless forced, so that hold
- * arises only at an unbind. */
+ * arises only at an unbind.
+ *
+ * Cedarview's page, once OVADD named it, is never freed, and its table entry stays: after the unload
+ * OVADD still leads to a page that turns nothing on. */
 static void ovl_destroy(struct drm_plane *plane)
 {
 	struct poulsback_overlay *o = to_ovl(plane);
@@ -1057,8 +1094,12 @@ static void ovl_destroy(struct drm_plane *plane)
 	drm_plane_cleanup(plane);
 	if (held)
 		return;
-	set_memory_wb((unsigned long)page_address(o->page), 1);
-	__free_page(o->page);
+	if (o->slot.parent)
+		release_resource(&o->slot);
+	if (!ovl_page_stays(o) || !o->written) {
+		set_memory_wb((unsigned long)page_address(o->page), 1);
+		__free_page(o->page);
+	}
 	mutex_destroy(&o->lock);
 	kfree(o);
 }
@@ -1144,7 +1185,7 @@ static int ovl_atomic_check(struct drm_plane *plane, struct drm_atomic_state *st
 	enum poulsback_overlay_refusal refusal;
 	struct drm_crtc_state *cs;
 	bool full, held;
-	int ret, beside = 0;
+	int ret, max, beside = 0;
 
 	s->wait = false;
 	if (!fb || !ps->crtc) {
@@ -1163,8 +1204,9 @@ static int ovl_atomic_check(struct drm_plane *plane, struct drm_atomic_state *st
 		drm_dbg_kms(plane->dev, "overlay: framebuffer refused\n");
 		return -EINVAL;
 	}
-	/* Any upscale; a downscale below 4.0 (HW-OVL-003). */
-	ret = drm_atomic_helper_check_plane_state(ps, cs, 1, (4 << 16) - 1, true, true);
+	/* Any upscale; a downscale below 4.0 (HW-OVL-003), on Cedarview to 2.0. */
+	max = to_ovl(plane)->chip == POULSBACK_OVERLAY_CEDARVIEW ? 2 << 16 : (4 << 16) - 1;
+	ret = drm_atomic_helper_check_plane_state(ps, cs, 1, max, true, true);
 	/* The helper reads enable; a pipe in DPMS off shows nothing either. */
 	if (!ret && !cs->active)
 		ps->visible = false;
@@ -1200,6 +1242,8 @@ static int ovl_atomic_check(struct drm_plane *plane, struct drm_atomic_state *st
 	};
 	refusal = poulsback_overlay_check(&s->src, &s->dst, cs->mode.hdisplay, cs->mode.vdisplay,
 					  cs->adjusted_mode.crtc_clock);
+	if (!refusal && (u32)cs->adjusted_mode.crtc_clock > to_ovl(plane)->max_clock)
+		refusal = POULSBACK_OVERLAY_CLOCK;
 	/* RGB does not pass the converter, so its range means nothing. */
 	full = ps->color_range == DRM_COLOR_YCBCR_FULL_RANGE &&
 	       !poulsback_overlay_rgb(s->src.format);
@@ -1525,33 +1569,38 @@ static void ovl_properties(struct poulsback_overlay *o)
 void poulsback_overlay_init(struct drm_device *dev)
 {
 	/* XRGB8888: programmed as EMGD does, measured on Poulsbo and on an Oak Trail
-	 * panel (HW-OVL-006). Last, for Tunnel Creek's overlay takes YUV only (HW-TNC-016). */
+	 * panel (HW-OVL-006). Last, for Tunnel Creek's overlay (HW-TNC-016) and
+	 * Cedarview's take YUV only. */
 	static const u32 formats[] = {DRM_FORMAT_NV12,	 DRM_FORMAT_YUYV,   DRM_FORMAT_UYVY,
 				      DRM_FORMAT_YUV420, DRM_FORMAT_YVU420, DRM_FORMAT_XRGB8888};
 	static const u64 modifiers[] = {DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_INVALID};
+	enum poulsback_overlay_chip chip = to_drm_psb_private(dev)->ops->overlay;
 	struct poulsback_overlay *o;
 	int ret = -ENOMEM;
 
-	if (!IS_PSB(dev) && !IS_MRST(dev))
+	if (chip == POULSBACK_OVERLAY_NONE)
 		return;
 	o = kzalloc(sizeof(*o), GFP_KERNEL);
 	if (!o)
 		goto fail;
 	/* The register image: one zeroed uncached page below 4 GiB (EMGD's). */
-	o->page = alloc_page(GFP_KERNEL | __GFP_DMA32 | __GFP_ZERO);
+	o->page = alloc_page(POULSBACK_VM_GFP | __GFP_ZERO);
 	if (!o->page || page_to_phys(o->page) > U32_MAX - PAGE_SIZE + 1 ||
 	    set_memory_uc((unsigned long)page_address(o->page), 1))
 		goto free;
-	o->chip = IS_PSB(dev)	? POULSBACK_OVERLAY_POULSBO
-		  : IS_TNC(dev) ? POULSBACK_OVERLAY_TUNNEL_CREEK
-				: POULSBACK_OVERLAY_OAKTRAIL;
+	o->chip = chip;
+	o->max_clock = U32_MAX;
+	if (chip == POULSBACK_OVERLAY_CEDARVIEW)
+		o->max_clock = poulsback_overlay_max_clock(
+			ioread32(to_drm_psb_private(dev)->vdc_reg + POULSBACK_OVL_DISPLAY_CLOCK));
 	mutex_init(&o->lock);
 	INIT_LIST_HEAD(&o->retiring);
 	INIT_LIST_HEAD(&o->kept);
 	ret = drm_universal_plane_init(
 		dev, &o->plane, GENMASK(dev->mode_config.num_crtc - 1, 0), &ovl_funcs, formats,
-		ARRAY_SIZE(formats) - (o->chip == POULSBACK_OVERLAY_TUNNEL_CREEK), modifiers,
-		DRM_PLANE_TYPE_OVERLAY, "overlay");
+		ARRAY_SIZE(formats) - (chip == POULSBACK_OVERLAY_TUNNEL_CREEK ||
+				       chip == POULSBACK_OVERLAY_CEDARVIEW),
+		modifiers, DRM_PLANE_TYPE_OVERLAY, "overlay");
 	if (ret) {
 		set_memory_wb((unsigned long)page_address(o->page), 1);
 		goto free;

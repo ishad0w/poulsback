@@ -29,7 +29,7 @@ CPP_SUFFIXES = frozenset(
 )
 C_FAMILY_SUFFIXES = C_SUFFIXES | CPP_SUFFIXES
 # The one list of vendored sources, which keep their upstream style (NOTICES.md "Benchmark
-# tools"): directories end in a slash. Everything else in the tree is ours and is checked.
+# tools"; Linux's gma500, so that its fixes apply): directories end in a slash. Everything else in the tree is ours and is checked.
 THIRD_PARTY = (
     'benchmark/2D/rendercheck/',
     'benchmark/2D/x11perf/',
@@ -37,6 +37,7 @@ THIRD_PARTY = (
     'benchmark/3D/geometry/',
     'benchmark/3D/metrics/glxgears.c',
     'benchmark/OpenGL/',
+    'kernel/gma500/',
 )
 ACTIONS = ('lint', 'format', 'format-check', 'staged-lines', 'shellcheck', 'actionlint')
 BATCH = 8  # files per clang-format process: starting one costs more than formatting a file

@@ -2,93 +2,46 @@
 // SPDX-License-Identifier: MIT
 
 /* The frame writer's own state (poulsback_frame.h), shared by its two files:
- * poulsback_frame.c (frame state, templates, CPU draws, the frame's end) and
+ * poulsback_frame.c (frame states, kinds of draw, CPU draws, the frame's end) and
  * poulsback_frame_gpu.c (program places, pixel state, GPU draws). */
 #ifndef POULSBACK_FRAME_PRIVATE_H
 #define POULSBACK_FRAME_PRIVATE_H
 #include "poulsback_frame.h"
 #include "poulsback_selfcheck.h"
 #include "poulsback_bo_uapi.h"
-#include "sgx535_fragment.h"
-#include "sgx535_mesh.h"
-#include "sgx535_scene.h"
+#include "sgx535_frame_emit.h"
 #include "sgx535_mte_state.h"
-#include "sgx535_background_object.h"
 #include "sgx535_vertex.h"
+#include "sgx535_vertex_pds.h"
 #include <stdbool.h>
 #include <stdint.h>
 
-/* The engine's fixed layout (kernel/engine/poulsback_engine.c): the kernel owns the scene buffer,
- * DPM tables and parameter buffer and programs them itself; no user word refers to them. */
-#define KERNEL_STORAGE (UINT64_C(1) << 32)
-#define PARAMETER_VA 0x30000000u
-#define PARAMETER_BYTES 0x02000000u
-#define ZLSCTL 0x480u  /* ISP_ZLSCTL in the raster stage */
-#define IPFMISC 0x414u /* ISP_IPFMISC; PROCESSEMPTY (8) shades empty tiles with the background */
-#define IPFMISC_PROCESSEMPTY 0x100u
-#define CODE_VA 0x40000000u
-#define PDS_EXEC_BASE 0x20000000u
-/* The frame state's own PBE words name this target; each frame's copy names its own. */
-#define TARGET_STAND_IN 0xc0000000u
-
-/* The scene's TA stream (SCENE_STREAM): 28 bytes per draw, then the last-task STATE and
- * TERMINATE. */
-#define TA_ENTRY 28u
-#define TA_TRAILER 12u
-#define TA_COUNT 8u /* INDEXLIST word 0: 0x81400000 | index count */
-#define ENTRY_LIST (TA_COUNT / 4u)
-/* A frame's stream opens with the scene's mask or depth clear entry, and its INDEXLIST, the first
- * of the stream, also carries IDXPRES3 (word 0 bit 23) and the WRAPCOUNT word (21:0, all ones: no
- * wrap inside a list's 22-bit count) after word 2. The draws' lists, all later, stay at five words
- * without it; what the hardware does with the counter in a list that omits the word is not
- * measured. EMGD's captured streams all start with the word. */
-#define TA_WRAP 4u
-#define TA_HEADER (TA_ENTRY + TA_WRAP)
-#define INDEXLIST_PRES3 (UINT32_C(1) << 23)
-#define INDEXLIST_WRAPCOUNT UINT32_C(0x003fffff)
-#define TA_WRAP_AT (TA_COUNT + 12u) /* after word 0, 1 and 2 of the first list */
-/* A CPU draw's list: words 2, 4 and 5 in its 28-byte entry. The template's zeros there mean one
- * input instance and one vertex per output partition. The partition is EMGD's for the draw's output
- * vertex, a 64-dword output partition holding 64 / dwords vertices: w4 PARTSIZE 31:28 is that minus
- * 1, w5 VERTEXSIZE 31:25 the vertex in 16-byte units, w5 VTXADVANCE 24:23 is min(PARTSIZE, 3), and
- * w2 max input instances - 1 (31:28) is 15 (16 instances, the maximum), since a partition larger
- * than the declared instances stalls the TA and overruns pixel attributes (HW-SHADER-013).
- *
- * The output vertex is the draw's input stride: position alone (4 dwords, PARTSIZE 15) or position
- * and colour (8 dwords, PARTSIZE 7). The MTE reads the vertices at the output selects' size, so
- * VERTEXSIZE and PARTSIZE must name the same size or every vertex after the first of a partition is
- * read at the wrong offset. */
-#define CPU_PARTITION_DWORDS 64u
-#define CPU_ADVANCE_MAX 3u
-#define CPU_INSTANCES 15u /* the w2 field: instances - 1 */
-_Static_assert(CPU_PARTITION_DWORDS / 4u - 1u <= CPU_INSTANCES,
-               "a list's output partition holds no more vertices than its input instances");
-/* A GPU draw's entry: the template's STATE, then TA_GPU_TAIL words: a
- * SECONDARY STATE per USE pipe and the INDEXLIST (words 0, 1, 2, 4, 5). */
-#define TA_STATE 8u
-#define TA_GPU_TAIL 9u
-#define TA_GPU_ENTRY (TA_STATE + 4u * TA_GPU_TAIL)
-/* A vertex PDS section holds the draw's program, then the mask draw's. */
-#define VERTEX_PDS_DRAW 64u
-/* The TA window: from offset 0 of the frame's PDS buffer the frame objects' vertex PDS sections,
- * then the pixel event, the PBE words and the TA stream, each after a 16-byte alignment. A draw's
- * charge holds its part at its largest, the fixed part the rest. */
+/* The TA stream: its header, the draws' entries and the scene's end. An entry is the kind's STATE,
+ * the draw's own STATEs and its list; a CPU draw's list is one INDEXLIST. */
+#define TA_HEADER (4u * SGX535_FRAME_HEADER_WORDS)
+#define TA_STATE (4u * SGX535_FRAME_ENTRY_WORDS)
+#define TA_ENTRY (TA_STATE + 4u * SGX535_FRAME_LIST_WORDS)
+#define TA_TRAILER (4u * SGX535_FRAME_END_WORDS)
+#define TA_GPU_ENTRY (TA_STATE + 4u * SGX_FRAME_GPU_LIST_WORDS)
+#define VERTEX_PDS_DRAW (4u * SGX535_FRAME_VERTEX_PDS_WORDS)
+/* The TA window: from offset 0 of the frame's PDS buffer the vertex PDS programs of the CPU draws,
+ * then the program of a tile's end with the core's words for the target, then the TA stream. A
+ * draw's charge holds its part at its largest, the fixed part the rest. */
+#define PBE_BYTES 16u
+#define EVENT_RESERVE 256u /* the pixel event at its largest */
 #define TA_WINDOW                                                                                  \
-    (POULSBACK_FRAME_GPU_PDS - (EVENT_BYTES + PBE_BYTES + 30u + TA_HEADER + TA_TRAILER))
+    (POULSBACK_FRAME_GPU_PDS - (EVENT_RESERVE + PBE_BYTES + 30u + TA_HEADER + TA_TRAILER))
+_Static_assert(SGX_FRAME_EVENT_BYTES +
+                       4u * (SGX_FRAME_HEADER_WORDS + SGX_FRAME_END_WORDS +
+                             SGX_FRAME_AFTER_POINTS_WORDS) +
+                       30u <=
+                   POULSBACK_FRAME_GPU_PDS - TA_WINDOW,
+               "the fixed part on either core, and the words after points that pass the window");
 #define WINDOW_GPU_DRAW (TA_GPU_ENTRY + DRAW_STATES * TA_STATE)
-#define WINDOW_CPU_DRAW (VERTEX_PDS_DRAW + TA_ENTRY + TA_STATE)
 
-/* Frame-state buffers: a scene's. */
-enum {
-    FS_PDS = SGX535_SCENE_PDS,
-    FS_USE_VERTEX = SGX535_SCENE_USE_VERTEX,
-    FS_USE_FRAGMENT = SGX535_SCENE_USE_FRAGMENT,
-    FS_VERTICES = SGX535_SCENE_VERTICES,
-    FS_BOS = SGX535_SCENE_BUFFERS
-};
-/* Arenas of draw programs. A code chunk is one 32 KiB block: a PDS links to a
- * USE program in the block its owner starts in (sgx535_pds_use_link.c). */
-enum { ARENA_PDS, ARENA_USE_VERTEX, ARENA_USE_FRAGMENT, ARENAS };
+/* Arenas of the kinds' parts, one of each memory but the vertices'. A code chunk is one 32 KiB
+ * block: a PDS links to a USE program in the block its owner starts in (sgx535_pds_use_link.c). */
+#define ARENAS SGX535_FRAME_VERTICES
 #define ARENA_CHUNKS 5u /* a code arena's: a first page (CODE_FIRST_CHUNK), then four code pages */
 #define ARENA_PDS_CHUNKS 4u
 #define ARENA_CODE_CHUNK 32768u
@@ -121,8 +74,14 @@ _Static_assert(PLACE_HASH >= 2u * PROGRAMS && !(PLACE_HASH & (PLACE_HASH - 1u)),
  * depth and target (both written) and a split chain's scratch; after them the continuation's code
  * and object, the engine's query BO and its frame slot's witness BO, whose places every frame
  * keeps. */
-enum { JOB_SLOT_PDS, JOB_SLOT_VERTICES, JOB_FS, JOB_INDICES = JOB_FS + FS_BOS, JOB_ARENAS };
-/* Only template arenas share places with extra BOs. Keep every program chunk, depth,
+enum {
+    JOB_SLOT_PDS,
+    JOB_SLOT_VERTICES,
+    JOB_FS,
+    JOB_INDICES = JOB_FS + SGX535_FRAME_MEMORIES,
+    JOB_ARENAS
+};
+/* Only the kinds' arenas share places with extra BOs. Keep every program chunk, depth,
  * continuation, query and witness place even if a frame has not used it yet. */
 #define FRAME_BO_POOL (POULSBACK_FRAME_EXTRA_BOS + ARENAS * ARENA_CHUNKS)
 _Static_assert(JOB_ARENAS + PROGRAM_CHUNKS + FRAME_BO_POOL + 5u + 2u + 1u + 1u <=
@@ -138,75 +97,69 @@ _Static_assert(JOB_ARENAS + PROGRAM_CHUNKS + FRAME_BO_POOL + 5u + 2u + 1u + 1u <
 #define GROUPS 256u
 /* Two placed background leaves at the dynamic PDS tail, including
  * alignment: the frame's background, then its continuation. */
-#define BACKGROUND_PDS_LEAF (SGX535_BACKGROUND_BYTES + 31u)
-#define BACKGROUND_PDS_RESERVE (2u * BACKGROUND_PDS_LEAF)
-#define EVENT_BYTES 256u
-#define EVENT_SRCSELS 3u
-#define PBE_BYTES 16u
-/* The terminate PDS program as a frame copies it: its slot, its record after it. */
+#define BACKGROUND_PDS_SECOND 192u
+#define BACKGROUND_PDS_RESERVE (2u * (BACKGROUND_PDS_SECOND + 31u))
+/* A region frame's own terminate state task: its slot, its record after it. */
 #define TASK_PDS_BYTES 64u
-
-/* What a CPU draw copies of its group: the vertex PDS program, whose word 0 is the draw's vertices,
- * and the stream entry, whose INDEXLIST takes the draw's index count and PDS program. */
-struct template
-{
-    bool built;
-    uint32_t vertex_pds[VERTEX_PDS_DRAW / 4u], entry[TA_ENTRY / 4u];
-};
-/* A shape's scalars (shape_key). */
-#define SHAPE_KEY 20u
 struct group {
-    poulsback_frame_shape shape; /* uniforms points at the copy */
-    uint32_t key[SHAPE_KEY];
-    uint32_t uniforms[SGX535_FRAGMENT_UNIFORM_WORDS];
-    bool inputs;
-    /* A colour input travels as the four F32 components of TC0, which a backend program iterates
-     * (V0 exchanges R and B; docs/internals/compiler/fragment.md#window-integration). */
-    struct template t;
+    struct poulsback_frame_shape shape;
+    /* INPUTS: a colour, four F32 components in TC0, which a backend program iterates (V0 exchanges
+     * R and B; docs/internals/compiler/fragment.md#window-integration). */
+    bool inputs, built;
+    struct sgx535_frame_kind kind;
 };
 struct arena {
     struct poulsback_frame_bo bo[ARENA_CHUNKS];
     uint32_t count, current, used; /* chunks allocated; the one being filled */
 };
 struct state {
-    uint32_t width, height, no_depth, stride;
-    uint64_t depth_bytes;
+    uint32_t width, height, stride;
+    bool no_depth;
     struct group *groups[GROUPS];
     struct group *last_group;
     uint32_t group_count;
     bool built;
-    struct poulsback_frame_bo bo[FS_BOS];
+    struct poulsback_frame_bo bo[SGX535_FRAME_MEMORIES];
     struct arena arena[ARENAS];
-    /* The words of a frame of one draw, which BO holds. A frame copies the parts it changes: the
-     * stream, the pixel event, the PBE words and, for a region that starts away from the origin,
-     * the terminate. */
-    struct sgx535_scene scene;
-    /* the frame's possible stream headers: the mask entry, the depth clear */
-    uint32_t ta_mask[TA_HEADER / 4u], ta_clear[TA_HEADER / 4u];
-    /* the event PDS's link to its PIXELBE pair, by the final emit's SRCSEL */
-    uint32_t event_pixelbe[1u + EVENT_SRCSELS];
+    struct sgx535_frame_state words;
     uint64_t last_use;
 };
 /* A draw's own TA STATE entries: one, or two when its record does not fit one
  * state task (record_split). */
 #define DRAW_STATES 2u
 struct draw_state {
-    uint32_t word[DRAW_STATES * TA_STATE / 4u], count;
+    uint32_t word[DRAW_STATES * TA_STATE / 4u];
+    uint16_t count, groups; /* GROUPS: that the record has, sgx535_mte_group's bits */
+};
+/* The state that the stream leaves out of a GPU draw because the core still has it from the draw
+ * before (sgx_frame_core.keeps_draw). */
+enum {
+    KEPT_KIND = 1,   /* the group's, under a state of its own that sends all that changed */
+    KEPT_STATE = 2,  /* the group's and its own, both as before */
+    AFTER_POINTS = 4 /* nothing: the frame state's words after points stand before it */
 };
 struct draw {
     struct group *g;
     uint32_t offset, count;
     bool gpu, pixel; /* pixel: the draw's own TA state follows the group's */
-    uint32_t tail[TA_GPU_TAIL];
+    uint8_t kept;    /* KEPT_* or AFTER_POINTS, 0: all is in the stream */
+    uint32_t tail_words;
+    uint32_t tail[SGX_FRAME_GPU_LIST_WORDS];
     struct draw_state state;
 };
 static inline uint32_t own_state_bytes(const struct draw *d)
 {
     return d->pixel ? TA_STATE * d->state.count : 0;
 }
-static inline uint32_t draw_ta_bytes(const struct draw *d)
+/* The most of the stream that D takes. */
+static inline uint32_t draw_ta_bytes(const struct sgx_frame_core *core, const struct draw *d)
 {
-    return (d->gpu ? TA_GPU_ENTRY : TA_ENTRY) + own_state_bytes(d);
+    return (d->gpu ? TA_GPU_ENTRY : TA_STATE + 4u * core->cpu_list_words) + own_state_bytes(d);
+}
+/* The most of the window that a CPU draw takes. */
+static inline uint32_t window_cpu_draw(const struct sgx_frame_core *core)
+{
+    return VERTEX_PDS_DRAW + 2u * TA_STATE + 4u * core->cpu_list_words;
 }
 /* Every draw takes at least TA_GPU_ENTRY of the window. */
 _Static_assert((POULSBACK_FRAME_MAX_DRAWS + 1u) * TA_GPU_ENTRY > TA_WINDOW,
@@ -216,14 +169,15 @@ _Static_assert(POULSBACK_FRAME_WINDOW_DRAWS == TA_WINDOW / WINDOW_GPU_DRAW,
 struct program_place {
     uint64_t id;
     uint32_t chunk, offset;
+    uint32_t link[2]; /* a vertex task's and a pixel task's */
 };
 /* A pixel state of the open frame by what makes it (pixel_state): a draw
  * that has an earlier draw's names that draw's state task, as EMGD sends a
  * state only when it changes. */
 #define PIXEL_STATES 64u
 #define MEMO_KEY                                                                                   \
-    (11u + POULSBACK_FRAME_FRAGMENT_ITERATIONS + 6u + 128u + 2u +                                  \
-     3u * POULSBACK_FRAME_FRAGMENT_ITERATIONS + POULSBACK_FRAME_FRAGMENT_TEXTURES + 7u)
+    (12u + POULSBACK_FRAME_FRAGMENT_ITERATIONS + 6u + 128u + 2u +                                  \
+     4u * POULSBACK_FRAME_FRAGMENT_ITERATIONS + POULSBACK_FRAME_FRAGMENT_TEXTURES + 7u)
 struct pixel_memo {
     uint32_t epoch, words;
     uint32_t key[MEMO_KEY];
@@ -231,10 +185,12 @@ struct pixel_memo {
 };
 struct poulsback_frame_writer {
     struct poulsback_frame_bo_ops ops;
+    const struct sgx_frame_core *core;
     struct poulsback_frame_bo indices;
     struct state *states[STATES];
     uint64_t state_code; /* the states' CODE bytes (STATE_CODE_BYTES) */
     uint64_t frames;
+    uint32_t state_builds; /* frame states built, those built again among them */
     struct poulsback_frame_bo program[PROGRAM_CHUNKS];
     uint32_t program_chunks, program_current, program_used, places;
     struct program_place place[PROGRAMS];
@@ -247,13 +203,18 @@ struct poulsback_frame_writer {
     struct poulsback_frame_bo pds, vertices, background_code, background_object;
     bool clear_captured;
     uint32_t clear_argb;
+    uint32_t offset[3]; /* poulsback_frame_offset */
     /* the frame's first draw's sample; a later draw drops it */
     bool sampled;
     struct poulsback_frame_sample sample;
     uint32_t draw_count, vertex_bytes, gpu_pds_bytes, extra_count;
     /* a draw's vertex program samples textures: SUBMIT without TA_NO_TEXTURES */
     bool ta_samples;
-    uint32_t window_bytes; /* the draws' part of the TA window */
+    /* The draws' part of the TA window. Nobody asks for the words after points beforehand: the last
+     * draw may pass the window's end by them, for which the fixed part has room. */
+    uint32_t window_bytes;
+    uint32_t after_points_bytes; /* of all words after points in the frame */
+    bool points;                 /* the last GPU draw was one of points; only with KEEPS_DRAW */
     /* only the caller starts it over */
     struct poulsback_frame_use use;
     /* POULSBACK_SELFCHECK: the last preparation's ends (draw count, stream and PDS cursors,
@@ -276,7 +237,7 @@ struct poulsback_frame_writer {
      * instead of finding it again. Valid while the frame is prepared. Every entry before
      * resolved_next is taken. */
     struct {
-        const poulsback_frame_shape *shape; /* NULL once taken */
+        const struct poulsback_frame_shape *shape; /* NULL once taken */
         struct group *g;
     } resolved[POULSBACK_FRAME_MAX_DRAWS];
     uint32_t resolved_count, resolved_next;
@@ -286,19 +247,20 @@ struct poulsback_frame_writer {
      * outputs: a draw that has them all sends it again with no key built */
     const struct poulsback_frame_fragment *last_fragment;
     uint64_t last_id;
-    uint32_t last_generation, last_outputs[2];
+    uint32_t last_generation, last_outputs[SGX_FRAME_OUTPUT_WORDS];
     struct draw_state last_state;
     bool last_outputs_set;
-    /* the SECONDARY program of the frame's last named vertex constants (constants_serial, 0:
-     * none) */
+    /* the SECONDARY program of the last draw's vertex constants, which a draw of the same program
+     * and constants_serial takes again; serial 0: the constants had no name, none does */
     struct {
-        uint64_t program, va;
-        uint32_t serial, data_words;
+        uint64_t program;
+        uint32_t serial;
+        struct sgx_frame_constants at;
     } secondary;
 };
 
-/* The first draw may still build templates. A following reservation beyond the
- * guaranteed places may use only templates already built for this frame state. */
+/* The first draw may still build kinds. A following reservation beyond the
+ * guaranteed places may use only kinds already built for this frame state. */
 static inline uint32_t frame_extra_limit(const struct poulsback_frame_writer *w)
 {
     if (!w->fs || !w->draw_count)
@@ -312,10 +274,6 @@ static inline uint32_t frame_extra_limit(const struct poulsback_frame_writer *w)
 static inline uint32_t align(uint32_t n, uint32_t a)
 {
     return (n + a - 1u) & ~(a - 1u);
-}
-static inline uint32_t code_bank(uint64_t va, uint32_t data_master)
-{
-    return 3u + 2u * (uint32_t)((va - CODE_VA) / 0x80000u) + data_master;
 }
 /* POULSBACK_SELFCHECK: a draw about to be appended, with BYTES more stream, uses no more
  * than the plan reserved. */
@@ -347,7 +305,7 @@ static inline void use_draw(struct poulsback_frame_writer *w, bool zs, bool writ
 /* The group the last prepare resolved for a draw of SHAPE, taken once; NULL: none, and the draw is
  * refused. */
 struct group *poulsback_frame_resolved(struct poulsback_frame_writer *w,
-                                       const poulsback_frame_shape *s);
+                                       const struct poulsback_frame_shape *s);
 /* The most an operation can take of the frame, the caller's stream bytes included: STREAM and PDS
  * with every alignment gap, its draws' BOs and programs, each once, the programs in placement order,
  * nop and emit programs included. */

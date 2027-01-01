@@ -10,16 +10,19 @@
 #include "poulsback_regtable.h"
 #include "poulsback_scene.h"
 #include "sgx535_engine121.h"
+#include "sgx545_engine.h"
 
 #include <drm/gpu_scheduler.h>
 #include <drm/drm_mm.h>
 #include <linux/kref.h>
 #include <linux/list.h>
 
-/* The client's registers of the phase, then the kernel's TA or raster sequence. */
-#define POULSBACK_JOB_TA_ACTIONS (POULSBACK_REG_TA_SLOTS + SGX535_ENGINE121_TA_ACTIONS)
+/* The client's registers of the phase, then the kernel's TA or raster sequence (a raster-only job's
+ * is built at its start). SGX545 has the longer TA sequence, SGX535 the longer raster. */
+#define POULSBACK_JOB_TA_ACTIONS (POULSBACK_REG_TA_SLOTS + SGX545_ENGINE_TA_ACTIONS)
 #define POULSBACK_JOB_RASTER_ACTIONS (POULSBACK_REG_RASTER_SLOTS + SGX535_ENGINE121_RASTER_ACTIONS)
 
+struct drm_device;
 struct drm_file;
 struct poulsback_exec_ctx;
 
@@ -32,6 +35,7 @@ struct poulsback_job {
 	struct dma_fence_cb snapshot_cb;
 	struct list_head snapshot_link;
 	struct dma_fence *snapshot_fence;
+	u64 number; /* among its context's 3D or 2D jobs, from 1, in the order of their pushes */
 	struct drm_gem_object **bos;
 	u32 bo_count;
 	struct sgx535_engine121_action *ta, *raster; /* in `programs` */
@@ -46,6 +50,10 @@ struct poulsback_job {
 	 * of one context signal in order). */
 	struct dma_fence_cb clip_cb;
 	u32 events;
+	u32 irqs_missed; /* events of it, or of its scene's running part, that a timeout served */
+	/* On a core without a fault event, when the job's 2 s are over; 0 before the timer's first look
+	 * at them. */
+	u64 due_ns;
 	/* An occlusion query: counter i goes to query_offset + 4 * i in `query` (one of `bos`). */
 	struct drm_gem_object *query;
 	u32 query_offset, query_mask;
@@ -56,6 +64,14 @@ struct poulsback_job {
 	struct sgx535_engine121_scene_binding binding;
 	u32 raster_client, state_table, planes, continuation, te_psg, partials;
 	bool nostore;
+	bool splits; /* it has what its partial renders need */
+	/* On a core that raises the limit last: its last partial render freed fewer than two pages; its
+	 * renders that left more than half of the pool in use. */
+	bool split_little;
+	u8 split_poor;
+	/* The global list's own limit (0x628) while a lower one makes the TA stop for that list next; else
+	 * 0. */
+	u32 global_limit;
 	/* SUBMIT's DRAW_MASK_CUT and its scratch (`mask`): the ZLS base values (low 28 address bits) of
 	 * its depth and stencil planes. */
 	bool mask_cut, mask;
@@ -81,6 +97,8 @@ struct poulsback_job {
 	u32 serial;
 	/* In `programs`; NULL without the MK and for a raster-only job. */
 	struct poulsback_mk_quad *mk_quads;
+	/* mk_dpm_word_idx: the DPM_CONTEXT_ID word of the quads, filled in at the TA's start, which
+	 * decides the job's DPM context. */
 	u32 mk_ta_quads, mk_r3d_quads, mk_dpm_word_idx;
 	/* The MK job chain, under the engine IRQ lock: the entry's id while armed (0: not armed), the
 	 * r3d_done_seq the MK starts it at, the ta3d_jobs count at its hand-off and its TA's DPM context
@@ -106,8 +124,9 @@ void poulsback_job_retain(struct poulsback_job *job);
  * lives until its last holder): its 3D entity with its scene (also held) when SCENE is given, else
  * its 2D entity. A job is armed and pushed with poulsback_exec_ctx_lock held, so that jobs reach
  * the entity in the order of their fences. */
-int poulsback_exec_context(struct drm_file *file, u32 handle, struct poulsback_exec_ctx **held,
-			   struct drm_sched_entity **entity, struct poulsback_scene **scene);
+int poulsback_exec_context(struct drm_device *dev, struct drm_file *file, u32 handle,
+			   struct poulsback_exec_ctx **held, struct drm_sched_entity **entity,
+			   struct poulsback_scene **scene);
 void poulsback_exec_ctx_lock(struct poulsback_exec_ctx *ctx);
 void poulsback_exec_ctx_unlock(struct poulsback_exec_ctx *ctx);
 void poulsback_exec_ctx_put(struct poulsback_exec_ctx *ctx);

@@ -18,6 +18,10 @@ typedef uint32_t u32;
 #define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define POULSBACK_ERRSITE(error) (error)
+#define PAGE_MASK (~4095UL)
+#define _PSB_VSYNC_PIPEA_FLAG (1U << 7)
+#define _MDFLD_PIPEB_EVENT_FLAG (1U << 4)
+#define POULSBACK_OVERLAY_TUNNEL_CREEK 3
 #define DRM_MODE_FLAG_PHSYNC (1U << 0)
 #define DRM_MODE_FLAG_NHSYNC (1U << 1)
 #define DRM_MODE_FLAG_PVSYNC (1U << 2)
@@ -59,10 +63,23 @@ struct drm_framebuffer;
 struct drm_crtc_helper_funcs {
     int (*mode_set_base)(struct drm_crtc *crtc, int x, int y, struct drm_framebuffer *old_fb);
 };
+/* The core's profile and the decoder's record, of which the chip's table takes the addresses alone. */
+static const struct poulsback_gpu {
+    int unused;
+} poulsback_sgx535;
+static const struct poulsback_msvdx_platform {
+    int unused;
+} poulsback_msvdx_tunnel_creek;
 /* The hooks that Tunnel Creek has: a further one in its table does not compile here. */
 struct psb_ops {
     const char *name;
-    int pipes, crtcs, lvds_mask, sdvo_mask, sgx_offset;
+    const struct poulsback_gpu *gpu;
+    const struct poulsback_msvdx_platform *msvdx;
+    int pipes, lvds_mask, sdvo_mask, sgx_offset;
+    u32 vblank_irq[2], max_vblank_count, pgetbl_mask;
+    int vblank_late;
+    bool no_xrgb1555, plane_surf, lvds_center, center_timings, pfit_mode;
+    int overlay;
     int (*chip_setup)(struct drm_device *dev);
     void (*chip_teardown)(struct drm_device *dev);
     void (*init_pm)(struct drm_device *dev);
@@ -395,7 +412,7 @@ static void lvds_port(void)
 static void hooks(void)
 {
     assert(tnc_chip_ops.sgx_offset == 0x80000 && tnc_chip_ops.pipes == 2);
-    assert(tnc_chip_ops.crtcs == 2 && tnc_chip_ops.lvds_mask == 1);
+    assert(tnc_chip_ops.lvds_mask == 1);
     assert(tnc_chip_ops.chip_setup == tnc_chip_setup && tnc_chip_ops.init_pm == psb_init_pm);
     assert(tnc_chip_ops.sgx_power == psb_chip_sgx_power);
     assert(tnc_chip_ops.crtc_helper == &oaktrail_helper_funcs);

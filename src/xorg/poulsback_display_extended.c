@@ -54,7 +54,7 @@ void poulsback_damage_end(struct poulsback *pb)
     pb->damage = NULL;
 }
 
-/* Through EXA, so that the 2D core reads the WC front. */
+/* Through EXA, so that the GPU reads the WC front. */
 static void shadow_copy(xf86CrtcPtr crtc, PixmapPtr to, PixmapPtr from, const BoxRec *boxes, int n)
 {
     const int x1 = crtc->x, y1 = crtc->y, x2 = x1 + crtc->mode.HDisplay,

@@ -56,7 +56,7 @@ static inline void fake_code_write(void)
                                             .size = c->to - c->from,
                                             .data = (uintptr_t)(c->map + c->from)};
         CHECK(f->live && c->from < c->to);
-        const int refused = code_write_model(&w, f->stored, f->size);
+        const int refused = code_write_model(&poulsback_code_sgx535, &w, f->stored, f->size);
         if (refused)
             fprintf(stderr, "refused at 0x%llx: 0x%08x\n", (unsigned long long)w.refused_offset,
                     w.refused_word);
@@ -98,10 +98,10 @@ static inline int fake_alloc(void *data, uint32_t bo_class, uint64_t bytes,
     f->handle = 1000u + fake_count++;
     f->bo_class = bo_class;
     f->size = size;
-    f->bytes = calloc(1, size);
+    f->bytes = calloc(1, (size_t)size);
     f->live = true;
     f->background_code = f->background_object = (struct poulsback_frame_bo){0};
-    f->stored = bo_class == POULSBACK_BO_CLASS_CODE ? calloc(1, size) : NULL;
+    f->stored = bo_class == POULSBACK_BO_CLASS_CODE ? calloc(1, (size_t)size) : NULL;
     f->code = (struct poulsback_code){.list = &fake_changed, .handle = f->handle, .map = f->bytes};
     CHECK(f->bytes && (f->stored || bo_class != POULSBACK_BO_CLASS_CODE));
     *out = (struct poulsback_frame_bo){f->handle, f->va, f->size, f->bytes,
@@ -160,28 +160,13 @@ static inline int fake_idle(void *data)
 
 /* ---- draws ---- */
 
-static const uint32_t uniforms[4] = {0x3f800000u, 0, 0x3f000000u, 0x3f800000u};
-static inline poulsback_frame_shape shape(uint32_t interpolation)
+static inline struct poulsback_frame_shape shape(enum poulsback_frame_shade shade)
 {
-    poulsback_frame_shape r;
-    struct sgx535_window_mesh_request *m = &r.scene.foreground;
-    bool uniform = interpolation == SGX535_WINDOW_MESH_NO_INPUT;
-    memset(&r, 0, sizeof(r));
-    *m = (struct sgx535_window_mesh_request){.version = SGX535_WINDOW_MESH_CLIP_VERSION,
-                                             .profile = SGX535_WINDOW_MESH_PROFILE,
-                                             .core_id = SGX535_ENGINE121_CORE_ID,
-                                             .revision = SGX535_ENGINE121_REVISION,
-                                             .width = 64,
-                                             .height = 64,
-                                             .order = SGX535_WINDOW_MESH_DEINDEXED,
-                                             .interpolation = interpolation,
-                                             .uniforms = uniform ? uniforms : NULL,
-                                             .uniform_word_count = uniform ? 4 : 0};
-    r.version = SGX535_DEPTH_WINDOW_MESH_GL_WINDOW_VERSION;
-    r.format = SGX535_DEPTH_D24S8;
-    r.scene.version = SGX535_WINDOW_MESH_GL_WINDOW_BACKGROUND_VERSION;
-    r.scene.packed_background_argb = 0xff102030u;
-    return r;
+    return (struct poulsback_frame_shape){.width = 64,
+                                          .height = 64,
+                                          .shade = shade,
+                                          .colour = {0x3f800000u, 0, 0x3f000000u, 0x3f800000u},
+                                          .clear_argb = 0xff102030u};
 }
 
 /* o0..o3 = pa0..pa3 (and with COLOR o4..o7 = pa4..pa7 × sa3): moves and MADs. */
@@ -203,8 +188,10 @@ static inline struct poulsback_frame_gpu_program program(bool color, uint64_t id
                        {SGX535_VERTEX_CONSTANT, 0, 0, 3},
                        {SGX535_VERTEX_CONSTANT, 0, 0, 1}}};
     CHECK(sgx535_vertex_encode(in, n, color ? 8 : 4, &code[color]) == SGX535_VERTEX_OK);
-    return (struct poulsback_frame_gpu_program){id, code[color].words,
-                                                code[color].instruction_count, code[color].temps};
+    return (struct poulsback_frame_gpu_program){.id = id,
+                                                .words = code[color].words,
+                                                .instruction_count = code[color].instruction_count,
+                                                .temps = code[color].temps};
 }
 
 /* Prepares a draw of S and draws it, as the product does: a refused preparation, or its NO_FIT,
@@ -215,7 +202,8 @@ static inline int prepared(struct poulsback_frame_writer *w,
     const struct poulsback_frame_space space = {.items = item, .item_count = 1, .objects = 1};
     return poulsback_frame_prepare(w, &space, item, 1);
 }
-static inline int prepared_draw(struct poulsback_frame_writer *w, const poulsback_frame_shape *s,
+static inline int prepared_draw(struct poulsback_frame_writer *w,
+                                const struct poulsback_frame_shape *s,
                                 const struct poulsback_frame_vertices *in)
 {
     const struct poulsback_frame_prepare item = {
@@ -223,14 +211,15 @@ static inline int prepared_draw(struct poulsback_frame_writer *w, const poulsbac
     const int ret = prepared(w, &item);
     return ret ? ret : poulsback_frame_draw(w, s, in);
 }
-static inline int prepare_gpu(struct poulsback_frame_writer *w, const poulsback_frame_shape *s,
+static inline int prepare_gpu(struct poulsback_frame_writer *w,
+                              const struct poulsback_frame_shape *s,
                               const struct poulsback_frame_gpu_draw *d)
 {
     const struct poulsback_frame_prepare item = {.shape = s, .gpu = d};
     return prepared(w, &item);
 }
 static inline int prepared_draw_gpu(struct poulsback_frame_writer *w,
-                                    const poulsback_frame_shape *s,
+                                    const struct poulsback_frame_shape *s,
                                     const struct poulsback_frame_gpu_draw *d)
 {
     const int ret = prepare_gpu(w, s, d);

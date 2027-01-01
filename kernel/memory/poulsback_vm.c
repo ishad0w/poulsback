@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 
 #include "poulsback_vm.h"
+#include "poulsback_gpu.h"
 #include "poulsback_vm_layout.h"
 #include "poulsback_errsite.h"
 #include "sgx535_debug.h"
@@ -35,8 +36,8 @@ struct poulsback_vm {
 	bool reachable;
 	/* Held alone (poulsback_vm_hold). */
 	bool held_alone;
-	/* Unique per boot, never reused (a freed space's address may be). */
-	u64 serial;
+	struct poulsback_vm_links *links; /* set once */
+	const struct poulsback_gpu *gpu;
 };
 
 /* The loss (poulsback_vm_freeze): set once, never cleared. One SGX per system. */
@@ -46,7 +47,6 @@ static bool vm_frozen;
 static DEFINE_RAW_SPINLOCK(vm_hold_lock);
 /* What a HOLD kept: mappings and their pages, and whole address spaces. */
 static atomic_t vm_kept_maps, vm_kept_pages, vm_kept_spaces;
-static atomic64_t vm_serials = ATOMIC64_INIT(0);
 
 void poulsback_vm_freeze(void)
 {
@@ -125,7 +125,7 @@ static int vm_clear(struct poulsback_vm *vm, u64 va, u32 count);
 static int vm_scratch(struct poulsback_vm *vm)
 {
 	int ret;
-	vm->scratch = alloc_page(GFP_KERNEL | __GFP_ZERO);
+	vm->scratch = alloc_page(POULSBACK_VM_GFP | __GFP_ZERO);
 	if (!vm->scratch)
 		return -ENOMEM;
 	clflush_cache_range(page_address(vm->scratch), PAGE_SIZE);
@@ -139,13 +139,12 @@ static int vm_scratch(struct poulsback_vm *vm)
 	return ret;
 }
 
-struct poulsback_vm *poulsback_vm_create(void)
+struct poulsback_vm *poulsback_vm_create(const struct poulsback_gpu *gpu)
 {
 	struct poulsback_vm *vm = kzalloc(sizeof(*vm), GFP_KERNEL);
 	if (!vm)
 		return NULL;
-	/* below 4 GiB: the BIF directory base registers take 32 bits */
-	vm->directory = alloc_page(GFP_KERNEL | __GFP_DMA32 | __GFP_ZERO);
+	vm->directory = alloc_page(POULSBACK_VM_GFP | __GFP_ZERO);
 	if (!vm->directory) {
 		kfree(vm);
 		return NULL;
@@ -153,19 +152,56 @@ struct poulsback_vm *poulsback_vm_create(void)
 	clflush_cache_range(table_words(vm->directory), PAGE_SIZE);
 	/* After the freeze no job runs, so no BIF slot will ever name it. */
 	vm->reachable = !poulsback_vm_frozen();
-	vm->serial = (u64)atomic64_inc_return(&vm_serials);
+	vm->gpu = gpu;
 	kref_init(&vm->ref);
 	mutex_init(&vm->lock);
 	raw_spin_lock_init(&vm->table_lock);
-	drm_mm_init(&vm->mm, POULSBACK_VM_START, POULSBACK_VM_END - POULSBACK_VM_START);
-	if (vm_scratch(vm)) {
+	drm_mm_init(&vm->mm, POULSBACK_VM_START, gpu->layout->end - POULSBACK_VM_START);
+	if (gpu->twod && vm_scratch(vm)) {
 		poulsback_vm_put(vm);
 		return NULL;
 	}
 	return vm;
 }
 
-/* A held space keeps its directory, tables, scratch page and mappings. A space that still has a
+static void vm_links_free(struct poulsback_vm_links *l)
+{
+	u32 i;
+
+	for (i = 0; l && i < POULSBACK_VM_LINK_PAGES; i++)
+		if (l->pages[i])
+			__free_page(l->pages[i]);
+	kfree(l);
+}
+
+int poulsback_vm_links_alloc(struct poulsback_vm *vm)
+{
+	struct poulsback_vm_links *l;
+	int ret = 0;
+	u32 i;
+
+	if (READ_ONCE(vm->links))
+		return 0;
+	l = kzalloc(sizeof(*l), GFP_KERNEL);
+	if (!l)
+		return -ENOMEM;
+	for (i = 0; !ret && i < POULSBACK_VM_LINK_PAGES; i++) {
+		l->pages[i] = alloc_page(POULSBACK_VM_GFP);
+		if (!l->pages[i] || poulsback_vm_pte(page_to_phys(l->pages[i]), 0, &l->ptes[i]))
+			ret = -ENOMEM;
+	}
+	/* another job of the space may have been first */
+	if (ret || cmpxchg(&vm->links, NULL, l))
+		vm_links_free(l);
+	return ret;
+}
+
+struct poulsback_vm_links *poulsback_vm_links(const struct poulsback_vm *vm)
+{
+	return vm->links;
+}
+
+/* A held space keeps its directory, tables, links, scratch page and mappings. A space that still has a
  * mapping keeps its directory and tables under it. */
 static void vm_release(struct kref *ref)
 {
@@ -188,6 +224,7 @@ static void vm_release(struct kref *ref)
 	for (i = 0; i < VM_TABLES; i++)
 		if (vm->tables[i])
 			__free_page(vm->tables[i]);
+	vm_links_free(vm->links);
 	drm_mm_takedown(&vm->mm);
 	__free_page(vm->directory);
 	mutex_destroy(&vm->lock);
@@ -221,11 +258,6 @@ void poulsback_vm_link(struct poulsback_vm *vm, const u32 *index, const u32 *pde
 	mutex_unlock(&vm->lock);
 }
 
-u64 poulsback_vm_serial(const struct poulsback_vm *vm)
-{
-	return vm->serial;
-}
-
 u32 poulsback_vm_directory(const struct poulsback_vm *vm)
 {
 	return (u32)page_to_phys(vm->directory);
@@ -256,7 +288,7 @@ static u32 *vm_table(struct poulsback_vm *vm, u64 va, int *error)
 	/* A linked device PDE is never replaced. */
 	if (WARN_ON_ONCE(dir[index]))
 		goto nomem;
-	table = alloc_page(GFP_KERNEL | __GFP_DMA32 | __GFP_ZERO); /* a PDE holds 32 bits */
+	table = alloc_page(POULSBACK_VM_GFP | __GFP_ZERO);
 	if (!table)
 		goto nomem;
 	if (poulsback_vm_pde(page_to_phys(table), &pde)) {
@@ -446,8 +478,10 @@ int poulsback_vm_map(struct poulsback_vm *vm, u32 vm_class, u64 alignment, struc
 	const u32 bits = (snooped ? POULSBACK_VM_PTE_SNOOPED : 0) |
 			 (vm_class == POULSBACK_VM_CODE ? POULSBACK_VM_PTE_READ_ONLY : 0);
 	u64 start, end;
-	if (poulsback_vm_class_range(vm_class, &start, &end) || !count)
+	if (poulsback_vm_core_range(vm->gpu->layout, vm_class, &start, &end) || !count)
 		return POULSBACK_ERRSITE(-EINVAL);
+	if (vm_class == POULSBACK_VM_CODE)
+		end = start + (u64)vm->gpu->code_banks.windows * POULSBACK_VM_CODE_BANK;
 	return vm_map_range(vm, alignment, start, end, DRM_MM_INSERT_BEST, pages, count, bits,
 			    node);
 }

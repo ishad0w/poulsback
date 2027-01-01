@@ -10,9 +10,9 @@ the process or module that reads it.
 | --- | --- | --- |
 | `cpu_power_control` | `N`, read-only, selected at module load | `Y` adds the [CPU power controls](../hardware/cpu-power.md#switching-the-controls-on) on a supported Atom CPU; off, the CPU stays as the BIOS set it. |
 | `debug` | `0`, writable by an administrator | A bitmask selects diagnostic categories. Error-site counts remain available at zero. See [modes and outputs](../using/troubleshooting.md#modes-and-outputs) for the bits, outputs and costs. |
-| `gpu_idle_off_ms` | `-1`, writable at runtime | On platforms with a switchable SGX power island, the default idle delay is 1000 ms. Zero keeps it powered. The parameter has no effect on Poulsbo and Tunnel Creek; a positive value there is logged once per value. |
+| `gpu_idle_off_ms` | `-1`, writable at runtime | On platforms with a switchable SGX power island, the default idle delay is 1000 ms. Zero keeps it powered. The parameter has no effect on Poulsbo, Tunnel Creek and Cedar Trail; a positive value there is logged once per value. |
 | `gpu_recovery` | Enabled, selected at module load | A job timeout, a BIF fault or an out of memory the engine cannot split resets the SGX core ([SGX recovery](../architecture/lifetime.md#sgx-recovery)). Disabled, every such loss is a HOLD until reboot, a diagnostic switch. |
-| `mk` | Enabled, selected at module load | The resident SGX microkernel handles the device events. Disabling it selects the host-driven diagnostic path. |
+| `mk` | Enabled, selected at module load | The resident microkernel handles the device events. Disabling it selects the host-driven diagnostic path. |
 | `video_replay_every` | `0`, writable at runtime; probe modules only | Exists only in a self-check probe module (`tools/build-kernel.py --selfcheck`), never in the product module: every Nth completed picture that a [bit-26 resubmit](../internals/video/va-driver.md#completion-recovery-and-hold) could replay is reset (the decoder's firmware reloaded) and decoded again, so a probe can compare the two decodes. `0` turns it off. |
 
 The [engine](../../kernel/engine/poulsback_engine.c),

@@ -67,19 +67,15 @@ static inline bool sgx535_mte_parse(const uint32_t *words, uint32_t count,
     return true;
 }
 
-/* The state task that delivers a record: its PDS program DMAs COUNT record dwords from ADDRESS into
- * the USE's attributes and starts the emit program (LINK, sgx535_pds_use_link_project's fields)
- * once the DMA is done. A TA STATE entry names the PDS program (word 0: the address >> 4 under
- * 0x40000000) with STATE_W1. */
+/* The state task that delivers a record: a constants program (sgx535_vertex_secondary_build) DMAs
+ * the record's dwords into the USE's attributes and starts the emit program once the DMA is done. A
+ * TA STATE entry names the PDS program (word 0: the address >> 4 under 0x40000000) with STATE_W1. */
 #define SGX535_MTE_TASK_WORDS 15u /* 12 data words, then code */
 #define SGX535_MTE_TASK_DATA_WORDS 12u
 #define SGX535_MTE_EMIT_COUNT 16u /* dwords the emit program emits */
 #define SGX535_MTE_STATE_W1 /* data 48 B, MTE emit, pipe 1, one partition, 64 B attributes */      \
     ((SGX535_MTE_TASK_DATA_WORDS / 4u) << 26 | 1u << 17 | 1u << 15 | 1u << 13 | 1u << 9 |          \
      SGX535_MTE_EMIT_COUNT / 4u)
-/* false: COUNT 0 or past SGX535_MTE_EMIT_COUNT. */
-bool sgx535_mte_task(uint32_t address, uint32_t count, uint32_t link,
-                     uint32_t words[SGX535_MTE_TASK_WORDS]);
 /* The emit program: COUNT attribute words moved to the outputs, then the state emit of COUNT words.
  * false: COUNT 0 or past SGX535_MTE_EMIT_COUNT. */
 bool sgx535_mte_emit_program(uint32_t count, uint32_t words[4]);

@@ -179,6 +179,13 @@ static void gated_hooks(void)
     free(c);
 }
 
+/* fence_finish without a descriptor for the result. */
+static bool unread(struct pipe_screen *s, struct pipe_context *p, struct pipe_fence_handle *f,
+                   uint64_t timeout)
+{
+    (void)s, (void)p, (void)f, (void)timeout;
+    return false;
+}
 int main(void)
 {
     union pipe_query_result result;
@@ -241,9 +248,28 @@ int main(void)
     c->base.destroy_query(&c->base, q);
     context_destroy(c);
 
+    /* A wait that finds no descriptor for its frame's result still completes: the context stops, and
+     * no GPU loss is reported. */
+    c = context_create();
+    poulsback_lost_view_init(&c->lost); /* after the losses above */
+    q = c->base.create_query(&c->base, PIPE_QUERY_OCCLUSION_COUNTER, 0);
+    CHECK(q && c->base.begin_query(&c->base, q));
+    struct pipe_fence_handle *fence = poulsback_fence_create_signalled();
+    CHECK(fence && poulsback_context_query_counter(c) == 1);
+    CHECK(!poulsback_context_query_submit(c, &slot));
+    poulsback_context_query_frame(c, slot, fence, POULSBACK_PUBLICATION_CONFIRMED);
+    poulsback_fence_reference(&fence, NULL);
+    CHECK(c->base.end_query(&c->base, q));
+    screen.fence_finish = unread;
+    CHECK(!c->base.get_query_result(&c->base, q, false, &result) && !c->error);
+    CHECK(c->base.get_query_result(&c->base, q, true, &result) && result.u64 == 0);
+    CHECK(c->error == -EMFILE && poulsback_lost_status(&c->lost) == PIPE_NO_RESET);
+    c->base.destroy_query(&c->base, q);
+    context_destroy(c);
+
     off_spec_hooks();
     gated_hooks();
-    CHECK(queried == 3);
+    CHECK(queried == 4);
     printf("poulsback-query: %u checks\n", checks);
     return 0;
 }

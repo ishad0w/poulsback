@@ -9,11 +9,12 @@
 #include "poulsback_job.h"
 #include "poulsback_transition.h"
 #include "poulsback_sched_compat.h"
+#include "poulsback_sched_resv.h"
 #include "poulsback_regtable.h"
 #include "poulsback_sgx_regs.h"
 #include "poulsback_file.h"
+#include "poulsback_gpu.h"
 #include "poulsback_twod.h"
-#include "sgx535_zls.h"
 #include "poulsback_vm.h"
 #include "poulsback_vm_layout.h"
 
@@ -30,10 +31,6 @@
 
 /* The request is validated once here; the executor runs what this builds without re-checking it. */
 
-/* The ZLSCTL bits that use each base, REG_ZLS_DEPTH_LOAD to REG_ZLS_STENCIL_STORE. */
-static const u32 zls_enables[4] = {SGX535_ZLS_DEPTH_LOAD | SGX535_ZLS_FORCE_LOAD,
-				   SGX535_ZLS_DEPTH_STORE, SGX535_ZLS_STENCIL_LOAD,
-				   SGX535_ZLS_STENCIL_STORE};
 /* A phase's ZLS words: the bases bound so far (bits 0-3, across both phases), and the raster
  * phase's ZLSCTL, the BO of each base and of 0xcb0 (1-based, 0: none) and 0xcb0's window (the top 4
  * address bits). */
@@ -44,24 +41,28 @@ struct submit_zls {
  * (docs/internals/kernel/engine.md#submit-limits-and-zls-bases): an access past a base's extent
  * would be a BIF fault, one outside 0xcb0's window would land below the address space or in another
  * range, and a store base's BO not listed WRITE would get only a read fence. */
-static int submit_regs(u32 phase, const struct poulsback_submit *args, u64 user, u32 count,
-		       const struct poulsback_submit_bo *bos, const struct poulsback_bo_span *spans,
-		       struct sgx535_engine121_action *out, u32 *written, struct submit_zls *zls,
-		       struct poulsback_mk_packer *packer, u32 *out_te_psg)
+static int submit_regs(const struct poulsback_reg_table *table, const struct poulsback_submit *args,
+		       u64 user, u32 count, const struct poulsback_submit_bo *bos,
+		       const struct poulsback_bo_span *spans, struct sgx535_engine121_action *out,
+		       u32 *written, struct submit_zls *zls, struct poulsback_mk_packer *packer,
+		       u32 *out_te_psg)
 {
 	struct poulsback_submit_reg regs[POULSBACK_SUBMIT_MAX_REGS];
-	u64 zls_room = U64_MAX, zls_bytes, zls_va[4] = {0};
+	u64 zls_room[4] = {0}, zls_bytes, zls_va[4] = {0};
 	u32 i, seen = 0, zlsctl = 0, zls_bo[4] = {0}, high_bo = 0, high = 0;
 	BUILD_BUG_ON(POULSBACK_REG_TA_SLOTS > POULSBACK_SUBMIT_MAX_REGS ||
 		     POULSBACK_REG_RASTER_SLOTS > POULSBACK_SUBMIT_MAX_REGS);
 	/* More registers than slots would set one twice. */
-	if (count >
-	    (phase == POULSBACK_REG_TA ? POULSBACK_REG_TA_SLOTS : POULSBACK_REG_RASTER_SLOTS))
+	if (count > table->slots)
 		return POULSBACK_REFUSE(-EINVAL);
 	if (copy_from_user(regs, u64_to_user_ptr(user), count * sizeof(regs[0])))
 		return -EFAULT;
 	for (i = 0; i < count; i++) {
-		struct poulsback_reg_request r = {regs[i].offset, regs[i].value, 0, 0};
+		struct poulsback_reg_request r = {
+			.offset = regs[i].offset,
+			.value = regs[i].value,
+			.raster_only = args->flags & POULSBACK_SUBMIT_RASTER_ONLY,
+		};
 		u32 value;
 		if (regs[i].bo) {
 			u32 index = regs[i].bo - 1;
@@ -77,7 +78,7 @@ static int submit_regs(u32 phase, const struct poulsback_submit *args, u64 user,
 				    !(bos[index].flags & POULSBACK_SUBMIT_BO_WRITE))
 					return POULSBACK_REFUSE(-EINVAL);
 				zls->bound |= 1U << base;
-				zls_room = min(zls_room, spans[index].size - regs[i].bo_offset);
+				zls_room[base] = spans[index].size - regs[i].bo_offset;
 				zls_bo[base] = regs[i].bo;
 				zls_va[base] = r.va;
 				if (regs[i].offset == REG_ZLS_STENCIL_STORE)
@@ -90,7 +91,7 @@ static int submit_regs(u32 phase, const struct poulsback_submit *args, u64 user,
 		} else if (regs[i].bo_offset) {
 			return POULSBACK_REFUSE(-EINVAL);
 		}
-		if (poulsback_reg_resolve(phase, &r, &seen, &value))
+		if (poulsback_reg_resolve(table, &r, &seen, &value))
 			return POULSBACK_REFUSE(-EINVAL);
 		out[i] = (struct sgx535_engine121_action){SGX535_ENGINE121_WRITE, regs[i].offset,
 							  value, 0};
@@ -101,18 +102,19 @@ static int submit_regs(u32 phase, const struct poulsback_submit *args, u64 user,
 		if (out_te_psg && regs[i].offset == 0x218)
 			*out_te_psg = value;
 	}
-	zls_bytes = poulsback_reg_zls_bytes(zlsctl, args->width, args->height);
-	if (zls_room != U64_MAX && zls_room < zls_bytes)
-		return POULSBACK_REFUSE(-EINVAL);
+	zls_bytes = poulsback_reg_zls_bytes(table->depth, zlsctl, args->width, args->height);
 	for (i = 0; i < 4; i++) {
-		if ((zlsctl & zls_enables[i]) && !zls_bo[i])
+		if (i == POULSBACK_REG_STENCIL_LOAD)
+			zls_bytes >>= table->depth->stencil_shift;
+		if ((zlsctl & table->depth->uses[i]) && !zls_bo[i])
 			return POULSBACK_REFUSE(-EINVAL);
-		if (zls_bo[i] && (!high_bo || (zls_va[i] & 0xf0000000U) != high ||
-				  ((zls_va[i] + zls_bytes - 1) & 0xf0000000U) != high))
+		if (zls_bo[i] &&
+		    (zls_room[i] < zls_bytes || !high_bo || (zls_va[i] & 0xf0000000U) != high ||
+		     ((zls_va[i] + zls_bytes - 1) & 0xf0000000U) != high))
 			return POULSBACK_REFUSE(-EINVAL);
 	}
 	/* An incomplete table would leave an earlier job's stream base or raster state in place. */
-	if (!poulsback_reg_complete(phase, seen))
+	if (!poulsback_reg_complete(table, seen))
 		return POULSBACK_REFUSE(-EINVAL);
 	zls->ctl = zlsctl;
 	for (i = 0; i < 4; i++)
@@ -124,13 +126,16 @@ static int submit_regs(u32 phase, const struct poulsback_submit *args, u64 user,
 }
 
 /* What a partial render of the job needs (docs/internals/kernel/engine.md#split-scenes). No planes
- * unless each has both bases its partial renders load and store bound; a job without planes or a
- * continuation cannot be split. */
-static int submit_split(struct poulsback_job *job, const struct poulsback_submit *args,
-			const struct poulsback_bo_span *spans, const struct submit_zls *zls)
+ * unless each has both bases its partial renders load and store bound. A job without a continuation
+ * cannot be split, nor one without planes but where the core allows it (split_planeless). */
+static int submit_split(const struct poulsback_gpu_programs *programs,
+			const struct poulsback_reg_table *raster, struct poulsback_job *job,
+			const struct poulsback_submit *args, const struct poulsback_bo_span *spans,
+			const struct submit_zls *zls)
 {
 	const u32 bo = args->continuation & POULSBACK_SUBMIT_CONTINUATION_BO;
-	const u32 planes = poulsback_reg_planes(zls->ctl, zls->stencil_store);
+	const u32 planes =
+		poulsback_reg_planes(raster->depth, zls->ctl, zls->stencil_store, args->width);
 	const u32 need = (planes & POULSBACK_REG_PLANE_DEPTH ? 0x3U : 0) |
 			 (planes & POULSBACK_REG_PLANE_STENCIL ? 0xcU : 0);
 	u32 seen = 0;
@@ -139,17 +144,24 @@ static int submit_split(struct poulsback_job *job, const struct poulsback_submit
 		return POULSBACK_REFUSE(-EINVAL);
 	if (bo) {
 		struct poulsback_reg_request r = {
-			0x4c4, args->continuation & POULSBACK_SUBMIT_CONTINUATION_TSP, 1, 0};
+			.offset = 0x4c4,
+			.value = args->continuation & POULSBACK_SUBMIT_CONTINUATION_TSP,
+			.has_va = 1,
+		};
 		if (bo > args->bo_count)
 			return POULSBACK_REFUSE(-EINVAL);
 		r.va = spans[bo - 1].va;
-		if (poulsback_reg_resolve(POULSBACK_REG_RASTER, &r, &seen, &job->continuation))
+		if (poulsback_reg_resolve(raster, &r, &seen, &job->continuation))
 			return POULSBACK_REFUSE(-EINVAL);
 	} else if (args->continuation) {
 		return POULSBACK_REFUSE(-EINVAL);
 	}
 	job->planes = (zls->bound & need) == need ? planes : 0;
-	job->nostore = !(zls->ctl & SGX535_ZLS_STORE);
+	/* a job without a depth word says that its draws leave nothing in depth or stencil */
+	job->splits = job->continuation &&
+		      (job->planes || (programs->split_planeless && !zls->ctl && !zls->bound));
+	job->nostore = !(zls->ctl & (raster->depth->uses[POULSBACK_REG_DEPTH_STORE] |
+				     raster->depth->uses[POULSBACK_REG_STENCIL_STORE]));
 	job->state_table = poulsback_scene_state_table(job->scene);
 	return 0;
 }
@@ -157,9 +169,10 @@ static int submit_split(struct poulsback_job *job, const struct poulsback_submit
 /* The draw-mask scratch (docs/internals/kernel/engine.md#the-draw-mask-across-partial-renders): an
  * F32Z depth plane at offset 0 and a 1-byte stencil plane at mask_stencil, both inside 0xcb0's
  * window. Runs after submit_split, whose planes decide whether the job must name one. */
-static int submit_mask(struct poulsback_job *job, const struct poulsback_submit *args,
-		       const struct poulsback_submit_bo *bos, const struct poulsback_bo_span *spans,
-		       const struct submit_zls *zls)
+static int submit_mask(const struct poulsback_gpu_programs *programs,
+		       const struct poulsback_reg_depth_word *word, struct poulsback_job *job,
+		       const struct poulsback_submit *args, const struct poulsback_submit_bo *bos,
+		       const struct poulsback_bo_span *spans, const struct submit_zls *zls)
 {
 	const u32 index = args->mask_bo - 1U;
 	u64 depth, end, va;
@@ -170,10 +183,13 @@ static int submit_mask(struct poulsback_job *job, const struct poulsback_submit 
 			return POULSBACK_REFUSE(-EINVAL);
 		/* A job that can split would lose its mask across a partial render: refused before
 		 * publication. */
-		return job->mask_cut && job->planes && job->continuation ? POULSBACK_REFUSE(-ENOSPC)
-									 : 0;
+		return job->mask_cut && job->splits &&
+				       !(programs->split_keeps_mask &&
+					 (job->planes & POULSBACK_REG_PLANE_DEPTH))
+			       ? POULSBACK_REFUSE(-ENOSPC)
+			       : 0;
 	}
-	if (!job->mask_cut || index >= args->bo_count ||
+	if (programs->split_keeps_mask || !job->mask_cut || index >= args->bo_count ||
 	    !(bos[index].flags & POULSBACK_SUBMIT_BO_WRITE) || (args->mask_stencil & 15U))
 		return POULSBACK_REFUSE(-EINVAL);
 	/* By list index: a BO listed twice is refused at job_push's lock. */
@@ -182,7 +198,7 @@ static int submit_mask(struct poulsback_job *job, const struct poulsback_submit 
 			return POULSBACK_REFUSE(-EINVAL);
 	if (zls->high_bo == args->mask_bo)
 		return POULSBACK_REFUSE(-EINVAL);
-	depth = poulsback_reg_zls_bytes(zls->ctl & ~SGX535_ZLS_FORMATS, args->width, args->height);
+	depth = poulsback_reg_zls_bytes(word, zls->ctl & ~word->formats, args->width, args->height);
 	end = args->mask_stencil + depth / 4U;
 	va = spans[index].va;
 	if (args->mask_stencil < depth || end > spans[index].size || !zls->high_bo || (va & 15U) ||
@@ -195,22 +211,20 @@ static int submit_mask(struct poulsback_job *job, const struct poulsback_submit 
 }
 
 /* A raster-only job's raster (docs/internals/kernel/engine.md#raster-only-jobs): the client's
- * raster table, then the raster program of a TA -> 3D job with two differences, as a render
- * without geometry needs: the 3D frees no DPM pages (DPM_3D_DEALLOCATE 0) and the ISP reads
- * a table of empty regions, at which the engine points ISP_RGN_BASE before it starts the raster.
+ * raster table; its start builds the raster program after it, once its region table has an address.
  * Only the background object and the pixel program draw: ZLSCTL 0 and IPFMISC PROCESSEMPTY are
  * required. */
-static int submit_raster_only(struct poulsback_job *job, const struct poulsback_submit *args,
+static int submit_raster_only(const struct poulsback_reg_table *raster, struct poulsback_job *job,
+			      const struct poulsback_submit *args,
 			      const struct poulsback_submit_bo *bos,
 			      const struct poulsback_bo_span *spans,
 			      const struct sgx535_engine121_scene_binding *binding)
 {
 	struct submit_zls zls = {0};
 	u32 n = 0, i;
-	size_t built = 0;
 	bool empty = false;
-	int ret = submit_regs(POULSBACK_REG_RASTER, args, args->raster_regs, args->raster_reg_count,
-			      bos, spans, job->raster, &n, &zls, NULL, NULL);
+	int ret = submit_regs(raster, args, args->raster_regs, args->raster_reg_count, bos, spans,
+			      job->raster, &n, &zls, NULL, NULL);
 	if (ret)
 		return ret;
 	for (i = 0; i < n; i++)
@@ -218,14 +232,7 @@ static int submit_raster_only(struct poulsback_job *job, const struct poulsback_
 			empty = job->raster[i].value & IPFMISC_PROCESSEMPTY;
 	if (zls.ctl || !empty)
 		return POULSBACK_REFUSE(-EINVAL);
-	if (sgx535_engine121_raster_build(binding, job->raster + n,
-					  POULSBACK_JOB_RASTER_ACTIONS - n, &built))
-		return POULSBACK_REFUSE(-EINVAL);
-	for (i = n; i < n + built; i++)
-		if (job->raster[i].offset == 0x63c)
-			job->raster[i].value = 0;
 	job->raster_client = n;
-	job->raster_count = n + built;
 	job->binding = *binding;
 	job->raster_only = true;
 	return 0;
@@ -292,7 +299,7 @@ static struct poulsback_job *job_begin(struct drm_device *dev, struct drm_file *
 		return ERR_PTR(-ENOMEM);
 	}
 	job->vm = poulsback_vm_get(poulsback_file_vm(file));
-	ret = poulsback_exec_context(file, context, ctx, entity, scene ? &job->scene : NULL);
+	ret = poulsback_exec_context(dev, file, context, ctx, entity, scene ? &job->scene : NULL);
 	if (ret) {
 		poulsback_job_release(job);
 		return ERR_PTR(ret);
@@ -377,8 +384,8 @@ static int job_push(struct poulsback_engine *engine, struct poulsback_job *job,
 	for (i = 0; i < job->bo_count && !ret; i++) {
 		ret = dma_resv_reserve_fences(job->bos[i]->resv, 1);
 		if (!ret)
-			ret = drm_sched_job_add_implicit_dependencies(&job->base, job->bos[i],
-								      write_test(writes, i));
+			ret = poulsback_sched_job_add_resv(&job->base, job->bos[i]->resv,
+							   write_test(writes, i));
 	}
 	if (ret) {
 		drm_gem_unlock_reservations(job->bos, job->bo_count, &acquire);
@@ -423,7 +430,11 @@ int poulsback_submit_ioctl(struct drm_device *dev, void *data, struct drm_file *
 	struct poulsback_submit *args = data;
 	struct poulsback_submit_bo *bos = NULL;
 	struct sgx535_engine121_scene_binding binding;
+	struct sgx535_engine121_raster tail = {0};
 	struct sgx535_engine121_scene sizes;
+	const struct poulsback_gpu *gpu = poulsback_sgx_gpu(dev);
+	const struct poulsback_gpu_programs *programs = gpu->programs;
+	const struct poulsback_reg_table *registers = gpu->registers;
 	struct poulsback_exec_ctx *ctx;
 	struct drm_sched_entity *entity;
 	struct poulsback_engine *engine;
@@ -450,11 +461,13 @@ int poulsback_submit_ioctl(struct drm_device *dev, void *data, struct drm_file *
 	     args->ta_reg_count || args->query_bo || args->query_offset || args->query_mask ||
 	     args->continuation || args->mask_bo || args->mask_stencil))
 		return POULSBACK_REFUSE(-EINVAL);
-	if (sgx535_engine121_scene_build(args->width, args->height, &sizes))
+	if (programs->scene(args->width, args->height, &sizes))
 		return POULSBACK_REFUSE(-EINVAL);
 	if (!drm_dev_enter(dev, &idx))
 		return POULSBACK_ERRSITE(-ENODEV);
 	BUILD_BUG_ON(sizeof(struct sgx535_engine121_action) % sizeof(struct poulsback_mk_quad));
+	BUILD_BUG_ON(SGX545_ENGINE_TA_ACTIONS < SGX535_ENGINE121_TA_ACTIONS ||
+		     SGX535_ENGINE121_RASTER_ACTIONS < SGX545_ENGINE_RASTER_ACTIONS);
 	job = job_begin(dev, file, args->context,
 			struct_size(job, programs,
 				    POULSBACK_JOB_TA_ACTIONS + POULSBACK_JOB_RASTER_ACTIONS) +
@@ -521,45 +534,54 @@ int poulsback_submit_ioctl(struct drm_device *dev, void *data, struct drm_file *
 		.layout_height = POULSBACK_SUBMIT_MAX_SIZE,
 	};
 	if (raster_only) {
-		ret = submit_raster_only(job, args, bos, spans, &binding);
+		ret = submit_raster_only(&registers[POULSBACK_REG_RASTER], job, args, bos, spans,
+					 &binding);
 		goto push;
 	}
+	ret = poulsback_vm_links_alloc(job->vm);
+	if (ret)
+		goto free;
 	/* A failure of the packer sticks; the last call reports it. */
 	if (pack)
 		poulsback_mk_packer_init(&packer, job->mk_quads, POULSBACK_MK_JOB_MAX_QUADS);
-	ret = submit_regs(POULSBACK_REG_TA, args, args->ta_regs, args->ta_reg_count, bos, spans,
-			  job->ta, &n, &zls, pack ? &packer : NULL, &job->te_psg);
-	if (!ret &&
-	    sgx535_engine121_ta_build(&binding, job->ta + n, POULSBACK_JOB_TA_ACTIONS - n, &built))
+	ret = submit_regs(&registers[POULSBACK_REG_TA], args, args->ta_regs, args->ta_reg_count,
+			  bos, spans, job->ta, &n, &zls, pack ? &packer : NULL, &job->te_psg);
+	if (!ret && programs->ta(&binding, job->ta + n, POULSBACK_JOB_TA_ACTIONS - n, &built))
 		ret = POULSBACK_REFUSE(-EINVAL);
 	job->ta_count = n + built;
 	if (!ret && pack) {
-		(void)poulsback_mk_packer_ta_finish(&packer, job->ta + n, built);
+		(void)poulsback_mk_packer_ta_finish(&packer, gpu->microkernel, job->ta + n, built);
 		job->mk_ta_quads = packer.count;
-		(void)poulsback_mk_packer_r3d_begin(&packer, job->query_mask,
+		(void)poulsback_mk_packer_r3d_begin(&packer, gpu->raster_begin.list,
+						    gpu->raster_begin.count, job->query_mask,
 						    &job->mk_dpm_word_idx);
 	}
 	if (!ret)
-		ret = submit_regs(POULSBACK_REG_RASTER, args, args->raster_regs,
+		ret = submit_regs(&registers[POULSBACK_REG_RASTER], args, args->raster_regs,
 				  args->raster_reg_count, bos, spans, job->raster, &n, &zls,
 				  pack ? &packer : NULL, NULL);
 	job->raster_client = n;
 	/* The TA's DPM context stays loaded for the 3D, which frees its pages. The full raster program
 	 * would load a state table this TA never stored, and the pages would leak. */
-	if (!ret && sgx535_engine121_raster_build(&binding, job->raster + n,
-						  POULSBACK_JOB_RASTER_ACTIONS - n, &built))
+	if (!ret && sgx535_engine121_regions(programs->scene, &binding, &tail))
 		ret = POULSBACK_REFUSE(-EINVAL);
-	job->raster_count = n + built;
-	job->binding = binding;
+	if (!ret) {
+		built = programs->raster(&tail, job->raster + n);
+		job->raster_count = n + built;
+		job->binding = binding;
+	}
 	if (!ret && pack) {
-		if (poulsback_mk_packer_r3d_finish(&packer, job->raster + n, built))
+		if (poulsback_mk_packer_r3d_finish(&packer, gpu->microkernel, job->raster + n,
+						   built))
 			ret = POULSBACK_REFUSE(-EINVAL);
 		job->mk_r3d_quads = packer.count - job->mk_ta_quads;
 	}
 	if (!ret)
-		ret = submit_split(job, args, spans, &zls);
+		ret = submit_split(programs, &registers[POULSBACK_REG_RASTER], job, args, spans,
+				   &zls);
 	if (!ret)
-		ret = submit_mask(job, args, bos, spans, &zls);
+		ret = submit_mask(programs, registers[POULSBACK_REG_RASTER].depth, job, args, bos,
+				  spans, &zls);
 	job->clear_start = sizes.clear_page_start;
 	job->clear_count = sizes.clear_page_count;
 push:
@@ -601,6 +623,8 @@ int poulsback_submit_2d_ioctl(struct drm_device *dev, void *data, struct drm_fil
 	u64 start = ktime_get_ns();
 	u32 capacity;
 	int ret, idx;
+	if (!poulsback_sgx_gpu(dev)->twod)
+		return POULSBACK_REFUSE(-EOPNOTSUPP);
 	if (args->abi != POULSBACK_EXEC_ABI || args->flags || !args->context || !args->bo_count ||
 	    args->bo_count > POULSBACK_2D_MAX_BOS || !args->surface_count ||
 	    args->surface_count > POULSBACK_2D_MAX_SURFACES || !args->op_count ||

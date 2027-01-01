@@ -61,8 +61,8 @@ What the driver does today, and where each limit is explained.
   No retry, reset or release follows.
 - Module unload, suspend and the idle power-down run the engine teardown
   ([execution](docs/internals/kernel/execution.md)); system sleep is admitted on
-  Poulsbo, never on Tunnel Creek, and on every Oak Trail board whose power ports and memory layout pass the check at load,
-  of which only the Q550/C is qualified ([accepted
+  Poulsbo, never on Tunnel Creek or Cedar Trail, and on every Oak Trail board that passes the check
+  at load, of which only the Q550/C is qualified ([accepted
   machines](docs/internals/kernel/execution.md#accepted-machines-and-states)). Unload/reload memory
   bounds remain unqualified. A lost engine stays pinned and cannot use the unload or idle power-down
   route.
@@ -82,8 +82,10 @@ What the driver does today, and where each limit is explained.
 | --- | --- |
 | One DRM/KMS and Gallium stack. Normal presentation flips or copies BOs; readback is diagnostic. Full API conformance requires its complete selection. | [Architecture](docs/architecture/index.md) |
 | X Render goes through EXA Composite on the raster backend shared with Mesa; the supported DDX does not use glamor, and a glamor test must meet the [startup requirements](docs/internals/mesa/index.md#real-glamor-startup-requirements). | [X rendering](docs/internals/mesa/x-rendering.md) |
-| OpenGL 3.0 and Vulkan are outside this driver. | [Support limits](docs/using/limits.md#hardware-and-api-scope) |
+| OpenGL 3.0 and Vulkan are outside this driver; OpenGL 3.0 may come [later](docs/architecture/gpu-cores.md#what-sgx545-still-lacks). | [Support limits](docs/using/limits.md#hardware-and-api-scope) |
+| SGX535 and SGX545 share one engine, compiler and raster library; a profile holds the differences, and code asks it, not which core it runs on. Both have a render node; what works on SGX545 is in [Cedar Trail's limits](docs/using/limits.md#cedar-trail). | [GPU cores](docs/architecture/gpu-cores.md) |
 | Packages never change the default boot entry or a user's configuration. Where a choice is the user's, a notice says what to choose: a stock kernel running, or system sleep refused. Environment variables other applications need go through `poulsback-env` sets, each with a documented off switch in `/etc/poulsback`, which packages never write. | [Install](docs/using/install.md#boot-and-check-the-stack), [session environment](docs/using/environment.md) |
+| The module replaces Linux's gma500 and patches no Linux file but, for x86_64, a few Kconfig entries: `kernel/gma500/` is the project's fork of its display side, with upstream's file names and style so that fixes carry over. | [The module and gma500](docs/architecture/index.md#how-the-module-relates-to-gma500) |
 | One set of kernel sources serves every supported Linux series and uses the newest one's interfaces; two compat headers give them to the older series. Only 6.1 is packaged and has the full device tests. | [Kernel series](docs/development/building.md#kernel-series) |
 | Standard builds, `make check` and `make test` use repository files and declared, pinned inputs. These commands grant no device action. | [Building](docs/development/building.md) |
 | Every test that `make check` and `make test` run needs only a host, without the target hardware. Implementation, host checks, device execution, presentation and API results have separate scopes. | [Tests](docs/development/tests.md) |

@@ -97,17 +97,24 @@ struct poulsback_mk_quad {
 #define POULSBACK_MK_REG_EVENT_KICK 0x0ac8U
 
 #define POULSBACK_MK_USE_CODE_BASE15_VAL ((POULSBACK_MK_USE_VA >> 7) | (3U << 25))
-#define POULSBACK_MK_EVENT_PDS_INFO_VAL 0x00003d01U
 
-/* EVENT_PDS_ENABLE masks, never sharing a bit with HOST_ENABLE. The MK sees 2D complete as IR0 bit
- * 14 (0x4000) and TA finished as IR1 bit 9 (0x200). */
-#define POULSBACK_MK_PDS_ENABLE_3D EV_DONE
+/* The SGX535's EVENT_PDS_ENABLE masks, never sharing a bit with HOST_ENABLE. The MK sees 2D complete
+ * as IR0 bit 14 (0x4000) and TA finished as IR1 bit 9 (0x200). */
 #define POULSBACK_MK_PDS_ENABLE_BASE (EV_DONE | EV_TWOD_COMPLETE)
 #define POULSBACK_MK_PDS_ENABLE_TA3D (POULSBACK_MK_PDS_ENABLE_BASE | EV_TA_FINISHED)
 
 /* r3d_events: the 3D events of the running raster the MK has seen, as its
  * IR1 bits (pixel end 0x10, 3D memory free 0x400000); both make a completion. */
 #define POULSBACK_MK_R3D_FREE 0x00400000U
+
+/* A core's image and what the host tells the hardware of it. */
+struct poulsback_mk_image {
+	const unsigned char *use, *pds;
+	poulsback_mk_u32 use_bytes, pds_bytes; /* at most two code pages, and one */
+	poulsback_mk_u32 pds_chunks, pds_info; /* EVENT_OTHER_PDS_DATA and _INFO */
+	poulsback_mk_u32 events; /* EVENT_PDS_ENABLE between jobs; TA finished joins it for a job */
+	poulsback_mk_u32 host;	 /* HOST_ENABLE beside them */
+};
 
 struct poulsback_mk_slot {
 	poulsback_mk_u32 opcode;
@@ -279,12 +286,14 @@ static inline int poulsback_mk_packer_append(struct poulsback_mk_packer *p,
 
 		switch (src[i].kind) {
 		case SGX535_ENGINE121_WRITE:
-			if (src[i].offset == REG_USE_CACHE && src[i].value == 1U &&
-			    i + 1U < count && src[i + 1U].kind == SGX535_ENGINE121_READBACK &&
-			    src[i + 1U].offset == REG_USE_CACHE) {
+			/* never a bare write: the task that makes it runs from that cache, and USE_INV reads
+			 * the register back itself */
+			if (src[i].offset == REG_USE_CACHE && src[i].value == 1U) {
 				ret = poulsback_mk_packer_ext(p, POULSBACK_MK_PKT_OP_USE_INV,
 							      REG_USE_CACHE, 1U, 0U);
-				i++;
+				i += i + 1U < count &&
+				     src[i + 1U].kind == SGX535_ENGINE121_READBACK &&
+				     src[i + 1U].offset == REG_USE_CACHE;
 			} else {
 				ret = poulsback_mk_packer_write(p, src[i].offset, src[i].value, 0);
 			}
@@ -322,8 +331,9 @@ static inline int poulsback_mk_packer_append(struct poulsback_mk_packer *p,
 /* The USE cache invalidate, just before the arm of TA finished and the kick, is the MK's own USE_INV
  * packet. Once the MK runs, the host writes it only in what it programs itself: a TA, also one whose
  * kick it leaves to the MK (engine_ta_program_setup: beside a raster with the USSE drained), a raster
- * with no TA running (engine_raster_program) and a split scene's render whose steps it runs. */
+ * with no TA running (engine_raster_begin_locked) and a split scene's render whose steps it runs. */
 static inline int poulsback_mk_packer_ta_finish(struct poulsback_mk_packer *p,
+						const struct poulsback_mk_image *image,
 						const struct sgx535_engine121_action *ta_tail,
 						unsigned int tail_count)
 {
@@ -332,14 +342,17 @@ static inline int poulsback_mk_packer_ta_finish(struct poulsback_mk_packer *p,
 	return (poulsback_mk_packer_append(p, ta_tail, tail_count - 1U) ||
 		poulsback_mk_packer_ext(p, POULSBACK_MK_PKT_OP_USE_INV, REG_USE_CACHE, 1U, 0U) ||
 		poulsback_mk_packer_write(p, POULSBACK_MK_REG_EVENT_PDS_ENABLE,
-					  POULSBACK_MK_PDS_ENABLE_TA3D, 0) ||
+					  image->events | EV_TA_FINISHED, 0) ||
 		poulsback_mk_packer_append(p, &ta_tail[tail_count - 1U], 1U) ||
 		poulsback_mk_packer_flush(p))
 		       ? -1
 		       : 0;
 }
 
+/* BEGIN: what the core needs before a raster with no TA beside it. */
 static inline int poulsback_mk_packer_r3d_begin(struct poulsback_mk_packer *p,
+						const struct sgx535_engine121_action *begin,
+						unsigned int begin_count,
 						poulsback_mk_u32 query_mask,
 						poulsback_mk_u32 *out_dpm_word_idx)
 {
@@ -349,8 +362,7 @@ static inline int poulsback_mk_packer_r3d_begin(struct poulsback_mk_packer *p,
 				    EV_TPC_FLUSH) ||
 	    poulsback_mk_packer_write(p, REG_HOST_CLEAR, EV_TPC_FLUSH, 0) ||
 	    poulsback_mk_packer_write(p, REG_DPM_CONTEXT_ID, 0U, out_dpm_word_idx) ||
-	    poulsback_mk_packer_write(p, REG_SOFT_RESET, SOFT_RESET_ISP_TSP, 0) ||
-	    poulsback_mk_packer_write(p, REG_SOFT_RESET, 0U, 0))
+	    poulsback_mk_packer_append(p, begin, begin_count))
 		return -1;
 	if (query_mask && poulsback_mk_packer_write(p, REG_ISP_VISTEST_CTRL, query_mask, 0))
 		return -1;
@@ -358,13 +370,13 @@ static inline int poulsback_mk_packer_r3d_begin(struct poulsback_mk_packer *p,
 }
 
 static inline int poulsback_mk_packer_r3d_finish(struct poulsback_mk_packer *p,
+						 const struct poulsback_mk_image *image,
 						 const struct sgx535_engine121_action *raster_tail,
 						 unsigned int tail_count)
 {
 	return (poulsback_mk_packer_append(p, raster_tail, tail_count) ||
-		poulsback_mk_packer_write(p, POULSBACK_MK_REG_EVENT_PDS_ENABLE,
-					  POULSBACK_MK_PDS_ENABLE_BASE, 0) ||
-		poulsback_mk_packer_write(p, REG_HOST_ENABLE, ENGINE_HOST_ENABLE_MK, 0) ||
+		poulsback_mk_packer_write(p, POULSBACK_MK_REG_EVENT_PDS_ENABLE, image->events, 0) ||
+		poulsback_mk_packer_write(p, REG_HOST_ENABLE, image->host, 0) ||
 		poulsback_mk_packer_flush(p))
 		       ? -1
 		       : 0;

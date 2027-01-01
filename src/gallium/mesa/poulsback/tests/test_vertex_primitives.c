@@ -2057,7 +2057,7 @@ static void test_shader_facts(void)
                 loop_cap = ir.constant[k].value;
         for (uint32_t k = 0; k < ir.constant_count; k++)
             if (ir.constant[k].kind == SGX535_VERTEX_LOCAL &&
-                !poulsback_local_area_add(&local, k, ir.constant[k].value)) {
+                !poulsback_local_area_add(&local, ir.core, k, ir.constant[k].value)) {
                 fits = false;
                 break;
             }

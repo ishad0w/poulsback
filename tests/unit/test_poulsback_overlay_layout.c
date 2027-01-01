@@ -140,7 +140,32 @@ static enum poulsback_overlay_fallback place(int sx, int sy, int sw, int sh, int
                                              unsigned n, int pin, struct poulsback_overlay_place *p)
 {
     const struct poulsback_video_put put = {sx, sy, sw, sh, dx, dy, dw, dh};
-    return poulsback_overlay_place(&put, 1920, 1088, crtcs, n, pin, p);
+    return poulsback_overlay_place(&put, 1920, 1088, crtcs, n, pin, POULSBACK_OVERLAY_DOWNSCALE, p);
+}
+
+/* The panel's plane beside an SGX545 takes exactly half and not a pixel less, per axis. */
+static void test_downscale_sgx545(void)
+{
+    static const struct {
+        int w, h;
+        enum poulsback_overlay_fallback why;
+    } of[] = {{640, 360, POULSBACK_OVERLAY_PLACED},
+              {638, 360, POULSBACK_OVERLAY_SCALE},
+              {640, 358, POULSBACK_OVERLAY_SCALE},
+              /* An odd size rounds in with its source: 640x360 at a scale just under 2. */
+              {641, 361, POULSBACK_OVERLAY_PLACED},
+              {639, 360, POULSBACK_OVERLAY_SCALE},
+              {1280, 720, POULSBACK_OVERLAY_PLACED}};
+    struct poulsback_overlay_place p;
+    for (unsigned i = 0; i < sizeof(of) / sizeof(of[0]); i++) {
+        const struct poulsback_video_put put = {0, 0, 1280, 720, 0, 0, of[i].w, of[i].h};
+        CHECK(poulsback_overlay_place(&put, 1280, 720, two, 1, -1,
+                                      POULSBACK_OVERLAY_DOWNSCALE_SGX545, &p) == of[i].why);
+        CHECK(of[i].why ||
+              (p.src_w <= (uint32_t)p.dst_w << 17 && p.src_h <= (uint32_t)p.dst_h << 17));
+        CHECK(place(0, 0, 1280, 720, 0, 0, of[i].w, of[i].h, two, 1, -1, &p) ==
+              POULSBACK_OVERLAY_PLACED);
+    }
 }
 
 static void test_place(void)
@@ -188,6 +213,8 @@ static void test_place(void)
     CHECK(place(0, 0, 1921, 1080, 0, 0, 1280, 800, two, 1, -1, &p) == POULSBACK_OVERLAY_TOO_LARGE);
     CHECK(place(0, 0, 1920, 1089, 0, 0, 1280, 800, two, 1, -1, &p) == POULSBACK_OVERLAY_TOO_LARGE);
     CHECK(place(0, 0, 1920, 1088, 0, 0, 1280, 800, two, 1, -1, &p) == POULSBACK_OVERLAY_PLACED);
+    /* Exactly 4x on one axis alone is refused. */
+    CHECK(place(0, 0, 1280, 720, 0, 0, 640, 180, two, 1, -1, &p) == POULSBACK_OVERLAY_SCALE);
     /* Downscale: 4x refused, just under accepted; a sliver under the minimum. */
     CHECK(place(0, 0, 1280, 720, 0, 0, 320, 400, two, 1, -1, &p) == POULSBACK_OVERLAY_SCALE);
     CHECK(place(0, 0, 1280, 720, 0, 0, 321, 181, two, 1, -1, &p) == POULSBACK_OVERLAY_PLACED);
@@ -335,6 +362,7 @@ int main(void)
     test_copy();
     test_place();
     test_place_even();
+    test_downscale_sgx545();
     test_pbs1();
     printf("overlay-layout: %lu checks, 0 failures\n", checks);
     return 0;

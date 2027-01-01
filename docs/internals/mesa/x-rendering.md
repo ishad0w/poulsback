@@ -156,6 +156,8 @@ of at most 2048 × 2048 kept by the driver:
 3. The 3D jobs draw the tile's parts of the rectangles there.
 4. The 2D core copies the box back.
 
+Without a 2D core fb draws the composite.
+
 A part the GPU refuses, or a tile whose stage or copy is refused, is drawn by fb after the copy
 back. After a hold nothing more is drawn. [Tiling](../../../src/xorg/poulsback_render_tile.c).
 
@@ -202,7 +204,8 @@ window's place in its pixmap, mi and EXA at the window's origin.
 
 ### Targets and source storage
 
-- Texture rows must match the canonical sampler layout exactly.
+- Texture rows must match the canonical sampler layout exactly; NV12's chroma alone is read at the
+  pitch of its pixmap.
 - The 3D core's targets are BGRA8 within 1..2048 each way; a larger one goes through the
   [stage](#targets-over-2048). The job keeps the target's pixels by a sampled background.
 - Source or mask aliases of the target refuse before preparation.
@@ -221,7 +224,8 @@ window's place in its pixmap, mi and EXA at the window's origin.
   misses split only before append.
 - Done submits a 3D batch through the shared native engine and does not wait. Like a 2D job's, the
   source, mask and target BOs become pending, so a CPU access waits on their dma-buf fences and
-  later jobs are ordered by the BOs' reservations.
+  later jobs are ordered by the BOs' reservations. They do so after an unknown result too, since
+  that job may still run.
 
 ### Failures
 
@@ -254,7 +258,8 @@ device has the overlay plane. It offers:
 - one encoding, `XV_IMAGE`, 2048 × 2048 (the texture limit);
 - the depth-24 TrueColor visual;
 - two ports, no colour key and one attribute, `XV_ITURBT_709` ([below](#colour-matrix));
-- four images: YV12, I420, YUY2 and UYVY.
+- five images: YV12, I420, YUY2, UYVY and NV12, in which a player hands on a decoder's frames as
+  they are.
 
 The video is drawn into the window's pixmap (the composite method), so it follows the window
 whether it is redirected or not. `DamageDamageRegion` tells a compositor what changed. The
@@ -266,7 +271,7 @@ tiles of at most 2048 × 2048:
 
 1. The GPU draws each tile into a staging pixmap of its own.
 2. Once every tile is drawn, X's CopyArea copies each clip box into place, which EXA gives the 2D
-   core (its surfaces go to 4064 pixels).
+   core (its surfaces go to 4064 pixels), or fb where the GPU has none.
 
 A staging pixmap stays while its size does.
 
@@ -278,6 +283,7 @@ A staging pixmap stays while its size does.
 - The second plane follows the luma rows and the third follows the second's (V then U for YV12, U
   then V for I420).
 - A packed row is `2 w` bytes.
+- NV12's second plane is the interleaved chroma: half as many rows, at the luma's pitch.
 
 [Layout and clip-box mapping](../../../src/xorg/poulsback_video_layout.c).
 
@@ -286,12 +292,13 @@ A staging pixmap stays while its size does.
 PutImage validates the request: the source rectangle lies inside the image, and no rectangle is
 empty (BadValue otherwise). It then copies the client's planes into the port's pixmaps and draws one
 quad per clip box through the Render job path (`poulsback_render_video`: the program cache, the
-32-row band batches and the flush with its one retry and HOLD).
+batches in bands and the flush with its one retry and HOLD).
 
 A port keeps its pixmaps while the frame's geometry stays the same:
 
 - planar: three 8-bit pixmaps, Y at the image's size and U and V at half of it each way;
-- packed: one 32-bit pixmap of half the width, a texel per two pixels.
+- packed: one 32-bit pixmap of half the width, a texel per two pixels;
+- NV12: two 8-bit pixmaps, Y at the image's size and the chroma as wide in bytes with half the rows.
 
 xf86's Xv layer stops only ports whose video is overlaid, so the pixmaps go when the geometry
 changes or the screen closes.
@@ -299,15 +306,12 @@ changes or the screen closes.
 A port has one set of pixmaps, so a frame's upload waits for the previous frame's job on the same
 port.
 
-#### NV12 on the hidden port
+#### NV12
 
-The overlay adaptor's hidden port also takes NV12, through Render's NV12 program; no conversion runs
-on the CPU:
-
-- Y is an 8-bit pixmap.
-- The interleaved chroma is an 8-bit pixmap of the luma's width in bytes and half its rows. The
-  sampler reads it as U8U8 texels of half that width at the pixmap's own pitch (the explicit-stride
-  form where it is not the implicit one).
+This adaptor's ports and the hidden port that draws the overlay adaptor's frames take NV12 through
+Render's NV12 program; no conversion runs on the CPU. The sampler reads the chroma's pixmap as U8U8
+texels of half its width at the pixmap's own pitch (the explicit-stride form where it is not the
+implicit one).
 
 #### Sampling
 
@@ -470,7 +474,9 @@ The textured adaptor's hidden third port draws the frame instead when:
   one;
 - its CRTC is off, rotated or transformed;
 - the source is over 1920 × 1088;
-- the visible part is under the plane's minimum or downscales four times or more;
+- the visible part is under the plane's minimum or over its
+  [downscale](../kernel/overlay.md#formats): four times or more, on the GMA 3600 and 3650 more than
+  twice;
 - the kernel has refused the plane (`EIO` or `ENODEV`, a held overlay): textured for the rest of the
   server's life;
 - no CRTC shows the destination, or the one `XV_PIPE` pins does not;
@@ -547,7 +553,7 @@ which leaves the last frame up. VA draws such a frame on its SGX path.
 
 | Answer | Meaning | Cases |
 | --- | --- | --- |
-| BadAlloc | "not now" | straddling, clone, an unusable or DPMS-off CRTC, a destination under the minimum or downscaled four times, a SetPlane refusal other than a held overlay |
+| BadAlloc | "not now" | straddling, clone, an unusable or DPMS-off CRTC, a destination under the minimum or over the plane's downscale, a SetPlane refusal other than a held overlay |
 | BadMatch | "never" | a bad payload, a pixmap that is not such a BO, a layout the kernel would refuse, a held overlay |
 | BadValue | — | a source rectangle outside the image |
 

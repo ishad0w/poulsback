@@ -138,7 +138,7 @@ int poulsback_display_psb_prepare_writers(struct drm_plane_state *ps)
 }
 bool poulsback_display_psb_borrowed(const struct drm_plane_state *ps)
 {
-    return ps && ps->fb && ps->fb->poulsback && psb.dev.psb &&
+    return ps && ps->fb && ps->fb->poulsback && psb.ops->overlay == POULSBACK_OVERLAY_POULSBO &&
            ps->fb->format->format == DRM_FORMAT_XRGB8888 &&
            (ps->src_w != ps->crtc_w << 16 || ps->src_h != ps->crtc_h << 16);
 }
@@ -304,7 +304,7 @@ static int ops_restore(struct drm_device *d)
     route_change('r');
     return mock_restore_err;
 }
-static const struct psb_ops ops = {.save_regs = ops_save, .restore_regs = ops_restore};
+static struct psb_ops ops = {.save_regs = ops_save, .restore_regs = ops_restore};
 
 /* The island's live state the cycle starts from (the Q550's, as loaded). */
 static void island_live(void)
@@ -320,8 +320,9 @@ static void island_live(void)
     psb.gtt.gtt_phys_start = 0x3f800000u;
 }
 
-/* Set: setup(false) makes a Tunnel Creek, whose IS_MRST is true too. */
-static bool mock_tnc;
+/* Set: setup(false) makes a Tunnel Creek. */
+static bool mock_tnc, mock_cdv;
+static u32 mock_display_clock = 0x10; /* 200 MHz */
 
 static void setup(bool poulsbo)
 {
@@ -358,11 +359,16 @@ static void setup(bool poulsbo)
     psb.poulsback_display_wq = &wq;
     mock_wq = &wq;
     psb.gtt_mem = &gtt;
+    psb.gtt_map = mock_regs + MOCK_GTT / 4;
+    mock_ovadd_in_gtt = !poulsbo;
+    mock_gtt_flip = 0;
     psb.ops = &ops;
     island_live();
-    dev->psb = poulsbo;
-    dev->mrst = !poulsbo;
-    dev->tnc = mock_tnc;
+    ops.overlay = poulsbo    ? POULSBACK_OVERLAY_POULSBO
+                  : mock_tnc ? POULSBACK_OVERLAY_TUNNEL_CREEK
+                  : mock_cdv ? POULSBACK_OVERLAY_CEDARVIEW
+                             : POULSBACK_OVERLAY_OAKTRAIL;
+    ops.max_vblank_count = mock_cdv ? 0xffff : 0xffffff;
     dev->mode_config.num_crtc = 2;
     dev->primary = &minor;
     for (int i = 0; i < 2; i++) {
@@ -391,7 +397,11 @@ static void setup(bool poulsbo)
                                           .obj = {&bos[i], &bos[i]},
                                           .poulsback = true};
     }
+    /* The load's own read of the display clock, which only Cedarview needs. */
+    mock_regs[POULSBACK_OVL_DISPLAY_CLOCK / 4] = mock_display_clock;
     poulsback_overlay_init(dev);
+    CHECK(mock_unadmitted_io == (mock_cdv && ops.overlay ? 1 : 0));
+    mock_unadmitted_io = 0;
     plane = ovl_plane(dev);
     ovl = plane ? to_ovl(plane) : NULL;
     mock_page = ovl ? ovl->page : NULL;
@@ -402,6 +412,8 @@ static void setup(bool poulsbo)
  * reference; otherwise every reference was given back. */
 static void teardown(bool held)
 {
+    /* Cedarview's page stays for the boot once OVADD named it. */
+    const bool stays = ovl && ovl->chip == POULSBACK_OVERLAY_CEDARVIEW && ovl->written;
     CHECK(mock_deadlocks == 0 && mock_unbalanced == 0);
     CHECK(mock_warnings == 0 && mock_window_bad == 0 && mock_cycle_running == 0);
     CHECK(!psb.poulsback_pm_i2c_owner);
@@ -414,17 +426,23 @@ static void teardown(bool held)
     CHECK(outside_session == 0);
     CHECK(mock_admitted == 0 && mock_admitted_sleeps == 0 && mock_unadmitted_io == 0);
     CHECK(mock_disabled_pipe_reads == 0);
+    /* Every OVADD write found the register page in the GTT, which left only once loaded. */
+    CHECK(mock_ovadd_unmapped == 0);
+    /* And the page whole in memory, until loaded. */
+    CHECK(mock_page_unordered == 0);
+    mock_ovadd_unmapped = mock_page_unordered = 0;
     CHECK(held || !ovl || !ovl->held);
     /* The mock's DOVSTA reports each loaded buffer: no disagreement seen. */
     CHECK(mock_ocbuf_stuck || !ovl || ovl->ocbuf == 0);
     if (plane)
         plane->funcs->destroy(plane);
     CHECK(mock_warnings == 0 && mock_deadlocks == 0 && mock_unbalanced == 0);
-    CHECK(mock_pages == (held ? 1 : 0));
+    CHECK(mock_pages == (held || stays ? 1 : 0));
     CHECK(!held || (ovl->held && mock_page->uc && dev->nplanes == 0));
     CHECK(mock_module_refs == (held ? 1 : 0));
     if (!held) {
-        CHECK(mock_allocs == 0);
+        CHECK(mock_allocs == (stays ? 1 : 0));
+        CHECK(!stays || (mock_page->uc && mock_gtt_inserted == 1));
         CHECK(mapped == 0 && windows == 0);
         CHECK(mock_display_users == 0 && mock_power_refs == 0);
     }
@@ -662,11 +680,15 @@ static void test_init(void)
     check_listed_properties();
     teardown(false);
 
-    /* Neither chip: no plane. A refused registration frees everything. */
+    /* A chip without an overlay: no plane. A refused registration frees everything. */
     memset(&psb, 0, sizeof(psb));
+    psb.ops = &ops;
+    ops.overlay = POULSBACK_OVERLAY_NONE;
     poulsback_overlay_init(dev);
     CHECK(!ovl_plane(dev) && mock_allocs == 0);
-    dev->psb = true;
+    memset(&psb, 0, sizeof(psb));
+    psb.ops = &ops;
+    ops.overlay = POULSBACK_OVERLAY_POULSBO;
     dev->plane_init_fail = true;
     dev->mode_config.num_crtc = 2;
     mock_errors = 0;
@@ -743,6 +765,78 @@ static void test_tunnel_creek(void)
     CHECK(mock_cycles == 0 && ovl->held && poulsback_overlay_retained(dev));
     CHECK(commit(next_state(NULL, -1, 0, 0, 0, 0)) == 0 && mock_ovadd_writes == writes);
     CHECK(mapped == 2 && mock_gtt_inserted == 1 && mock_released == 0);
+    teardown(true);
+}
+
+/* Cedarview: YUV formats only, down to half size and no further, the register page in the GTT, an off
+ * image first, no island cycle, and a lost load held for the boot. */
+static void test_cedarview(void)
+{
+    mock_cdv = true;
+    setup(false);
+    CHECK(ovl && ovl->chip == POULSBACK_OVERLAY_CEDARVIEW && plane->format_count == 5);
+    for (unsigned i = 0; i < plane->format_count; i++)
+        CHECK(plane->formats[i] != DRM_FORMAT_XRGB8888);
+    /* Exactly half is shown; two pixels less in either direction are not. */
+    CHECK(commit(next_state(&fbs[0], 1, 100, 50, 320, 180)) == 0);
+    CHECK(mock_ovadd_writes == 2 && !(ovl->ovadd & 0xffff) && mock_gtt_slots == 1);
+    mock_vblank();
+    CHECK(mock_loads == 2 && mock_history[0][0] == 0 &&
+          mock_history[0][1] == POULSBACK_OVL_OCONFIG_PIPE_B);
+    CHECK(loaded(POULSBACK_OVL_OCONFIG) == POULSBACK_OVL_OCONFIG_PIPE_B);
+    CHECK(loaded(POULSBACK_OVL_OCMD) & POULSBACK_OVL_OCMD_ENABLE);
+    CHECK(commit(next_state(&fbs[1], 1, 100, 50, 318, 180)) == -ERANGE);
+    CHECK(commit(next_state(&fbs[1], 1, 100, 50, 320, 178)) == -ERANGE);
+    struct seq_file f = {.private = ovl};
+    mock_seq_len = 0;
+    ovl_debugfs_fops.show(&f, NULL);
+    CHECK(strstr(mock_seq, "overlay cedarview on pipe 1 held 0 session 1 images 1") != NULL);
+    CHECK(!ovl->cycle);
+    commit(next_state(NULL, -1, 0, 0, 0, 0));
+    run_work();
+    /* The session ends; the page stays in its slot, and the next session takes neither anew. */
+    CHECK(!ovl->on && !ovl->active && mock_gtt_inserted == 1 && mock_released == 0);
+    CHECK(!poulsback_overlay_retained(dev) && loaded(POULSBACK_OVL_OCMD) == 0);
+    const u32 ovadd = ovl->ovadd;
+    CHECK(commit(next_state(&fbs[0], 1, 0, 0, 640, 360)) == 0);
+    CHECK(mock_gtt_slots == 1 && ovl->ovadd == ovadd);
+    commit(next_state(NULL, -1, 0, 0, 0, 0));
+    run_work();
+    CHECK(!ovl->active);
+    teardown(false);
+    CHECK(mock_released == 1);
+
+    /* The dot clock up to 90 % of the display clock: 180 MHz of 200, 144 of 160. */
+    for (int i = 0; i < 2; i++) {
+        mock_display_clock = i ? 0x00 : 0x10;
+        setup(false);
+        current_crtc[1].adjusted_mode.crtc_clock = i ? 144000 : 180000;
+        CHECK(commit(next_state(&fbs[0], 1, 0, 0, 640, 360)) == 0);
+        commit(next_state(NULL, -1, 0, 0, 0, 0));
+        run_work();
+        current_crtc[1].adjusted_mode.crtc_clock++;
+        CHECK(commit(next_state(&fbs[0], 1, 0, 0, 640, 360)) == -EINVAL);
+        teardown(false);
+    }
+    mock_display_clock = 0x10;
+
+    /* Never written, OVADD names no page: all is given back. */
+    setup(false);
+    mock_gtt_flip = 0x1000;
+    CHECK(commit(next_state(&fbs[0], 1, 0, 0, 640, 360)) == -EIO);
+    CHECK(mock_ovadd_writes == 0 && mock_released == 0);
+    mock_gtt_flip = 0;
+    teardown(false);
+    CHECK(mock_released == 1);
+
+    setup(false);
+    mock_cdv = false;
+    commit(next_state(&fbs[0], 1, 0, 0, 640, 360));
+    mock_load_stuck = true;
+    commit(next_state(&fbs[1], 1, 0, 0, 640, 360));
+    CHECK(ovl->held && !ovl->cycle && ovl->missed == 1 && mapped == 2);
+    poulsback_overlay_master_drop(dev);
+    CHECK(mock_cycles == 0 && ovl->held && poulsback_overlay_retained(dev));
     teardown(true);
 }
 
@@ -1160,6 +1254,16 @@ static void test_oaktrail(void)
     CHECK(commit(next_state(&fbs[0], 0, 0, 0, 640, 360)) == -ESTALE);
     CHECK(mock_gtt_inserted == 0 && mock_display_users == 0 && windows == 0);
     mock_gtt_store_err = 0;
+    /* The register page's entry reads back wrong: OVADD is not written, nothing is kept. */
+    const unsigned writes = mock_ovadd_writes;
+    mock_gtt_flip = 0x1000;
+    CHECK(commit(next_state(&fbs[0], 0, 0, 0, 640, 360)) == -EIO);
+    CHECK(mock_ovadd_writes == writes && mock_gtt_inserted == 0 && !ovl->held);
+    CHECK(mock_display_users == 0 && mock_power_refs == 0 && windows == 0);
+    mock_gtt_flip = 0;
+    CHECK(commit(next_state(&fbs[0], 0, 0, 0, 640, 360)) == 0);
+    commit(next_state(NULL, -1, 0, 0, 0, 0));
+    run_work();
     teardown(false);
 }
 
@@ -2251,6 +2355,23 @@ static void test_missed_load(void)
     commit(next_state(NULL, -1, 0, 0, 0, 0));
     run_work();
     teardown(false);
+
+    /* A 16-bit frame counter (Cedarview) is the high register alone. */
+    setup(false);
+    ops.max_vblank_count = PIPE_FRAME_HIGH_MASK;
+    mock_regs[PIPEBCONF / 4] = PIPEACONF_ENABLE;
+    mock_regs[PIPEBFRAMEHIGH / 4] = 0xff12;
+    commit(next_state(&fbs[0], 1, 0, 0, 640, 360));
+    CHECK(ovl->write_frame == 0xff12);
+    /* A lost load's frames, over the counter's wrap. */
+    mock_lost_writes = 1;
+    commit(next_state(&fbs[1], 1, 0, 0, 640, 360));
+    mock_regs[PIPEBFRAMEHIGH / 4] = 5;
+    commit(next_state(&fbs[0], 1, 0, 0, 640, 360));
+    CHECK(strstr(mock_logged, "frame 5, 243 since the write") != NULL);
+    commit(next_state(NULL, -1, 0, 0, 0, 0));
+    run_work();
+    teardown(false);
 }
 
 /* A show whose load the client's event waits for and which fails
@@ -2816,6 +2937,7 @@ int main(void)
 {
     test_init();
     test_tunnel_creek();
+    test_cedarview();
     test_show();
     test_gem_source();
     test_key_and_colour();

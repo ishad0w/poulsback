@@ -14,7 +14,7 @@ files directly; neither checking nor consuming them requires a generator.
 | `message-size.txt` | 256 | envelope size for every ID |
 | `message-encode.txt` | 696 | fields → envelope bytes |
 | `message-decode.txt` | 925 | envelope bytes → fields |
-| `stream-patch.txt` | 26 | write PTD, context and fence into whole render envelopes |
+| `stream-patch.txt` | 26 | write PTD, context, fence and interim reply flags into whole render envelopes |
 | `ring-grid.txt` | 10,000 | one render envelope at every read/write index pair |
 | `ring-plan.txt` | 512 | complete ring plans and every ring refusal |
 | `ring-sequence.txt` | 92 | chained submissions with the ring contents after each |
@@ -65,7 +65,7 @@ bytes after it are untouched. Field keys by ID:
 
 `decode dir [null] in` → `status [id <fields>]`.
 
-`patch ptd ctx fence in` → `out`; `in` is whole render envelopes (the
+`patch ptd ctx fence burst in` → `out`; `in` is whole render envelopes (the
 validator's output), so there is no refusal.
 
 `grid r w` (with the preceding `@packet`) → `status [pad count final]`.

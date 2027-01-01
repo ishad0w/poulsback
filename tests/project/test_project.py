@@ -304,23 +304,27 @@ class PublicBoundaryTests(unittest.TestCase):
         def change(name, lines='-old\n+new\n', stamp=''):
             return f'--- a/{name}{stamp}\n+++ b/{name}{stamp}\n@@ -1 +1 @@\n{lines}'
 
-        mesa, gma500 = 'src/gallium/mesa/patches/a.patch', 'kernel/linux/6.1/gma500.patch'
+        mesa, linux = 'src/gallium/mesa/patches/a.patch', 'kernel/linux/6.1/a.patch'
         screen = 'src/gallium/mesa/poulsback/poulsback_screen.c'
-        overlay = 'src/gallium/drivers/poulsback/'
+        overlay, gma500 = 'src/gallium/drivers/poulsback/', 'drivers/gpu/drm/gma500/'
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             # The builders themselves say where they put our files.
-            for source in [*ROOT.glob('tools/*.py'), ROOT / 'packaging/tools/mesa.py']:
+            for source in [
+                *ROOT.glob('tools/*.py'),
+                ROOT / 'packaging/tools/mesa.py',
+                ROOT / 'kernel/linux/6.1/sources.lock.json',
+            ]:
                 copy = root / source.relative_to(ROOT)
                 copy.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(source, copy)
-            for name in ('Makefile', screen, 'kernel/engine/poulsback_a.c', mesa, gma500):
+            for name in ('Makefile', screen, 'kernel/engine/poulsback_a.c', mesa, linux):
                 (root / name).parent.mkdir(parents=True, exist_ok=True)
                 (root / name).write_text('')
 
             def judge(patch, text):
                 (root / mesa).write_text(change('src/mesa/main/state.c'))
-                (root / gma500).write_text(change('Makefile') + change('gem.c'))
+                (root / linux).write_text(change('Makefile') + change('drivers/gpu/drm/gem.c'))
                 CHECKER.validate_patches(root)
                 (root / patch).write_text('Description: a change.\n\n' + text)
                 CHECKER.validate_patches(root)
@@ -333,9 +337,9 @@ class PublicBoundaryTests(unittest.TestCase):
                 (mesa, change('src/mesa/main/a.c') + change(overlay + 'uapi/a.h'), overlay),
                 (mesa, change(screen).replace(f'+++ b/{screen}', '+++ /dev/null'), screen),
                 (mesa, f'diff --git a/src/a.c b/{screen}\nrename from src/a.c\n', screen),
-                (gma500, change('gem.c') + change('poulsback_a.c'), 'poulsback_a.c'),
-                (gma500, change('msvdx_proto.h', stamp='\t2026-01-01 00:00:00'), 'msvdx_proto.h'),
-                (gma500, change('kernel/engine/poulsback_a.c'), 'kernel/engine/poulsback_a.c'),
+                (linux, change('Makefile') + change(gma500 + 'gem.c'), gma500 + 'gem.c'),
+                (linux, change(gma500 + 'a.h', stamp='\t2026-01-01 00:00:00'), gma500 + 'a.h'),
+                (linux, change('kernel/engine/poulsback_a.c'), 'kernel/engine/poulsback_a.c'),
             ):
                 with self.subTest(patch=patch, name=name):
                     with self.assertRaisesRegex(ValueError, f'{patch} changes {name}'):
@@ -378,9 +382,11 @@ class PublicBoundaryTests(unittest.TestCase):
             (root / 'MEMORY.md').write_text('# Memory\n')
             (root / 'MAP.md').write_text(
                 '[index](docs/devices/index.md) [metrics](docs/development/device-metrics.md) '
-                '[template](docs/development/adding-a-device.md) [reg](docs/re/register.md)\n'
+                '[template](docs/development/adding-a-device.md) [reg](docs/re/register.md) '
+                '[sgx545](docs/re/register-sgx545.md)\n'
             )
             (root / 'docs/re/register.md').write_text('# Register\n\nHW-BOOT-001\n')
+            (root / 'docs/re/register-sgx545.md').write_text('# SGX545\n\nHW-545-001\n')
             (root / 'docs/devices/index.md').write_text(
                 '# Devices\n\n'
                 '## Device catalog\n\n'
@@ -430,7 +436,7 @@ class PublicBoundaryTests(unittest.TestCase):
                 '| `a=1, b=2` | `0.20261217.39941-1~deb12u1` | N=7 \\| median |\n\n'
                 '## Sleep and power\n\nNot yet measured.\n\n'
                 '## Quirks\n\nNo known quirks.\n\n'
-                '## Verification\n\nHW-BOOT-001.\n'
+                '## Verification\n\nHW-BOOT-001, HW-545-001.\n'
             )
             (root / 'docs/devices/umpc/acme-board-1.md').write_text(valid_page)
             (root / 'docs/development/adding-a-device.md').write_text(

@@ -5,7 +5,9 @@
 #include "poulsback_drv.h"
 #include "poulsback_render.h"
 #include "poulsback_video.h"
+#include "poulsback_gpu_caps.h"
 #include "../../include/uapi/poulsback/poulsback_bo_uapi.h"
+#include "../../include/uapi/poulsback/poulsback_exec_uapi.h"
 #include "xf86_OSproc.h"
 #include "xf86platformBus.h"
 #include "dix.h"
@@ -41,7 +43,7 @@ static const OptionInfoRec options[] = {
 static void Identify(int flags)
 {
     (void)flags;
-    xf86Msg(X_INFO, "%s: driver for poulsback (GMA500/SGX535) KMS devices\n", POULSBACK_NAME);
+    xf86Msg(X_INFO, "%s: driver for poulsback (SGX535 and SGX545) KMS devices\n", POULSBACK_NAME);
 }
 
 static const OptionInfoRec *AvailableOptions(int chipid, int busid)
@@ -85,16 +87,23 @@ static void close_device(struct poulsback *pb)
     free(pb);
 }
 
-/* NULL when the kernel speaks this DDX's buffer uAPI (DISPLAY_INFO refuses another layout or none
- * with EINVAL) and has a CRTC and a connector; else why not. */
-static const char *device_refusal(int fd)
+/* NULL when the kernel runs an engine on a core that this driver knows (poulsback_gpu_caps), speaks
+ * the DDX's buffer uAPI (DISPLAY_INFO refuses another layout or none with EINVAL) and has a CRTC and
+ * a connector; else why not. Sets PB's core and twod. */
+static const char *device_refusal(struct poulsback *pb)
 {
     struct poulsback_display_info info = {.abi = POULSBACK_BO_ABI};
     drmModeResPtr res;
     Bool has_outputs;
-    if (drmIoctl(fd, DRM_IOCTL_PB_DISPLAY_INFO, &info))
+    uint32_t caps;
+    const int unknown = poulsback_gpu_caps(pb->fd, &pb->core, &caps);
+    if (unknown)
+        return unknown == -EOPNOTSUPP ? "this driver cannot draw with its GPU"
+                                      : "its kernel does not name its GPU";
+    pb->twod = (caps & POULSBACK_GPU_CAP_2D) != 0;
+    if (drmIoctl(pb->fd, DRM_IOCTL_PB_DISPLAY_INFO, &info))
         return "its kernel's buffer uAPI is not the one this driver speaks";
-    res = drmModeGetResources(fd);
+    res = drmModeGetResources(pb->fd);
     has_outputs = res && res->count_crtcs > 0 && res->count_connectors > 0;
     drmModeFreeResources(res);
     return has_outputs ? NULL : "it has no display resources";
@@ -297,9 +306,9 @@ void poulsback_pixmap_recycle_bo(struct poulsback *pb, struct poulsback_pixmap *
                     (poulsback_fb_any(priv->fb) || priv->flags ? POULSBACK_BO_HELD_SCANOUT : 0u) |
                     (pb->closing ? POULSBACK_BO_HELD_CLOSING : 0u);
     /* A done fence does not say that the job succeeded: a held job's BO must not be reused. This
-     * reads X's 2D context only. A held Render job's BO can come back while the lost GPU may still
-     * write it, but only after a HOLD, which ends in a reboot; the worst is wrong pixels in a new
-     * pixmap. */
+     * reads X's 2D context only. A held Render job's BO, or any job's on a GPU without a 2D core,
+     * can come back while the lost GPU may still write it, but only after a HOLD, which ends in a
+     * reboot; the worst is wrong pixels in a new pixmap. */
     if (!held && priv->pending && priv->fd >= 0) {
         struct pollfd idle = {.fd = priv->fd, .events = POLLOUT};
         if (poll(&idle, 1, 0) == 1 && (idle.revents & POLLOUT) && !poulsback_exa_jobs_failed(pb))
@@ -729,7 +738,7 @@ static Bool PlatformProbe(DriverPtr drv, int entity, int flags, struct xf86_plat
         strcmp(kernel_driver, POULSBACK_DRIVER_NAME))
         return FALSE;
     pb = xnfcalloc(1, sizeof(*pb));
-    refusal = open_device(pb, dev) ? device_refusal(pb->fd) : strerror(errno);
+    refusal = open_device(pb, dev) ? device_refusal(pb) : strerror(errno);
     if (refusal) {
         xf86Msg(X_WARNING, "%s: not driving %s: %s; the next driver may\n", POULSBACK_NAME,
                 xf86_get_platform_device_attrib(dev, ODEV_ATTRIB_PATH), refusal);

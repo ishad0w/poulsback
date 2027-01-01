@@ -245,8 +245,8 @@ Task mode follows final retained machine control flow:
 - A proven uniform decision keeps parallel mode.
 - A branch whose target is its next instruction adds no retained choice.
 
-The primary task receives this metadata through DOUTU1 bit26; parallel primary
-tasks and SECONDARY tasks leave it clear. PA, phase-maximum TEMP, SA and output
+The primary task receives this metadata through DOUTU1 bit26 (SGX545: bit 1 of the
+task's second word); parallel primary tasks and SECONDARY tasks leave it clear. PA, phase-maximum TEMP, SA and output
 partition budgets remain separate.
 
 Not measured: task grouping and the execution of invalid instances.
@@ -397,7 +397,7 @@ skipped as well.
 
 A linked GLSL program's compile (`report_compile_error`) is refused instead when
 the reason is a resource limit (`poulsback_link_limit`: the instructions,
-registers, constant registers, more than 16 outputs, memory), with the reason in
+registers, constant registers, attributes, more than 16 outputs, memory), with the reason in
 `error_message`, which fails the link.
 
 Any other refusal (a vertex texture form) links,
@@ -478,7 +478,7 @@ The vertex outputs are written in this order:
    which are inside).
 3. A point draw's size follows.
 4. Then a dword for each enabled
-   [user clip plane](../mesa/draw-state.md#user-clip-planes).
+   [user clip plane](../mesa/draw-state.md#user-clip-planes). On SGX545 they come before the size.
 
 ### More than ten varyings
 
@@ -596,13 +596,19 @@ waits for the PDS DMA and ends with `emitvtx.end.freep`.
 packets in `src/raster`. The two users have different words for the same transfer, and
 `enum sgx535_vertex_dma_form` in its header names the form and its differences.
 
+The same builders write the SGX545's programs. `sgx_pds_target[]` in `sgx535_pds_words.h` holds the
+two differences: a program's data alternate between the two banks by rows of two dwords instead of
+eight, so programs are shorter, and a DMA descriptor's line distance lies one bit higher. The task
+words are its own (`sgx545_vertex_task`): the code bank and the address with the temporaries in
+fours over them. A draw without constants still names a program that starts a task.
+
 [The recovered vertex contract](../../re/findings/vertex-fetch-and-output.md)
 owns the field meanings;
 [GPU vertex shading](../mesa/draw-state.md#gpu-vertex-shading) owns draw
 eligibility and BO lifetime.
 
 The vertex encoder emits its instructions through `use_encode.c`, as the fragment
-backend does; only the terminal `emitvtx.end.freep` is its own word.
+backend does.
 
 A draw of the driver's own that passes its inputs through (the load draw, a volume slice, the X
 driver's Render draws and the video draw) takes `sgx535_vertex_passthrough`: one repeated move for
@@ -612,7 +618,9 @@ each sixteen dwords, then that terminal word. The packets in `src/raster` use th
 ## Local memory encoding
 
 `use_encode.c` also assembles the forms of per-instance local memory (the vertex
-IR below carries them; the adapter emits them for indexed arrays, above).
+IR below carries them; the adapter emits them for indexed arrays, above). Each is a
+sequence of instruction records through `sgx535_use_encode`, like every other
+instruction.
 
 The forms:
 
@@ -625,20 +633,17 @@ The forms:
   program that runs its quad's
   [invalid pixels](fragment.md#invalid-instances).
 - `sgx535_use_pipe_base` adds 64 strides per USE pipe to the base once (`limm`,
-  `and` of g17 with #1, `imae`), because the instance number covers 64 instances
-  per pipe.
+  `and` of g17 with the number of pipes less one, `imae`), because the instance
+  number covers 64 instances per pipe.
 - `idf` (the ST path) and `wdf` fence a store before a later load and at the
   program's end.
 
 The address is the base (a temporary or an SA word) plus the stride times the
 instance number plus the byte offset.
 
-Provenance. The words of `imae`, `ldld`, `stld`, `idf` and `wdf` are the ones
-EMGD's GLSL compiler encodes for local memory, field for field, and it also forces
-`bpcache` on every local load and refuses an immediate offset on this core
-revision ([HW-SHADER-016](../../re/register.md#hw-shader-016--local-memory-words));
-none was captured from a device. The per-pipe base is this project's design: EMGD
-addresses one area from a single SA base and has no pipe term.
+Every local load has `bpcache` and none an immediate offset
+([HW-SHADER-016](../../re/register.md#hw-shader-016--local-memory-words)). The base for
+each pipe keeps the pipes' areas apart.
 
 The USE model of the unit tests (`tests/unit/sgx535_use_sim.c`) refuses code that breaks these
 rules, a load without `bpcache` or a missing fence included.
@@ -685,10 +690,10 @@ for one filter pair.
 ### IR operations
 
 The vertex IR also carries one texture read, `SAMPLE` (`sgx535_vertex.h`):
-`smp2d` with an explicit LOD (mode REPLACE) on the sampler's three state words.
-Those words sit in three consecutive SA registers as the fragment stage's
-dependent reads have them, with u and v moved to two consecutive temporaries
-first.
+`smp2d` with an explicit LOD (mode REPLACE) on the sampler's state words, three or
+[four on SGX545](index.md#two-instruction-sets). Those words sit in consecutive SA registers as the
+fragment stage's dependent reads have them, with u and v moved to two consecutive
+temporaries first.
 
 It defines the texel as one packed dword that `UNPACK` reads a byte at a time
 (`unpckf32u8.scale`; the sources of an unpack are PA registers, a texel or a fetched dword).
@@ -744,7 +749,7 @@ An index past the array reads its last unit.
 A read with gradients of its own (`texture2DGradARB` and the like) is one at the LOD
 [made of them](fragment.md#lod-and-level-selection), as in a fragment program.
 
-The sampler's three state words are `SGX535_VERTEX_TEXTURE` constants
+The sampler's state words are `SGX535_VERTEX_TEXTURE` constants
 (`sampler << 2 | word`), appended together so that they are consecutive SA
 registers, the first of them the sample's target. The draw supplies them from
 the textures it captures for the units `poulsback_vertex_shader_samplers` names
@@ -859,7 +864,7 @@ of the unit's `SGX535_VERTEX_TEXTURE` constants, which no read uses any more. A 
 `expand` keeps the read above.
 
 The adapter does not know a texture's format, so it may have filled SA with uniforms, and an RGBA32F
-texture needs nine words more than its first three: a skinned vertex with lights and shadows that
+texture needs three reads' words more than its first: a skinned vertex with lights and shadows that
 reads its bones from one. Such a program is expanded with uniforms read from the draw's copy, as
 those past SA are (`sgx535_vertex_nir_texture_spill`):
 

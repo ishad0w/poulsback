@@ -76,7 +76,8 @@ int fake_load_begin(struct poulsback_context *, struct poulsback_texture_capture
                     struct poulsback_load_plan *);
 uint8_t fake_counter_peek(const struct poulsback_context *);
 uint8_t fake_counter(struct poulsback_context *);
-int fake_draw_shape(struct poulsback_context *, bool, bool, bool, const poulsback_frame_shape **);
+int fake_draw_shape(struct poulsback_context *, bool, bool, bool,
+                    const struct poulsback_frame_shape **);
 int fake_objects_prepare(struct poulsback_context *, bool, bool, bool,
                          struct poulsback_object_plan *);
 bool fake_local_fits(struct poulsback_ws_render *, uint32_t, uint32_t);
@@ -91,7 +92,7 @@ uint64_t fake_frame_sequence(struct poulsback_ws_render *);
 uint64_t fake_open_frame(const struct poulsback_ws_render *);
 int fake_commit(struct poulsback_context *, struct poulsback_texture_capture *,
                 const struct poulsback_load_plan *, const struct poulsback_object_plan *);
-int fake_draw_gpu(struct poulsback_ws_render *, const poulsback_frame_shape *,
+int fake_draw_gpu(struct poulsback_ws_render *, const struct poulsback_frame_shape *,
                   const struct poulsback_frame_gpu_draw *);
 void fake_retried(struct poulsback_ws_render *);
 uint32_t fake_draws(struct poulsback_ws_render *);
@@ -404,7 +405,7 @@ void fake_sequence(struct poulsback_ws_render *r, uint64_t *address, uint32_t *h
     *address = SEQUENCE_VA;
     *handle = 9;
 }
-int fake_draw_gpu(struct poulsback_ws_render *r, const poulsback_frame_shape *shape,
+int fake_draw_gpu(struct poulsback_ws_render *r, const struct poulsback_frame_shape *shape,
                   const struct poulsback_frame_gpu_draw *g)
 {
     (void)r, (void)shape;
@@ -691,9 +692,9 @@ uint8_t fake_counter(struct poulsback_context *c)
     return 0;
 }
 int fake_draw_shape(struct poulsback_context *c, bool solid, bool flat, bool faces,
-                    const poulsback_frame_shape **shape)
+                    const struct poulsback_frame_shape **shape)
 {
-    static poulsback_frame_shape none;
+    static struct poulsback_frame_shape none;
     (void)c, (void)solid, (void)flat, (void)faces;
     *shape = &none;
     return 0;
@@ -857,7 +858,7 @@ static struct poulsback_context *context(nir_shader **nir)
                      .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
     b.shader->info.io_lowered = true;
     const char *refusal = NULL;
-    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, &refusal);
+    struct poulsback_fragment *f = poulsback_fragment_create(SGX_USE_SGX535, b.shader, &refusal);
     CHECK(f && !refusal);
     *nir = b.shader;
     struct poulsback_context *c = calloc(1, sizeof(*c));
@@ -2626,7 +2627,7 @@ static struct poulsback_fragment *colour_fragment(void)
                      .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
     b.shader->info.io_lowered = true;
     const char *refusal = NULL;
-    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, &refusal);
+    struct poulsback_fragment *f = poulsback_fragment_create(SGX_USE_SGX535, b.shader, &refusal);
     ralloc_free(b.shader);
     CHECK(f && !refusal && poulsback_fragment_reads_color(f));
     return f;
@@ -3344,7 +3345,7 @@ static struct poulsback_fragment *box_fragment(bool shared, bool packed)
                      .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
     b.shader->info.io_lowered = true;
     const char *refusal = NULL;
-    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, &refusal);
+    struct poulsback_fragment *f = poulsback_fragment_create(SGX_USE_SGX535, b.shader, &refusal);
     ralloc_free(b.shader);
     CHECK(f && !refusal);
     return f;
@@ -3367,7 +3368,7 @@ static struct poulsback_fragment *crowded_fragment(unsigned units, unsigned vary
                      .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
     b.shader->info.io_lowered = true;
     const char *refusal = NULL;
-    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, &refusal);
+    struct poulsback_fragment *f = poulsback_fragment_create(SGX_USE_SGX535, b.shader, &refusal);
     ralloc_free(b.shader);
     CHECK(f && !refusal);
     return f;
@@ -3401,7 +3402,7 @@ static struct poulsback_fragment *npot_fragment(bool twice)
                      .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
     b.shader->info.io_lowered = true;
     const char *refusal = NULL;
-    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, &refusal);
+    struct poulsback_fragment *f = poulsback_fragment_create(SGX_USE_SGX535, b.shader, &refusal);
     ralloc_free(b.shader);
     CHECK(f && !refusal);
     return f;
@@ -3825,7 +3826,7 @@ static struct poulsback_fragment *meeting_fragment(enum meeting kind)
                      .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
     b.shader->info.io_lowered = true;
     const char *refusal = NULL;
-    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, &refusal);
+    struct poulsback_fragment *f = poulsback_fragment_create(SGX_USE_SGX535, b.shader, &refusal);
     ralloc_free(b.shader);
     CHECK(f && !refusal);
     return f;
@@ -4437,7 +4438,7 @@ static struct poulsback_fragment *scaled_fragment(bool boxed) /* BOXED: times un
                      .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
     b.shader->info.io_lowered = true;
     const char *refusal = NULL;
-    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, &refusal);
+    struct poulsback_fragment *f = poulsback_fragment_create(SGX_USE_SGX535, b.shader, &refusal);
     ralloc_free(b.shader);
     CHECK(f && !refusal);
     return f;
@@ -4460,7 +4461,7 @@ static struct poulsback_fragment *pair_fragment(unsigned location, bool wide)
                      .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
     b.shader->info.io_lowered = true;
     const char *refusal = NULL;
-    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, &refusal);
+    struct poulsback_fragment *f = poulsback_fragment_create(SGX_USE_SGX535, b.shader, &refusal);
     ralloc_free(b.shader);
     CHECK(f && !refusal);
     return f;
@@ -4819,7 +4820,7 @@ static void fold_draws(struct poulsback_context *c)
     struct state *fs = &states[FS];
     memset(&fs->u.fs, 0, sizeof(fs->u.fs));
     fs->u.fs.nir = nir;
-    fs->u.fs.backend = poulsback_fragment_create(nir, &refusal);
+    fs->u.fs.backend = poulsback_fragment_create(SGX_USE_SGX535, nir, &refusal);
     CHECK(fs->u.fs.backend && !refusal);
     fs->u.fs.folds =
         (uint8_t)poulsback_fragment_folds(fs->u.fs.backend, fs->u.fs.nir, fs->u.fs.fold);
@@ -4972,7 +4973,7 @@ static void fold_refused_draws(struct poulsback_context *c)
     struct state *fs = &states[FS];
     memset(&fs->u.fs, 0, sizeof(fs->u.fs));
     fs->u.fs.nir = nir;
-    fs->u.fs.backend = poulsback_fragment_create(nir, &refusal);
+    fs->u.fs.backend = poulsback_fragment_create(SGX_USE_SGX535, nir, &refusal);
     CHECK(fs->u.fs.backend && !refusal);
     fs->u.fs.folds =
         (uint8_t)poulsback_fragment_folds(fs->u.fs.backend, fs->u.fs.nir, fs->u.fs.fold);
@@ -5198,7 +5199,7 @@ static void fold_world_draws(struct poulsback_context *c)
                                       {1, 1}, {0, 0}, {0, 1}, {1, 0}};
     memset(&fs->u.fs, 0, sizeof(fs->u.fs));
     fs->u.fs.nir = nir;
-    fs->u.fs.backend = poulsback_fragment_create(nir, &refusal);
+    fs->u.fs.backend = poulsback_fragment_create(SGX_USE_SGX535, nir, &refusal);
     CHECK(fs->u.fs.backend && !refusal);
     fs->u.fs.folds =
         (uint8_t)poulsback_fragment_folds(fs->u.fs.backend, fs->u.fs.nir, fs->u.fs.fold);
@@ -5315,7 +5316,7 @@ static void unrolled_charge(struct poulsback_context *c)
                      .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
     b.shader->info.io_lowered = true;
     const char *refusal = NULL;
-    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, &refusal);
+    struct poulsback_fragment *f = poulsback_fragment_create(SGX_USE_SGX535, b.shader, &refusal);
     CHECK(f && !refusal && poulsback_fragment_unrolled(f));
     struct poulsback_fragment *saved = states[FS].u.fs.backend;
     states[FS].u.fs.backend = f;
@@ -5408,7 +5409,7 @@ static struct poulsback_fragment *budget_program(unsigned rounds, unsigned loop,
                      .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
     b.shader->info.io_lowered = true;
     const char *refusal = NULL;
-    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, &refusal);
+    struct poulsback_fragment *f = poulsback_fragment_create(SGX_USE_SGX535, b.shader, &refusal);
     CHECK(f && !refusal && !poulsback_fragment_unrolled(f));
     *out = b.shader;
     return f;
@@ -5820,7 +5821,7 @@ static struct poulsback_fragment *guarded_program(bool both, nir_shader **out)
                      .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
     b.shader->info.io_lowered = true;
     const char *refusal = NULL;
-    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, &refusal);
+    struct poulsback_fragment *f = poulsback_fragment_create(SGX_USE_SGX535, b.shader, &refusal);
     CHECK(f && !refusal && poulsback_fragment_guarded(f));
     *out = b.shader;
     return f;

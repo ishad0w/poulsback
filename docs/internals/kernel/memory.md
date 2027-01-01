@@ -70,30 +70,58 @@ the contents of the GPU's BIF cache.
 ### Fixed layout
 
 **Fixed layout (`kernel/memory/poulsback_vm_layout.c`, host-tested).** One layout for
-every file.
+every file. The [core](../../architecture/gpu-cores.md#the-core-profile) sets three things: how many
+code windows there are, where the depth and the 2D class lie, and where the space ends. The table is
+that of SGX535.
 
-The last page of PDS, parameter, depth, general and 2D is never mapped, as EMGD leaves
+The last page of PDS, depth, general and 2D is never mapped, as EMGD leaves
 one at the end of every heap. So an access past a class's last BO faults instead of
 reaching the next range (2D: a wrap onto the scratch page). The 1 MiB scene slot
 likewise keeps its last page unmapped.
+
+Nothing is mapped in the megabyte below the USE code, which a relative branch of SGX545 could reach
+from the first window. The [check](#checked-code) refuses such a branch; the layout holds if it ever
+misses one. A task's start lies up to 2 MiB above a code base: below `0x40480000`, or below
+`0x200000` for a [bank that no task uses](engine.md#bring-up). Neither range maps anything but
+checked code.
 
 | Range | Class | Constraint |
 | --- | --- | --- |
 | `0x20000000`–`0x2FFFEFFF` | PDS programs | MTE PDS pointers are 28-bit offsets from `PDS_EXEC_BASE` |
 | `0x30000000`–`0x33FFFFFF` | device: parameter buffer, kernel objects | TA/3D request base `0x30000000`, 256 MiB window |
-| `0x34000000`–`0x3FFFEFFF` | parameter: background objects | `BGOBJTAG` holds a 24-bit offset in 16-byte units from the 3D request base |
-| `0x40000000`–`0x402FFFFF` | USE code | six 512 KiB windows; window *w* is USE code bank 3 + 2*w* for the vertex data master and 4 + 2*w* for the pixel one, so any code BO serves both; a code BO never crosses a window |
-| `0x48000000`–`0x49FFFFFF` | device: DPM tables | 4 MiB aligned so its page tables can be shared; every file's jobs can reach them, so the engine reloads them when another space's TA starts ([owner change](engine.md#bring-up)) |
+| `0x34000000`–`0x3FEFFFFF` | parameter: background objects | `BGOBJTAG` holds a 24-bit offset in 16-byte units from the 3D request base |
+| `0x40000000`–`0x402FFFFF` | USE code | six 512 KiB windows; window *w* is USE code bank 3 + 2*w* for the vertex data master and 4 + 2*w* for the pixel one, so any code BO serves both; a code BO never crosses a window. A core with fewer [code banks](../../architecture/gpu-cores.md#the-core-profile) has only the first windows |
+| `0x48000000`–`0x49FFFFFF` | device: DPM tables | 4 MiB aligned so its page tables can be shared; the free list's links in them are those of the space whose list is loaded, out of reach of another space's jobs ([owner change](engine.md#bring-up)) |
 | `0x4C000000`–`0x4FFFFFFF` | device: scene buffers | scene in `0x4xxxxxxx` (heap layout policy) |
 | `0x50000000`–`0x5FFFEFFF` | depth | ZLS takes the top four address bits once and 28-bit bases, so a depth buffer stays in one 256 MiB window; a BO takes at most 20 MiB, our own limit, which fits the largest [draw-mask scratch](../mesa/frames.md#draw-mask-across-partial-renders) (2048 × 2048 pixels at 5 bytes) |
 | `0x60000000`–`0xCFFFEFFF` | general | TA and texture pointers are full 32-bit |
-| `0xD0000000`–`0xD0000FFF` | device: 2D scratch page | the file's own page at `TWOD_REQ_BASE`, which ends every 2D job ([HW-2D-004](../../re/register.md)) |
+| `0xD0000000`–`0xD0000FFF` | device: 2D scratch page | the file's own page at `TWOD_REQ_BASE`, which ends every 2D job ([HW-2D-004](../../re/register.md)). Only with a 2D core |
 | `0xD0001000`–`0xDFFFEFFF` | 2D | the 2D core addresses `TWOD_REQ_BASE` + 256 MiB; Mesa's window-system images and the X front live here, and the 3D core renders into them ([HW-ADDR-005](../../re/register.md)) |
 
-Device ranges are never handed to a BO. Everything below `0x20000000` and from
-`0xE0000000` stays unmapped. The 4 MiB at `0x4A000000` belongs to no class either: only the
+**The 2D class is the class of images.** SGX545 has no 2D core, and there images and depth buffers
+share `0xF0000000`–`0xFFFFEFFF`, up to the end of the address space. Its texture unit may lose bits of
+an address and then read elsewhere; an address whose upper bits are ones is the least exposed. On two
+tablets 41.8 million texel reads from `0xF0100000` to `0xFFFF0000` were all right. So were 10.5 million
+from `0x60043000` to `0x64043000`: we have not seen the loss outside the range either, which does not
+prove that it cannot happen there. The planes of a job still lie in one 256 MiB
+window. A client asks for the class and takes the address it gets. Mesa's own images, the X server's
+pixmaps, the targets the VA driver draws into and, without a 2D core, its decoded pictures are of this
+class. A buffer that Mesa imports may be of the general class: it has no such protection, and a job
+that samples it is not refused yet.
+
+Device ranges are never handed to a BO. Everything below `0x20000000` and from the core's end of the
+space stays unmapped, `0xE0000000` on SGX535. The microkernel's code lies at `0xE0000000` on both cores, in
+directories that no file's space uses; on SGX545 no class of a file's space covers `0xE0000000`–`0xEFFFFFFF` either. The 4 MiB at `0x4A000000` belongs to no class either: only the
 video decoder's own directory maps it, for its private RENDEC, command and codec-state pages
 ([video](../video/va-driver.md#command-and-codec-state-storage)).
+
+**Pages below 4 GiB.** Page-table words, directory bases and the overlay's register-image address hold
+32 bits, and SGX, MSVDX and the display fetch with them. Every such page that the driver's own code
+allocates therefore takes `POULSBACK_VM_GFP` (`poulsback_vm_layout.h`); gma500's own pages take
+`GFP_DMA32` or lie under a 32-bit mapping mask, and probe sets a 32-bit DMA mask. On i686 kernel memory is below 4 GiB anyway; on x86_64
+an ordinary page can lie above, and `poulsback_vm_pte` refuses its address with EFAULT. The
+`alloc_page` of the vm, scene, engine, BO and video suites gives a page without the flag an address
+above 4 GiB, so a flag forgotten there fails them; the overlay's suite does not check it.
 
 **The 2D request base.** Probe programs `TWOD_REQ_BASE` from this private SGX VA layout
 after reset; 2D packets and per-file scratch mappings use the same base. The physical
@@ -105,28 +133,52 @@ before taking ownership.
 
 **The check (`kernel/memory/poulsback_code_check.c`, host-tested).** A shader runs with the access of
 its GPU task, so the kernel looks at a client's shader code before the GPU can fetch it. The rule is
-an allow-list over the high word of each 8-byte instruction:
+an allow-list over each 8-byte instruction. Every core has its own, which its
+[profile](../../architecture/gpu-cores.md#the-core-profile) names:
 
 - Arithmetic, texture, load and store instructions pass: their memory accesses go through the
   client's own page tables. A load or store with a reserved address mode, increment or size is
   refused. Stores cannot be refused: indexed local arrays and the loop witness need them.
-- Opcodes 26 and 27 are refused: they are no SGX535 instructions.
 - Of the special instructions (opcode 31) only the forms our compiler and frame programs use pass:
   `ba`, `br`, `nop`, `idf`, `wdf`, `limm`, `pcoeff`, `ptoff`, `atst8`, `depthf`, and `emit` to a
   pixel, to the MTE as state or as a vertex. Each is an exact form: a bit it does not define must be
   zero.
+- Opcodes that the core does not have are refused: 26 and 27 on SGX535.
 
 Every other special form is refused, those our [decoder](../../development/tools.md) cannot name
 included, so a compiler that starts to use one needs a new row here first. For the other
-ordinary opcodes the check looks at the opcode alone: it does not refuse their reserved fields. The high word alone
-decides, so an instruction whose two words come from different writes is still one that was checked.
-`tests/unit/test_code_check.py` holds the table to the decoder.
+ordinary opcodes the check looks at the opcode alone: it does not refuse their reserved fields.
+On SGX535 the high word alone decides, so an instruction whose two words come from different writes is
+still one that was checked. `tests/unit/test_code_check.py` holds both lists to the decoder.
+
+**SGX545** has more to refuse, and the low word decides too:
+
+| Instruction | What passes | Why |
+| --- | --- | --- |
+| `ba`, `phas` | a target below 65,536, counted from the code window's base; `phas` waiting for nothing, with wait 1 or 2, or as the last phase | the field has 18 bits, four windows |
+| `br` | a target inside its own BO, counted from its place there | the same; a BO never crosses a window |
+| Both branches | predicates 0 to 6 | 7 is none of a branch |
+| `idf`, `wdf`, `nop`, `wop`, `emit` to the MTE and to the vertex cache block | the exact low word; counters 0 and 1, partition 0 | what the other bits do is not known |
+| Opcode 26 | the multiply-add `ima32`, with no predicate | the divide by zero and the predicate's place are not known. Opcode 27 stays refused |
+| Sample | one that returns a colour or a comparison | how many registers the others write is not known |
+| Load, store | 8, 16 or 32 bits, linear; a store goes past the data cache | a written line would stay in the cache after the job and could reach the next client's memory, or be read by it |
+| Any that names the special bank | as a destination number 0, the sink. As a source the constants, and of the core's registers the triangle's face and the pipe, one at a time | what a shader can do to the others is not known. A repeat may not run from the constants into them |
+
+The registers of a task are not in this list: no word says how many the task has, and whether the core
+stops a number beyond them is not known.
+
+The check sees shader code only. The TA's control stream, the tasks' PDS programs and the state words of
+an object lie in buffers that the client writes, and the kernel reads none of them. A word that the core
+does not know there, as the shape or the pass type of an object, can stop the TA or the raster: that is a
+loss, which the [recovery](../../architecture/lifetime.md#sgx-recovery) answers on both cores.
 
 **The write (`BO_CODE_WRITE`, `poulsback_bo_code_write_ioctl`).** Each page's part is copied from the
 client into one kernel page of the open file, checked there and stored from there, so what the client
 does to its own memory during the call changes nothing. A part with a refused instruction is not
 stored. Words are stored whole: a GPU task that fetches meanwhile sees an old or a new high word, both
-checked. The kernel page is made at the file's first write and has a lock of its own, so a client
+checked. On SGX545 each instruction is stored whole, by one write of 8 bytes, because an old low word
+beside a new high one could be a branch that nobody checked. That the core also fetches 8 bytes at
+once is an assumption. The kernel page is made at the file's first write and has a lock of its own, so a client
 whose memory is slow to read delays no other.
 
 **Other writers.** The check holds only while nothing else changes the buffer. The CPU has no way but
@@ -141,7 +193,7 @@ out of a CODE BO. Its effect on these writes is not measured.
 | A job's pixels and a shader's stores | the read-only bit in its PTEs, in every address space; not measured |
 | A job's depth and stencil planes and mask scratch, and the counters the kernel writes for a query | `SUBMIT` answers `EINVAL` to a CODE BO listed `WRITE`, which each of them must be |
 | The 2D core | its addresses are offsets from `TWOD_REQ_BASE`, above every CODE BO |
-| The video decoder | takes only BOs of the general class |
+| The video decoder | takes only BOs of the general class and, without a 2D core, of the range of images and depth buffers |
 | The display | reads only, and a CODE BO is no framebuffer or overlay image |
 | What the pages held before | new pages are cleared, and a zero word is an instruction that passes |
 
@@ -170,8 +222,9 @@ the RAM leaves the rest to programs, as these pages stay pinned.
 
 **One file's 2D range.** Window images live in the 2D range, which spans 256 MiB in each file. A file
 maps the buffers it imports there too, so a compositor or an X server can fill its range before the
-budget. Its next creation, 2D view or import then gets `-ENOSPC`. No charge was refused, so
-`bo.refusals` does not count it, and the kernel log has no line for it.
+budget; on SGX545 its depth buffers are in there, too. Its next creation, 2D view or import then
+gets `-ENOSPC`. No charge was refused, so `bo.refusals` does not count it, and the kernel log has no
+line for it.
 
 It is not an all-device memory bound. These stay outside it:
 
@@ -291,11 +344,11 @@ below.
       hold counts as reclaimable, and one a HOLD keeps through its view counts once in the held
       bytes.
     - A parent has at most one live view; a view has no CPU map, export, framebuffer or display pin,
-      and the decoder refuses it (2D class).
+      and the decoder refuses it (2D class of a core with a 2D core).
     - `BO_INFO` reports it with `CPU_WC | VIEW_2D` and announces the feature as
       `POULSBACK_BO_FEATURE_2D_VIEW`.
 - **Why.** The 2D core addresses only `TWOD_REQ_BASE` plus 256 MiB, the 2D class
-  ([requester base](../../hardware/2d.md#requester-base)), and MSVDX targets must be GENERAL
+  ([requester base](../../hardware/2d.md#requester-base)), and MSVDX targets must be GENERAL there
   ([video submission](../video/va-driver.md#submission-and-validation)).
 
     A view lets the 2D core copy a decoded surface into write-back memory without moving the
@@ -459,7 +512,7 @@ Only `BO_CREATE` and the BO's final free use it; scene and DPM pages do not.
     - a pool after a failed WB restore.
 - **Create.** The create first takes pooled pages of its class whose memory cgroup is the
   caller's (the one `__GFP_ACCOUNT` charges) or none, both read under one RCU read
-  section. The colour pool supplies the rest, and only those get `set_pages_array_wc`.
+  section. A kernel without `CONFIG_MEMCG` has none, so every pooled page fits. The colour pool supplies the rest, and only those get `set_pages_array_wc`.
     - If that allocation or attribute call fails, the create fails with `-ENOMEM`. The
       taken pages go back to the pool, where the re-add may evict its oldest pages, or, if
       the pool is being torn down or a WB restore has failed meanwhile, they are restored
@@ -484,8 +537,9 @@ Only `BO_CREATE` and the BO's final free use it; scene and DPM pages do not.
       Their BOs' charges and module leases are already gone, so the first such failure
       takes one module reference that keeps the module from reloading. The shrinker
       reports such a batch as not freed.
-    - In the drain at module exit that reference cannot stop the unload already under way:
-      the pages stay held, unaccounted, while the module goes.
+    - In the driver's unload that reference makes the [module's exit](engine.md#hold-during-an-unload)
+      wait until reboot. In the exit's own drain, after that check, it stops nothing: the pages stay
+      held, unaccounted, while the module goes.
 - **Teardown.** The colour pool's teardown (driver unload, module exit, a
   re-initialisation) first stops the pool taking pages, unregisters its shrinker,
   cancels the age work and drains it. A BO still alive frees later through the WB path.
@@ -565,6 +619,8 @@ its KMS backend's.
 
 Limits:
 
+- Its rows start at multiples of 64 bytes, and its size with them must fit 32 bits; a larger request
+  is refused with `-EINVAL`, on i686 as on x86_64.
 - Its pages exist only while pinned, so every device attach is refused (`-EOPNOTSUPP`)
   and it has no kernel `vmap`.
 - Both its dumb map offset and its dma-buf map go through gma500's own GEM `mmap`, which
@@ -612,8 +668,8 @@ routine's name (rates below):
   at 71 to 95 MB/s; musl (Alpine) copies with `rep movsl` on i386, 23 to 35 MB/s on the Atom Z5xx.
   There a `memcpy` out of a WC mapping is therefore about three times slower on Alpine; on the Z670
   both run at about the same rate.
-- Compilers may expand a copy into `rep movs` on their own. Every i686 product build calls libc's
-  `memcpy` for variable-size copies (`I686_CPU_FLAGS` in
+- Compilers may expand a copy into `rep movs` on their own. Every product build calls libc's
+  `memcpy` for variable-size copies (the CPU flags in
   [`build_targets.py`](../../../tools/build_targets.py)); the `rep movs` left in the DDX and VA
   libraries copy fixed structures of at most 236 bytes, and Mesa's libraries have none
   ([profile](../../development/building.md#the-profile)).
@@ -668,7 +724,8 @@ is chosen:
 - A `GetImage` under 4,096 pixels reads the WC pixmap through fb's `memcpy`: the glibc rate, or on
   the Atom Z5xx a third of it with musl.
 - glReadPixels of depth or stencil reads the WC depth plane per pixel and is never staged; the
-  first CPU map of a tiled depth plane detiles the whole plane.
+  first CPU map of a tiled depth plane detiles the whole plane. On the SGX545 it reads a cached copy
+  of its box, which the map converts from the WC planes per pixel.
 - The kernel copies a cursor image (16 KiB) out of its WC BO with `rep movsl` on each cursor
   change, mode set and ACTIVE 1, about 0.5 to 0.7 ms on the Z5xx ([display](display.md)).
 - 180-degree rotation through the shadow front (Poulsbo, or pipe B) where the 2D core does not turn
@@ -684,19 +741,6 @@ fbcon reads nothing back: the kernel configuration leaves `FRAMEBUFFER_CONSOLE_L
 off, so the console redraws text when it scrolls.
 
 ## Physical source transaction boundary
-
-### gma500's default directory
-
-SGX context 0 (gma500's default directory) stays empty: gma500 allocates one zero-filled
-page for it and nothing writes it later. The page is flushed from the CPU cache once after
-the fill, as the BIF reads directories without snooping. Before installing it, boot reads the raw
-core and revision and leaves the display unbound on any other SGX.
-
-gma500's default directory has no insert or remove function, so display objects and stolen
-memory are reachable only through the display GTT. gma500's MMU code writes two SGX registers:
-context 0's directory base and `BIF_CTRL`. It does so at load, after an SGX power-up or reset
-(`psb_sgx_bases`) and at unload, outside the epoch's foreign transactions, which cover the
-display's registers and the GTT.
 
 ### The source epoch
 

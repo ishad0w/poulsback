@@ -28,20 +28,20 @@ the arithmetic between them.
 The selected Linux EMGD captures show particular emitted profiles (B).
 The [matched source](../sources.md#linux-emgd-18) and
 [fragment-state observations](fragment-state-and-textures.md) identify their
-scope. The project's [scene fixture](../../../tests/unit/test_sgx535_scene.c)
+scope. The project's [frame golden test](../../../tests/unit/test_poulsback_frame_golden.c)
 checks its own encoder (S).
 
 ## Linux: compiled inputs reach the fragment PDS program
 
 A varying's vertex output dimensions and iterator format must agree with its primary-attribute
 allocation. In the project, the PDS setup locates the fragment program and couples the input shape
-with the state and program that consume it. The fixture checks the USE task and iterator words, the
-MTE state words and the section extents.
+with the state and program that consume it. The test pins the USE task and iterator words and the
+MTE state words.
 
 The selected Linux capture shows generic coordinates and primary colour following different paths
 (B).
 
-[Project scene interface](../../../src/raster/sgx535_scene.h) and
+[Frame emitter](../../../src/raster/sgx535_frame_emit.c) and
 [bounded varying transport](../../internals/compiler/index.md#bounded-fragment-transport)
 
 ## Five different numerical responsibilities
@@ -115,8 +115,8 @@ upward ties. [Literal tie proof](#literal-pack-discriminator)
 The selected Linux source links coordinate dimensionality, format and vertex
 output size (B). It can emit an explicit zero TEXFLOAT value. A coordinate
 format selects a different input from the primary-color iterator's mode.
-The [scene fixture](../../../tests/unit/test_sgx535_scene.c)
-checks the driver's linked state, PDS and extents on the host (S).
+The [frame golden test](../../../tests/unit/test_poulsback_frame_golden.c)
+checks the driver's linked state and PDS on the host (S).
 
 Exact scale by 255 followed by nearest-even agrees with exact scale by 255 followed by
 nearest-ties-up for finite binary32 literals in [0, 1]. The tie threshold is `(2*k + 1) / 510` for

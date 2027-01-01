@@ -611,7 +611,10 @@ unknown outcome it keeps what the decoder may still reach in HOLD.
     - a 0 with the bit raised again is a register the bus does not answer, and the reset goes on
       (`s3_unreadable_reset`).
 
-    That last outcome is safe because:
+    All ones from any of these reads, `INTERRUPT_STATUS` included, is the HOLD of a unit that no
+    longer answers (below), not a raised bit.
+
+    The outcome of an unanswered register is safe because:
 
     - the reset and the MMU set-up write every RENDEC register again;
     - S3 compares them after the next picture;
@@ -652,9 +655,30 @@ unknown outcome it keeps what the decoder may still reach in HOLD.
     If the stop is unproved, reset fails and resources stay held.
 
     A drain still showing reads at its 1 ms bound, and a count read after the soft reset, are logged
-    with the raw register and a running count since the device was bound; the reset goes on. The
-    8-bit count can read below zero (`0xf5`), and a drain treats it like any other count. A residual
-    count does not alone refuse this path.
+    with the raw register and a running count since the device was bound; the reset goes on, unless
+    the register reads all ones. The 8-bit count can read below zero (`0xf5`), and a drain treats it
+    like any other count. A residual count does not alone refuse this path.
+
+    **A unit that no longer answers** reads all ones. A load, a reset or a suspend ends at the first
+    such answer, on every chip: HOLD at once, with no further access. The admission of a reload
+    belongs to the picture's check instead: a silence that begins there still gets that check's few
+    bounded writes, then HOLD. The HOLD does not mask the unit's interrupt either, as that would be
+    a write to a unit that is gone. Two answers are not taken for it by themselves: a word of the
+    MTX's RAM, where the port's status decides, and the read-back of the interrupts' clear, where
+    the next register does. A drain on the chips without `reset_pulse` waits to its bound first.
+
+    **A reset by pulses.** Poulsbo, Oak Trail and Tunnel Creek take the soft reset as one write of
+    `0x11110100` to `CONTROL`. For Cedarview's record (`reset_pulse`) the reset first sets bit 27 of
+    `RENDEC_CONTROL1`, which stops the output buffer's decode side, writes `0xFFFFFEFF` to `CONTROL`,
+    reads it back, writes 0, drains once more, and only then writes the core's bit 8 alone. The
+    reset of every unit at once, the motion compensation's bit 21 among them, must find no memory
+    traffic, which could stop the bus and the machine with it. So here each drain waits up to 50 ms,
+    and reads still counted then refuse the step that would follow, be it the writer stop, the pulse
+    or the core's bit: HOLD, with the MMU left paused. An MMU fault whose reads stay in the paused MMU
+    therefore ends in HOLD on this chip, not in a reset. One board has run this order with an idle
+    unit: every drain read 0, and the clocks and `MMU_CONTROL0` came back as `1` and `0x0F000000`.
+    With a decode under way it has not run yet. The four bypass bits of that last word are why the
+    MMU set-up reads it back: the load is refused if one stays set.
 
     Successful reload or checked suspension releases non-HOLD retained owners and advances the reset
     generation. Successful unmap uses the same checked suspension.
@@ -780,9 +804,17 @@ resume and recovery write them from there; module data gets no hash check. The
 firmware's codec mask.
 
 The image checker keeps the text and the data inside their windows. Before the upload the loader
-checks that they fit the RAM banks of the chip. It reads back the uploaded image, starts the MTX at
-the code base and waits up to 100 ms for the signature. All four MMU directory bases are bound and
-invalidated before the upload; the firmware never writes them ([S1](#failures-and-safety)).
+checks that they fit the RAM of the chip's MTX and names both sizes if they do not. The size comes
+from `0x06F0`. On Cedarview it is that of all banks (bits 11:8) but the last, each 4 << bits 19:16
+bytes, and the last one's, 4 << bits 27:24: 69,632 bytes for the `0x0A0C0504` of the boards seen.
+One of them has kept words at both ends of every 4 KiB of that size, and there both regions are the
+same RAM; the image fits, as its text ends below its data. For the older chips only the size of a
+bank is used, 4096 bytes on every board seen, and a region has eight: their other two fields are not
+recorded, and a stricter check must not refuse a chip that works. The loader reads back the uploaded
+image, starts the MTX at the code base and waits up to 100 ms for the signature. On Cedarview the
+image starts, and short clips have been decoded with it ([which](../using/limits.md#cedar-trail)). All
+four MMU directory bases are bound and invalidated before the upload; the firmware never writes them
+([S1](#failures-and-safety)).
 
 ## Developer workflow
 
@@ -833,7 +865,7 @@ ids that lead to the firmware routine and source line:
   three times, 20 µs apart:
 
     ```text
-    MSVDX job timeout: irq=0x... ... pc=<first>/<second>/<third> ...
+    MSVDX job timeout: irq=0x... ... pc=<first>/<second>/<third> ... fence=0x... codec=...
     MSVDX job timeout state: hie=0x... ctl=0x... ctrl0=0x... bank=0x... dir=.../.../.../... rendec=.../... vdc ier=0x... iir=0x... imr=0x... h=.../.../...
     ```
 
@@ -842,6 +874,11 @@ ids that lead to the firmware routine and source line:
     `INT_ENABLE`/`INT_IDENTITY`/`INT_MASK` (bit 19 is the MSVDX route; `0xffffffff` when an Oak
     Trail island is off) and the three to-host words at the read pointer (an unread reply: header,
     fence or panic word, status).
+
+    The fence and the codec at the end of the first line name the picture, also one that waits for
+    its resubmit. The lines of an MMU fault and of a HOLD end the same way. A HOLD with no
+    picture on the unit says `codec=none`: while the next one is prepared, in the reload before it,
+    or after the last one has ended.
 
     MSVDX status pending with the route enabled and unmasked but bit 19 clear in `INT_IDENTITY`
     points to a lost edge rather than a stuck job.
@@ -863,6 +900,18 @@ ids that lead to the firmware routine and source line:
     Omit `:3` for the default eight instructions on either side. The output
     names the enclosing routine, branch targets and the corresponding source
     line in `kernel/video/fw/`.
+
+- **Failed picture (`MSVDX CMD_FAILED`).** After the message count and the rings, the line gives
+  the unit after the state check, which has switched every clock on: `clk` (the clocks, `0x7f`
+  with all on), `mmu` (the MMU's status), `mreq` (memory requests in flight) and `en` (the MTX's
+  enable word). `0xffffffff` is a word that was not read, or a unit that no longer answers;
+  nothing is read behind the first one. Further messages of a picture that ended in CMD_FAILED may
+  fail, too, and are no new fault. Each interrupt says them in one line, with their number and the
+  bits of all their statuses in `irq`:
+
+    ```text
+    MSVDX CMD_FAILED fence=0x... irq=0x..., 8 more of this picture
+    ```
 
 - **Firmware panic (`wait site=N`).** When a bounded hardware wait expires
   (`reason=7`, `MSVDX_PANIC_REASON_TIMEOUT`), `video_log_panic` prints the

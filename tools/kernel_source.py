@@ -38,8 +38,8 @@ def series_directory(series=SERIES, root=ROOT):
 
 
 SOURCE_DIRECTORY = series_directory()
-# The lock keys that name a series' configuration files: the result, the base and the fragments
-# in merge order.
+# The lock keys that name a series' configuration files: the result (on x86_64 only where it is packaged), the base and the
+# fragments in merge order.
 CONFIG_INPUTS = ("config", "config_base", "config_common", "config_fragment")
 GMA500 = Path("drivers/gpu/drm/gma500")
 # Every kernel and module build's make prefix and environment.
@@ -119,13 +119,29 @@ def verify_signature(archive, signature, public_key, fingerprint, output):
         raise ValueError("Upstream Linux signature verification failed")
 
 
-def apply_patch(path, tree, logfile):
+def load_lock(directory=SOURCE_DIRECTORY, arch="i686"):
+    """The series' lock for ARCH. Its configuration and stack policy keys are i686's, the released
+    architecture; its `x86_64` holds the ones that differ there and the patch of Linux itself. Only
+    the series with an x86_64 package has a checked-in result (`config`) for it."""
+    lock = json.loads((directory / "sources.lock.json").read_text())
+    x86_64 = lock.pop("x86_64")
+    if arch == "x86_64":
+        del lock["config"]  # i686's
+        lock.update(x86_64)
+    return lock
+
+
+def patch_linux(linux, directory, lock, logfile):
+    """The LOCK's patch of Linux outside gma500, which only x86_64 has, applied to the tree LINUX."""
+    if "linux_patch" not in lock:
+        return
+    path = directory / lock["linux_patch"]
     command = ["patch", "--batch", "--forward", "--fuzz=0", "-p1", "-i", str(path)]
     with logfile.open("w") as log:
         for options in (["--dry-run"], []):
             result = subprocess.run(
                 [*command, *options],
-                cwd=tree,
+                cwd=linux,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -134,10 +150,6 @@ def apply_patch(path, tree, logfile):
             log.write(result.stdout)
             if result.returncode or re.search(r"\boffset\b", result.stdout):
                 raise ValueError(f"Patch requires review: {logfile}")
-
-
-def load_lock(directory=SOURCE_DIRECTORY):
-    return json.loads((directory / "sources.lock.json").read_text())
 
 
 def verified_archive(inputs, output, directory=SOURCE_DIRECTORY):

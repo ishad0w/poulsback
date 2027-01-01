@@ -10,36 +10,38 @@ register and event meanings shared with the host engine are in the
 
 ## Tools
 
+`--core` names the core a program is for; `tools/sgx_isa.py` holds what differs between the cores.
+
 | Tool | What it does |
 | --- | --- |
-| `tools/usse535_assemble.py` | Turns USSE mnemonics into little-endian instruction pairs |
-| `tools/usse535_decode.py` | Prints the canonical listing. It decodes more than the assembler takes back: only the subset below reassembles |
-| `tools/pds535_assemble.py` | Writes a PDS program's data words, then its code words |
-| `tools/pds535_decode.py` | Decoder and route model, imported by the assembler and `tools/check-mk.py` (no command line) |
+| `tools/usse_assemble.py` | Turns USSE mnemonics into little-endian instruction pairs |
+| `tools/usse_decode.py` | Prints the canonical listing. It decodes more than the assembler takes back: only the subset below reassembles |
+| `tools/pds_assemble.py` | Writes a PDS program's data words, then its code words |
+| `tools/pds_decode.py` | Decoder and route model, imported by the assembler and `tools/check-mk.py` (no command line) |
 
 Assemble a USSE source (`--base N` is the first instruction index):
 
 ```sh
-python3 -I -B tools/usse535_assemble.py task.use task.bin
+python3 -I -B tools/usse_assemble.py --core sgx535 task.use task.bin
 ```
 
 List a USSE binary (it takes `--base N` too; `--stats` prints only coverage statistics):
 
 ```sh
-python3 -I -B tools/usse535_decode.py task.bin
+python3 -I -B tools/usse_decode.py --core sgx535 task.bin
 ```
 
 Assemble a PDS source:
 
 ```sh
-python3 -I -B tools/pds535_assemble.py prog.pds prog.bin
+python3 -I -B tools/pds_assemble.py --core sgx535 prog.pds prog.bin
 ```
 
 `tools/check-mk.py` fills the placeholders the sources leave open (`{target}`,
 `{secondary_pds}`, `{primary2_pds}`, `{secondary_input}`) and builds the resident
 pages ([workflow](microkernel.md#developer-workflow)).
 
-`tests/unit/test_usse535_roundtrip.py` compares both USSE tools with the compiler's
+`tests/unit/test_usse_roundtrip.py` compares both USSE tools with the compiler's
 encoder; a decoded line in the subset below assembles back to the same words.
 
 ## USSE syntax
@@ -333,13 +335,108 @@ It acknowledges the events it owns in `HOST_CLEAR` (`0x134`):
 
 ### Mutex
 
-The core has one hardware mutex; taking it twice without a release stalls the task for good. The
-resident MK takes no lock.
+The SGX535 has one hardware mutex, the SGX545 eight; taking one twice without a release stalls the
+task for good. The SGX535's resident MK takes none, the SGX545's takes
+[number 0 for every event task](microkernel.md#one-event-task-at-a-time).
+
+## SGX545 instructions
+
+`--core sgx545` selects the SGX545. Many instructions are the same words as on the SGX535; this section
+lists the differences the tools know: the place and meaning of the bits in an instruction's two words,
+and of the words in a PDS program.
+
+The driver's programs run on an SGX545, on a Fujitsu STYLISTIC Q552:
+
+- The [microkernel's image](microkernel.md#the-sgx545s-image), with 32-bit and 64-bit kernels: its
+  `lock` and `release`, scenes from the kick over the TA's end to the raster's two end events, and the
+  register steps of split scenes. The path that gives up a wait (`act_abort`) has not run.
+- The shader compiler's programs. [Its page](../internals/compiler/index.md#two-instruction-sets) says
+  which results were compared there and which were not. `fmad16` in its plain form gave the right
+  results, too.
+
+A form below that no program of the driver uses has not run on a board.
+
+| Subject | SGX545 | SGX535 |
+| --- | --- | --- |
+| Branch target | 18 bits; `.syncend` takes an odd one too | 12 bits; even with `.syncend` |
+| Program start | `phas` in front of every program | none |
+| Data cache bits of loads and stores | word 1 bit 1 bypasses, bit 19 forces a line fill | the other way round |
+| `.nosched` | also in tests, bitwise instructions, samples, stores, increments and control instructions | fewer instructions |
+| `.sat` of a test | 16-bit operations | 8-bit operations |
+| Float repeat | at most 4, a step bit for each source, no write mask | at most 16, or a write mask |
+| Opcode 3 | `fmaxmin` = max(min(s0, s2), s1), `fminmax` = min(max(s0, s1), s2) | `fmin`, `fmax` of two sources |
+| F16 operands under `.fmtsel` | numbered by halves: 1 is `r0.f16.hi` | not decoded |
+| `fddp`, `fddpc` | three sources | two sources |
+| Local-mode load or store with an immediate offset | needs no increment | needs one |
+| Mutexes | 8: `lock #n`, `release #n` | 1 |
+| Output partition step | 0 to 5 | 0 to 3 |
+| PDS data | rows of 2 words: `ds0[n]` is word `(n >> 1) × 4 + (n & 1)`, `ds1[n]` two words on | rows of 8 |
+
+An SGX535 `fmin` or `fmax` is a valid SGX545 word with another meaning, and so is a load or store
+with a cache bit: never carry assembled words from one core to the other.
+
+`phas[.end][.waitN][.rateN][.serial] #next, #temporaries` opens a phase and describes the next one:
+
+| Part | Meaning |
+| --- | --- |
+| `#next`, `#temporaries` | its first instruction and its temporaries, a multiple of four |
+| `.wait1`, `.wait2`, `.wait7` | it waits for the pixel test or for the culling of vertices; 7: there is none |
+| `.rate1`, `.rate2` | it runs where selected or per sample; without: per pixel |
+| `.serial` | its instances run one after the other |
+| `.end` | the phase that this word **opens** ends here |
+
+A program of one phase, and the last phase of any other, starts with `phas.wait7 #0, #0`. With
+`.end` in it the program would stop at its first instruction. The temporaries of the first phase come
+from the task's PDS words. The padding form of `fmad` does not exist on this core.
+
+### SGX545 PDS programs
+
+The instruction words are the SGX535's. The assembler takes only what programs for this chip use:
+`movs`, `movsa`, `mov32`, `add`, `mul`, `and`, `or`, `xor`, `not`, `shl`, `shr`, `tstz`, `bra`,
+`halt` and `alum`, with the conditions `p0` and `if0`. The words sent to the
+[output ports](#output-ports) differ, so the task words of the
+[event data master contract](#event-data-master-contract) do not hold for the SGX545. Its inputs do as
+far as they were seen: `IR1` is `0x100` for a host kick and `0x10` for a raster's pixel end. A TA's end
+started a task, too, and so did 3D memory free, with `IR1` = `0x02400000`: bit 22 as on the SGX535
+and bit 25, whose meaning is not known and which the MK does not read.
+
+### SGX545 forms without a known program
+
+The decoder also names these forms. They were read from the code with which the vendor's shipped
+driver builds its instructions (class B). No program we know of contains them, so each needs a board
+test before a driver uses it:
+
+- `fmsa`, `fsqrt`, `fsin`, `fcos`
+- `fmad16` with a repeat or a choice of halves (`.ll`, `.hh`, `.f32`)
+- `efo` (two products and two sums), `fdual` (two operations in one word)
+- sample compares, raw samples and sample information
+- rounding in a pack (`.round`, `.down`, `.up`, `.zero`)
+- `barrier`
+
+These points are open:
+
+| Form | Open |
+| --- | --- |
+| `fmsa` | the operation, probably s0² + s1 × s2 |
+| `fmad16` | which number means the low half twice (`.ll`), the high half twice (`.hh`) and F32 (`.f32`) |
+| `fmaxmin`, `fminmax` | the result when two or all of three different sources are a NaN. With one NaN each step takes the number, and the compiler's form, with one register for two sources, is [known](../internals/compiler/index.md#two-instruction-sets) |
+| `fsin`, `fcos` | turns or radians |
+| `idiv` | the remainder and a division by zero; it divides src1 by src2 |
+| `ima32`, `idiv` | where a predicate stands: the decoder refuses one |
+| `.fmtsel` | how the halves of internal registers are numbered: the decoder refuses them |
+| `barrier` | what it waits for |
+
+The decoder refuses the short form of a load (word 1 bit 22). `idiv` and the phases with a rate are
+known only from the code that builds programs, not from a finished one.
+
+[test_sgx545_isa.py](../../tests/unit/test_sgx545_isa.py) holds words for each of these facts,
+written out field by field. It marks the forms without a known program.
 
 ## How we know this
 
 The instruction encodings were learned from programs captured on our boards and from the study of
-vendor material. The forms the microkernel uses run on our devices.
+vendor material. The forms the microkernel uses run on our devices;
+[SGX545 instructions](#sgx545-instructions) says what runs on that core.
 
 [Code-bank and entry units](../re/register.md#use-banks-and-pds-addressing)
 and [event data-master assembly](../re/register.md#hw-mk-001).

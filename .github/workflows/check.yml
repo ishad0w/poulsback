@@ -47,7 +47,7 @@ jobs:
         id: image
         with:
           path: build/ci/check-image.tar
-          key: check-image-${{ hashFiles('tools/ci/check-image.sh') }}
+          key: check-image-i686-${{ hashFiles('tools/ci/check-image.sh') }}
       - name: Build the check image
         if: steps.image.outputs.cache-hit != 'true'
         run: |

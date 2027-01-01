@@ -10,21 +10,28 @@ import struct
 import subprocess
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+import build_targets  # noqa: E402
 
 EXPECTED_ABICLASS = "X.Org Video Driver"
 EXPECTED_MODCLASS = "X.Org Video Driver"
 
 
-def read_elf32_sections(data):
-    if data[:6] != b"\x7fELF\x01\x01":
-        raise ValueError("Not a little-endian 32-bit ELF binary")
-    e_shoff, _, _, _, _, e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(
-        "<IIHHHHHH", data, 32
-    )
+# By ELF class: the rest of the ELF header from e_shoff and its place, a section header, the start
+# of the server's XF86ModuleData and its XF86ModuleVersionInfo.
+LAYOUTS = {
+    32: ("<IIHHHHHH", 32, "<IIIIIIIIII", "<III", "<IIIIIBBHIII"),
+    64: ("<QIHHHHHH", 40, "<IIQQQQIIQQ", "<QQQ", "<QQIIIBBHQI4xQ"),
+}
+
+
+def read_elf_sections(data, elf_class):
+    header, place, section, _, _ = LAYOUTS[elf_class]
+    e_shoff, _, _, _, _, e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(header, data, place)
     sections = []
     for i in range(e_shnum):
         off = e_shoff + i * e_shentsize
-        sh = struct.unpack_from("<IIIIIIIIII", data, off)
+        sh = struct.unpack_from(section, data, off)
         sections.append(
             {
                 "name_off": sh[0],
@@ -73,11 +80,13 @@ def find_symbol_vaddr(path, sym_name):
 
 
 def read_module_data(path):
+    elf_class = build_targets.check_elf(path, build_targets.target_name())["elf_class"]
+    _, _, _, module_data, version_info = LAYOUTS[elf_class]
     data = path.read_bytes()
-    sections = read_elf32_sections(data)
+    sections = read_elf_sections(data, elf_class)
     md_vaddr = find_symbol_vaddr(path, "poulsbackModuleData")
     md_off = vaddr_to_offset(sections, md_vaddr)
-    vers_ptr, setup_ptr, _teardown_ptr = struct.unpack_from("<III", data, md_off)
+    vers_ptr, setup_ptr, _teardown_ptr = struct.unpack_from(module_data, data, md_off)
     if vers_ptr == 0 or setup_ptr == 0:
         raise ValueError("poulsbackModuleData has NULL vers or setup pointer")
     vers_off = vaddr_to_offset(sections, vers_ptr)
@@ -93,7 +102,7 @@ def read_module_data(path):
         abiclass_p,
         abiversion,
         modclass_p,
-    ) = struct.unpack_from("<IIIII BBH III", data, vers_off)
+    ) = struct.unpack_from(version_info, data, vers_off)
     return {
         "modname": read_cstring(data, sections, modname_p),
         "vendor": read_cstring(data, sections, vendor_p),
@@ -176,8 +185,8 @@ def main():
 
     provided = sdk_exported_syms(args.sdk_dir)
     search_dirs = [
-        Path("/lib/i386-linux-gnu"),
-        Path("/usr/lib/i386-linux-gnu"),
+        Path("/") / build_targets.target().libdir,
+        Path("/usr") / build_targets.target().libdir,
         Path("/lib"),
         Path("/usr/lib"),
     ]

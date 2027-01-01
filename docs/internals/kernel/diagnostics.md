@@ -47,8 +47,9 @@ A refused request is wrapped in `POULSBACK_REFUSE()` instead. The main groups ar
 
 It logs the same record, only while the `submit` category is set, so the product's
 default (0) logs no refusal. A refused shader instruction has one more line under the same category and
-limit: the buffer's handle, the byte offset, both words and whether it is a special form outside the
-list, a load or store with a reserved mode or no SGX535 instruction. `tools/usse535_decode.py` names the words. No category turns the check off.
+limit: the buffer's handle, the byte offset and both words. `tools/usse_decode.py --core sgx535`, or
+`--core sgx545`, names them, and [checked code](memory.md#checked-code) says what each core lets
+through. No category turns the check off.
 
 Builds without Kbuild, including host tests that compile kernel sources directly, use
 the plain error value for both. A record names where an error was produced; it does not
@@ -163,21 +164,22 @@ The lines are:
 
 | Line | Fields |
 | --- | --- |
-| `jobs`, `oom_resumes`, `zls_raised`, `ta_pages`, `max` | 3D jobs completed, raster-only ones included; TA out-of-memory resumes into the ZLS reserve; whether ZLS is raised now; the parameter pages (`DPM_PAGE_STATUS` bits 31:16 at TA finished) of the last TA pass that the host ended, and the most any of those took. TA passes the microkernel ends, the default route, do not update them |
+| `jobs`, `oom_resumes`, `zls_raised`, `ta_pages`, `max` | 3D jobs completed, raster-only ones included; TA out-of-memory resumes into the ZLS reserve; whether ZLS is raised now, or on SGX545 the global list's limit moved; the parameter pages (`DPM_PAGE_STATUS` bits 31:16 at TA finished) of the last TA pass that the host ended, and the most any of those took. TA passes the microkernel ends, the default route, do not update them |
 | `partials` to `nostore_partials` | Partial renders and split scenes, [field by field](#the-partials-line) |
-| `cpu_us_per_job submit`, `run`, `raster`, `(submits N)` | Mean kernel CPU µs in `SUBMIT` (per submit), in the host's TA starts (the start work item or `run_job`) and in the raster work item (both per completed 3D job; a raster the microkernel starts adds nothing); the submit count |
+| `cpu_us_per_job submit`, `run`, `raster`, `(submits N)` | Mean kernel CPU µs in `SUBMIT` (per submit), in the host's TA starts (the start work item or `run_job`) and in its raster starts (at once, and in the raster work item; both per completed 3D job; a raster the microkernel starts adds nothing); the submit count |
 | `submit_us_per_job begin`, `resolve`, `build`, `push`, `bos_per_job` | The `SUBMIT` mean split by phase, in µs per submit: the argument checks, the scene size and the job with its context (on the first call also the engine's bring-up); the BO lists, their resolve and the query checks; the register tables and the kernel's programs; the push (reservations, dependencies, queueing). Then the mean count of BOs a `SUBMIT` listed |
 | `twod jobs`, `submits`, `words`, `irqs`, `busy_waits`, `cpu_us_per_job submit`, `run` | 2D jobs completed and `SUBMIT_2D` calls; words fed to the slave port; bit-27 events and completions whose count was reached while the core was still busy, both only for jobs the host feeds (for the microkernel's see [`poulsback_mk`](../../hardware/microkernel.md#debugfs)); mean kernel CPU µs per `SUBMIT_2D`, and in starting and feeding (the feeding work item or `run_job`) per completed 2D job |
 | `polls` | The register waits, [field by field](#the-polls-line) |
 | `state`, `error`, `bringup_us`, `irqs` | `ready`, `recovering` (an [SGX recovery](execution.md#recovery) between its loss and its end) or `wedged`; the first error (the cause; later ioctls and jobs fail with `-EIO`, [the loss](execution.md#the-loss)); the bring-up time; engine interrupts handled |
 | `recovery` | [SGX recovery](execution.md#recovery), [field by field](#the-recovery-lines) |
-| `power off`, `downs`, `wakes`, `kept_on`, `wake_us avg`, `max`, `idle_off_ms` | [Idle power-down](engine.md#p3-engine): 1 while the SGX is powered down (then the file ends after `dpm_reloads`: the lines below it read registers); power-downs and wakes; power-downs an idle readout refused; the wake time, from power-up to programmed; the delay in effect (0: never) |
+| `power off`, `downs`, `wakes`, `kept_on`, `wake_us avg`, `max`, `idle_off_ms` | [Idle power-down](engine.md#p3-engine): 1 while the SGX is powered down (then the file ends after `dpm_lists`: the lines below it read registers); power-downs and wakes; power-downs an idle readout refused; the wake time, from power-up to programmed; the delay in effect (0: never) |
 | `lost` | What the loss holds, [field by field](#the-lost-line) |
 | `last_event`, `fault … at …` | The last two event status words; BIF fault status and address, set by a fault (0 before) |
 | `fault_cause` | Only after a fault: [its cause in words](../../hardware/memory.md#fault-causes), from the status alone |
 | `mk_protect_faults` | BIF faults inside the microkernel's address window: the page protection refused a requester |
+| `faults`, `irqs_missed` | BIF faults since the engine started; events that raised no interrupt and that a job's timeout, or for the microkernel's event a look before it, served ([a core without a fault event](execution.md#a-core-without-a-fault-event)) |
 | `root` | The scene root's CPU clears, [field by field](#the-root-line) |
-| `dpm_reloads`, `max_ns` | Software state, printed also while powered down. DPM table reloads at an [owner change](engine.md#bring-up) (a TA of another address space than the 3D jobs since the last load) and the longest in ns, from the table zeroing to the DPM program's end |
+| `dpm_lists switched`, `max_ns`, `made`, `max_ns`, `shown_again`, `taken`, `broken`, `late` | Software state, printed also while powered down. The free lists at an [owner change](engine.md#bring-up): lists loaded as their space left them, lists made anew (each space's first TA is one), and the longest of each in ns; lists that a raster-only job of another space had put out of reach and that were only mapped again; lists that were left with pages missing; lists whose last two pages did not name each other or, which only a build with `POULSBACK_SELFCHECK` looks for, whose links did not lead through all pages; lists whose last link reached memory only after a wait |
 | `overlap twod_in_raster`, `ta_beside_3d`, `ta_deferred`, `base1` | 2D jobs the host started while a 3D job ran (in its raster pass; one the microkernel starts right after another is not counted); TA passes started beside another job's raster pass; TA starts beside a raster put back because the 3D's USSE did not drain within 100 ms, each started alone later ([TA start](engine.md#job-starts-and-register-waits)); `DIR_LIST_BASE1`, the last 2D job's directory |
 | `bank0`, `base0`, `base15`, `directory` | `BANK0` routing, the directory bases of slots 0 and 15, the kernel directory's physical address |
 | `host_enable`, `event` | `HOST_ENABLE` and `HOST_ENABLE2`; `EVENT_STATUS` and `EVENT_STATUS2` |
@@ -187,7 +189,7 @@ The lines are:
 | `core_id`, `revision` | Live SGX `CORE_ID` and `CORE_REVISION`, read with the request-base dump; bring-up admits only the supported identity |
 | `req twod`, `ta`, `3d`, `pds` | 2D, TA and 3D request bases and `PDS_EXEC_BASE` |
 | `twod blit_status`, `socif` | The 2D core's `BLIT_STATUS` (completed count, busy bit 24) and `SOCIF` (free slave-port slots) |
-| `use dms`, `dm_slot`, `serv_pixel`, `pds`, `use_moe` | `DMS_CTRL`, both pipes' task-slot and pixel-queue registers, the PDS status and the `USE_MOE` register |
+| `use dms`, `dm_slot`, `serv_pixel`, `pds`, `use_moe` | `DMS_CTRL`, every pipe's task-slot register, then every pipe's pixel-queue register (two pipes on SGX535, four on SGX545), the PDS status and the `USE_MOE` register |
 
 ### The `partials` line
 
@@ -196,7 +198,7 @@ The lines are:
 | `partials` | Partial renders |
 | `spm` | The split's current phase (0 outside a split, so 0 after a finished partial render) |
 | `requesting`, `pages` | The DPM requester word read at the last out of memory that the split code handled (also one that only stepped the TE); the parameter pages still in use after the last split render |
-| `te_steps`, `both`, `moves`, `wholes`, `idles`, `finds`, `reissues` | The [partial-render](engine.md#out-of-memory) route counters |
+| `te_steps`, `both`, `moves`, `wholes`, `idles`, `finds`, `reissues`, `globals` | The [partial-render](engine.md#out-of-memory) route counters; on SGX545 `te_steps` counts the [raises of the limit](engine.md#the-limit-on-sgx545), and `globals`, 0 on SGX535, how often [that of the global list went down](engine.md#the-limit-on-sgx545) before a split |
 | `mask_partials` | The partial renders of jobs whose draws cut the draw mask |
 | `mask_noscratch` | Those of them without the mask scratch, whose later renders lose the mask ([the draw mask](engine.md#the-draw-mask-across-partial-renders)) |
 | `nostore_partials` | The partial renders of jobs whose own `ZLSCTL` has no store bit, which store their planes only for the split |
@@ -217,6 +219,8 @@ are wall time, including any interrupt taken meanwhile.
 | `tpc_flush count`, `late`, `max_ns` | The TPC flush of a TA the host ends (the microkernel does its own, not counted here): written at TA finished, waited for in `ta_end_work` (or the split's TA end) with IRQs on; the waits, those its first read did not end, the longest in ns |
 | `usse_drain count`, `slept`, `max_ns` | The USSE drains before a TA beside a raster (the 3D's DMS stays disabled meanwhile; one per TA started beside a 3D job, also before its raster starts): the waits, those past the spin, the longest in ns |
 | `dpm_load count`, `slept`, `max_ns` | The DPM free-list loads: the waits, those past the spin, the longest in ns |
+| `rasters_now`, `rest`, `later ta`, `split`, `busy`, `table`, `mk`, `turn` | The host's rasters started [under the lock of their event](engine.md#raster-start); those of them whose program the raster work item finished; those left to it whole, by reason (`turn`: a raster-only job whose start would turn the links) |
+| `raster_late count`, `max_us` | Only on a core whose raster can work on after its events (SGX545): how many did, and the longest in µs; 100 is the wait's limit |
 
 ### The `recovery` lines
 
@@ -239,7 +243,7 @@ are wall time, including any interrupt taken meanwhile.
 | `ceilings` | The losses a HOLD took because they would have held more |
 
 Then one `recovery drain N stat … addr …` line per drained fault (the first eight), and after a
-recovery `recovery regs` with the registers read at the reset's start.
+recovery `recovery regs` with the registers read at the reset's start, each by its offset on this core.
 
 ### The `lost` line
 
@@ -414,7 +418,7 @@ carries it.
 | `run` | The scheduler hands the job to the engine (`run_job`): its dependencies are met | 0 |
 | `ta_start` | After the TA kick is written (host) or sent in the ring (`EXEC_TA3D`, `ARM_NEXT_3D`); for a chained job, when the host installs it | Route: 0 host, 1 MK, 2 MK beside the raster before it, 3 MK at that raster's completion |
 | `ta_end` | The host's `TA_FINISHED` interrupt; the host seeing the MK's hand-off | Route: 0 host, 1 MK, 2 MK seen only with the job's completion |
-| `raster_start` | After a host raster kick (`engine_raster_work`). The MK's raster starts at its hand-off (`ta_end` route 1 or 2) or at the raster before it; a scene [rendered whole](engine.md#whole-scene-route) has none | 0 |
+| `raster_start` | After a host raster kick. The MK's raster starts at its hand-off (`ta_end` route 1 or 2) or at the raster before it; a scene [rendered whole](engine.md#whole-scene-route) has none | 0 |
 | `raster_end` | The job's done fence signals: its raster completed | 1 for a raster-only job |
 | `chain_arm` | `CHAIN_TA3D` sent ([job chain](../../hardware/microkernel.md#job-chain)) | The `r3d_done_seq` it starts at, low 16 bits |
 | `twod_start` | A 2D job becomes the running one: host-fed, sent to the MK, or started by the MK at the completion before it | Route: 0 host, 1 MK, 3 MK at the completion before |
@@ -448,7 +452,7 @@ recovery until the module is unloaded. A loss of the video decoder leaves none.
 
 **Cost.** Nothing runs before a loss: there is no code in `SUBMIT`, in a job's completion or in
 the interrupt's normal path. A loss copies a fixed set of words into static memory under the
-engine IRQ lock, with eight register reads and no write, allocation or wait. The recovery and the
+engine IRQ lock, with eight register reads (28 on SGX545) and no write, allocation or wait. The recovery and the
 HOLD decide as they would without it.
 
 **When a record is taken.** At the loss, while the jobs are still in the engine's slots. Reports
@@ -465,7 +469,7 @@ loaded), then per record:
 | `fault_cause` | After a BIF fault only: [the cause in words](../../hardware/memory.md#fault-causes) |
 | `last_event` | The last two event status words the interrupt read |
 | `mk` | The microkernel's `act_abort` word (0: no abort) and `ta3d_jobs` count |
-| `regs` | `offset=value`: `BANK0` (`c78`), the TE's and the ISP's region bases (`21c`, `408`), the DPM's free list, page and global status (`700`, `724`, `72c`), `EVENT_STATUS` and `EVENT_STATUS2`. Missing when `off` is 1: no register is read then |
+| `regs` | `offset=value`: `BANK0` (`c78`), the TE's and the ISP's region bases (`21c`, `408`), the DPM's free list, page and global status (`700`, `724`, `72c`), `EVENT_STATUS` and `EVENT_STATUS2` (on SGX545 bit 6 of the latter says that a raster made no progress, bit 7 that a TA made none). Missing when `off` is 1: no register is read then. SGX545 adds [its own](#the-sgx545s-registers) |
 | `job` | One line per job on the GPU or due to start, below |
 
 `outcome` is `recovering` until the reset ends, then `recovered` or `held`. A loss that goes
@@ -492,12 +496,26 @@ the chained one. Then:
 
 The dump holds GPU virtual addresses (the fault address, job buffers) but no physical address, shader code, buffer content or process name.
 
+### The SGX545's registers
+
+On SGX545 the `regs` line goes on with registers that move while a pass works. The values are those of
+one moment; the busy tasks and `EVENT_STATUS2` say which unit stands:
+
+| Registers | Meaning |
+| --- | --- |
+| `b80`, `b84` | The task slots of the third and the fourth USE pipe: `aaaaaaaa` with none busy. The first two pipes' stand in the [recovery's](#the-recovery-lines) `aa4` and `aa8` |
+| `b0c`, `b18`, `b88`, `b94` | Pixel tasks, one register a pipe: bit 16 set with none busy, bits 15:0 count those that ended |
+| `b10`, `b1c`, `b8c`, `b98` | Vertex tasks, the same |
+| `b14`, `b20` | Event tasks of the first two pipes, the same |
+| `308`, `30c`, `438`, `444`, `448` | They change while a raster gets on |
+| `2a0`, `2a4`, `304` | They change while a TA gets on |
+
 ## Build from current sources
 
 This section points to the kernel module build. Follow
 [building](../../development/building.md#kernel-dependencies). The Linux dependency lock
 pins source, headers and ABI inputs. The builder stages current source in new
-directories, applies the patch with zero fuzz and emits `poulsback.ko`. It never
+directories and emits `poulsback.ko`. It never
 installs or loads it.
 
 ## CPU fixtures

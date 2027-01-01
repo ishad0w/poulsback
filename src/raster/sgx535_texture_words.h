@@ -5,9 +5,10 @@
 #define SGX535_TEXTURE_WORDS_H
 
 #include "sgx535_texture_layout.h"
+#include "sgx_texture_words.h"
 
-/* The three texture words (DOUTT0-2) a pixel PDS issue or a dependent smp's SA triple carries, for
- * a texture stored as sgx535_texture_layout says and a sampler
+/* The texture words of an SGX535 (DOUTT0-2, WORD[3] 0): a pixel PDS issue or a dependent smp's SA
+ * triple carries them, for a texture stored as sgx535_texture_layout says and a sampler
  * (docs/hardware/3d.md#texture-memory). The words follow EMGD's where EMGD follows GL; where it
  * departs, GL: the LOD clamp counts from the first level sampled. */
 
@@ -35,11 +36,28 @@ struct sgx535_texture_view {
     uint32_t plane;
 };
 
-/* A chain's word 0 for level 0 alone, read in USE without the unit's decode or
- * filter: GAMMA, the filters, the mip filter and MIPMAPCLAMP clear. */
-static inline uint32_t sgx535_texture_word0_level0(uint32_t word0)
+/* The bits of WORDS' filters in word 0. An SGX545's rows have one filter, and their pitch lies in
+ * the bits of the other. */
+static inline uint32_t sgx535_texture_word0_filters(const struct sgx_texture_words *words)
 {
-    return word0 & ~(UINT32_C(1) << 27 | UINT32_C(0xf) << 17 | UINT32_C(0x1f) << 9);
+    return words->word[1] >> 29 == SGX545_TEXTYPE_ROWS ? UINT32_C(3) << 12 : UINT32_C(0xf) << 10;
+}
+
+/* Word 0 of a chain's WORDS for level 0 alone, read in USE without the unit's decode or
+ * filter: GAMMA, the filters, the mip filter and MIPMAPCLAMP clear. */
+static inline uint32_t sgx535_texture_word0_level0(const struct sgx_texture_words *words)
+{
+    const uint32_t levels =
+        words->word[1] >> 29 == SGX545_TEXTYPE_ROWS ? 0u : UINT32_C(0xf) << 17 | UINT32_C(1) << 9;
+    return words->word[0] & ~(UINT32_C(1) << 27 | levels | sgx535_texture_word0_filters(words));
+}
+
+/* Word 0 of WORDS whose texels USE decodes: GAMMA clear, and without FILTERED both filters, too. */
+static inline uint32_t sgx535_texture_word0_decoded(const struct sgx_texture_words *words,
+                                                    bool filtered)
+{
+    return words->word[0] &
+           ~(UINT32_C(1) << 27 | (filtered ? 0u : sgx535_texture_word0_filters(words)));
 }
 
 /* The levels by which SAMPLER's MIN_LOD moves the first level of VIEW's words where more than one
@@ -64,7 +82,40 @@ static inline bool sgx535_texture_word0_explicit(uint32_t *word0, uint32_t rebas
 /* Lowers the LOD bias of WORDS, which name one level in rows under two filters, so that the unit
  * changes from one to the other near GL's LOD of 0, and returns by how many eighths; 0 for any
  * other words (docs/internals/mesa/resources.md#two-filters-over-rows). */
-uint32_t sgx535_texture_rows_bias(uint32_t words[3]);
+uint32_t sgx535_texture_rows_bias(struct sgx_texture_words *words);
+
+/* The texel format that WORDS name (enum sgx535_texture_hw_format). */
+static inline uint32_t sgx535_texture_words_format(const struct sgx_texture_words *words)
+{
+    return words->word[1] >> 24 & 31u;
+}
+
+/* The LOD bias that an SGX535's WORDS hold, in eighths of a level above -31. */
+static inline uint32_t sgx535_texture_words_bias(const struct sgx_texture_words *words)
+{
+    return words->word[0] >> 21 & 63u;
+}
+
+/* Makes the magnification filter of WORDS, which is NEAREST, LINEAR. */
+static inline void sgx535_texture_words_magnify_linear(struct sgx_texture_words *words)
+{
+    words->word[0] |= (uint32_t)SGX535_FILTER_LINEAR << 12;
+}
+
+/* What the words of either core say alike: the first and the last level read, FIRST moved by the
+ * whole part of MIN_LOD, and word 0's bits 16:0, the anisotropy, the filters and the address modes.
+ * INVALID: no such level, plane, filter or wrap. */
+struct sgx535_texture_shared {
+    uint32_t first, last, word0;
+};
+enum sgx535_texture_status sgx535_texture_words_shared(const struct sgx535_texture_layout *layout,
+                                                       const struct sgx535_texture_sampler *sampler,
+                                                       const struct sgx535_texture_view *view,
+                                                       struct sgx535_texture_shared *out);
+
+/* LOD_BIAS as a field of the words: in eighths of a level above LEAST, held between LEAST and
+ * MOST. */
+uint32_t sgx535_texture_bias(float lod_bias, int least, int most);
 
 /* DOUTT0-2 for a texture whose storage starts at ADDRESS (its GPU byte address, 4-byte aligned).
  * The 1x1 last level of a U8 chain whose largest side is its own (2D: not square) has the words of
@@ -79,6 +130,6 @@ uint32_t sgx535_texture_rows_bias(uint32_t words[3]);
 enum sgx535_texture_status sgx535_texture_words(const struct sgx535_texture_layout *layout,
                                                 const struct sgx535_texture_sampler *sampler,
                                                 const struct sgx535_texture_view *view,
-                                                uint32_t address, uint32_t words[3]);
+                                                uint32_t address, struct sgx_texture_words *words);
 
 #endif

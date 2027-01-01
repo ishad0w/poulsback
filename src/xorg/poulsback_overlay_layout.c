@@ -125,7 +125,7 @@ static int64_t even_down(int64_t n)
 enum poulsback_overlay_fallback poulsback_overlay_place(const struct poulsback_video_put *put,
                                                         unsigned image_w, unsigned image_h,
                                                         const struct poulsback_overlay_crtc *crtcs,
-                                                        unsigned n, int pin,
+                                                        unsigned n, int pin, uint32_t downscale,
                                                         struct poulsback_overlay_place *out)
 {
     const int64_t dx1 = put->drw_x, dy1 = put->drw_y, dx2 = dx1 + put->drw_w,
@@ -174,11 +174,11 @@ enum poulsback_overlay_fallback poulsback_overlay_place(const struct poulsback_v
         .src_w = scaled(x2 - x1, put->src_w, put->drw_w),
         .src_h = scaled(y2 - y1, put->src_h, put->drw_h),
     };
-    /* The plane's minimum is 4 x 4 pixels of source and 2 x 2 of destination, its downscale under 4
-     * (HW-OVL-003). */
+    /* The plane's minimum is 4 x 4 pixels of source and 2 x 2 of destination (HW-OVL-003). The
+     * kernel rounds the scale up, so any excess is too much. */
     if ((out->src_w >> 16) < 4 || (out->src_h >> 16) < 4 || out->dst_w < 2 || out->dst_h < 2 ||
-        (out->src_w >> 16) >= 4u * (unsigned)out->dst_w ||
-        (out->src_h >> 16) >= 4u * (unsigned)out->dst_h)
+        out->src_w > (uint64_t)downscale * (unsigned)out->dst_w ||
+        out->src_h > (uint64_t)downscale * (unsigned)out->dst_h)
         return POULSBACK_OVERLAY_SCALE;
     return POULSBACK_OVERLAY_PLACED;
 }

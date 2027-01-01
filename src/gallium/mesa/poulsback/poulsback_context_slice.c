@@ -3,8 +3,9 @@
 
 /* Rendering into one slice of a volume
  * (docs/internals/mesa/resources.md#rendering-into-volume-slices): the frame draws into a private
- * staging image, raw jobs build the changed mip beside it, and a 2D copy writes it back. The volume
- * is current for readers only once that copy is published. */
+ * staging image, raw jobs build the changed mip beside it, and a 2D copy writes it back. Without a
+ * 2D core the raw jobs write the mip in place. The volume is current for readers only once the last
+ * of these jobs is published. */
 #include "poulsback_context_private.h"
 #include "sgx535_texture_layout.h"
 
@@ -14,7 +15,7 @@
 
 enum slice_phase { SLICE_STAGING, SLICE_RAW, SLICE_COPY, SLICE_HELD };
 struct poulsback_slice {
-    struct pipe_resource *canonical, *staging, *scratch;
+    struct pipe_resource *canonical, *staging, *scratch; /* SCRATCH: NULL without a 2D core */
     struct poulsback_ws_image *canonical_image, *scratch_image;
     struct poulsback_ws_render *render;
     struct poulsback_texture_capture capture;
@@ -22,7 +23,7 @@ struct poulsback_slice {
     struct poulsback_fragment *load, *preserve, *replace;
     struct sgx535_vertex_code vertex;
     struct poulsback_frame_gpu_program program;
-    struct poulsback_ws_copy_view destination, source;
+    struct poulsback_ws_copy_view destination, source; /* the mip's bytes, the scratch's */
     unsigned level, layer;
     unsigned band_rows, bands, band; /* scratch rows per raw job, the jobs, the next one */
     enum slice_phase phase;
@@ -98,13 +99,13 @@ static int raw_prepare(struct poulsback_context *c, struct poulsback_slice *s)
                                          {-1, 1, 0, 1}, {1, -1, 0, 1}, {-1, -1, 0, 1}};
     struct poulsback_frame_gpu_draw draw[2];
     struct poulsback_frame_prepare items[2];
-    poulsback_frame_shape shape;
+    struct poulsback_frame_shape shape;
     const struct pipe_framebuffer_state fb = {
         .width = s->source.width,
         .height = rows_of(s, s->band),
         .nr_cbufs = 1,
-        .cbufs = {{.texture = s->scratch, .format = PIPE_FORMAT_B8G8R8A8_UNORM}}};
-    int e = poulsback_context_raw_shape(c, &fb, poulsback_template_uniforms, 4, &shape);
+        .cbufs = {{.texture = s->staging, .format = PIPE_FORMAT_B8G8R8A8_UNORM}}};
+    int e = poulsback_context_raw_shape(c, &fb, &shape);
     if (!e)
         e = band_draws(c, s, s->band, draw);
     for (unsigned i = 0; i < 2; i++)
@@ -147,20 +148,22 @@ static int raw_programs(struct poulsback_context *c, struct poulsback_slice *s, 
         e = poulsback_context_slice_texture(s->staging, 0, &s->texture[1], &s->capture, &refusal);
     if (e == -EOPNOTSUPP)
         c->refusal = refusal;
-    s->load = poulsback_fragment_create_slice_load(px, py, pz, c->fb.width, c->fb.height, s->layer);
-    s->preserve =
-        poulsback_fragment_create_slice(px, py, pz, c->fb.width, c->fb.height, s->layer, true);
-    s->replace =
-        poulsback_fragment_create_slice(px, py, pz, c->fb.width, c->fb.height, s->layer, false);
+    s->load = poulsback_fragment_create_slice_load(c->core, px, py, pz, c->fb.width, c->fb.height,
+                                                   s->layer);
+    s->preserve = poulsback_fragment_create_slice(c->core, px, py, pz, c->fb.width, c->fb.height,
+                                                  s->layer, true);
+    s->replace = poulsback_fragment_create_slice(c->core, px, py, pz, c->fb.width, c->fb.height,
+                                                 s->layer, false);
     if (!e && (!s->load || !s->preserve || !s->replace))
         e = -ENOMEM;
-    if (!e && sgx535_vertex_passthrough(4, &s->vertex) != SGX535_VERTEX_OK)
+    if (!e && sgx535_vertex_passthrough(c->core, 4, &s->vertex) != SGX535_VERTEX_OK)
         e = -EINVAL;
     s->program =
         (struct poulsback_frame_gpu_program){.id = (UINT64_C(3) << 62) | (uintptr_t)s,
                                              .words = s->vertex.words,
                                              .instruction_count = s->vertex.instruction_count,
-                                             .temps = s->vertex.temps};
+                                             .temps = s->vertex.temps,
+                                             .core = s->vertex.core};
     return e;
 }
 
@@ -208,11 +211,13 @@ int poulsback_context_slice_prepare(struct poulsback_context *c)
     s->destination.span = layout.level_bytes[s->level];
     s->staging = poulsback_context_create_target(c->base.screen, c->fb.width, c->fb.height,
                                                  PIPE_BIND_SAMPLER_VIEW);
-    s->scratch = poulsback_context_create_target(c->base.screen, w, h, PIPE_BIND_SAMPLER_VIEW);
-    e = !s->staging || !s->scratch ? -ENOMEM : 0;
+    const bool in_place = !poulsback_ws_render_has_2d(c->render);
+    if (!in_place)
+        s->scratch = poulsback_context_create_target(c->base.screen, w, h, PIPE_BIND_SAMPLER_VIEW);
+    e = !s->staging || (!in_place && !s->scratch) ? -ENOMEM : 0;
     if (!e)
         e = poulsback_resource_render_create(c->base.screen, &s->render);
-    if (!e)
+    if (!e && !in_place)
         e = poulsback_resource_image_acquire(s->scratch, &s->scratch_image);
     /* from here on the volume keeps the storage that the programs' words name */
     if (!e) {
@@ -270,11 +275,9 @@ static int slice_hold(struct poulsback_context *c, int error)
 static int slice_reclaim(struct poulsback_context *c, struct poulsback_slice *s)
 {
     if (c->last_fence) {
-        bool done =
-            c->base.screen->fence_finish(c->base.screen, NULL, c->last_fence, OS_TIMEOUT_INFINITE);
-        const int error = poulsback_fence_error(c->last_fence);
-        if (error || !done)
-            return slice_hold(c, poulsback_fence_lost(c->last_fence, error ? error : -EIO));
+        const int error = poulsback_fence_wait(c->base.screen, c->last_fence);
+        if (error)
+            return slice_hold(c, error);
     }
     int e = poulsback_ws_render_reap(c->render);
     if (!e)
@@ -295,12 +298,18 @@ static int slice_publish(struct poulsback_context *c, struct poulsback_slice *s,
         } else {
             bool rejected;
             uint64_t id;
+            /* In place each pixel's shader reads the very word its pixel replaces. That holds while
+             * no partial render stores the background first: the job's few vertices never fill its
+             * parameter memory. A mip of one row ends before the row's padding. */
+            const struct poulsback_ws_copy_view *view = s->scratch ? &s->source : &s->destination;
+            const uint64_t band = (uint64_t)s->band * s->band_rows * view->stride;
             const struct poulsback_ws_target place = {
-                .offset = (uint64_t)s->band * s->band_rows * s->source.stride,
-                .stride = s->source.stride,
-                .span = (uint64_t)rows_of(s, s->band) * s->source.stride};
-            e = poulsback_ws_render_submit_engine(s->render, s->scratch_image, &place, NULL, false,
-                                                  fence, &id, &publication, &rejected);
+                .offset = view->offset + band,
+                .stride = view->stride,
+                .span = MIN2((uint64_t)rows_of(s, s->band) * view->stride, view->span - band)};
+            e = poulsback_ws_render_submit_engine(
+                s->render, s->scratch ? s->scratch_image : s->canonical_image, &place, NULL, false,
+                fence, &id, &publication, &rejected);
         }
         if (publication != POULSBACK_PUBLICATION_NOT && (e || !*fence))
             return slice_hold(c, e);
@@ -370,7 +379,10 @@ int poulsback_context_slice_resolve(struct poulsback_context *c)
         if (++s->band == s->bands)
             s->phase = SLICE_COPY;
     }
-    e = slice_publish(c, s, true, &fence);
+    if (s->scratch)
+        e = slice_publish(c, s, true, &fence);
+    else
+        c->base.screen->fence_reference(c->base.screen, &fence, c->last_fence);
     if (!e)
         e = slice_fence(c, fence);
     if (!e)

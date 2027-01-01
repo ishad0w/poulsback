@@ -629,7 +629,7 @@ static struct u_upload_mgr *raw_upload(struct pipe_context *ctx, struct poulsbac
     CHECK(gpu.bytes == bytes && gpu.gpu_va >= 0x70000000u && gpu.gpu_va + bytes <= 0xd0000000u &&
           ((const uint8_t *)gpu.cpu)[0] == 0x7b && ((const uint8_t *)gpu.cpu)[bytes - 1u] == 0x7b);
     /* A rejected frame after marking the allocation has no submitted owner. */
-    poulsback_frame_shape s = shape(SGX535_WINDOW_MESH_NO_INPUT);
+    struct poulsback_frame_shape s = shape(POULSBACK_FRAME_SOLID);
     const struct poulsback_frame_gpu_draw invalid = {0};
     CHECK(poulsback_frame_draw_gpu((struct poulsback_frame_writer *)r->engine, &s, &invalid) ==
           -EINVAL);
@@ -1024,7 +1024,7 @@ int main(int argc, char **argv)
     poulsback_resource_context_init(&ctx);
     CHECK(!poulsback_slab_create(&slab_ops, &owned_d->slab));
     fake_reset();
-    CHECK(!poulsback_frame_writer_create(&frame_ops, &writer));
+    CHECK(!poulsback_frame_writer_create(&frame_ops, SGX_USE_SGX535, &writer));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_PDS, POULSBACK_FRAME_PDS_BYTES, &pds));
     CHECK(!fake_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, POULSBACK_FRAME_VERTEX_BYTES, &vertices));
     begin_slot(writer, &pds, &vertices);

@@ -2,40 +2,58 @@
 // SPDX-License-Identifier: MIT
 
 #include "sgx535_pixel_pds.h"
+#include "sgx535_fs.h"
+#include "sgx535_pds_words.h"
 #include "sgx535_secondary_upload_internal.h"
 
 #include <string.h>
 
-#define ROW 8u                   /* DS0 and DS1 alternate by rows of this many dwords */
 #define MOVS (UINT32_C(7) << 24) /* MOVS, condition always */
 #define SELECT_0123 ((0u << 11) | (1u << 9) | (2u << 7) | (3u << 5))
 #define OUT_DOUTI 2u
 #define OUT_DOUTT 4u
 #define OUT_DOUTU 5u
-#define HALT UINT32_C(0xaf000000)
 /* DOUTU0 waits for the iterators (19); DOUTU1 PUNCHTHROUGH 25:24 = PHASE1,
  * EXE1VALID 0, EXE1 11:1 (EMGD's tasks, c4 `blend` and `alpha`) */
 #define DOUTU0_ITERATORS (UINT32_C(1) << 19)
 #define DOUTU0_TEXTURE (UINT32_C(1) << 20)
 #define TEXLASTISSUE (UINT32_C(1) << 11)
 #define DOUTU1_PHASE1 (UINT32_C(1) << 24)
+#define TEXISSUE_NONE 15u
+#define TEXTURE_BY_W (UINT32_C(1) << 8)
 #define USEISSUE_NONE 15u
+#define USEPERSPECTIVE (UINT32_C(1) << 24)
+#define FLAT_VERTEX_2 (UINT32_C(2) << 26)
+#define GOURAUD (UINT32_C(3) << 26)
 #define USELASTISSUE (UINT32_C(1) << 25)
 #define DOUTU2 UINT32_C(0x20)
-
-static uint32_t at(uint32_t bank, uint32_t i)
-{
-    return (2u * (i / ROW) + bank) * ROW + i % ROW;
-}
 
 /* Output K in DS0 dwords 2K, 2K + 1 and DS1 dwords 2K, 2K + 1, and its MOVS to OUT. */
 static void output(struct sgx535_pixel_pds *p, uint32_t k, uint32_t out, const uint32_t data[4])
 {
-    p->words[at(0, 2u * k)] = data[0];
-    p->words[at(0, 2u * k + 1u)] = data[1];
-    p->words[at(1, 2u * k)] = data[2];
-    p->words[at(1, 2u * k + 1u)] = data[3];
+    p->words[sgx535_pds_data(0, 2u * k)] = data[0];
+    p->words[sgx535_pds_data(0, 2u * k + 1u)] = data[1];
+    p->words[sgx535_pds_data(1, 2u * k)] = data[2];
+    p->words[sgx535_pds_data(1, 2u * k + 1u)] = data[3];
     p->words[p->data_words + k] = MOVS | k << 18 | k << 13 | SELECT_0123 | out;
+}
+/* The DOUTI fields (docs/re/findings/interpolation-pack-contract.md): TEXISSUE 3:0, TEXPROJ 9:8,
+ * USEISSUE 15:12, USECOLFLOAT 20, USEDIM 23:22, USEPERSPECTIVE 24, FLATSHADE 27:26 (Gouraud 3 or
+ * vertex 2, docs/re/findings/vertex-fetch-and-output.md#state-and-output-convention). USEFORMAT
+ * stays 0; with USECOLFLOAT clear it makes V0 or V1 one U8 dword (0x0dc0a00f). */
+uint32_t sgx535_pixel_pds_douti(const struct sgx535_fs_iteration *it, bool color)
+{
+    static const uint8_t issue[SGX535_FS_FROM_TC] = {[SGX535_FS_FROM_PACKED_V0] = 10,
+                                                     [SGX535_FS_FROM_PACKED_V1] = 11,
+                                                     [SGX535_FS_FROM_POSITION] = 13,
+                                                     [SGX535_FS_FROM_ZABS] = 14};
+    const uint32_t source = it->source < SGX535_FS_FROM_TC
+                                ? issue[it->source]
+                                : it->source - (uint32_t)SGX535_FS_FROM_TC;
+    if (it->texture)
+        return source | TEXTURE_BY_W | USEISSUE_NONE << 12 | GOURAUD;
+    return TEXISSUE_NONE | source << 12 | (uint32_t)color << 20 | (it->components - 1u) << 22 |
+           USEPERSPECTIVE | (it->interp == SGX535_FS_FLAT ? FLAT_VERTEX_2 : GOURAUD);
 }
 bool sgx535_pixel_pds_build(const struct sgx535_pixel_pds_request *r, struct sgx535_pixel_pds *p)
 {
@@ -54,6 +72,8 @@ bool sgx535_pixel_pds_build(const struct sgx535_pixel_pds_request *r, struct sgx
             last_use = i;
         }
         if (r->texture_mask >> i & 1u) {
+            if (r->texture[i].word[3])
+                return false; /* DOUTT has three words */
             waits |= DOUTU0_TEXTURE;
             last_texture = i;
         }
@@ -61,7 +81,7 @@ bool sgx535_pixel_pds_build(const struct sgx535_pixel_pds_request *r, struct sgx
     outputs = 1u + r->iteration_count + (uint32_t)__builtin_popcount(r->texture_mask);
     if (outputs > SGX535_PIXEL_PDS_MAX_OUTPUTS)
         return false;
-    last = at(1, 2u * outputs - 1u);
+    last = sgx535_pds_data(1, 2u * outputs - 1u);
     memset(p, 0, sizeof(*p));
     p->data_words = (last + 4u) & ~3u;
     if (p->data_words + outputs + 1u > SGX535_PIXEL_PDS_MAX_WORDS)
@@ -79,10 +99,9 @@ bool sgx535_pixel_pds_build(const struct sgx535_pixel_pds_request *r, struct sgx
                                    0, 0, 0});
         /* a texture read's words follow its DOUTI (EMGD's c3 draws) */
         if (r->texture_mask >> i & 1u)
-            output(p, k++, OUT_DOUTT,
-                   (const uint32_t[4]){r->texture[i][0], r->texture[i][1], r->texture[i][2], 0});
+            output(p, k++, OUT_DOUTT, r->texture[i].word);
     }
-    p->words[p->data_words + outputs] = HALT;
+    p->words[p->data_words + outputs] = SGX535_PDS_HALT;
     p->word_count = p->data_words + outputs + 1u;
     return true;
 }

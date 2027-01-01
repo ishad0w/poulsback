@@ -8,7 +8,7 @@
 #include <string.h>
 
 /* This test model reads encoded fields independently of the production emitter.
- * It covers only the two selected event profiles, not general GPU execution. */
+ * It covers only the driver's own program, not general GPU execution. */
 struct pixel_event_ref_op {
     uint32_t group, type, condition, destination, destination_bank;
     uint32_t source, source_bank, other, shift, target;
@@ -108,17 +108,15 @@ static inline int pixel_event_ref_test_branch(const struct pixel_event_ref_op *o
            ops[2].group == 2 && ops[2].type == 2 && ops[2].target == target;
 }
 
-static inline int pixel_event_ref_structure(const struct pixel_event_ref_op *ops, int with_initial)
+static inline int pixel_event_ref_structure(const struct pixel_event_ref_op *ops)
 {
-    uint32_t base = with_initial ? 5u : 0u;
-    uint32_t last = with_initial ? 20u : 15u;
+    uint32_t base = 5u;
+    uint32_t last = 20u;
     const struct pixel_event_ref_op *move = &ops[base + 4u];
-    if ((with_initial &&
-         (!pixel_event_ref_test_branch(ops, 0, 5) || ops[4].group != 2 || ops[4].type != 5)) ||
-        !pixel_event_ref_test_branch(ops + base, with_initial ? 2u : 0u, last) ||
-        ops[last].group != 2 || ops[last].type != 5 || move->group != 0 || move->type != 2 ||
-        move->source_bank != 1 || move->source != (with_initial ? 3u : 1u) ||
-        move->destination_bank != 1 || move->destination != 48)
+    if (!pixel_event_ref_test_branch(ops, 0, 5) || ops[4].group != 2 || ops[4].type != 5 ||
+        !pixel_event_ref_test_branch(ops + base, 2u, last) || ops[last].group != 2 ||
+        ops[last].type != 5 || move->group != 0 || move->type != 2 || move->source_bank != 1 ||
+        move->source != 3u || move->destination_bank != 1 || move->destination != 48)
         return 0;
     /* Each group has a fixed semantic role. Equivalent temporary renaming or
      * reordered instructions cannot silently weaken exact-profile coverage. */
@@ -127,8 +125,7 @@ static inline int pixel_event_ref_structure(const struct pixel_event_ref_op *ops
         if (shift->group != 3 || shift->type != 6 || shift->source_bank != 2 ||
             shift->source != (group == 2 ? 1u : 0u) || shift->shift != (group == 2 ? 25u : 11u) ||
             shift->destination_bank != 0 || shift->destination != 49u + group ||
-            !pixel_event_ref_logic(shift + 1, 1, 0, 49u + group, 0, 49u + group,
-                                   (with_initial ? 4u : 2u) + group) ||
+            !pixel_event_ref_logic(shift + 1, 1, 0, 49u + group, 0, 49u + group, 4u + group) ||
             !pixel_event_ref_logic(shift + 2, 0, 1, 48, 0, 49u + group, 48))
             return 0;
     }
@@ -150,18 +147,15 @@ static inline int pixel_event_ref_emit(const uint8_t *bytes, uint32_t message)
            sideband == (message ? 0x004u : 0x10u);
 }
 
-static inline int pixel_event_ref_use(const uint8_t *bytes, int with_initial)
+static inline int pixel_event_ref_use(const uint8_t *bytes)
 {
-    if (with_initial) {
-        uint32_t high = pixel_event_ref_word(bytes + 4);
-        uint32_t allowed = 0xf8000000u | 0x00300000u | 0x00040000u | 0x00008000u;
-        if (pixel_event_ref_word(bytes) || (high & ~allowed) || high >> 27 != 31 ||
-            ((high >> 20) & 3u) != 3 || ((high >> 18) & 1u) != 1 || ((high >> 15) & 1u) != 1 ||
-            pixel_event_ref_word(bytes + 8) || pixel_event_ref_word(bytes + 12))
-            return 0;
-        bytes += 16;
-    }
-    return pixel_event_ref_emit(bytes, 0) && pixel_event_ref_emit(bytes + 8, 1);
+    uint32_t high = pixel_event_ref_word(bytes + 4);
+    uint32_t allowed = 0xf8000000u | 0x00300000u | 0x00040000u | 0x00008000u;
+    if (pixel_event_ref_word(bytes) || (high & ~allowed) || high >> 27 != 31 ||
+        ((high >> 20) & 3u) != 3 || ((high >> 18) & 1u) != 1 || ((high >> 15) & 1u) != 1 ||
+        pixel_event_ref_word(bytes + 8) || pixel_event_ref_word(bytes + 12))
+        return 0;
+    return pixel_event_ref_emit(bytes + 16, 0) && pixel_event_ref_emit(bytes + 24, 1);
 }
 
 struct pixel_event_ref_trace {
@@ -245,11 +239,11 @@ static inline int pixel_event_ref_execute(const uint32_t data[16],
 
 static inline int pixel_event_ref_observe(const uint32_t data[16],
                                           const struct pixel_event_ref_op *ops, uint32_t code_count,
-                                          int with_initial, uint32_t ir0, uint32_t ir1,
-                                          uint32_t state, uint32_t initial, uint32_t pbe)
+                                          uint32_t ir0, uint32_t ir1, uint32_t state,
+                                          uint32_t initial, uint32_t pbe)
 {
     struct pixel_event_ref_trace actual, expected = {0};
-    if (with_initial && (ir1 & 8u)) {
+    if (ir1 & 8u) {
         expected.count = 1;
         expected.port[0] = 5;
         expected.words[0][0] = initial;
@@ -271,33 +265,26 @@ static inline int pixel_event_ref_observe(const uint32_t data[16],
 static inline int sgx535_pixel_event_reference_check(const uint8_t *pds_bytes,
                                                      uint32_t pds_byte_count,
                                                      const uint8_t *use_bytes,
-                                                     uint32_t use_byte_count, int with_initial,
-                                                     uint32_t state, uint32_t initial, uint32_t pbe)
+                                                     uint32_t use_byte_count, uint32_t state,
+                                                     uint32_t initial, uint32_t pbe)
 {
     uint32_t data[16], expected[16] = {0};
     struct pixel_event_ref_op ops[21];
-    uint32_t code_count = with_initial ? 21u : 16u;
-    uint32_t base = with_initial ? 5u : 0u;
-    if (!pds_bytes || !use_bytes || (with_initial != 0 && with_initial != 1) ||
-        pds_byte_count != (16u + code_count) * 4u || use_byte_count != (with_initial ? 32u : 16u) ||
-        !pixel_event_ref_use(use_bytes, with_initial))
+    uint32_t code_count = 21u;
+    uint32_t base = 5u;
+    if (!pds_bytes || !use_bytes || pds_byte_count != (16u + code_count) * 4u ||
+        use_byte_count != 32u || !pixel_event_ref_use(use_bytes))
         return 0;
-    if (with_initial) {
-        expected[0] = initial;
-        expected[2] = state;
-        expected[3] = 0x80000003u;
-        expected[4] = pbe;
-        expected[8] = 8;
-    } else {
-        expected[0] = state;
-        expected[1] = 0x80000003u;
-        expected[2] = pbe;
-    }
-    expected[8u + (with_initial ? 2u : 0u)] = 2;
-    expected[9u + (with_initial ? 2u : 0u)] = 0x10000000u;
-    expected[10u + (with_initial ? 2u : 0u)] = 0x0007f800u;
-    expected[11u + (with_initial ? 2u : 0u)] = 0x07f80000u;
-    expected[12u + (with_initial ? 2u : 0u)] = 0x08000000u;
+    expected[0] = initial;
+    expected[2] = state;
+    expected[3] = 0x80000003u;
+    expected[4] = pbe;
+    expected[8] = 8;
+    expected[10] = 2;
+    expected[11] = 0x10000000u;
+    expected[12] = 0x0007f800u;
+    expected[13] = 0x07f80000u;
+    expected[14] = 0x08000000u;
     for (uint32_t i = 0; i < 16; ++i) {
         data[i] = pixel_event_ref_word(pds_bytes + i * 4u);
         if (data[i] != expected[i])
@@ -309,12 +296,9 @@ static inline int sgx535_pixel_event_reference_check(const uint8_t *pds_bytes,
             return 0;
     }
     /* Nonconsumed selectors are canonical encodings, not additional GPU reads. */
-    if (!pixel_event_ref_structure(ops, with_initial) ||
-        (with_initial && !pixel_event_ref_movs(&ops[3], 5, 0, 0, 3)) ||
-        !pixel_event_ref_movs(&ops[base + 3u], 3, with_initial ? 1u : 0u, with_initial ? 1u : 0u,
-                              3) ||
-        !pixel_event_ref_movs(&ops[base + 14u], 5, with_initial ? 2u : 1u, 24,
-                              with_initial ? 2u : 3u))
+    if (!pixel_event_ref_structure(ops) || !pixel_event_ref_movs(&ops[3], 5, 0, 0, 3) ||
+        !pixel_event_ref_movs(&ops[base + 3u], 3, 1u, 1u, 3) ||
+        !pixel_event_ref_movs(&ops[base + 14u], 5, 2u, 24, 2u))
         return 0;
     for (uint32_t flags = 0; flags < 8; ++flags) {
         uint32_t ir1 = flags << 1;
@@ -324,10 +308,9 @@ static inline int sgx535_pixel_event_reference_check(const uint8_t *pds_bytes,
                            : sample == 33 ? UINT32_MAX
                            : sample == 34 ? 0xaaaaaaaau
                                           : 0x55555555u;
-            if (!pixel_event_ref_observe(data, ops, code_count, with_initial, ir0, ir1, state,
-                                         initial, pbe) ||
-                !pixel_event_ref_observe(data, ops, code_count, with_initial, ir0,
-                                         ir1 | 0xfffffff1u, state, initial, pbe))
+            if (!pixel_event_ref_observe(data, ops, code_count, ir0, ir1, state, initial, pbe) ||
+                !pixel_event_ref_observe(data, ops, code_count, ir0, ir1 | 0xfffffff1u, state,
+                                         initial, pbe))
                 return 0;
         }
     }
@@ -337,17 +320,16 @@ static inline int sgx535_pixel_event_reference_check(const uint8_t *pds_bytes,
 static inline int sgx535_pixel_event_reference_packet(const uint8_t *actual,
                                                       const uint8_t *expected, uint32_t byte_count,
                                                       uint32_t pds_offset, uint32_t use_offset,
-                                                      int with_initial, uint32_t state,
-                                                      uint32_t initial, uint32_t pbe)
+                                                      uint32_t state, uint32_t initial,
+                                                      uint32_t pbe)
 {
-    uint32_t pds_bytes = with_initial ? 148u : 128u;
-    uint32_t use_bytes = with_initial ? 32u : 16u;
-    if (!actual || !expected || (with_initial != 0 && with_initial != 1) ||
-        pds_offset > byte_count || pds_bytes > byte_count - pds_offset || use_offset > byte_count ||
-        use_bytes > byte_count - use_offset ||
+    uint32_t pds_bytes = 148u;
+    uint32_t use_bytes = 32u;
+    if (!actual || !expected || pds_offset > byte_count || pds_bytes > byte_count - pds_offset ||
+        use_offset > byte_count || use_bytes > byte_count - use_offset ||
         (pds_offset < use_offset + use_bytes && use_offset < pds_offset + pds_bytes) ||
         !sgx535_pixel_event_reference_check(actual + pds_offset, pds_bytes, actual + use_offset,
-                                            use_bytes, with_initial, state, initial, pbe))
+                                            use_bytes, state, initial, pbe))
         return 0;
     for (uint32_t i = 0; i < byte_count; ++i)
         if (!(i >= pds_offset && i - pds_offset < pds_bytes) &&

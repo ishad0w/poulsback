@@ -182,6 +182,7 @@ def render_deb(spec, *, version, kernel_release, kernel_version):
         }
     for key, package in out.items():
         package["long_description"] = pkgs[key]["long_description"]
+        package["multi_arch"] = pkgs[key].get("deb_multi_arch")
     return out
 
 
@@ -519,9 +520,10 @@ def check_apk_depends(spec, payload, owner=apk_owner):
 
 
 def render_template(template, output, values):
-    text = Path(template).read_text(encoding="utf-8")
-    for key, value in values.items():
-        text = text.replace(key, value)
+    """Write TEMPLATE with each @NAME@ replaced by its value, which is not searched for more."""
+    text = re.sub(
+        r"@[A-Z_]+@", lambda name: values[name[0]], Path(template).read_text(encoding="utf-8")
+    )
     Path(output).write_text(text, encoding="utf-8")
 
 

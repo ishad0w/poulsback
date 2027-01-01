@@ -17,7 +17,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# The one list: the module's own sources (kernel/ holds each series' gma500.patch and
+# The one list: the module's own sources (kernel/ holds each series' lock and
 # configuration), the UAPI headers, and the kernel builder (with its module stager,
 # stage_module) and configuration resolver the module gate imports. The src/ files the module also compiles come
 # from that builder (shared_sources).

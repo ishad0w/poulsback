@@ -10,7 +10,8 @@
  * again; once with kept draws and once without. What reaches the frame writer has to be the same:
  * the vertex program and its constants, the pixel state with its constants, state words and
  * textures, and the shape. The draws of the first round that took a kept one are counted, as a
- * comparison of nothing with nothing would pass, too. Two draws of one fragment under one
+ * comparison of nothing with nothing would pass, too, and so are the copies of constant memory, whose
+ * words are compared in place of their address. Two draws of one fragment under one
  * generation have the same pixel state, because the writer takes its last one again by these. Then
  * what ends a kept draw (its frame, its program), how many are kept, and the pause of a client
  * whose every draw is new.
@@ -20,6 +21,7 @@
 #include "poulsback_context_private.h"
 #include "poulsback_metrics.h"
 #include "poulsback_public.h"
+#include "util/hash_table.h"
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
 #include <stdio.h>
@@ -43,7 +45,7 @@ static struct drawn {
     uint32_t vertex_constants[SGX535_VERTEX_CONSTANTS];
     uint32_t pixel_constants[SGX535_FS_MAX_CONSTANTS];
     struct poulsback_frame_fragment pixel; /* without its pointers and GENERATION */
-    poulsback_frame_shape shape;
+    struct poulsback_frame_shape shape;
     uint32_t vertex_constant_count, indices, generation;
     uint32_t tc_count, clip_planes, element_count, constants_serial;
     struct poulsback_frame_gpu_element element[POULSBACK_FRAME_GPU_ELEMENTS];
@@ -51,12 +53,59 @@ static struct drawn {
     bool color, flat, points, lines;
 } drawn[2][DRAWS];
 static unsigned draws, side, stores, hits, generic, skipped;
-int __real_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *, const poulsback_frame_shape *,
+static bool ends_frame; /* the next capture of textures */
+int __real_poulsback_context_textures_capture(struct poulsback_context *, mesa_shader_stage,
+                                              uint32_t, uint32_t,
+                                              struct poulsback_fragment_texture *, const char **,
+                                              struct poulsback_texture_capture *);
+int __wrap_poulsback_context_textures_capture(struct poulsback_context *, mesa_shader_stage,
+                                              uint32_t, uint32_t,
+                                              struct poulsback_fragment_texture *, const char **,
+                                              struct poulsback_texture_capture *);
+int __wrap_poulsback_context_textures_capture(struct poulsback_context *c, mesa_shader_stage stage,
+                                              uint32_t mask, uint32_t box_units,
+                                              struct poulsback_fragment_texture *t,
+                                              const char **refusal,
+                                              struct poulsback_texture_capture *capture)
+{
+    if (ends_frame)
+        CHECK(!poulsback_context_flush_frame(c));
+    ends_frame = false;
+    return __real_poulsback_context_textures_capture(c, stage, mask, box_units, t, refusal,
+                                                     capture);
+}
+/* The copies of constant memory since begin(), and the draws that read one. */
+static struct {
+    uint32_t address, bytes;
+    const uint8_t *words;
+} copied[DRAWS];
+static unsigned copies, readers;
+int __real_poulsback_vertex_stream_memory(struct poulsback_ws_render *, const void *, uint32_t,
+                                          const void *, uint32_t, uint32_t, uint32_t *, void **);
+int __wrap_poulsback_vertex_stream_memory(struct poulsback_ws_render *, const void *, uint32_t,
+                                          const void *, uint32_t, uint32_t, uint32_t *, void **);
+int __wrap_poulsback_vertex_stream_memory(struct poulsback_ws_render *r, const void *lead,
+                                          uint32_t lead_bytes, const void *cb0, uint32_t bytes,
+                                          uint32_t mask_slot, uint32_t *out, void **copy)
+{
+    void *at;
+    const int e =
+        __real_poulsback_vertex_stream_memory(r, lead, lead_bytes, cb0, bytes, mask_slot, out, &at);
+    CHECK(!e && copies < DRAWS);
+    copied[copies].address = out[0], copied[copies].bytes = lead_bytes + bytes;
+    copied[copies++].words = (const uint8_t *)at - lead_bytes;
+    if (copy)
+        *copy = at;
+    return e;
+}
+int __real_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *,
+                                        const struct poulsback_frame_shape *,
                                         const struct poulsback_frame_gpu_draw *);
-int __wrap_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *, const poulsback_frame_shape *,
+int __wrap_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *,
+                                        const struct poulsback_frame_shape *,
                                         const struct poulsback_frame_gpu_draw *);
 int __wrap_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *r,
-                                        const poulsback_frame_shape *shape,
+                                        const struct poulsback_frame_shape *shape,
                                         const struct poulsback_frame_gpu_draw *g)
 {
     CHECK(draws < DRAWS && g->fragment);
@@ -67,6 +116,13 @@ int __wrap_poulsback_ws_render_draw_gpu(struct poulsback_ws_render *r,
     memcpy(d->vertex_constants, g->constants, g->constant_count * 4u);
     d->source = g->fragment, d->pixel = *g->fragment;
     memcpy(d->pixel_constants, g->fragment->constants, g->fragment->constant_count * 4u);
+    /* what lies there in place of the address, which another round has not */
+    for (unsigned k = 0; k < copies && g->fragment->constant_count; k++)
+        if (d->pixel_constants[0] == copied[k].address) {
+            d->pixel_constants[0] = _mesa_hash_data(copied[k].words, copied[k].bytes);
+            readers++;
+            break;
+        }
     d->pixel.words = d->pixel.constants = NULL;
     d->generation = g->fragment->generation, d->pixel.generation = 0;
     d->shape = *shape;
@@ -155,6 +211,7 @@ static void begin(bool kept)
     driver->kept.missed = driver->kept.rest = 0;
     driver->kept.pause = kept ? 0 : UINT16_MAX;
     side = kept ? 0 : 1, draws = stores = hits = generic = 0;
+    copies = readers = 0;
 }
 static void end(void)
 {
@@ -178,8 +235,8 @@ static void draw(void)
 enum { SIZE = 64, TEXTURES = 9 };
 /* their sizes, two of them no powers of two */
 static const GLsizei width[TEXTURES] = {64, 64, 64, 32, 64, 64, 40, 24, 64};
-static GLuint texture[TEXTURES], program[5], framebuffer[2], query;
-static GLint tint, place, last, density;
+static GLuint texture[TEXTURES], program[7], framebuffer[2], query;
+static GLint tint, place, last, density, shades;
 static bool asked; /* the query is active */
 
 static void bind(unsigned t)
@@ -342,6 +399,17 @@ static void set_density(bool b)
     GL(UseProgram)(program[4]);
     GL(Uniform1f)(density, b ? 0.25f : 0.5f);
 }
+static void set_table_texture(bool b)
+{
+    GL(UseProgram)(program[5]);
+    bind(b ? 1 : 0);
+}
+static void set_indexed_uniform(bool b)
+{
+    static const GLfloat shade[2][4] = {{0.25f, 0.5f, 0.75f, 1}, {0.5f, 0.5f, 0.125f, 1}};
+    GL(UseProgram)(program[6]);
+    GL(Uniform4fv)(shades, 1, shade[b]);
+}
 static void set_clip_plane(bool b)
 {
     (b ? GL(Enable) : GL(Disable))(GL_CLIP_PLANE0);
@@ -404,7 +472,8 @@ static void plain(void)
 static const struct {
     const char *name;
     void (*set)(bool second);
-    unsigned hits; /* of the four draws */
+    unsigned hits;   /* of the four draws */
+    unsigned copies; /* of constant memory, which all four read then */
 } changes[] = {
     {"a texture of the same class", set_texture, 3},
     {"a texture's format", set_format, 2},
@@ -445,6 +514,8 @@ static const struct {
     {"the clear's colour", set_clear_colour, 0},
     {"a uniform that folds only at 0", set_density, 2},
     {"an occlusion query", set_query, 1},
+    {"a texture beside a constant table", set_table_texture, 3, 1},
+    {"a uniform read at an index", set_indexed_uniform, 2, 2},
 };
 static unsigned failed;
 static void expect(const char *what, unsigned got, unsigned want)
@@ -499,6 +570,9 @@ static void one_change(void)
             programs[kept] = generic;
             count[kept] = draws; /* of a masked colour also the frame's load */
             expect("draws took a kept one", hits, kept ? changes[k].hits : 0);
+            if (kept)
+                expect("copies of memory", copies, changes[k].copies);
+            expect("draws read memory", readers, changes[k].copies ? 4 : 0);
         }
         expect("draws", count[1], count[0]);
         CHECK(count[0] >= 4);
@@ -572,6 +646,28 @@ static void frames(void)
     end();
     CHECK(draws == 2);
     expect("draws took a kept one", hits, 0);
+}
+/* A capture that ends the frame, as one of a texture that this frame has drawn to does, after the kept
+ * draw was found: the draw is the next frame's and reads that frame's copy of its memory. */
+static void frame_ended_by_capture(void)
+{
+    title = "a frame that the capture ends";
+    for (unsigned p = 5; p < 7; p++) {
+        GL(UseProgram)(program[p]);
+        begin(true);
+        draw();
+        (void)ctx(&driver->base);
+        const uint64_t frame = poulsback_ws_render_frame_sequence(driver->render);
+        CHECK(stores == 1 && copies == 1);
+        ends_frame = true;
+        draw();
+        (void)ctx(&driver->base);
+        CHECK(!ends_frame && frame != poulsback_ws_render_frame_sequence(driver->render));
+        expect("draws took a kept one", hits, 0);
+        expect("copies of memory", copies, 2);
+        end();
+    }
+    plain();
 }
 /* A kept draw whose program has linked so many others since that its own forms went: a state with
  * other factors each needs another fragment form, other elements another vertex form. The draws in
@@ -736,10 +832,26 @@ static void setup(void)
                               "    gl_FragColor = density > 0.0 ? c.bgra * density : c;\n"
                               "}\n");
     density = GL(GetUniformLocation)(program[4], "density");
+    program[5] =
+        link_program("#version 120\n"
+                     "uniform sampler2D image;\n"
+                     "void main() {\n"
+                     "    int table[12] = int[12](1, 9, 8, 7, 6, 5, 4, 3, 2, 1, 2, 3);\n"
+                     "    vec2 at = gl_TexCoord[0].st;\n"
+                     "    gl_FragColor = texture2D(image, at) * 0.1 *\n"
+                     "                   float(table[int(clamp(at.s, 0.0, 1.0) * 11.0)]);\n"
+                     "}\n");
+    program[6] = link_program("uniform vec4 shades[12];\n"
+                              "void main() {\n"
+                              "    float at = clamp(gl_TexCoord[0].s, 0.0, 1.0);\n"
+                              "    gl_FragColor = shades[int(at * 11.0)];\n"
+                              "}\n");
+    shades = GL(GetUniformLocation)(program[6], "shades");
     GL(GenQueries)(1, &query);
     tint = GL(GetUniformLocation)(program[0], "tint");
     place = GL(GetUniformLocation)(program[0], "place");
-    CHECK(tint >= 0 && place >= 0 && last >= 0 && density >= 0 && GL(GetError)() == GL_NO_ERROR);
+    CHECK(tint >= 0 && place >= 0 && last >= 0 && density >= 0 && shades >= 0 &&
+          GL(GetError)() == GL_NO_ERROR);
 }
 
 int main(void)
@@ -754,6 +866,7 @@ int main(void)
     one_change();
     moved_texture();
     frames();
+    frame_ended_by_capture();
     forms(false);
     forms(true);
     turns();

@@ -36,11 +36,37 @@ MPEG-4 Part 2 has its own [limit under mpv](#mpeg-4-part-2-under-mpv).
 GStreamer players work as well, but on X11 the `va` plugin copies each frame and stays below 30 fps
 at 1080p ([GStreamer](#gstreamer-with-the-va-plugin)).
 
+## Least processor time on X11: the overlay straight from mpv
+
+From mpv 0.36 on, `--vo=vaapi` hands each decoded picture to the overlay plane, without a copy by the
+processor and without the 3D engine:
+
+```sh
+mpv --vo=vaapi --hwdec=vaapi /path/to/clip.mp4
+```
+
+Debian 12's mpv 0.35 has this output but never finds a decoder for it, as it lacks one line that 0.36
+has; its `--vo=gpu` above is the way there. On an i386 tablet with a GMA 3600, with that line put into
+mpv 0.35, 30 pictures a second took of one processor thread, player and X server together:
+
+| Way | 1280x720 | 1920x1080 |
+| --- | --- | --- |
+| `--vo=vaapi --hwdec=vaapi` | 25 % | 26 % |
+| `--vo=xv --hwdec=vaapi-copy --sws-allow-zimg=no` | 98 % | not measured |
+| `--vo=xv --hwdec=vaapi-copy` | 200 % | not measured |
+
+No picture was dropped while it played, in a window that was moved, covered, resized, paused and made
+full screen. With `--vo=xv` the processor reads each picture out of the GPU's memory and converts it;
+half of the time goes into mpv's conversion with zimg, which the option turns off. On Cedar Trail a
+film made smaller than half its size is drawn by the 3D engine, as the overlay there cannot shrink it
+so far; on GMA 500 and GMA 600 that begins at a quarter.
+
 ## Check decode first
 
 Use `vainfo` on the same display or render node as the player. Look for the stream's codec
 profile with the VLD entry point. The built-in firmware
-decodes the same profiles on every board.
+decodes the same profiles on every board; [Cedar Trail](limits.md#cedar-trail) says what was
+tested there.
 
 A completed decode produces an NV12 surface. Importing that surface as a dma-buf avoids
 CPU readback when the renderer or compositor accepts its plane layout. A compositor can
@@ -247,6 +273,16 @@ put a queue between the decoder and the video sink so decoding can proceed while
 waits to present. Clipping, window visibility and the surface format affect whether the
 overlay is eligible. The [X11 presentation contract](../internals/video/va-driver.md#zero-copy-playback-on-x11)
 lists the conditions and the available alternatives.
+
+On a GMA 3600 a 720p film at 30 fps took 17 % of one processor thread this way, on the overlay and with
+no picture dropped.
+
+Two limits of this way:
+
+- Playback can end with `could not render surface` when the window is made smaller while the film plays.
+- The driver's video processing does not scale. `vaapipostproc`, which `vaapidecodebin` contains, asks
+  for square pixels and stops at the first picture of a film with others. Use
+  `vaapih264dec ! vaapisink`, or name `vaapipostproc`'s `width` and `height` as the film's own.
 
 ### gstreamer-vaapi on Wayland
 

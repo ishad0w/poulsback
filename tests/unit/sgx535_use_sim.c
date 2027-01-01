@@ -8,9 +8,12 @@
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define BITS(w, hi, lo) (((w) >> (lo)) & ((1u << ((hi) - (lo) + 1u)) - 1u))
+
+unsigned sgx535_sim_core = 535;
 
 float sgx535_sim_f32(uint32_t bits)
 {
@@ -134,6 +137,26 @@ static void flags(struct buffer *b, uint32_t w1, bool skipinv, bool syncs, bool 
     if (end && (w1 >> 18 & 1))
         out(b, ".end");
 }
+/* A float word's iterations, 0 for a form not modelled. SGX545's bit 21 steps every source, and is
+ * set in every word but FMAD16's, which has other fields there; opcode 1 is SGX535's. */
+static unsigned iterations(uint32_t w1)
+{
+    const unsigned op = w1 >> 27, count = BITS(w1, 13, 12) + 1u;
+    if (sgx535_sim_core == 535 || op == 1)
+        return (w1 >> 21 & 1) ? BITS(w1, 15, 12) + 1u : 0u;
+    if (w1 & 0x0040c100u) /* a format, or a step of one source */
+        return 0;
+    if (op == 6) /* whole registers, once, and no END */
+        return w1 & 0x00643600u ? 0u : 1u;
+    return (w1 >> 21 & 1) && !(w1 & 0x00080000u) ? count : 0u;
+}
+/* src0 of a float word: SGX545 has the magnitude alone, at bit 7. */
+static struct operand float_src0(uint32_t w0, uint32_t w1)
+{
+    struct operand o = src0(w0, w1, 99);
+    o.mod = sgx535_sim_core == 535 ? BITS(w1, 8, 7) : BITS(w1, 7, 7) << 1;
+    return o;
+}
 static void repeat(struct buffer *b, uint32_t w1)
 {
     if ((w1 >> 21 & 1) && BITS(w1, 15, 12))
@@ -159,16 +182,20 @@ static bool text_float(struct buffer *b, uint32_t w0, uint32_t w1)
         name = op2 == 0 ? "fmin" : op2 == 1 ? "fmax" : NULL;
     else
         name = op2 == 0 ? "fdsx" : op2 == 1 ? "fdsy" : NULL;
-    if (!name || !(w1 >> 21 & 1))
+    const unsigned count = iterations(w1);
+    const bool clamp = op == 3 && sgx535_sim_core == 545;
+    if (!name || !count)
         return false;
+    if (clamp)
+        name = op2 ? "fminmax" : "fmaxmin";
     out(b, "%s%s", epred[BITS(w1, 26, 24)], name);
     flags(b, w1, true, true, true);
-    repeat(b, w1);
+    if (count > 1u)
+        out(b, ".repeat%u", count);
     out(b, " ");
     reg_text(b, d);
-    if ((op == 0 || op == 6) && op2 == 0) {
-        a = src0(w0, w1, 99);
-        a.mod = BITS(w1, 8, 7);
+    if (((op == 0 || op == 6) && op2 == 0) || clamp) {
+        a = float_src0(w0, w1);
         out(b, ", ");
         reg_text(b, a);
     }
@@ -294,13 +321,20 @@ static bool text_pack(struct buffer *b, uint32_t w0, uint32_t w1)
 #define LDAD_FETCH4 UINT32_C(0xe8833000)
 #define LDLD UINT32_C(0xe8a10400)
 #define STLD UINT32_C(0xf0a00400)
-#define LD_BPCACHE UINT32_C(0x80000)
+#define LD_BPCACHE UINT32_C(0x80000) /* SGX535's; SGX545 has bit 1 for it */
 #define SKIPINV UINT32_C(0x800000)
 /* stad.skipinv.bpcache [base, #0], rN: AMODE absolute, the immediate offset 0; its base (S0) and
  * predicate vary */
 #define STAD UINT32_C(0xf0aa0000)
+/* A load's or store's word as SGX535 has it: SGX545's cache bits trade places. */
+static uint32_t memory_word(uint32_t w1)
+{
+    const uint32_t fill = w1 >> 19 & 1u, bypass = w1 >> 1 & 1u;
+    return sgx535_sim_core == 545 ? (w1 & ~(LD_BPCACHE | 2u)) | bypass << 19 | fill << 1 : w1;
+}
 static bool absolute_store_word(uint32_t w0, uint32_t w1)
 {
+    w1 = memory_word(w1);
     return (w1 & ~(UINT32_C(7) << 24 | 0x40000u | 4u)) == STAD && (w0 & 0xf0003f80u) == 0x80000000u;
 }
 static bool imae_word(uint32_t w0, uint32_t w1)
@@ -315,8 +349,11 @@ static bool fetch4_word(uint32_t w0, uint32_t w1)
 }
 static bool local_word(uint32_t w0, uint32_t w1)
 {
-    const uint32_t load = w1 >> 27 == 29 ? LD_BPCACHE : 0;
-    const uint32_t vary = UINT32_C(7) << 24 | SKIPINV | 0x40000u | 0x20000u | 4u | load;
+    const bool load = w1 >> 27 == 29;
+    /* a store's bypass is SGX545's */
+    const uint32_t vary = UINT32_C(7) << 24 | SKIPINV | 0x40000u | 0x20000u | 4u |
+                          (load || sgx535_sim_core == 545 ? LD_BPCACHE : 0u);
+    w1 = memory_word(w1);
     /* LD: src2 the #0 range form; ST: src2 the data temporary */
     return (w1 & ~vary) == ((load ? LDLD : STLD) & ~vary) &&
            (w0 & (load ? 0x3000007fu : 0x30000000u)) == (load ? 0x20000000u : 0u);
@@ -357,7 +394,7 @@ static bool text_memory(struct buffer *b, uint32_t w0, uint32_t w1)
         if (offset.kind != K_R && offset.kind != K_IMM)
             return false;
         out(b, "%s%s%s%s ", epred[BITS(w1, 26, 24)], load ? "ldld" : "stld",
-            w1 & SKIPINV ? ".skipinv" : "", load && (w1 & LD_BPCACHE) ? ".bpcache" : "");
+            w1 & SKIPINV ? ".skipinv" : "", memory_word(w1) & LD_BPCACHE ? ".bpcache" : "");
         if (load) {
             reg_text(b, (struct operand){K_R, BITS(w0, 27, 21), 0});
             out(b, ", ");
@@ -383,6 +420,9 @@ static bool text_smp(struct buffer *b, uint32_t w0, uint32_t w1)
     static const char *const lodm[] = {"", "bias", "replace", "grad"};
     unsigned cdim = BITS(w1, 11, 10), mode = BITS(w1, 9, 8);
     if (cdim > 2 || BITS(w1, 15, 12) != 1 || (w1 >> 21 & 1) || BITS(w1, 4, 3))
+        return false;
+    if (sgx535_sim_core == 545 &&
+        ((w1 & 2u) || (!mode && (src2(w0, w1).kind != K_IMM || src2(w0, w1).number))))
         return false;
     out(b, "%ssmp%ud%s", epred[BITS(w1, 26, 24)], cdim + 1u, lodm[mode]);
     flags(b, w1, true, true, false);
@@ -491,9 +531,25 @@ static bool text_sopwm(struct buffer *b, uint32_t w0, uint32_t w1)
     return true;
 }
 
+/* 545's PHASE, with the fields the model knows (bit 13, instances in turn for the next phase, is
+ * none of them: no phase behind the first has a branch), and the vertex emits of its two parts. */
+static bool phase_word(uint32_t w1)
+{
+    return sgx535_sim_core == 545 && (w1 & 0xfff7f800u) == 0xfa440000u;
+}
+static bool vertex_emit(uint32_t w0, uint32_t w1)
+{
+    return sgx535_sim_core == 545 && ((w0 == 0xa0000000u && (w1 & 0xfffbffffu) == 0xfb23d400u) ||
+                                      (w0 == 0xa0200000u && (w1 & 0xfffbffffu) == 0xfb235400u));
+}
 static bool text_special(struct buffer *b, uint32_t w0, uint32_t w1)
 {
     unsigned opcat = BITS(w1, 21, 20);
+    if (phase_word(w1)) {
+        out(b, "phase%s #0x%X, wait%u, temps%u", (w1 >> 19 & 1) ? ".end" : "", w0, BITS(w1, 10, 8),
+            4u * BITS(w1, 7, 0));
+        return true;
+    }
     if (opcat == 0) { /* flow control */
         unsigned op2 = BITS(w1, 8, 6);
         if (op2 == 5) {
@@ -504,13 +560,19 @@ static bool text_special(struct buffer *b, uint32_t w0, uint32_t w1)
             return false;
         out(b, "%s%s%s", epred[BITS(w1, 26, 24)], op2 ? "br" : "ba",
             (w1 >> 23 & 1) ? ".synce" : "");
-        if (op2 && (w0 & 0x800))
-            out(b, " -#0x%08X", 0x1000u - (w0 & 0xfffu));
+        const uint32_t pc = sgx535_sim_core == 535 ? 0xfffu : 0x3ffffu;
+        if (op2 && (w0 & pc) > pc / 2u)
+            out(b, " -#0x%08X", pc + 1u - (w0 & pc));
         else
-            out(b, " #0x%08X", w0 & 0xfffu);
+            out(b, " #0x%08X", w0 & pc);
         return true;
     }
     if (opcat == 2) {
+        if (vertex_emit(w0, w1)) {
+            out(b, "emitvtx%s%s", (w0 >> 21 & 1) ? ".freep" : ".buffer",
+                (w1 >> 18 & 1) ? ".end" : "");
+            return true;
+        }
         if (BITS(w1, 26, 24) == 1) {
             out(b, "wdf drc%u", BITS(w1, 1, 0));
             return true;
@@ -780,6 +842,8 @@ static void write(struct sgx535_sim *sim, unsigned pixel, struct operand o, uint
         error(sim, "destination bank not modelled");
         return;
     }
+    if (o.kind == K_R && sim->late[o.number])
+        error(sim, "r%u is written while a sample reads it", o.number);
     *at = v;
 }
 static void writef(struct sgx535_sim *sim, unsigned pixel, struct operand o, float v)
@@ -937,8 +1001,8 @@ static void local_access(struct sgx535_sim *sim, uint32_t w0, uint32_t w1)
         error(sim, "predicated ldld");
         return;
     }
-    if (load && !(w1 & LD_BPCACHE)) {
-        error(sim, "ldld without bpcache");
+    if ((load || sgx535_sim_core == 545) && !(memory_word(w1) & LD_BPCACHE)) {
+        error(sim, "%s without bpcache", load ? "ldld" : "stld");
         return;
     }
     if (offset.kind != K_R) {
@@ -1028,6 +1092,7 @@ static void fetches_arrive(struct sgx535_sim *sim)
 /* wdf: the samples in flight have landed. */
 static void samples_arrive(struct sgx535_sim *sim)
 {
+    memset(sim->late, 0, sizeof(sim->late));
     const unsigned samples = sim->samples;
     sim->reads = sim->samples = 0;
     for (unsigned k = 0; k < samples; k++)
@@ -1049,12 +1114,17 @@ static void execute(struct sgx535_sim *sim, uint32_t w0, uint32_t w1, int32_t *b
     case 1:
     case 3:
     case 4: { /* float: compute all pixels, then write (gradients read neighbours) */
-        unsigned op2 = BITS(w1, 10, 9), count = BITS(w1, 15, 12) + 1u;
-        struct operand d = dst(w0, w1, true), a = src0(w0, w1, 99), b = src1(w0, w1),
+        unsigned op2 = BITS(w1, 10, 9), count = iterations(w1);
+        struct operand d = dst(w0, w1, true), a = float_src0(w0, w1), b = src1(w0, w1),
                        c = src2(w0, w1);
-        a.mod = BITS(w1, 8, 7), b.mod = BITS(w1, 6, 5), c.mod = BITS(w1, 4, 3);
-        if (!(w1 >> 21 & 1)) {
+        b.mod = BITS(w1, 6, 5), c.mod = BITS(w1, 4, 3);
+        if (!count) {
             error(sim, "write-mask form not modelled");
+            return;
+        }
+        if (op == 4 && d.kind == b.kind && d.number < b.number + count &&
+            b.number < d.number + count) {
+            error(sim, "a gradient writes its own source");
             return;
         }
         for (pixel = 0; pixel < 4; pixel++) {
@@ -1074,7 +1144,12 @@ static void execute(struct sgx535_sim *sim, uint32_t w0, uint32_t w1, int32_t *b
                         : op2 == 1 ? 1.0f / sqrtf(x)
                         : op2 == 2 ? log2f(x)
                                    : exp2f(x);
-                else if (op == 3)
+                else if (op == 3 && sgx535_sim_core == 545) {
+                    /* fmaxmin: max(min(a, y), x); fminmax: min(max(a, x), y) */
+                    const float z = readf(sim, pixel, step(a, k));
+                    r = op2 ? select_min_max(select_min_max(z, x, true), y, false)
+                            : select_min_max(select_min_max(z, y, false), x, true);
+                } else if (op == 3)
                     r = select_min_max(x, y, op2 != 0);
                 else
                     r = gradient(sim, pixel, step(b, k), op2 == 1);
@@ -1090,10 +1165,10 @@ static void execute(struct sgx535_sim *sim, uint32_t w0, uint32_t w1, int32_t *b
                * IFDP_RPT: two sources per iteration), written once, to the last iteration's
                * destination dst + repeat - 1 (Dell and LOOX: r3 of a repeat3
                * to r1; r1 and r2 keep their words) */
-        unsigned count = BITS(w1, 15, 12) + 1u;
+        unsigned count = iterations(w1);
         struct operand d = dst(w0, w1, true), b = src1(w0, w1), c = src2(w0, w1);
         b.mod = BITS(w1, 6, 5), c.mod = BITS(w1, 4, 3);
-        if (!(w1 >> 21 & 1) || BITS(w1, 10, 9)) {
+        if (!count || BITS(w1, 10, 9)) {
             error(sim, "fdp form not modelled");
             return;
         }
@@ -1126,11 +1201,11 @@ static void execute(struct sgx535_sim *sim, uint32_t w0, uint32_t w1, int32_t *b
         return;
     case 6: { /* fmad16: per F16 half, the product rounded to F16, then the sum (the model's choice;
                * fusion and rounding are not in the sources) */
-        unsigned count = BITS(w1, 15, 12) + 1u;
-        struct operand d = dst(w0, w1, true), a = src0(w0, w1, 99), b = src1(w0, w1),
+        unsigned count = iterations(w1);
+        struct operand d = dst(w0, w1, true), a = float_src0(w0, w1), b = src1(w0, w1),
                        c = src2(w0, w1);
-        a.mod = BITS(w1, 8, 7), b.mod = BITS(w1, 6, 5), c.mod = BITS(w1, 4, 3);
-        if (!(w1 >> 21 & 1) || BITS(w1, 10, 9)) {
+        b.mod = BITS(w1, 6, 5), c.mod = BITS(w1, 4, 3);
+        if (!count || BITS(w1, 10, 9)) {
             error(sim, "fmad16 form not modelled");
             return;
         }
@@ -1390,14 +1465,23 @@ static void execute(struct sgx535_sim *sim, uint32_t w0, uint32_t w1, int32_t *b
             for (unsigned k = 0; k < dim; k++)
                 c[k] = readf(sim, pixel, step(coord, k));
             /* The host tests mark texture state words as 0x7e000000 | sampler << 4 |
-             * plane << 2, with bit 16 for a gamma read's two result words. */
+             * plane << 2 | word, with bit 16 for a gamma read's two result words. */
             word = read(sim, pixel, state);
+            for (unsigned k = 1; k < (sgx535_sim_core == 535 ? 3u : 4u); k++)
+                if (read(sim, pixel, step(state, k)) != (word | k)) {
+                    error(sim, "smp state is not one texture's words in order");
+                    return;
+                }
             if ((word & 0xff000000u) != 0x7e000000u) {
                 error(sim, "smp state is not a test texture");
                 return;
             }
             for (unsigned k = 1; k < 3; k++)
                 not_landing(sim, pixel, step(state, k));
+            if (sgx535_sim_core == 545 && dim == 3 && BITS(w1, 9, 8) && w1 >> 16 & 1u) {
+                error(sim, "a LOD beside three coordinates that is in no register");
+                return;
+            }
             sim->smp_pixel = pixel, sim->smp_lodm = BITS(w1, 9, 8);
             sim->smp_lod = sim->smp_lodm ? readf(sim, pixel, src2(w0, w1)) : 0.0f;
             for (unsigned k = 0; sim->smp_lodm == 3u && k < 4u; k++)
@@ -1415,10 +1499,24 @@ static void execute(struct sgx535_sim *sim, uint32_t w0, uint32_t w1, int32_t *b
                     sim->samples = first + k + 1u;
             }
         }
+        for (unsigned k = 0; sgx535_sim_core == 545 && k < 8; k++) {
+            const unsigned lodm = BITS(w1, 9, 8);
+            const struct operand from = step(k < 4 ? state : src2(w0, w1), k % 4u);
+            if (from.kind != K_R || (k >= 4 && lodm != 3 && (k > 4 || !lodm || dim < 3)))
+                continue;
+            sim->late[from.number] = true;
+            if (!(w1 >> 7 & 1) && from.number == BITS(w0, 27, 21))
+                error(sim, "a sample writes r%u, which it reads until its result", from.number);
+        }
         return;
     }
     case 31: {
         unsigned opcat = BITS(w1, 21, 20);
+        if (phase_word(w1)) {
+            sim->next.at = w0, sim->next.temps = 4u * BITS(w1, 7, 0);
+            sim->next.wait = (uint8_t)BITS(w1, 10, 8);
+            return;
+        }
         if (opcat == 0) {
             unsigned op2 = BITS(w1, 8, 6), pred = BITS(w1, 26, 24);
             bool taken[4];
@@ -1434,12 +1532,19 @@ static void execute(struct sgx535_sim *sim, uint32_t w0, uint32_t w1, int32_t *b
                 error(sim, "branch predicate differs between pixels");
                 return;
             }
+            const uint32_t pc = sgx535_sim_core == 535 ? 0xfffu : 0x3ffffu;
             if (op2 == 1 && taken[0])
-                *branch = (int32_t)((w0 & 0x800u) ? (int32_t)(w0 & 0xfffu) - 0x1000
-                                                  : (int32_t)(w0 & 0xfffu));
+                *branch = (int32_t)(w0 & pc) - ((w0 & pc) > pc / 2u ? (int32_t)pc + 1 : 0);
             else if (op2 != 1) {
                 error(sim, "flow control not modelled");
             }
+            return;
+        }
+        if (opcat == 2 && vertex_emit(w0, w1)) {
+            const bool mte = w0 >> 21 & 1;
+            if (mte ? !sim->buffered || sim->sent : sim->buffered)
+                error(sim, "the outputs go to the vertex buffer once and then to the MTE once");
+            sim->buffered = true, sim->sent = mte;
             return;
         }
         if (opcat == 2 && BITS(w1, 26, 24) == 1) { /* wdf: samples, loads and fetches arrive */
@@ -1536,6 +1641,8 @@ bool sgx535_sim_run(struct sgx535_sim *sim, const uint32_t *words, uint32_t coun
         end = (w1 >> 18 & 1) && (w1 >> 27) != 28 && (w1 >> 27) != 9 && (w1 >> 27) != 29 &&
               (w1 >> 27) != 30 &&
               !((w1 >> 27) == 31 && BITS(w1, 21, 20) == 0 && BITS(w1, 8, 6) != 5);
+        if (phase_word(w1))
+            end = w1 >> 19 & 1;
         if (end && sim->store_state) {
             error(sim, "the program ends with a local store not fenced by idf and wdf");
             return false;
@@ -1558,4 +1665,66 @@ bool sgx535_sim_run(struct sgx535_sim *sim, const uint32_t *words, uint32_t coun
     }
     error(sim, "ran off the end at %u", pc);
     return false;
+}
+
+bool sgx535_sim_run_phases(struct sgx535_sim *sim, const uint32_t *words, uint32_t count,
+                           uint32_t temps, unsigned *phases)
+{
+    uint32_t at = 0;
+    unsigned n = 0, steps = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        const uint32_t w0 = words[2 * i], w1 = words[2 * i + 1];
+        const bool opens = phase_word(w1);
+        if (opens ? w0 && (i || BITS(w1, 10, 8) == 7)
+                  : w1 >> 27 == 31 && !BITS(w1, 21, 20) && !BITS(w1, 8, 6)) {
+            sim->error[0] = 0;
+            error(sim, "a place in the program at %u", i);
+            return false;
+        }
+    }
+    for (;;) {
+        char text[160] = "";
+        if (n == 3 || at >= count ||
+            !sgx535_sim_text(words[2 * at], words[2 * at + 1], text, 160) ||
+            strncmp(text, "phase", 5)) {
+            sim->error[0] = 0;
+            error(sim, "no phase opens at %u", at);
+            return false;
+        }
+        for (unsigned p = 0; p < 4 && n; p++) {
+            for (unsigned r = 0; r < 128; r++)
+                sim->pixel[p].r[r] = SGX535_SIM_SAMPLE_MARKER;
+            memset(sim->pixel[p].p, 0, sizeof(sim->pixel[p].p));
+        }
+        for (uint32_t i = at; i < count; i++) {
+            const char *r = sgx535_sim_text(words[2 * i], words[2 * i + 1], text, 160) ? text : "";
+            const char *pa = r;
+            bool wrong = n && strstr(r, "br ");
+            if (i > at && !strncmp(text, "phase", 5))
+                break;
+            while ((r = strstr(r, " r")) != NULL)
+                wrong |= (r += 2)[0] >= '0' && r[0] <= '9' && strtoul(r, NULL, 10) >= temps;
+            while ((pa = strstr(pa, " pa")) != NULL)
+                wrong |= strtoul(pa += 3, NULL, 10) >= 96;
+            if (wrong) {
+                sim->error[0] = 0;
+                error(sim, "%s in phase %u with %u temporaries, at %u", text, n, temps, i);
+                return false;
+            }
+        }
+        const bool run = sgx535_sim_run(sim, words + 2 * at, count - at);
+        sim->steps = steps += sim->steps;
+        if (!run)
+            return false;
+        n++;
+        if (phases)
+            *phases = n;
+        if (sim->next.wait == 7)
+            return true;
+        if (sim->next.wait != (sim->buffered ? 2u : 1u)) {
+            error(sim, "phase %u waits for the wrong answer", n);
+            return false;
+        }
+        at = sim->next.at, temps = sim->next.temps;
+    }
 }

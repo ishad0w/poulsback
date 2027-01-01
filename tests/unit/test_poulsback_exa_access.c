@@ -8,7 +8,8 @@
  * outside the call stay reads, and CloseScreen restores the screen's CopyWindow. X's own pixmap
  * moves to scanout memory for a flip. A fill of a whole pixmap is drawn only when something needs
  * its pixels, and copies between X's own idle WB pixmaps are the CPU's, in the hooks EXA calls for
- * the 2D core. CPU only. */
+ * the 2D core. Without a 2D core the open job's copies and fills are Render's, a run at a time, and
+ * fb draws what Render did not take. CPU only. */
 #include <stdlib.h>
 #include <string.h>
 /* The driver's free of this one record only overwrites it: a job that names it later has nothing
@@ -179,22 +180,19 @@ void fbSolid(FbBits *dst, FbStride dstStride, int dstX, int bpp, int width, int 
     (void)xor;
 }
 
+/* fb's copy, in the direction it is told; how many there were. */
+static int blits;
+
 void fbBlt(FbBits *src, FbStride srcStride, int srcX, FbBits *dst, FbStride dstStride, int dstX,
            int width, int height, int alu, FbBits pm, int bpp, Bool reverse, Bool upsidedown)
 {
-    (void)src;
-    (void)srcStride;
-    (void)srcX;
-    (void)dst;
-    (void)dstStride;
-    (void)dstX;
-    (void)width;
-    (void)height;
-    (void)alu;
-    (void)pm;
-    (void)bpp;
-    (void)reverse;
-    (void)upsidedown;
+    CHECK(alu == GXcopy && pm == FB_ALLONES && bpp == 32 && width % 32 == 0);
+    blits++;
+    for (int i = 0; i < height; i++)
+        for (int k = 0; k < width / 32; k++) {
+            const int y = upsidedown ? height - 1 - i : i, x = reverse ? width / 32 - 1 - k : k;
+            dst[y * dstStride + dstX / 32 + x] = src[y * srcStride + srcX / 32 + x];
+        }
 }
 
 /* pixman's fill, on the rows it is given; how many there were. */
@@ -405,6 +403,72 @@ void poulsback_render_screen_init(struct poulsback *pb, ScreenPtr s)
 void poulsback_render_close(struct poulsback *pb)
 {
     (void)pb;
+}
+
+Bool poulsback_render_target_fits(enum sgx_use_core core, PixmapPtr p,
+                                  const struct poulsback_pixmap *record)
+{
+    (void)core;
+    CHECK(record == p->exa_driver_priv);
+    return p->drawable.width <= 2048 && p->drawable.height <= 2048 &&
+           p->devKind == ((p->drawable.width + 31) & ~31) * 4;
+}
+
+/* Render's copies and fills (SRC: NULL): each call, of which render_take operations are drawn; with
+ * render_lost the result is unknown and the GPU lost. */
+static struct render_call {
+    PixmapPtr src, dst;
+    struct poulsback_2d_op ops[4];
+    uint32_t count;
+} render_calls[8];
+static uint32_t render_count, render_take = UINT32_MAX;
+static Bool render_lost;
+
+uint32_t poulsback_render_copy(struct poulsback *pb, PixmapPtr src, PixmapPtr dst,
+                               const struct poulsback_2d_op *ops, uint32_t count,
+                               unsigned long *accepted)
+{
+    CHECK(pb->accel && !pb->closing && render_count < 8 && count && count <= 4);
+    struct render_call *call = &render_calls[render_count++];
+    *call = (struct render_call){.src = src, .dst = dst, .count = count};
+    memcpy(call->ops, ops, count * sizeof(*ops));
+    if (render_lost) {
+        poulsback_exa_lost(pb, EFAULT);
+        return count;
+    }
+    if (render_take) {
+        ++*accepted;
+        if (src)
+            ((struct poulsback_pixmap *)src->exa_driver_priv)->pending = TRUE;
+        ((struct poulsback_pixmap *)dst->exa_driver_priv)->pending = TRUE;
+    }
+    return min(count, render_take);
+}
+uint32_t poulsback_render_fill(struct poulsback *pb, PixmapPtr dst,
+                               const struct poulsback_2d_op *ops, uint32_t count,
+                               unsigned long *accepted)
+{
+    for (uint32_t i = 0; i < count; i++)
+        CHECK(ops[i].kind == POULSBACK_2D_FILL && ops[i].rop == GXcopy &&
+              ops[i].pixel == ops->pixel);
+    return poulsback_render_copy(pb, NULL, dst, ops, count, accepted);
+}
+/* What the engine answers of the 3D core's jobs. */
+static Bool render_failed;
+Bool poulsback_render_jobs_failed(struct poulsback *pb)
+{
+    if (render_failed)
+        poulsback_exa_lost(pb, EIO);
+    return pb->lost;
+}
+/* The pixels over which an idle pixmap's copy is the 3D core's, and what it was asked last. */
+#define ROUTE_COPY 40
+static uint64_t route_px, route_band_px;
+bool poulsback_route_copy(uint64_t px, uint64_t band_px)
+{
+    route_px = px;
+    route_band_px = band_px;
+    return px > ROUTE_COPY;
 }
 
 /* The screen's BlockHandler copies to extended CRTCs (poulsback_display.c); never run here. */
@@ -635,7 +699,7 @@ static Bool destroy_staging(PixmapPtr p)
     return TRUE;
 }
 
-static void check_staging_replaced(void)
+static void check_staging_replaced(struct poulsback *pb)
 {
     static uint32_t wc_pixels[512 * 64], image[512 * 32];
     struct poulsback_pixmap own = {.map = wc_pixels,
@@ -651,6 +715,17 @@ static void check_staging_replaced(void)
     screen.CreatePixmap = create_staging;
     screen.DestroyPixmap = destroy_staging;
     staging_class = POULSBACK_BO_CLASS_2D;
+    stagings = stagings_freed = 0;
+    if (!pb->twod) { /* a failed copy leaves the read to the pixmap, and is the GPU's loss */
+        render_failed = TRUE;
+        CHECK(!driver->DownloadFromScreen(&p, 0, 0, 128, 32, (char *)image, 512) && pb->lost);
+        render_failed = pb->lost = FALSE;
+        pb->accel = TRUE;
+        dixDestroyPixmap(staging, 0);
+        staging = NULL;
+        stagings = stagings_freed = 0;
+        render_count = 0;
+    }
     const int before = recycles;
     CHECK(driver->DownloadFromScreen(&p, 0, 0, 128, 32, (char *)image, 512));
     CHECK(stagings == 1 && recycles == before);
@@ -659,6 +734,9 @@ static void check_staging_replaced(void)
     staging_class = 0;
     CHECK(!driver->DownloadFromScreen(&p, 0, 0, 512, 32, (char *)image, 2048));
     CHECK(stagings == 3 && stagings_freed == 3 && recycles == before + 3 && !staging);
+    if (!pb->twod)
+        CHECK(render_count == 2 && render_calls[1].src == &p && render_calls[1].count == 1 &&
+              render_calls[1].ops[0].rect.width == 256 && render_calls[1].ops[0].rect.height == 64);
     screen.CreatePixmap = NULL;
     screen.DestroyPixmap = NULL;
 }
@@ -990,6 +1068,8 @@ static Bool destroy_wb(PixmapPtr p)
 
 static void check_demote(struct poulsback *pb)
 {
+    wb_creates = wb_releases = wb_destroys = 0;
+    render_count = 0;
     static uint32_t wc_pixels[64];
     static struct poulsback_pixmap own;
     own = (struct poulsback_pixmap){.map = wc_pixels,
@@ -1064,8 +1144,9 @@ static void check_demote(struct poulsback *pb)
     const int submits = submits_2d;
     CHECK(poulsback_exa_demote_scanout(pb, &p, stale));
     close(source_fence);
-    CHECK(submits_2d == submits + 1 && wb_creates == 3 && wb_destroys == 2 && wb_releases == 2 &&
-          own.fd == fence[0] && !wb_priv.map && wb_priv.fd == -1);
+    CHECK(submits_2d == submits + pb->twod && render_count == !pb->twod && wb_creates == 3 &&
+          wb_destroys == 2 && wb_releases == 2 && own.fd == fence[0] && !wb_priv.map &&
+          wb_priv.fd == -1);
     CHECK(recycled == &own && own.map == wb_pixels && own.handle == 78 && !own.flags &&
           !own.promoted && !poulsback_fb_any(own.fb) && own.pending && !own.queued);
     CHECK(!poulsback_exa_demote_scanout(pb, &p, stale)); /* WB already */
@@ -1469,9 +1550,262 @@ static void check_depth_copies(struct poulsback *pb)
     close(b.fd);
 }
 
+/* One copy through EXA's hooks. */
+static void copy(PixmapPtr src, PixmapPtr dst, int sx, int sy, int dx, int dy, int w, int h)
+{
+    CHECK(driver->PrepareCopy(src, dst, 1, 1, GXcopy, ~0ul) && !op.cpu);
+    driver->Copy(dst, sx, sy, dx, dy, w, h);
+    driver->DoneCopy(dst);
+}
+
+/* A fill through EXA's hooks. */
+static void fill(PixmapPtr dst, int alu, uint32_t pixel, int x1, int y1, int x2, int y2)
+{
+    CHECK(driver->PrepareSolid(dst, alu, ~0ul, pixel));
+    driver->Solid(dst, x1, y1, x2, y2);
+    driver->DoneSolid(dst);
+}
+
+/* The 3D core fills a pixmap the CPU would wait for, a run of one pixel's rectangles at a time and
+ * in the open job's order, where the fill reads nothing of the target; never an idle one. */
+static void check_fills_3d(struct poulsback *pb, PixmapPtr busy1, PixmapPtr busy2)
+{
+    render_count = 0;
+    fill(busy1, GXcopy, 0x11223344, 1, 2, 11, 5);
+    fill(busy1, GXcopy, 0x11223344, 0, 0, 4, 4);
+    fill(busy1, GXcopyInverted, 0x0f0f0f0f, 0, 0, 1, 1);
+    copy(busy1, busy2, 0, 0, 0, 0, 4, 4);
+    fill(busy2, GXclear, 5, 0, 0, 2, 2);
+    fill(busy2, GXset, 5, 0, 0, 1, 1);
+    CHECK(!driver->PrepareSolid(busy1, GXxor, ~0ul, 1));
+    CHECK(!driver->PrepareSolid(busy1, GXcopy, 0xff, 1));
+    poulsback_exa_flush(pb);
+    CHECK(render_count == 5 && !render_calls[0].src && render_calls[0].dst == busy1 &&
+          render_calls[0].count == 2 && render_calls[0].ops[0].pixel == 0x11223344 &&
+          render_calls[0].ops[0].rect.x == 1 && render_calls[0].ops[0].rect.y == 2 &&
+          render_calls[0].ops[0].rect.width == 10 && render_calls[0].ops[0].rect.height == 3);
+    CHECK(render_calls[1].count == 1 && render_calls[1].ops[0].pixel == 0xf0f0f0f0);
+    CHECK(render_calls[2].src == busy1 && render_calls[2].dst == busy2);
+    CHECK(!render_calls[3].src && render_calls[3].dst == busy2 && !render_calls[3].ops[0].pixel);
+    CHECK(render_calls[4].ops[0].pixel == ~0u);
+    /* a refused one is fb's */
+    const int before = solids;
+    render_take = 0;
+    fill(busy1, GXcopy, 7, 0, 3, 1, 4);
+    poulsback_exa_flush(pb);
+    render_take = UINT32_MAX;
+    CHECK(solids == before + 1 &&
+          solid_row == (FbBits *)((struct poulsback_pixmap *)busy1->exa_driver_priv)->map + 3 * 64);
+
+    static uint32_t store[64 * 32];
+    static struct poulsback_pixmap own = {
+        .map = store, .fd = -1, .handle = 110, .bo_class = POULSBACK_BO_CLASS_2D};
+    PixmapRec idle = *busy1;
+    idle.exa_driver_priv = &own;
+    CHECK(!driver->PrepareSolid(&idle, GXcopy, ~0ul, 1));
+}
+
+/* Out of idle write-combined memory the CPU copies an operation's rectangles, at once and in order,
+ * while they are few pixels together: from the one that is too many the operation is the open job's. */
+static void check_small_copies(struct poulsback *pb, PixmapPtr like)
+{
+    enum { W = 64, H = 70 };
+    static uint32_t store[2][W * H];
+    static struct poulsback_pixmap rec[2];
+    PixmapRec p[2];
+    for (int i = 0; i < 2; i++) {
+        rec[i] = (struct poulsback_pixmap){.map = store[i],
+                                           .fd = -1,
+                                           .handle = 120u + (uint32_t)i,
+                                           .flags = i ? 0 : POULSBACK_BO_CPU_WC,
+                                           .bo_class = POULSBACK_BO_CLASS_2D};
+        p[i] = *like;
+        p[i].drawable.height = H;
+        p[i].exa_driver_priv = &rec[i];
+        for (uint32_t k = 0; k < W * H; k++)
+            store[i][k] = (uint32_t)(i + 1) << 24 | k;
+    }
+    render_count = 0;
+    const uint32_t generation = rec[1].generation;
+    CHECK(driver->PrepareCopy(&p[0], &p[1], 1, 1, GXcopy, ~0ul));
+    driver->Copy(&p[1], 1, 2, 3, 4, 8, 5);
+    CHECK(!rec[0].queued && !rec[1].queued && rec[1].generation == generation + 1);
+    for (int y = 0; y < 5; y++)
+        for (int x = 0; x < 8; x++)
+            CHECK(store[1][(4 + y) * W + 3 + x] == (1u << 24 | (uint32_t)((2 + y) * W + 1 + x)));
+    CHECK(store[1][4 * W + 2] >> 24 == 2 && store[1][4 * W + 11] >> 24 == 2);
+    CHECK(route_px == 40 && route_band_px == 32 * 32);
+    driver->Copy(&p[1], 0, 0, 20, 0, 1, 1); /* one pixel too many */
+    driver->Copy(&p[1], 0, 0, 20, 1, 1, 1); /* small, after the job's */
+    driver->DoneCopy(&p[1]);
+    CHECK(rec[0].queued && rec[1].queued && !render_count && store[1][20] >> 24 == 2 &&
+          store[1][W + 20] >> 24 == 2);
+    /* and so is the next operation, whose pixmaps the open job names */
+    CHECK(driver->PrepareCopy(&p[0], &p[1], 1, 1, GXcopy, ~0ul));
+    driver->Copy(&p[1], 0, 0, 0, 0, 1, 1);
+    driver->DoneCopy(&p[1]);
+    poulsback_exa_flush(pb);
+    CHECK(render_count == 1 && render_calls[0].count == 3 && store[1][0] >> 24 == 2);
+    /* a job, or a client's use, of either pixmap alone makes a small copy the open job's */
+    for (unsigned i = 0; i < 4; i++) {
+        rec[0].pending = i == 0;
+        rec[1].pending = i == 1;
+        rec[0].shared = i == 2;
+        rec[1].shared = i == 3;
+        copy(&p[0], &p[1], 0, 0, 0, 0, 1, 1);
+        CHECK(rec[0].queued && rec[1].queued && store[1][0] >> 24 == 2);
+        poulsback_exa_flush(pb);
+        CHECK(render_count == i + 2);
+    }
+    rec[0].pending = rec[1].pending = rec[1].shared = FALSE;
+    /* each operation counts for itself, its band from its first pixel to its last, whole groups each
+     * way */
+    CHECK(driver->PrepareCopy(&p[0], &p[1], 1, 1, GXcopy, ~0ul));
+    driver->Copy(&p[1], 0, 0, 0, 40, 5, 4);
+    CHECK(route_px == 20 && route_band_px == 32 * 32);
+    driver->Copy(&p[1], 0, 0, 0, 66, 1, 4);
+    CHECK(route_px == 24 && route_band_px == (H - 32) * 32);
+    driver->Copy(&p[1], 0, 0, 40, 5, 4, 4);
+    CHECK(route_px == 40 && route_band_px == H * W && !rec[1].queued);
+    driver->DoneCopy(&p[1]);
+    /* a scroll within the pixmap, in the direction that reads before it writes */
+    CHECK(driver->PrepareCopy(&p[0], &p[0], 1, 1, GXcopy, ~0ul));
+    driver->Copy(&p[0], 0, 10, 0, 11, 4, 3);
+    CHECK(route_px == 12 && route_band_px == 32 * 32);
+    driver->DoneCopy(&p[0]);
+    for (uint32_t y = 0; y < 3; y++)
+        CHECK(store[0][(11 + y) * W] == (1u << 24 | (10 + y) * W));
+    /* with a 2D core every one is its job's */
+    pb->twod = TRUE;
+    CHECK(driver->PrepareCopy(&p[0], &p[1], 1, 1, GXcopy, ~0ul) && rec[0].queued);
+    driver->DoneCopy(&p[1]);
+    pb->twod = FALSE;
+    poulsback_exa_flush(pb);
+    CHECK(render_count == 5);
+}
+
+/* Without a 2D core: no 2D context and no SUBMIT_2D; Render copies and fills, in the job's order, and
+ * fb draws exactly what is known not to be submitted. */
+static void check_no_twod(struct poulsback *pb)
+{
+    enum { W = 64, H = 32 };
+    static uint32_t store[3][W * H];
+    static struct poulsback_pixmap rec[3];
+    PixmapRec p[3];
+    const int submits = submits_2d, creates = context_creates;
+    pb->twod = FALSE;
+    for (int i = 0; i < 3; i++) {
+        /* a client's buffer counts as busy: a copy of it is the GPU's */
+        rec[i] = (struct poulsback_pixmap){.map = store[i],
+                                           .handle = 101u + (uint32_t)i,
+                                           .bo_class = POULSBACK_BO_CLASS_2D,
+                                           .shared = TRUE};
+        rec[i].fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        CHECK(rec[i].fd >= 0);
+        p[i] = pixmap;
+        p[i].drawable.width = W;
+        p[i].drawable.height = H;
+        p[i].devKind = W * 4;
+        p[i].devPrivate.ptr = NULL;
+        p[i].exa_driver_priv = &rec[i];
+        for (uint32_t k = 0; k < W * H; k++)
+            store[i][k] = (uint32_t)(i + 1) << 24 | k;
+    }
+
+    check_fills_3d(pb, &p[0], &p[1]);
+    check_small_copies(pb, &p[0]);
+
+    /* other functions are not the 3D core's */
+    CHECK(!driver->PrepareCopy(&p[0], &p[1], 1, 1, GXxor, ~0ul));
+    PixmapRec front = p[0];
+    struct poulsback_pixmap wc = rec[0];
+    front.exa_driver_priv = &wc;
+    wc.flags = POULSBACK_BO_SCANOUT | POULSBACK_BO_CPU_WC;
+    front.drawable.height = 2048;
+    /* and neither is a surface past its size or off its pitch, which the 2D core takes */
+    CHECK(poulsback_exa_copies(&front));
+    front.drawable.height = 2049;
+    CHECK(!poulsback_exa_copies(&front) && !driver->PrepareCopy(&front, &p[1], 1, 1, 3, ~0ul));
+    pb->twod = TRUE;
+    CHECK(poulsback_exa_copies(&front));
+    pb->twod = FALSE;
+    front.drawable.height = H;
+    front.devKind += 128;
+    CHECK(!poulsback_exa_copies(&front));
+
+    /* a run for each pair of pixmaps, all of them in order */
+    render_count = 0;
+    copy(&p[0], &p[1], 0, 0, 8, 8, 4, 4);
+    copy(&p[0], &p[1], 1, 2, 9, 9, 5, 6);
+    copy(&p[1], &p[2], 8, 8, 0, 0, 4, 4);
+    copy(&p[1], &p[1], 8, 8, 9, 9, 4, 4);
+    copy(&p[1], &p[1], 9, 9, 10, 10, 4, 4);
+    copy(&p[0], &p[1], 3, 3, 3, 3, 1, 1);
+    CHECK(!render_count && rec[0].queued && rec[2].queued);
+    poulsback_exa_flush(pb);
+    CHECK(render_count == 4 && !blits && !job.op_count && !job.surface_count);
+    CHECK(render_calls[0].src == &p[0] && render_calls[0].dst == &p[1] &&
+          render_calls[0].count == 2 && render_calls[0].ops[1].src_x == 1 &&
+          render_calls[0].ops[1].src_y == 2 && render_calls[0].ops[1].rect.x == 9);
+    CHECK(render_calls[1].src == &p[1] && render_calls[1].dst == &p[2] &&
+          render_calls[1].count == 1);
+    CHECK(render_calls[2].src == &p[1] && render_calls[2].dst == &p[1] &&
+          render_calls[2].count == 2 && render_calls[2].ops[0].src_x == 8 &&
+          render_calls[2].ops[1].src_x == 9);
+    CHECK(render_calls[3].src == &p[0] && render_calls[3].count == 1);
+    CHECK(!rec[0].queued && !rec[1].queued && !rec[2].queued && rec[1].pending);
+    for (int i = 0; i < 3; i++)
+        CHECK(store[i][8 * W + 8] == ((uint32_t)(i + 1) << 24 | (8 * W + 8)));
+
+    /* refused after the first of three: fb draws the others, a scroll in the safe direction */
+    render_count = 0;
+    render_take = 1;
+    unsigned long refused = refused_ops;
+    copy(&p[1], &p[1], 0, 0, 0, 1, 8, 4);
+    copy(&p[1], &p[1], 0, 10, 0, 11, 8, 4);
+    copy(&p[1], &p[1], 0, 11, 16, 20, 8, 1);
+    poulsback_exa_flush(pb);
+    CHECK(render_count == 1 && blits == 2 && refused_ops == refused + 2 && pb->accel);
+    CHECK(store[1][1 * W] == (2u << 24 | 1 * W)); /* the GPU's, which the stand-in left undrawn */
+    for (uint32_t y = 0; y < 4; y++)
+        CHECK(store[1][(11 + y) * W + 3] == (2u << 24 | ((10 + y) * W + 3)));
+    CHECK(store[1][20 * W + 16] == (2u << 24 | 10 * W));
+
+    /* an unknown result: nothing of that run is drawn again; what follows it was never submitted
+     * and is fb's */
+    render_count = 0;
+    render_take = UINT32_MAX;
+    render_lost = TRUE;
+    blits = 0;
+    copy(&p[0], &p[2], 0, 0, 0, 0, 1, 1);
+    copy(&p[0], &p[2], 1, 0, 1, 0, 1, 1);
+    copy(&p[0], &p[1], 5, 5, 5, 5, 1, 1);
+    poulsback_exa_flush(pb);
+    CHECK(render_count == 1 && blits == 1 && pb->lost && !pb->accel);
+    CHECK(store[2][0] == 3u << 24 && store[2][1] == (3u << 24 | 1));
+    CHECK(store[1][5 * W + 5] == (1u << 24 | (5 * W + 5)));
+    pb->lost = render_lost = FALSE;
+    pb->accel = TRUE;
+
+    /* CloseScreen's flush: EXA's records are gone, the job's are not */
+    render_count = 0;
+    blits = 0;
+    copy(&p[0], &p[2], 7, 7, 7, 7, 1, 1);
+    pb->closing = TRUE;
+    poulsback_exa_flush(pb);
+    pb->closing = FALSE;
+    CHECK(!render_count && blits == 1 && store[2][7 * W + 7] == (1u << 24 | (7 * W + 7)));
+
+    check_demote(pb);
+    CHECK(submits_2d == submits && context_creates == creates);
+    for (int i = 0; i < 3; i++)
+        close(rec[i].fd);
+    pb->twod = TRUE;
+}
+
 int main(void)
 {
-    struct poulsback pb = {.fd = -1, .accel = TRUE};
+    struct poulsback pb = {.fd = -1, .accel = TRUE, .twod = TRUE};
     RegionRec region = {.extents = {0, 0, 8, 4}};
     DDXPointRec origin = {0, 4};
     uint32_t generation;
@@ -1495,6 +1829,13 @@ int main(void)
         CHECK(poulsback_exa_init(&screen, &pb));
         CHECK(pb.twod_turn == (i & 1) && pb.twod_over == i >> 1);
     }
+    /* and none is the 3D core's */
+    pb.twod = FALSE;
+    screen = fresh;
+    CHECK(poulsback_exa_init(&screen, &pb) && !pb.twod_turn && !pb.twod_over);
+    pb.twod = TRUE;
+    screen = fresh;
+    CHECK(poulsback_exa_init(&screen, &pb));
     CHECK(driver && driver->PrepareAccess);
 
     check_client_pixels();
@@ -1529,7 +1870,11 @@ int main(void)
     check_depth_copies(&pb);
 
     check_demote(&pb);
-    check_staging_replaced();
+    check_no_twod(&pb);
+    check_staging_replaced(&pb);
+    pb.twod = FALSE;
+    check_staging_replaced(&pb);
+    pb.twod = TRUE;
     check_free_wrapped(&pb);
     check_jobs_failed(&pb);
     check_staged_destroy();

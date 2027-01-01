@@ -670,8 +670,10 @@ class TextGates(Tree):
         self.write("tools/helper.py", "DATA = 'tests/vectors/set/one.bin'\n")
         self.write("tests/vectors/set/one.bin", "x")
         self.write("tools/unused.py", "print('nobody runs me')\n")
-        self.write("tests/project/test_unused.py", "LOAD = 'tools/unused.py'\n")
-        self.write("tests/project/test_used.py", "LOAD = 'tools/used.py'\n")
+        self.write("tests/project/test_unused.py", "import alone\nLOAD = 'tools/unused.py'\n")
+        self.write("tests/project/alone.py", "")
+        self.write("tests/project/test_used.py", "import shared\nLOAD = 'tools/used.py'\n")
+        self.write("tests/project/shared.py", "")
         self.write("tests/unit/test_dead_code.c", '#include "orphan.h"\n')
         self.write(
             "tests/corpus/shader.frag", "void main() {}\n"
@@ -691,7 +693,12 @@ class TextGates(Tree):
         )
         self.assertEqual(
             set(hits),
-            {"tools/unused.py", "tests/project/test_unused.py", "tests/unit/test_dead_code.c"},
+            {
+                "tools/unused.py",
+                "tests/project/test_unused.py",
+                "tests/project/alone.py",
+                "tests/unit/test_dead_code.c",
+            },
         )
 
     def test_planted_unbuilt_and_test_only_files(self):
@@ -730,6 +737,10 @@ class SizeLiterals(Tree):
             "| ID | Claim | Evidence | Details |\n| --- | --- | --- | --- |\n"
             '| <a id="hw-tex-003--row"></a>HW-TEX-003 | A table fact | T | See HW-TEX-004 |\n',
         )
+        self.write(
+            "docs/re/register-sgx545.md",
+            '| <a id="hw-545-001"></a>HW-545-001 | A fact of the second page | T | Here |\n',
+        )
 
     def hits(self, text, relative="src/a.c"):
         return QUALITY.gate_size_literals(self.root, {relative: text})
@@ -749,6 +760,13 @@ class SizeLiterals(Tree):
             },
         )
 
+    def test_a_mode_table_row_is_no_panel_policy(self):
+        row = '{ DRM_MODE("1280x1024", DRM_MODE_TYPE_DRIVER, 87265, 1280, 1281, 1344) },\n'
+        self.assertEqual(self.hits(row, "kernel/a.c"), {})
+        self.assertEqual(
+            set(self.hits(row + "x = 1280;\n", "kernel/a.c")), {"kernel/a.c:global:1280"}
+        )
+
     def test_only_real_same_line_comment_citations_allow_the_comparison(self):
         hits = self.hits(
             "if (width == 64) return 0; /* HW-TEX-001 */\n"
@@ -759,6 +777,7 @@ class SizeLiterals(Tree):
             '/* height == 4 */ const char *s = "width == 2";\n'
             "if (width == 128) return 0; /* HW-TEX-003 */\n"
             "if (width == 256) return 0; /* HW-TEX-004 */\n"
+            "if (width == 512) return 0; /* HW-545-001 */\n"
         )
         # A table row defines only the ID in its first cell, not IDs named in other cells.
         self.assertEqual(
@@ -895,19 +914,6 @@ class SizeLiterals(Tree):
         with self.assertRaises(ValueError):
             QUALITY.load_debts(self.root)
 
-    def test_own_linux_patch_additions_do_not_bypass_the_platform_gate(self):
-        patches = [QUALITY.PATCH, "kernel/linux/7.3/gma500.patch"]
-        for path in patches:
-            self.write(
-                path,
-                "--- a/display.c\n+++ b/display.c\n@@ -1 +1,2 @@\n"
-                "-old_width = 1280;\n+panel_height = 600;\n"
-                "+physical_base = 0xF0000000; /* HW-TEX-001 */\n",
-            )
-        hits = QUALITY.collect(self.root, ["size-literals"], self.root, 1)["size-literals"]
-        self.assertEqual(sorted(hits), [p + ":global:panel_height=600" for p in patches])
-        self.assertIn("line 5:", next(iter(hits.values()))[1])
-
     def test_new_hit_fails_collect_and_cannot_be_hidden_in_debts(self):
         self.write("src/a.c", "int accepted = 1;\n")
         self.assertEqual(
@@ -924,7 +930,7 @@ class SizeLiterals(Tree):
             QUALITY.load_debts(self.root)
 
     def test_original_comparison_keys_survive_line_moves_but_not_added_checks(self):
-        relative = "src/raster/sgx535_scene.c"
+        relative = "src/raster/sgx535_frame_emit.c"
         text = "int construct_words(void) {\nif (width == 64u && height == 64u) return 1;\nreturn 0;\n}\n"
         hits = self.hits(text, relative)
         subject = relative + ":construct_words:width==64u,height==64u"
@@ -1357,20 +1363,21 @@ class Coverage(Tree):
         # Every exclusion is named here again, so that none joins the table unseen.
         expected = {
             "kernel/compat/poulsback_compat.h": """
-                bus_get_dev_root poulsback_plane_blend_modes poulsback_set_pages poulsback_shrinker
-                shrinker_free vm_flags_set""",
+                bus_get_dev_root poulsback_i2c_class_ddc poulsback_plane_blend_modes
+                poulsback_set_pages poulsback_shrinker shrinker_free vm_flags_set""",
             "kernel/debug/poulsback_metrics.c": "metrics_open poulsback_engine_hang_open",
             "kernel/debug/sgx535_debug.c": "__SCT__tp_func_sgx535_cached_lifecycle",
             "kernel/debug/sgx535_trace.h": "trace_sgx535_cached_lifecycle",
             "kernel/display/poulsback_hdmi.c": "hdmi_connector_destroy hdmi_ddc_functionality",
             "kernel/display/poulsback_overlay.c": "ovl_debugfs_open",
+            "kernel/gma500/framebuffer.c": "psb_fbdev_clear",
+            "kernel/gma500/psb_device.c": "psb_chip_sgx_power",
+            "kernel/gma500/psb_drv.c": "psb_master_drop psb_master_set psb_postclose",
+            "kernel/gma500/psb_intel_sdvo.c": "psb_intel_sdvo_get_modes_body",
             "kernel/integration/poulsback_engine_power.c": """
-                psb_msvdx_power psb_sgx_bases psb_sgx_has_island psb_sgx_island""",
+                psb_msvdx_power psb_sgx_has_island psb_sgx_island""",
             "kernel/integration/poulsback_sleep.c": """
                 gma_pm_notifier_register gma_pm_notifier_unregister""",
-            "kernel/linux/6.1/gma500.patch": """
-                psb_chip_sgx_power psb_fbdev_clear psb_intel_sdvo_get_modes_body psb_master_drop psb_master_set
-                psb_postclose""",
             "kernel/video/poulsback_video.c": "video_fence_driver",
         }
         self.assertEqual(
@@ -1382,7 +1389,7 @@ class Coverage(Tree):
 
 class VendorStrings(Tree):
     """vendor-strings: the vendor driver's name in a product string literal (kernel/, src/,
-    include/, gma500.patch's own added lines) is a hit, at any case and across adjacent literals;
+    include/) is a hit, at any case and across adjacent literals;
     comments, comment markers inside strings, #include names, tests and docs are not."""
 
     def hits(self):
@@ -1407,15 +1414,9 @@ class VendorStrings(Tree):
         self.write("src/test_a.c", 'const char *t = "EMGD";\n')
         self.write("tests/a.c", 'const char *t = "EMGD";\n')
         self.write("docs/a.md", '"EMGD"\n')
-        patches = [QUALITY.PATCH, "kernel/linux/7.3/gma500.patch"]
-        for path in patches:
-            self.write(
-                path,
-                '--- a/x.c\n+++ b/x.c\n@@ -1 +1,2 @@\n puts("EMGD");\n+puts("EMGD");\n',
-            )
         self.assertEqual(
             sorted(self.hits()),
-            ["include/uapi/x.h:1", *(p + ":5" for p in patches), "src/a.c:1-2", "src/a.c:9"],
+            ["include/uapi/x.h:1", "src/a.c:1-2", "src/a.c:9"],
         )
 
     def test_a_hit_fails_and_cannot_be_hidden_in_debts(self):
@@ -1503,22 +1504,25 @@ class ModuleGate(Tree):
             destination.mkdir()
 
         self.builder = types.SimpleNamespace(
+            build_targets=types.SimpleNamespace(ARCHITECTURES=("i686", "x86_64")),
             kernel_source=types.SimpleNamespace(
                 CONFIG_INPUTS=("config", "config_base", "config_common", "config_fragment"),
                 all_series=lambda: ["6.1", "6.6"],
                 series_directory=lambda series: self.root / "k",
-                load_lock=lambda directory: lock,
+                load_lock=lambda directory, arch: lock,
                 verified_archive=lambda inputs, output, directory: (inputs / "linux.tar.xz", None),
                 extract_archive=extract,
+                patch_linux=lambda linux, directory, lock, log: self.commands.append("patch"),
                 checked_input=lambda inputs, item: None,
             ),
             collect_toolchain=lambda output, env, report: {"tools": {"gcc": {"sha256": self.gcc}}},
             identity=lambda path: {"sha256": QUALITY.hashlib.sha256(path.read_bytes()).hexdigest()},
         )
 
-        def resolve(linux, directory, release, env, log, *, compare):
+        def resolve(linux, directory, release, env, log, *, arch, compare):
             self.assertEqual((directory, release), (self.root / "k", "6.1.193-poulsback"))
             self.assertFalse(compare)
+            self.assertEqual(arch, self.arch)
             if self.resolve_error:
                 raise ValueError(self.resolve_error)
             self.commands.append("resolve")
@@ -1533,15 +1537,16 @@ class ModuleGate(Tree):
         self.addCleanup(setattr, QUALITY, "logged", QUALITY.logged)
         QUALITY.logged = logged
 
-    def prepared(self, series="6.1"):
+    def prepared(self, series="6.1", arch="i686"):
+        self.arch, cache = arch, self.root / "cache"
         tree, _ = QUALITY.prepared_linux(
-            self.builder, self.kernel_config, self.root, self.root / "cache", 2, {}, series
+            self.builder, self.kernel_config, self.root, cache, 2, {}, series, arch
         )
         return tree
 
     def test_the_tree_is_reused_until_an_input_changes(self):
         first = self.prepared()
-        self.assertEqual(self.commands, ["resolve", "modules_prepare"])
+        self.assertEqual(self.commands, ["patch", "resolve", "modules_prepare"])
         self.assertEqual(self.prepared(), first)
         self.assertEqual(self.commands.count("modules_prepare"), 1)
         trees = [first]
@@ -1555,14 +1560,15 @@ class ModuleGate(Tree):
         kept = [p.name for p in (self.root / "cache").iterdir() if p.name.startswith("linux-")]
         self.assertEqual(kept, [trees[-1].name])
 
-    def test_each_series_keeps_its_own_tree(self):
+    def test_each_series_and_architecture_keeps_its_own_tree(self):
         (self.root / "cache").mkdir()
         (self.root / "cache/linux-prepared-5.10-0").mkdir()
-        trees = [self.prepared(series) for series in ("6.1", "6.6", "6.1", "6.6")]
-        self.assertEqual(self.commands.count("modules_prepare"), 2)
-        self.assertEqual(trees[:2], trees[2:])
+        cells = (("6.1", "i686"), ("6.6", "i686"), ("6.1", "x86_64"))
+        trees = [self.prepared(*cell) for cell in (*cells, *cells)]
+        self.assertEqual(self.commands.count("modules_prepare"), 3)
+        self.assertEqual(trees[:3], trees[3:])
         kept = sorted(p for p in (self.root / "cache").iterdir() if p.is_dir())
-        self.assertEqual(kept, sorted(trees[:2]))
+        self.assertEqual(kept, sorted(trees[:3]))
 
     def test_a_failed_resolution_leaves_no_tree(self):
         self.resolve_error = "The configured Linux tree is not 6.1.193-poulsback"

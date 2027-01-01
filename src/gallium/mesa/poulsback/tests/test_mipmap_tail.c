@@ -75,7 +75,7 @@ struct captured_draw {
     uint32_t constants[64];
     uint32_t constant_count;
     uint32_t texture_mask;
-    uint32_t texture_words[3];
+    struct sgx_texture_words texture_words;
     struct sgx535_rect cover;
 };
 
@@ -156,13 +156,14 @@ int __wrap_poulsback_frame_end(struct poulsback_frame_writer *w,
     return __real_poulsback_frame_end(w, target, depth, job);
 }
 
-int __real_poulsback_frame_draw_gpu(struct poulsback_frame_writer *, const poulsback_frame_shape *,
+int __real_poulsback_frame_draw_gpu(struct poulsback_frame_writer *,
+                                    const struct poulsback_frame_shape *,
                                     const struct poulsback_frame_gpu_draw *);
 int __wrap_poulsback_frame_draw_gpu(struct poulsback_frame_writer *w,
-                                    const poulsback_frame_shape *shape,
+                                    const struct poulsback_frame_shape *shape,
                                     const struct poulsback_frame_gpu_draw *draw);
 int __wrap_poulsback_frame_draw_gpu(struct poulsback_frame_writer *w,
-                                    const poulsback_frame_shape *shape,
+                                    const struct poulsback_frame_shape *shape,
                                     const struct poulsback_frame_gpu_draw *draw)
 {
     if (capture_draws && drawn_count < MAX_DRAWS && draw && draw->fragment) {
@@ -176,7 +177,7 @@ int __wrap_poulsback_frame_draw_gpu(struct poulsback_frame_writer *w,
             memcpy(d->constants, draw->fragment->constants, draw->fragment->constant_count * 4u);
         d->constant_count = draw->fragment->constant_count;
         d->texture_mask = draw->fragment->texture_mask;
-        memcpy(d->texture_words, draw->fragment->texture[0], sizeof(d->texture_words));
+        d->texture_words = draw->fragment->texture[0];
         if (draw->cover)
             d->cover = *draw->cover;
     }
@@ -268,6 +269,12 @@ int drmIoctl(int fd, unsigned long request, void *arg)
 {
     CHECK(fd >= 0);
     switch (request) {
+    case DRM_IOCTL_PB_GPU_INFO: {
+        struct poulsback_gpu_info *gpu = arg;
+        gpu->core_id = POULSBACK_GPU_CORE_SGX535;
+        gpu->caps = POULSBACK_GPU_CAP_ENGINE | POULSBACK_GPU_CAP_2D;
+        return 0;
+    }
     case DRM_IOCTL_PB_DISPLAY_INFO:
         return 0;
     case DRM_IOCTL_PB_CONTEXT_CREATE: {
@@ -325,7 +332,7 @@ int drmIoctl(int fd, unsigned long request, void *arg)
         struct poulsback_bo_code_write *w = arg;
         for (unsigned i = 0; i < res_bo_count; i++)
             if (res_bos[i].handle == w->handle && res_bos[i].bo_class == POULSBACK_BO_CLASS_CODE)
-                return code_write_model(w, NULL, res_bos[i].size);
+                return code_write_model(&poulsback_code_sgx535, w, NULL, res_bos[i].size);
         errno = ENOENT;
         return -1;
     }
@@ -594,7 +601,7 @@ static uint32_t bilinear_sample_32(void *data, unsigned sampler, unsigned plane,
 }
 
 static uint32_t sim_draw_pixel(const struct captured_draw *d, const struct sim_tex32 *tex,
-                               const uint32_t expected_doutt[3], float u, float v)
+                               const struct sgx_texture_words *expected, float u, float v)
 {
     struct sgx535_sim sim;
     memset(&sim, 0, sizeof(sim));
@@ -604,12 +611,13 @@ static uint32_t sim_draw_pixel(const struct captured_draw *d, const struct sim_t
     for (unsigned i = 0; i < d->constant_count; i++)
         sim.sa[i] = d->constants[i];
     if (d->texture_mask & 1u) {
-        CHECK(!memcmp(d->texture_words, expected_doutt, 12u));
+        CHECK(!memcmp(&d->texture_words, expected, sizeof(*expected)));
     } else {
         bool patched = false;
         for (unsigned i = 0; i + 2u < d->constant_count; i++) {
-            if (!memcmp(&d->constants[i], expected_doutt, 12u)) {
-                sim.sa[i] = 0x7e000000u;
+            if (!memcmp(&d->constants[i], expected->word, 12u)) {
+                for (unsigned k = 0; k < 3u; k++)
+                    sim.sa[i + k] = 0x7e000000u | k;
                 patched = true;
                 break;
             }
@@ -659,8 +667,8 @@ static void verify_tail_simulation_once(const struct captured_draw draws[5],
         .mag_filter = SGX535_FILTER_LINEAR,
         .mip_filter = SGX535_MIP_NONE};
     const struct sgx535_texture_view view = {tail_base - 1u, tail_base - 1u, 0};
-    uint32_t expected_doutt[3];
-    CHECK(sgx535_texture_words(layout, &sampler, &view, (uint32_t)bo_va, expected_doutt) ==
+    struct sgx_texture_words expected;
+    CHECK(sgx535_texture_words(layout, &sampler, &view, (uint32_t)bo_va, &expected) ==
           SGX535_TEXTURE_OK);
     struct sim_tex32 src = {.x8 = x8};
     for (unsigned y = 0; y < 32u; y++)
@@ -685,7 +693,7 @@ static void verify_tail_simulation_once(const struct captured_draw draws[5],
                 const float e = i ? sim_uv_error : 0.0f;
                 const float u = ((float)px + 0.5f) / (float)w + e;
                 const float v = ((float)py + 0.5f) / (float)w + e;
-                const uint32_t pixel = sim_draw_pixel(&draws[i], &src, expected_doutt, u, v);
+                const uint32_t pixel = sim_draw_pixel(&draws[i], &src, &expected, u, v);
                 const uint32_t off = morton32(x0 + px, y0 + py) * 4u;
                 memcpy(page + off, &pixel, 4u);
             }

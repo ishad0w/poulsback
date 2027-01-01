@@ -1,6 +1,7 @@
 {
   "targets": {
     "debian-12-i386": {
+      "arch": "i686",
       "apps_image": "sha256:69b7fe0399ac775208efb82b29df314fa6df47bc951e5cbf2e94577edb1b2e7e",
       "apps": {"xfwm4": "4.18.0"},
       "suite": "bookworm",
@@ -16,9 +17,11 @@
       "graphics_image": "sha256:47526db360e5af3c2db549f70c9e1f9df42837b9214c82e726cc552e417aba04",
       "format": "deb",
       "xlibre_image": "sha256:94f3ad40b35bd9550c7b851f7bab4419d0cc2e8faef7518595056d1c43eae4be",
+      "multi_arch": true,
       "version_suffix": "~deb12"
     },
     "debian-13-i386": {
+      "arch": "i686",
       "apps_image": "sha256:243d11d480598c4331d57d2a4c8c0673826508592473a8eab446f45d68c94164",
       "apps": {"mpv": "0.40.0", "xfwm4": "4.20.0"},
       "format": "deb",
@@ -36,7 +39,21 @@
         "initrd.img-6.1.0-56-686-pae": "761180473f4d9efe22e7022d874351d84361715c624a97c0fe30b80f1f4d807e"
       }
     },
+    "debian-12-amd64": {
+      "arch": "x86_64",
+      "format": "deb",
+      "suite": "bookworm",
+      "kernel_series": [
+        "6.1"
+      ],
+      "image": null,
+      "graphics_image": null,
+      "xlibre_image": null,
+      "multi_arch": true,
+      "version_suffix": "~deb12"
+    },
     "void-i686": {
+      "arch": "i686",
       "apps_image": "sha256:ba78c8ea76a25550f3efe97949d7857b747814cfa5e85f39114edb6edd20833e",
       "apps": {"labwc": "0.20.3", "mpv": "0.42.0", "xfwm4": "4.20.0"},
       "apps_images": {"labwc": "sha256:cf7068f7c22134e710a69e2a9ee88e000c1926d91748614ddb07c35966515e7c"},
@@ -50,6 +67,7 @@
       }
     },
     "alpine-x86": {
+      "arch": "i686",
       "apps_image": "sha256:aa4ec89d6b08d850b13cb323ec0ce2ff793eb94bed28102dcfa46c092eec770f",
       "apps": {"mpv": "0.42.0", "xfwm4": "4.20.0"},
       "format": "apk",
@@ -64,6 +82,7 @@
       }
     },
     "gentoo-i686": {
+      "arch": "i686",
       "apps_image": "sha256:a119ca933ffe04f9b1ae9b8f83d67042075916abff1dfea66342e328c4c5022e",
       "apps": {"mpv": "0.41.0", "xfwm4": "4.20.0"},
       "format": "ebuild",
@@ -107,13 +126,13 @@
       "url": "https://github.com/X11Libre/xf86-input-libinput/archive/refs/tags/xlibre-xf86-input-libinput-25.0.1.tar.gz"
     },
     "debian_versions": {
-      "server": "2:25.2.3-1~pb2",
-      "input_libinput": "25.0.1-1~pb2"
+      "server": "2:25.2.3-1~pb3",
+      "input_libinput": "25.0.1-1~pb3"
     },
-    "alpine_version": "25.2.3-r1",
+    "alpine_version": "25.2.3-r2",
     "void_versions": {
-      "server": "25.2.3_2",
-      "input_libinput": "25.0.1_2"
+      "server": "25.2.3_3",
+      "input_libinput": "25.0.1_3"
     }
   },
   "apps": {

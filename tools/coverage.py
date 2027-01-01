@@ -9,7 +9,7 @@ an error, so the table cannot rot. Line coverage is reported, never ratcheted. T
 gates (tools/quality.py reach), whose builds it shares. docs/development/tests.md#quality-gates
 owns the rules.
 
-usage: coverage.py check [--inputs DIR] [--linux-source DIR] [--report FILE] [--hits]
+usage: coverage.py check [--inputs DIR] [--report FILE] [--hits]
 
 A live function is one that a product link keeps or the VA driver uses, and that the LTO link does
 not drop (the `dead` and `never-runs` gates of docs/development/tests.md#quality-gates).
@@ -17,12 +17,10 @@ not drop (the `dead` and `never-runs` gates of docs/development/tests.md#quality
 The Gallium fixtures (tools/quality.py gallium) are built once more, with gcov and without inlining,
 in a Mesa tree of their own. Their executed functions count, their lines are not reported.
 
---linux-source DIR (`make coverage LINUX_SOURCE=DIR`, the locked Linux source) also runs
-the display fixtures (tools/check-display-modeset.py, whose log must match the golden file,
-and tools/check-display-gtt.py) under gcov. They compile staged copies, so their executed
-functions count by name: a project file's for that file, the patched gma500 files' for
-kernel/linux/6.1/gma500.patch; their lines are not reported. Without it they do not count,
-so the list's entries assume a checkpoint that passes LINUX_SOURCE.
+The display fixtures (tools/check-display-modeset.py, whose logs must match the golden files,
+and tools/check-display-gtt.py) also run under gcov, as the packaged kernel series compiles them.
+They compile staged copies, so their executed functions count by name, for a project file or
+for whichever kernel/gma500 file has the live function; their lines are not reported.
 """
 
 import argparse
@@ -40,7 +38,8 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-PATCH = "kernel/linux/6.1/gma500.patch"
+# The display fixtures compile its functions from files of other names.
+GMA500 = "kernel/gma500/"
 # The strict host flags (tools/build-userspace.py) at -O0, so every line maps to code.
 FLAGS = ["-std=c11", "-O0", "-g", "--coverage", "-Wall", "-Wextra", "-Wpedantic", "-Wshadow"]
 TIMEOUT = 600
@@ -56,18 +55,21 @@ EXCLUDED = {
         "kernel/compat/poulsback_compat.h": "poulsback_set_pages poulsback_shrinker shrinker_free",
     },
     "a few calls or one choice between constants: a test would only repeat the text": {
-        "kernel/compat/poulsback_compat.h": "bus_get_dev_root poulsback_plane_blend_modes vm_flags_set",
+        "kernel/compat/poulsback_compat.h": """
+            bus_get_dev_root poulsback_i2c_class_ddc poulsback_plane_blend_modes vm_flags_set""",
         "kernel/debug/poulsback_metrics.c": "metrics_open poulsback_engine_hang_open",
         "kernel/display/poulsback_hdmi.c": "hdmi_connector_destroy hdmi_ddc_functionality",
         "kernel/display/poulsback_overlay.c": "ovl_debugfs_open",
         "kernel/integration/poulsback_sleep.c": "gma_pm_notifier_register gma_pm_notifier_unregister",
         "kernel/video/poulsback_video.c": "video_fence_driver",
         "kernel/integration/poulsback_engine_power.c": "psb_msvdx_power psb_sgx_has_island psb_sgx_island",
-        PATCH: "psb_chip_sgx_power psb_fbdev_clear psb_master_drop psb_master_set",
+        "kernel/gma500/framebuffer.c": "psb_fbdev_clear",
+        "kernel/gma500/psb_device.c": "psb_chip_sgx_power",
+        "kernel/gma500/psb_drv.c": "psb_master_drop psb_master_set",
     },
-    "an order, two register words and a branch, held by review: a test would repeat the text": {
-        "kernel/integration/poulsback_engine_power.c": "psb_sgx_bases",
-        PATCH: "psb_intel_sdvo_get_modes_body psb_postclose",
+    "an order and a branch, held by review: a test would repeat the text": {
+        "kernel/gma500/psb_drv.c": "psb_postclose",
+        "kernel/gma500/psb_intel_sdvo.c": "psb_intel_sdvo_get_modes_body",
     },
 }
 COVERAGE_EXCLUSIONS = {
@@ -169,51 +171,52 @@ def extracted(directory):
     }
 
 
-def modeset_run(root, source, directory):
-    """{(path, function)} the display modeset fixture executes on the locked Linux source.
-    It stages, patches and copies the sources as tools/check-display-modeset.py does, so
-    gcov names each function's <file>.current.inc."""
+def modeset_run(root, directory):
+    """{(path, function)} the display modeset fixture executes. It stages and copies the sources as
+    tools/check-display-modeset.py does, so gcov names each function's <file>.current.inc."""
     check = tool(root, "poulsback_display_modeset", "tools/check-display-modeset.py")
     directory.mkdir()
-    source = source.resolve(strict=True)
-    series = check.source_series(source)
-    _, stage, _ = check.stage_sources(source, directory, series)
-    check.extract(stage, directory, series)
+    series = check.kernel_source.SERIES
+    check.extract(check.stage_sources(directory, series), directory, series)
     (directory / "test.c").write_bytes(check.FIXTURE.read_bytes())
     number = f"-DLINUX_SERIES={check.series_number(series)}"
     subprocess.run(["cc", "-std=gnu11", "-O0", "-g", "--coverage", number, "test.c", "-o", "fixture"], cwd=directory,
                    check=True, capture_output=True)  # fmt: skip
-    done = subprocess.run(
-        [str(directory / "fixture")], cwd=directory, capture_output=True, timeout=TIMEOUT
-    )
-    if done.returncode:
-        raise RuntimeError(
-            f"display modeset fixture failed under gcov:\n{done.stderr.decode()[-2000:]}"
+    for run, golden in check.GOLDENS.items():
+        done = subprocess.run(
+            [str(directory / "fixture"), *filter(None, (run,))],
+            cwd=directory,
+            capture_output=True,
+            timeout=TIMEOUT,
         )
-    # Its functions count only while it records the golden register log.
-    if done.stdout != check.GOLDEN.read_bytes():
-        raise RuntimeError(
-            "display modeset fixture: the log under gcov differs from its golden file"
-        )
-    paths = dict.fromkeys(check.ITEMS, PATCH)
-    paths.update((name, name) for name in check.PROJECT_ITEMS)
+        if done.returncode:
+            raise RuntimeError(
+                f"display modeset fixture failed under gcov:\n{done.stderr.decode()[-2000:]}"
+            )
+        # Its functions count only while it records the golden register logs.
+        if done.stdout != golden.read_bytes():
+            raise RuntimeError(
+                f"display modeset fixture: the log under gcov differs from {golden.name}"
+            )
+    items = check.series_items(series)
+    paths = {name: GMA500 + name for name in items} | {name: name for name in check.PROJECT_ITEMS}
     paths = {check.include_name(name): path for name, path in paths.items()}
-    if len(paths) != len(check.ITEMS) + len(check.PROJECT_ITEMS):
+    if len(paths) != len(items) + len(check.PROJECT_ITEMS):
         raise ValueError("display modeset fixture: two extracted items share a file name")
     return {(paths[name], function) for name, function in extracted(directory) if name in paths}
 
 
-def gtt_run(root, source, directory):
-    """{(path, function)} the fixtures of tools/check-display-gtt.py execute on the locked Linux
-    source. At -O0: gcov does not list a function the compiler inlined away."""
+def gtt_run(root, directory):
+    """{(path, function)} the fixtures of tools/check-display-gtt.py execute; GMA500 stands for the
+    path of its files' functions. At -O0: gcov does not list a function the compiler inlined away."""
     check = tool(root, "poulsback_display_gtt", "tools/check-display-gtt.py")
-    check.run(source, directory, flavors={"gcov": ["-O0", "--coverage"]})
+    check.run(directory, check.kernel_source.SERIES, flavors={"gcov": ["-O0", "--coverage"]})
     paths = {
         name: str(source.relative_to(check.ROOT))
         for source in check.PROJECT_SOURCES
         for name in re.findall(r"(?m)^\w[^\n(;=]*?(\w+)\([^;{}]*\)\n\{", source.read_text())
     }
-    return {(paths.get(function, PATCH), function) for _, function in extracted(directory)}
+    return {(paths.get(function, GMA500), function) for _, function in extracted(directory)}
 
 
 OVERLAY = "src/gallium/drivers/poulsback/"
@@ -305,11 +308,6 @@ def main(argv=None):
     parser.add_argument(
         "--inputs", type=Path, help="locked source archives (default: build/inputs)"
     )
-    parser.add_argument(
-        "--linux-source",
-        type=Path,
-        help="the locked Linux source (LINUX_SOURCE): count the display fixtures too",
-    )
     parser.add_argument("--jobs", type=int, default=min(16, os.cpu_count() or 4))
     parser.add_argument(
         "--report",
@@ -340,8 +338,8 @@ def main(argv=None):
                     tools.build_gates, root, lists, directory, args.jobs, None, args.build_dir, True
                 )
                 with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
-                    fixtures = args.linux_source and [
-                        pool.submit(run, root, args.linux_source, scratch / run.__name__)
+                    fixtures = [
+                        pool.submit(run, root, scratch / run.__name__)
                         for run in (modeset_run, gtt_run)
                     ]
                     link = counted_exit(scratch)
@@ -350,7 +348,7 @@ def main(argv=None):
                         for n in lists.components
                     ]
                     objects = [item for future in futures for item in future.result()]
-                    executed = {f for run in fixtures or () for f in run.result()}
+                    executed = {f for run in fixtures for f in run.result()}
                 merged = gcov(root, objects)
                 hits, state = product.result()
             fixed = gallium_run(
@@ -359,6 +357,11 @@ def main(argv=None):
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
         live = sorted(key for key, kept in state.items() if kept)
+        executed |= {
+            (path, name)
+            for path, name in live
+            if path.startswith(GMA500) and (GMA500, name) in executed
+        }
         hosted = {
             (r, f) for r, d in merged.items() for f, c in d["functions"].items() if c
         } | executed | fixed  # fmt: skip
@@ -381,7 +384,7 @@ def main(argv=None):
                    "(reported, not ratcheted); "
                    + ", ".join(f"{g} {len(hits[g])}" for g in tools.REACH_GATES)
                    + f"; Gallium fixtures {len(fixed)} functions"
-                   + (f"; display fixtures {len(executed)} functions" if args.linux_source else "")
+                   + f"; display fixtures {len(executed)} functions"
                    + f"; {time.monotonic() - begin:.0f} s")  # fmt: skip
         if errors:
             print("\n".join(errors), file=sys.stderr)

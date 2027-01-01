@@ -43,7 +43,8 @@ kernel=linux-poulsback-$release
 cp "$kernel.pre-install" "$kernel.pre-upgrade"
 # No hook installs the kernel: the triggers of Alpine's kmod, mkinitfs, syslinux and grub run depmod,
 # build the initramfs and rewrite the boot menu, on removal too, as for Alpine's own kernels.
-cat > "$kernel.post-install" <<SCRIPT
+{
+    cat <<SCRIPT
 #!/bin/sh
 if ! command -v update-extlinux > /dev/null && ! command -v update-grub > /dev/null; then
     cat <<MESSAGE
@@ -54,7 +55,8 @@ copy the entry of the Alpine kernel with its options and name these files in it:
 MESSAGE
 fi
 SCRIPT
-cat "$recipe/../../files/kept-files.sh" >> "$kernel.post-install"
+    cat "$recipe/../../files/kept-files.sh"
+} > "$kernel.post-install"
 cp "$kernel.post-install" "$kernel.post-upgrade"
 chmod 0755 "$kernel".post-*
 abuild -F -d

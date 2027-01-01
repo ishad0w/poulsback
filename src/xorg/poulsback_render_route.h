@@ -46,7 +46,7 @@ enum poulsback_route_class poulsback_route_class_of(enum poulsback_route_op, boo
 enum poulsback_route_class poulsback_route_inside(enum poulsback_route_class);
 
 /* Whether the GPU draws a job of QUADS quads of PX pixels together. BAND_PX is the job's whole
- * band: the rows its rectangles touch, in whole row groups, at the target's full width. must_gpu:
+ * band: the pixels the job loads and stores (poulsback_render_band_of). must_gpu:
  * an operand is slow for the CPU to read or would make it wait for the GPU. */
 bool poulsback_route_gpu(enum poulsback_route_class, bool must_gpu, uint64_t px, uint64_t band_px,
                          uint32_t quads);
@@ -81,6 +81,11 @@ bool poulsback_route_data_dependent(enum poulsback_route_class);
  * blend. */
 bool poulsback_route_gpu_data(enum poulsback_route_class, uint64_t px, uint64_t band_px,
                               unsigned blend_pct);
+
+/* On a GPU without a 2D core, whether an operation that copies PX pixels out of write-combined
+ * memory between pixmaps that no job uses is the 3D core's: it costs the CPU more than a job with
+ * its band, or would keep X from everything else for more than about 2 ms. */
+bool poulsback_route_copy(uint64_t px, uint64_t band_px);
 
 /* Where to sample a source: the K-th position in [0, TOTAL), TOTAL < 2^31, of the rectangles'
  * pixels in order, and the K-th point of a WIDTH x HEIGHT rectangle. Both are hashes, so that a

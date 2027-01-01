@@ -1,0 +1,34 @@
+# SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
+# SPDX-License-Identifier: MIT
+#
+# What Linux 6.1 and 6.6 change on x86_64 besides common.fragment. 6.1 is the
+# kernel of the debian-12-amd64 packages, with x86_64.config as its result; on
+# 6.6 the configuration is for the module's build and checks (make check-series
+# ARCH=x86_64).
+#
+# The base is Debian 12's amd64 configuration, byte for byte: .config of
+# linux-headers-6.1.0-54-amd64 6.1.190-1, SHA-256
+# ff5b4a504989312857e0422ffa41c3c5dfff8f3c1e069858f2046a1d6a74dc6c.
+
+# --- CPU: Bonnell code generation ---
+# As in the i686-pae.fragment: the kernel then needs MOVBE.
+CONFIG_MATOM=y
+
+# --- EG20T companion (E6xx) ---
+# As in the i686 kernel. Linux offers these but the CAN driver on 32-bit x86
+# only; x86_64-eg20t.patch offers them here.
+CONFIG_PCH_PHUB=m
+CONFIG_PCH_GBE=m
+CONFIG_PTP_1588_CLOCK_PCH=m
+CONFIG_SERIAL_PCH_UART=m
+CONFIG_I2C_EG20T=m
+CONFIG_SPI_TOPCLIFF_PCH=m
+CONFIG_GPIO_PCH=m
+CONFIG_PCH_DMA=m
+CONFIG_CAN_C_CAN=m
+CONFIG_CAN_C_CAN_PCI=m
+
+# --- Kept hardening ---
+# Pinned as in the common fragment; Linux 6.9 and later name these differently.
+CONFIG_PAGE_TABLE_ISOLATION=y
+CONFIG_RETPOLINE=y

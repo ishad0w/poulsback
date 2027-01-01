@@ -27,33 +27,17 @@ static struct poulsback_frame_writer *capacity_writer;
         checks++;                                                                                  \
     } while (0)
 
-static void capacity_shape(poulsback_frame_shape *out)
+static void capacity_shape(struct poulsback_frame_shape *out)
 {
-    static const uint32_t constants[4] = {0, 0, 0, 0x3f800000};
-    memset(out, 0, sizeof(*out));
-    struct sgx535_window_mesh_request *m = &out->scene.foreground;
-    *m = (struct sgx535_window_mesh_request){.version = SGX535_WINDOW_MESH_CLIP_VERSION,
-                                             .profile = SGX535_WINDOW_MESH_PROFILE,
-                                             .core_id = SGX535_ENGINE121_CORE_ID,
-                                             .revision = SGX535_ENGINE121_REVISION,
-                                             .width = 256,
-                                             .height = 256,
-                                             .order = SGX535_WINDOW_MESH_DEINDEXED,
-                                             .interpolation = SGX535_WINDOW_MESH_NO_INPUT,
-                                             .uniforms = constants,
-                                             .uniform_word_count = 4};
-    out->version = SGX535_DEPTH_WINDOW_MESH_GL_WINDOW_VERSION;
-    out->format = SGX535_DEPTH_D24S8;
-    out->scene.version = SGX535_WINDOW_MESH_GL_WINDOW_BACKGROUND_VERSION;
+    *out = (struct poulsback_frame_shape){
+        .width = 256, .height = 256, .colour = {0, 0, 0, 0x3f800000}};
 }
 
-static int mask_shape(struct poulsback_context *c, bool solid, bool flat, const uint32_t *uniforms,
-                      uint32_t count, bool object, poulsback_frame_shape *shape)
+static int mask_shape(struct poulsback_context *c, enum poulsback_frame_shade shade,
+                      const uint32_t *colour, bool object, struct poulsback_frame_shape *shape)
 {
-    (void)solid;
-    (void)flat;
-    (void)uniforms;
-    (void)count;
+    (void)shade;
+    (void)colour;
     CHECK(c == active && object);
     if (capacity_writer)
         capacity_shape(shape);
@@ -61,11 +45,19 @@ static int mask_shape(struct poulsback_context *c, bool solid, bool flat, const 
         memset(shape, 0, sizeof(*shape));
     return 0;
 }
-static int mask_draw(struct poulsback_ws_render *render, const poulsback_frame_shape *shape,
+static uint32_t offset_object[3], offset_start[3];
+static unsigned offset_starts;
+static void mask_offset(struct poulsback_ws_render *render, const uint32_t words[3])
+{
+    CHECK(render == active->render);
+    memcpy(offset_start, words, sizeof(offset_start));
+    offset_starts++;
+}
+static int mask_draw(struct poulsback_ws_render *render, const struct poulsback_frame_shape *shape,
                      const struct poulsback_frame_vertices *v)
 {
     const struct poulsback_context *c = active;
-    CHECK(render == c->render && !shape->scene.foreground.cull && v->count == 6);
+    CHECK(render == c->render && !shape->cull && v->count == 6);
     calls++;
     if (calls == fail_at)
         return fail_error;
@@ -80,6 +72,12 @@ static int mask_draw(struct poulsback_ws_render *render, const poulsback_frame_s
             lo[a] = MIN2(lo[a], p[i][a]);
             hi[a] = MAX2(hi[a], p[i][a]);
         }
+    }
+    if (v->isp_groups == 7 && v->isp[0] >> 25 == 7) { /* a polygon offset's: no pixel */
+        CHECK(v->cover && v->cover->x0 == v->cover->x1);
+        CHECK(lo[0] == -1 && lo[1] == -1 && hi[0] == 1 && hi[1] == 1);
+        memcpy(offset_object, v->isp, sizeof(offset_object));
+        return 0;
     }
     const bool mask_object = v->isp_groups == 7 && v->isp[0] == 0x07f00300;
     if (!mask_object)
@@ -205,6 +203,7 @@ int mask_operation_prepare_pair(struct poulsback_context *, const struct poulsba
 #define poulsback_ws_render_draws mask_render_draws
 #define poulsback_ws_render_frame_kept mask_frame_kept
 #define poulsback_ws_render_load mask_render_load
+#define poulsback_ws_render_offset mask_offset
 #define poulsback_context_fail_at mask_fail
 #define poulsback_context_stencil_target mask_stencil_target
 #define poulsback_context_target_supported mask_target_supported
@@ -408,7 +407,7 @@ static void stencil_capacity(bool compare)
     struct pipe_resource zs = {.target = PIPE_TEXTURE_2D};
     c.fb.zsbuf.texture = &zs;
     c.fb.zsbuf.format = PIPE_FORMAT_Z24_UNORM_S8_UINT;
-    CHECK(!poulsback_frame_writer_create(&ops, &capacity_writer));
+    CHECK(!poulsback_frame_writer_create(&ops, SGX_USE_SGX535, &capacity_writer));
     CHECK(!capacity_alloc(NULL, POULSBACK_BO_CLASS_PDS, POULSBACK_FRAME_PDS_BYTES, &pds));
     CHECK(!capacity_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, POULSBACK_FRAME_VERTEX_BYTES, &stream));
     CHECK(!capacity_alloc(NULL, POULSBACK_BO_CLASS_GENERAL, 4096, &vbo));
@@ -438,7 +437,7 @@ static void stencil_capacity(bool compare)
                                                   .index_handle = ibo.handle,
                                                   .index_address = ibo.gpu_va,
                                                   .count = 6};
-    poulsback_frame_shape shape;
+    struct poulsback_frame_shape shape;
     capacity_shape(&shape);
     for (unsigned cell = 0; cell < 35; cell++) {
         const unsigned x = 32 + cell % 6 * 21, y = 256 - 48 - (cell / 6 + 1) * 21;
@@ -1325,13 +1324,13 @@ static void use_writer(bool on)
         return;
     }
     memcpy(capacity_va, capacity_first, sizeof(capacity_first));
-    CHECK(!poulsback_frame_writer_create(&ops, &capacity_writer));
+    CHECK(!poulsback_frame_writer_create(&ops, SGX_USE_SGX535, &capacity_writer));
     for (unsigned i = 0; i < ARRAY_SIZE(use_bo); i++)
         CHECK(!capacity_alloc(NULL, classes[i], bytes[i], &use_bo[i]));
-    CHECK(sgx535_vertex_passthrough(6, &use_code) == SGX535_VERTEX_OK);
+    CHECK(sgx535_vertex_passthrough(SGX_USE_SGX535, 6, &use_code) == SGX535_VERTEX_OK);
     use_program = (struct poulsback_frame_gpu_program){321, use_code.words,
                                                        use_code.instruction_count, use_code.temps};
-    CHECK((use_fragment = poulsback_fragment_create_load()));
+    CHECK((use_fragment = poulsback_fragment_create_load(SGX_USE_SGX535)));
 }
 /* A new frame of the writer, nothing used. */
 static void use_frame(void)
@@ -1344,7 +1343,7 @@ static void gpu_draw(struct poulsback_context *c, bool scissor)
 {
     static const uint32_t constants[1] = {0};
     struct poulsback_fragment_texture texture = {
-        .words = {0x11u, 0x22u, 0x33u}, .width = 256, .height = 256, .handle = use_bo[4].handle};
+        .words = {{0x11u, 0x22u, 0x33u}}, .width = 256, .height = 256, .handle = use_bo[4].handle};
     uint32_t words[6];
     const struct poulsback_fragment_state state = {
         .height = c->fb.height,
@@ -1356,7 +1355,7 @@ static void gpu_draw(struct poulsback_context *c, bool scissor)
     const struct poulsback_frame_fragment *fragment =
         poulsback_fragment_draw(use_fragment, &state, &refusal);
     struct poulsback_object_plan objects = stale_plan();
-    poulsback_frame_shape shape;
+    struct poulsback_frame_shape shape;
     capacity_shape(&shape);
     CHECK(fragment && !poulsback_context_objects_draw_prepare(c, false, scissor, false, &objects));
     const struct poulsback_frame_gpu_draw draw = {
@@ -1963,7 +1962,9 @@ static void whole_clear_no_room(void)
         CHECK(c.stencil_value == 7 && c.stencil_dirty && !c.frame_stencil_cleared);
     }
     prepare_no_fit = false;
+    c.offset_set = true;
     CHECK(!attachment_clear(&c, all, 0xff, &colour, 0.5, 0x55) && !c.error && calls);
+    CHECK(!c.offset_set); /* the render dropped it with the draws */
     CHECK(!tracked_zs_valid && c.frame_clear && c.frame_cleared && c.scene_depth_ready &&
           !c.color_load && c.clear_only && c.frame_stencil_cleared);
     const uint32_t pending = c.frame_clear;
@@ -2039,7 +2040,7 @@ static void stale_plans(void)
         c.stencil_value = state & 4u ? 0x81 : 0;
         struct poulsback_object_plan p = stale_plan();
         CHECK(!poulsback_context_objects_draw_prepare(&c, false, false, false, &p));
-        CHECK(!p.count && !p.mask_changes && !p.mask_cut && p.stencil_ready == c.stencil_ready &&
+        CHECK(!p.count && !p.changes && !p.mask_cut && p.stencil_ready == c.stencil_ready &&
               p.stencil_dirty == c.stencil_dirty && p.stencil_value == c.stencil_value);
         CHECK(!memcmp(&p.mask, &c.mask, sizeof(p.mask)) && rect_is(&p.cover, 0, 0, 256, 256));
     }
@@ -2216,6 +2217,47 @@ static void mask_box_costs(void)
     }
 #undef PICK
     CHECK(saved);
+}
+
+static int offset_draw(struct poulsback_context *c, uint8_t wants, float factor, float units)
+{
+    struct poulsback_object_plan p = stale_plan();
+    c->bound[RASTER]->u.raster.offset_scale = factor;
+    c->bound[RASTER]->u.raster.offset_units = units;
+    const int e = poulsback_context_objects_draw_prepare(c, wants, false, false, &p);
+    return e ? e : emit_objects(c, &p, NULL);
+}
+/* The SGX545's polygon offset: the frame begins with the first one, an object brings the next, and a
+ * draw with the last one's numbers, or without an offset, needs none. */
+static void offsets(void)
+{
+    static struct poulsback_context c;
+    static struct state raster;
+    scene(&c, 256, 256);
+    c.core = SGX_USE_SGX545, c.bound[RASTER] = &raster;
+    viewport(&c, 0, 0, 256, 256, false);
+    offset_starts = 0;
+    CHECK(!offset_draw(&c, 0, 1, 1) && !calls && !offset_starts && !c.offset_set);
+    CHECK(!offset_draw(&c, POULSBACK_WANTS_OFFSET, 1, -150) && !calls && offset_starts == 1);
+    CHECK(offset_start[0] == 0xffffda80 && offset_start[1] == 0x3f800000 && !offset_start[2]);
+    CHECK(!offset_draw(&c, POULSBACK_WANTS_OFFSET, 1, -150) && !calls);
+    CHECK(!offset_draw(&c, 0, 2, 2) && !calls);
+    CHECK(!offset_draw(&c, POULSBACK_WANTS_OFFSET, 2, 3) && calls == 1 && offset_starts == 1);
+    CHECK(offset_object[0] == 0x0e0000c0 && offset_object[1] == 0x40000000 && !offset_object[2]);
+    /* once more, since a render in parts may have begun with the first */
+    CHECK(!offset_draw(&c, POULSBACK_WANTS_OFFSET, 2, 3) && calls == 2);
+    /* back to the first: the register is behind the object */
+    CHECK(!offset_draw(&c, POULSBACK_WANTS_OFFSET, 1, -150) && calls == 3);
+    CHECK(offset_object[0] == 0x0effda80);
+    CHECK(!offset_draw(&c, POULSBACK_WANTS_OFFSET, 1, -150) && calls == 3);
+    /* a cut and an offset in one plan */
+    viewport(&c, 50, 50, 100, 100, false);
+    const unsigned objects = mask_objects;
+    CHECK(!offset_draw(&c, POULSBACK_WANTS_OFFSET, 0, 1) && calls == 6 && c.mask_cut);
+    CHECK(mask_objects == objects + 2);
+    /* the next frame begins anew */
+    c.offset_set = false;
+    CHECK(!offset_draw(&c, POULSBACK_WANTS_OFFSET, 0, 1) && calls == 6 && offset_starts == 2);
 }
 
 int main(void)
@@ -2444,6 +2486,7 @@ int main(void)
     whole_clear_no_room();
     mask_boxes();
     mask_box_costs();
+    offsets();
     puts(
         "PASS viewport/scissor coverage, atomic preflight, fatal commit failures, clear/stencil resets and orientation");
     printf("poulsback-viewport-mask: %u checks\n", checks);

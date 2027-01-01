@@ -26,6 +26,13 @@ static unsigned checks, failures;
 
 #define BO_VA 0x60000000ULL
 
+/* What an address space takes from the core's profile. */
+static const struct poulsback_gpu sgx535 = {.code_banks = {.windows = 6},
+                                            .layout = &poulsback_vm_sgx535,
+                                            .twod = true},
+                                  sgx545 = {.code_banks = {.windows = 4},
+                                            .layout = &poulsback_vm_sgx545};
+
 /* The pages of one BO, owned by the test. */
 struct bo {
     struct page *pages[2048];
@@ -38,7 +45,7 @@ static void bo_init(struct bo *bo, u32 count)
     memset(bo, 0, sizeof(*bo));
     bo->count = count;
     for (u32 i = 0; i < count; i++)
-        bo->pages[i] = alloc_page(GFP_KERNEL);
+        bo->pages[i] = alloc_page(POULSBACK_VM_GFP);
 }
 
 static void bo_fini(struct bo *bo)
@@ -105,7 +112,7 @@ static void pte_runs(void)
 {
     static struct bo big;
     u64 bytes = mock_flush_bytes;
-    struct poulsback_vm *vm = poulsback_vm_create();
+    struct poulsback_vm *vm = poulsback_vm_create(&sgx535);
     unsigned flushes, invals, video, base;
     /* The directory, the 2D scratch page and its table, whose PDE and PTE are words of their own. */
     CHECK(mock_flush_bytes - bytes == 3 * PAGE_SIZE + 2 * sizeof(u32));
@@ -141,7 +148,7 @@ static void pte_runs(void)
 static void unmap_invalidates(void)
 {
     static struct bo first, second;
-    struct poulsback_vm *vm = poulsback_vm_create();
+    struct poulsback_vm *vm = poulsback_vm_create(&sgx535);
     u32 maps0, maps, spaces0, spaces, base;
     u64 bytes0, bytes;
     bo_init(&first, 2);
@@ -288,8 +295,8 @@ static void snapshot_concurrency(void)
     for (unsigned mode = 1; mode <= 3; mode++) {
         pthread_t reader, writer;
         race.mode = mode;
-        race.vm = poulsback_vm_create();
-        race.data = alloc_page(GFP_KERNEL);
+        race.vm = poulsback_vm_create(&sgx535);
+        race.data = alloc_page(POULSBACK_VM_GFP);
         memset(&race.node, 0, sizeof(race.node));
         CHECK(race.vm && !poulsback_vm_map(race.vm, POULSBACK_VM_GENERAL, PAGE_SIZE, &race.data, 1,
                                            true, &race.node));
@@ -339,7 +346,8 @@ static int wedge_during_clear(struct poulsback_vm *vm)
 static void hold_alone(void)
 {
     static struct bo v, o;
-    struct poulsback_vm *video_vm = poulsback_vm_create(), *other = poulsback_vm_create();
+    struct poulsback_vm *video_vm = poulsback_vm_create(&sgx535),
+                        *other = poulsback_vm_create(&sgx535);
     u32 maps, spaces, base_pages;
     u64 bytes;
 
@@ -361,7 +369,7 @@ static void hold_alone(void)
 
     /* A space created after the hold is not held, and releases normally. */
     {
-        struct poulsback_vm *late = poulsback_vm_create();
+        struct poulsback_vm *late = poulsback_vm_create(&sgx535);
         CHECK(late && !poulsback_vm_held(late));
         base_pages = mock_pages_live;
         poulsback_vm_put(late);
@@ -399,7 +407,7 @@ static void hold_at_store(void)
     unsigned base_pages;
 
     for (unsigned pass = 0; pass < 3; pass++) {
-        vm = poulsback_vm_create();
+        vm = poulsback_vm_create(&sgx535);
         bo_init(&m, 2);
         CHECK(!poulsback_vm_map(vm, POULSBACK_VM_GENERAL, PAGE_SIZE, m.pages, m.count, true,
                                 &m.node));
@@ -437,7 +445,7 @@ static void hold_at_store(void)
     /* The HOLD lands after an unmap's PTE run (its table_lock and the
      * hold lock), before the emptied table's unlink: the PDE and the table stay,
      * no page is freed. */
-    vm = poulsback_vm_create();
+    vm = poulsback_vm_create(&sgx535);
     bo_init(&m, 2);
     CHECK(!poulsback_vm_map(vm, POULSBACK_VM_GENERAL, PAGE_SIZE, m.pages, m.count, true, &m.node));
     u32 pde_before = pde_of(vm, BO_VA);
@@ -454,13 +462,37 @@ static void hold_at_store(void)
     vm_kept_maps.counter = vm_kept_pages.counter = vm_kept_spaces.counter = 0;
 }
 
+/* A space's links: made once, mapped nowhere by the space, gone with it; a failure leaves nothing. */
+static void space_links(void)
+{
+    struct poulsback_vm *vm = poulsback_vm_create(&sgx535);
+    const unsigned pages = mock_pages_live;
+    const struct poulsback_vm_links *l;
+    for (unsigned at = 1; at <= POULSBACK_VM_LINK_PAGES; at++) {
+        mock_page_fail_in = at;
+        CHECK(poulsback_vm_links_alloc(vm) == -ENOMEM && !poulsback_vm_links(vm) &&
+              mock_pages_live == pages);
+    }
+    mock_page_fail_in = 0;
+    CHECK(!poulsback_vm_links_alloc(vm) && mock_pages_live == pages + POULSBACK_VM_LINK_PAGES);
+    l = poulsback_vm_links(vm);
+    CHECK(!poulsback_vm_links_alloc(vm) && poulsback_vm_links(vm) == l && !l->whole &&
+          mock_pages_live == pages + POULSBACK_VM_LINK_PAGES && !pde_of(vm, POULSBACK_VM_TABLE_VA));
+    for (u32 i = 0; i < POULSBACK_VM_LINK_PAGES; i++) {
+        u32 word;
+        CHECK(!poulsback_vm_pte(page_to_phys(l->pages[i]), 0, &word) && l->ptes[i] == word);
+    }
+    poulsback_vm_put(vm);
+    CHECK(mock_pages_live == pages - 3); /* directory, scratch page, its table */
+}
+
 /* The GPU may only read a CODE BO's pages (PTE bit 2), cached or not; every other class, a scene
  * and the 2D scratch page it may write. */
 static void code_read_only(void)
 {
     static const u32 classes[] = {POULSBACK_VM_GENERAL, POULSBACK_VM_PDS, POULSBACK_VM_CODE,
                                   POULSBACK_VM_DEPTH,   POULSBACK_VM_2D,  POULSBACK_VM_PARAMETER};
-    struct poulsback_vm *vm = poulsback_vm_create();
+    struct poulsback_vm *vm = poulsback_vm_create(&sgx535);
     static struct bo m;
     bo_init(&m, 3);
     CHECK(pte_of(vm, POULSBACK_VM_2D_SCRATCH_VA) &&
@@ -485,6 +517,75 @@ static void code_read_only(void)
     bo_fini(&m);
 }
 
+/* A core with fewer code banks: its spaces' code ends with the last window that has one. */
+static void code_windows(void)
+{
+    struct poulsback_vm *vm = poulsback_vm_create(&sgx545);
+    static struct bo m[7];
+    u32 i;
+
+    for (i = 0; i < 7; i++)
+        bo_init(&m[i], POULSBACK_VM_CODE_BANK / PAGE_SIZE);
+    for (i = 0; i < 5; i++)
+        CHECK(poulsback_vm_map(vm, POULSBACK_VM_CODE, POULSBACK_VM_CODE_BANK, m[i].pages,
+                               m[i].count, false, &m[i].node) == (i < 4 ? 0 : -ENOSPC));
+    /* only code is limited */
+    CHECK(!poulsback_vm_map(vm, POULSBACK_VM_PDS, PAGE_SIZE, m[4].pages, m[4].count, false,
+                            &m[4].node));
+    for (i = 0; i < 5; i++)
+        CHECK(poulsback_vm_unmap(vm, &m[i].node));
+    poulsback_vm_put(vm);
+    vm = poulsback_vm_create(&sgx535); /* all six */
+    for (i = 0; i < 7; i++)
+        CHECK(poulsback_vm_map(vm, POULSBACK_VM_CODE, POULSBACK_VM_CODE_BANK, m[i].pages,
+                               m[i].count, false, &m[i].node) == (i < 6 ? 0 : -ENOSPC));
+    for (i = 0; i < 6; i++)
+        CHECK(poulsback_vm_unmap(vm, &m[i].node));
+    poulsback_vm_put(vm);
+    for (i = 0; i < 7; i++)
+        bo_fini(&m[i]);
+}
+
+/* The core places the images: one mapping of the whole range fits exactly, and a full range answers
+ * -ENOSPC. Only a space with a 2D core has the scratch page. */
+static void images(const struct poulsback_gpu *gpu, u64 start, u32 count)
+{
+    const unsigned pages = mock_pages_live;
+    struct poulsback_vm *vm = poulsback_vm_create(gpu);
+    struct page **all = calloc(count, sizeof(*all)), *page = alloc_page(POULSBACK_VM_GFP);
+    const u64 end = start + (u64)count * PAGE_SIZE;
+    struct drm_mm_node node = {0}, more = {0}, third = {0};
+
+    CHECK(vm && all && page);
+    for (u32 i = 0; i < count; i++)
+        all[i] = page;
+    CHECK(!!pte_of(vm, 0xd0000000) == gpu->twod);
+    CHECK(!poulsback_vm_map(vm, POULSBACK_VM_2D, PAGE_SIZE, all, count, false, &node));
+    CHECK(node.start == start && pte_of(vm, start) && pte_of(vm, end - PAGE_SIZE) &&
+          !pte_of(vm, end));
+    CHECK(poulsback_vm_map(vm, POULSBACK_VM_2D, PAGE_SIZE, all, 1, false, &more) == -ENOSPC);
+    /* Depth buffers have a range of their own, or share this one. */
+    CHECK(poulsback_vm_map(vm, POULSBACK_VM_DEPTH, PAGE_SIZE, all, 1, false, &more) ==
+          (gpu->twod ? 0 : -ENOSPC));
+    CHECK(!gpu->twod || (more.start == 0x50000000 && poulsback_vm_unmap(vm, &more)));
+    CHECK(poulsback_vm_unmap(vm, &node) && !pte_of(vm, start) && !pte_of(vm, end - PAGE_SIZE));
+    CHECK(!!pte_of(vm, 0xd0000000) == gpu->twod);
+    if (!gpu->twod) {
+        /* Both classes fill the range together, and neither finds room then. */
+        CHECK(!poulsback_vm_map(vm, POULSBACK_VM_DEPTH, PAGE_SIZE, all, 5120, false, &more));
+        CHECK(!poulsback_vm_map(vm, POULSBACK_VM_2D, PAGE_SIZE, all, count - 5120, false, &node));
+        CHECK(more.start == start && node.start == start + 5120 * PAGE_SIZE);
+        CHECK(poulsback_vm_map(vm, POULSBACK_VM_2D, PAGE_SIZE, all, 1, false, &third) == -ENOSPC);
+        CHECK(poulsback_vm_map(vm, POULSBACK_VM_DEPTH, PAGE_SIZE, all, 1, false, &third) ==
+              -ENOSPC);
+        CHECK(poulsback_vm_unmap(vm, &more) && poulsback_vm_unmap(vm, &node));
+    }
+    poulsback_vm_put(vm);
+    __free_page(page);
+    free(all);
+    CHECK(mock_pages_live == pages);
+}
+
 int main(void)
 {
     static struct bo a, b, c, d, s;
@@ -496,10 +597,14 @@ int main(void)
     snapshot_concurrency();
     hold_alone();
     hold_at_store();
+    space_links();
     code_read_only();
+    code_windows();
+    images(&sgx535, 0xd0001000, 0xfffe);
+    images(&sgx545, 0xf0000000, 0xffff);
 
     /* Healthy: a map writes PTEs and a table, an unmap clears both. */
-    vm = poulsback_vm_create();
+    vm = poulsback_vm_create(&sgx535);
     CHECK(vm && !poulsback_vm_frozen() && !poulsback_vm_held(vm));
     CHECK(pde_of(vm, POULSBACK_VM_2D_SCRATCH_VA) && pte_of(vm, POULSBACK_VM_2D_SCRATCH_VA));
     bo_init(&a, 3);
@@ -534,7 +639,7 @@ int main(void)
 
     /* A failed map clears what it wrote and frees the table it allocated:
      * 1025 pages need two tables, and the second allocation fails. */
-    vm = poulsback_vm_create();
+    vm = poulsback_vm_create(&sgx535);
     bo_init(&b, 1025);
     base_pages = mock_pages_live;
     mock_page_fail_in = 2;
@@ -547,7 +652,7 @@ int main(void)
 
     /* A mapping left at release (a kept one) keeps its
      * table and the directory, with a warning; the scratch page goes. */
-    vm = poulsback_vm_create();
+    vm = poulsback_vm_create(&sgx535);
     base_pages = mock_pages_live;
     warnings = mock_warnings;
     CHECK(!poulsback_vm_map(vm, POULSBACK_VM_GENERAL, PAGE_SIZE, a.pages, a.count, true, &busy));
@@ -558,7 +663,7 @@ int main(void)
 
     /* The freeze: an address space created before it keeps every PTE, table
      * and node its unmaps would have cleared, and counts them. */
-    held = poulsback_vm_create();
+    held = poulsback_vm_create(&sgx535);
     bo_init(&c, 2);
     CHECK(
         !poulsback_vm_map(held, POULSBACK_VM_GENERAL, PAGE_SIZE, c.pages, c.count, true, &c.node));
@@ -611,7 +716,7 @@ int main(void)
 
     /* An address space created after the freeze is never named by a BIF slot:
      * it maps, unmaps and releases normally. */
-    late = poulsback_vm_create();
+    late = poulsback_vm_create(&sgx535);
     CHECK(!poulsback_vm_held(late));
     base_pages = mock_pages_live;
     CHECK(!poulsback_vm_map(late, POULSBACK_VM_GENERAL, PAGE_SIZE, c.pages, c.count, true,

@@ -65,7 +65,7 @@ static struct poulsback_fragment *fragment(nir_shader **nir)
     b.shader->info.io_lowered = true;
     nir_validate_shader(b.shader, "two-sided flat test program");
     const char *refusal = NULL;
-    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, &refusal);
+    struct poulsback_fragment *f = poulsback_fragment_create(SGX_USE_SGX535, b.shader, &refusal);
     CHECK(f && !refusal);
     *nir = b.shader;
     return f;
@@ -107,10 +107,11 @@ static void shade_of(struct poulsback_context *c, bool flat, unsigned shade[SLOT
     struct poulsback_fragment_texture textures[SGX535_FS_MAX_SAMPLERS];
     const struct poulsback_frame_fragment *f;
     const char *refusal = NULL;
-    bool stencil, dirty;
+    uint8_t wants = 0;
+    bool dirty;
     memset(textures, 0, sizeof(textures));
     c->state_serial++;
-    f = gpu_fragment_bind(c, &info, textures, flat, false, 0, draw_face, 0, &stencil, &dirty,
+    f = gpu_fragment_bind(c, &info, textures, flat, false, 0, draw_face, 0, &wants, &dirty,
                           &refusal);
     CHECK(f && !refusal);
     CHECK(f->iteration_count == SLOTS);
@@ -234,12 +235,13 @@ static struct poulsback_vertex_shader *vertex(unsigned form, bool *branches)
     /* whether the adapter's program branches (a BR): an if whose sides are straight code
      * becomes selects (vertex_nir_adapter.c optimize), a loop with a uniform or attribute
      * bound stays and its value reaches the output through a register */
-    CHECK(sgx535_nir_vertex_ir(b.shader, &p) == SGX535_VERTEX_OK);
+    CHECK(sgx535_nir_vertex_ir(SGX_USE_SGX535, b.shader, &p) == SGX535_VERTEX_OK);
     *branches = false;
     for (uint32_t k = 0; k < p.count; k++)
         *branches |= p.instruction[k].opcode == SGX535_VERTEX_BR;
     const char *refusal = NULL;
-    struct poulsback_vertex_shader *vs = poulsback_vertex_shader_create(b.shader, &refusal);
+    struct poulsback_vertex_shader *vs =
+        poulsback_vertex_shader_create(SGX_USE_SGX535, b.shader, &refusal);
     ralloc_free(b.shader);
     CHECK(vs && !refusal);
     return vs;

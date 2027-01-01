@@ -84,7 +84,7 @@ This lists the values the panel takes:
 xrandr --prop
 ```
 
-GMA 600 also takes `Center`, which shows the smaller mode unscaled in the middle of the panel.
+GMA 600 and GMA 3600/3650 also take `Center`, which shows the smaller mode unscaled in the middle of the panel.
 
 ### Night light
 

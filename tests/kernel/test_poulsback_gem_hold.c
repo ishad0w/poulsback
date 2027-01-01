@@ -84,22 +84,18 @@ struct drm_gem_object {
 struct psb_gem_object {
     struct drm_gem_object base;
     int in_gart;
-    bool poulsback_held, poulsback_module_ref, poulsback_pages_module_ref, poulsback_put_after_free;
+    bool poulsback_held, poulsback_pages_module_ref, poulsback_put_after_free;
     struct list_head poulsback_hold_link;
 };
 
-/* Kernel calls: references and the reservation lock are counted, the module reference
- * may be refused, and the source epoch's last loss is recorded. */
+/* Kernel calls: references and the reservation lock are counted, and the source epoch's last
+ * loss is recorded. */
 static int module_refs, logged, faults;
-static bool module_refused;
 static struct drm_device *fault_dev;
-static bool try_module_get(void *module)
+static void __module_get(void *module)
 {
     (void)module;
-    if (module_refused)
-        return false;
     module_refs++;
-    return true;
 }
 static void drm_dev_get(struct drm_device *dev)
 {
@@ -167,7 +163,7 @@ static void test_first_hold_transfers_pages_ref(void)
     CHECK(!psb_gem_retained(&dev_a));
     poulsback_gem_hold(&o, -EIO);
     CHECK(locks_free(&resv));
-    CHECK(o.poulsback_held && o.poulsback_module_ref && !o.poulsback_pages_module_ref);
+    CHECK(o.poulsback_held && !o.poulsback_pages_module_ref);
     CHECK(!module_refs && dev_a.refs == 1 && o.base.refcount.count == 2 && logged == 1);
     CHECK(faults == 1 && fault_dev == &dev_a);
     CHECK(psb_gem_retained(&dev_a) && !psb_gem_retained(&dev_b));
@@ -179,28 +175,21 @@ static void test_first_hold_transfers_pages_ref(void)
 
 static void test_module_reference(void)
 {
-    static struct psb_gem_object freed_after, own, refused;
+    static struct psb_gem_object freed_after, own;
     static struct dma_resv resv;
     /* A page array to be put after free also hands its module reference over. */
     object(&freed_after, &dev_b, &resv, 1);
     freed_after.poulsback_put_after_free = true;
     poulsback_gem_hold(&freed_after, 0);
-    CHECK(freed_after.poulsback_module_ref && !freed_after.poulsback_put_after_free &&
-          !module_refs);
+    CHECK(!freed_after.poulsback_put_after_free && !module_refs);
     CHECK(psb_gem_retained(&dev_b));
     /* No page reference: the hold takes a module reference of its own. */
     object(&own, &dev_b, &resv, 1);
     poulsback_gem_hold(&own, 0);
-    CHECK(own.poulsback_module_ref && module_refs == 1 && strstr(last_line, " module=1 "));
-    /* Refused: the object is held without one, also after a later hold. */
-    object(&refused, &dev_b, &resv, 1);
-    module_refused = true;
-    poulsback_gem_hold(&refused, 0);
-    CHECK(refused.poulsback_held && !refused.poulsback_module_ref && locks_free(&resv));
-    CHECK(strstr(last_line, " module=0 ")); /* the log says that nothing pins the module's text */
-    module_refused = false;
-    poulsback_gem_hold(&refused, 0);
-    CHECK(!refused.poulsback_module_ref && module_refs == 1);
+    CHECK(own.poulsback_held && module_refs == 1 && locks_free(&resv));
+    /* Once: a later hold takes no second one. */
+    poulsback_gem_hold(&own, 0);
+    CHECK(module_refs == 1);
 }
 
 static void test_dead_object(void)
@@ -213,7 +202,7 @@ static void test_dead_object(void)
     dead.poulsback_pages_module_ref = true;
     poulsback_gem_hold(&dead, 0);
     CHECK(dead.base.refcount.count == 0);
-    CHECK(dead.poulsback_module_ref && dev_a.refs == refs + 1);
+    CHECK(!dead.poulsback_pages_module_ref && dev_a.refs == refs + 1);
 }
 
 int main(void)

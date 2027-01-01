@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-#include "sgx535_spm.h"
+#include "sgx535_spm_internal.h"
 #include "sgx535_zls.h"
 
 /* Event status and ack (0x12c, 0x134) bits the programs poll. */
@@ -15,16 +15,11 @@
 #define ZLS_FORMAT_DPM ZLS_FORMAT /* ZLOADFORMAT 3: the DPM's own buffer */
 #define ADDRESS_LIMIT UINT32_C(0x10000000)
 
-static void add(struct sgx535_spm_program *p, uint32_t kind, uint32_t offset, uint32_t value)
-{
-    p->actions[p->count++] = (struct sgx535_engine121_action){kind, offset, value, 0};
-}
-
 static void wait_ack(struct sgx535_spm_program *p, uint32_t bits)
 {
     p->actions[p->count++] =
         (struct sgx535_engine121_action){SGX535_ENGINE121_WAIT_SET, 0x12c, bits, bits};
-    add(p, SGX535_ENGINE121_WRITE, 0x134, bits);
+    spm_add(p, SGX535_ENGINE121_WRITE, 0x134, bits);
     p->actions[p->count++] =
         (struct sgx535_engine121_action){SGX535_ENGINE121_WAIT_CLEAR, 0x12c, 0, bits};
 }
@@ -37,12 +32,26 @@ enum sgx535_engine121_status sgx535_spm_te_step_build(uint32_t zls, uint32_t cei
     if (ceiling > 0xffffu || zls >= ceiling)
         return SGX535_ENGINE121_RANGE;
     out->count = 0;
-    add(out, SGX535_SPM_PAUSE, 0xa74, 1);
-    add(out, SGX535_ENGINE121_WRITE, 0x24c, 1);
+    spm_add(out, SGX535_SPM_PAUSE, 0xa74, 1);
+    spm_add(out, SGX535_ENGINE121_WRITE, 0x24c, 1);
     wait_ack(out, OTPM_INVALIDATED);
-    add(out, SGX535_ENGINE121_WRITE, 0x624, zls + 1u);
-    add(out, SGX535_SPM_SET_BITS, 0x218, UINT32_C(0x00400000)); /* complete on terminate */
-    add(out, SGX535_SPM_RELOAD, 0x684, 1);
+    spm_add(out, SGX535_ENGINE121_WRITE, 0x624, zls + 1u);
+    spm_add(out, SGX535_SPM_SET_BITS, 0x218, UINT32_C(0x00400000)); /* complete on terminate */
+    spm_add(out, SGX535_SPM_RELOAD, 0x684, 1);
+    return SGX535_ENGINE121_OK;
+}
+
+enum sgx535_engine121_status sgx535_spm_global_build(uint32_t word, int go_on,
+                                                     struct sgx535_spm_program *out)
+{
+    if (!out)
+        return SGX535_ENGINE121_INVALID;
+    out->count = 0;
+    spm_add(out, SGX535_SPM_PAUSE, 0xa74, 1);
+    spm_add(out, SGX535_ENGINE121_WRITE, 0x628, word);
+    spm_add(out, SGX535_SPM_RELOAD, 0x684, 1);
+    if (go_on)
+        spm_add(out, SGX535_SPM_CLEAR_BITS, 0xa74, 1);
     return SGX535_ENGINE121_OK;
 }
 
@@ -51,10 +60,10 @@ enum sgx535_engine121_status sgx535_spm_abort_build(struct sgx535_spm_program *o
     if (!out)
         return SGX535_ENGINE121_INVALID;
     out->count = 0;
-    add(out, SGX535_ENGINE121_WRITE, 0x24c, 1);
+    spm_add(out, SGX535_ENGINE121_WRITE, 0x24c, 1);
     wait_ack(out, OTPM_INVALIDATED);
-    add(out, SGX535_ENGINE121_WRITE, 0x69c, 4); /* ABORTALL */
-    add(out, SGX535_SPM_SET_BITS, 0xa74, 1);
+    spm_add(out, SGX535_ENGINE121_WRITE, 0x69c, 4); /* ABORTALL */
+    spm_add(out, SGX535_SPM_SET_BITS, 0xa74, 1);
     return SGX535_ENGINE121_OK;
 }
 
@@ -62,31 +71,30 @@ enum sgx535_engine121_status sgx535_spm_handoff_build(uint32_t dpm_id, uint32_t 
                                                       uint32_t state_table, int partial,
                                                       struct sgx535_spm_program *out)
 {
+    enum sgx535_engine121_status status;
     uint32_t id;
-    if (!out || context > 1 || !state_table)
+    if (!out)
         return SGX535_ENGINE121_INVALID;
-    if (state_table & 15u)
-        return SGX535_ENGINE121_ALIGNMENT;
-    if ((dpm_id >> 2 & 1u) != context || (dpm_id & 1u) != context)
-        return SGX535_ENGINE121_STALE;
-    id = SGX535_SPM_HANDOFF_DPM_ID(dpm_id, context);
+    status = spm_handoff_id(dpm_id, context, state_table, &id);
+    if (status != SGX535_ENGINE121_OK)
+        return status;
     out->count = 0;
     if (partial)
-        add(out, SGX535_ENGINE121_WRITE, 0x658, 1);
-    add(out, SGX535_ENGINE121_WRITE, 0x630, id);
-    add(out, SGX535_ENGINE121_WRITE, 0x62c, state_table);
-    add(out, SGX535_SPM_CLEAR_BITS, 0xc74, 0x200); /* store and load through the TA requester */
+        spm_add(out, SGX535_ENGINE121_WRITE, 0x658, 1);
+    spm_add(out, SGX535_ENGINE121_WRITE, 0x630, id);
+    spm_add(out, SGX535_ENGINE121_WRITE, 0x62c, state_table);
+    spm_add(out, SGX535_SPM_CLEAR_BITS, 0xc74, 0x200); /* store and load through the TA requester */
     if (partial < 0)
         return SGX535_ENGINE121_OK;
-    add(out, SGX535_ENGINE121_WRITE, 0x694, 1);
+    spm_add(out, SGX535_ENGINE121_WRITE, 0x694, 1);
     wait_ack(out, STATE_STORED);
-    add(out, SGX535_ENGINE121_WRITE, 0x694, 2);
+    spm_add(out, SGX535_ENGINE121_WRITE, 0x694, 2);
     wait_ack(out, STATE_CLEARED);
-    add(out, SGX535_ENGINE121_WRITE, 0x630, id ^ 1u); /* LS on !c */
-    add(out, SGX535_ENGINE121_WRITE, 0x694, 4);
+    spm_add(out, SGX535_ENGINE121_WRITE, 0x630, id ^ 1u); /* LS on !c */
+    spm_add(out, SGX535_ENGINE121_WRITE, 0x694, 4);
     wait_ack(out, STATE_LOADED);
-    add(out, SGX535_ENGINE121_WRITE, 0x630, id);
-    add(out, SGX535_ENGINE121_WRITE, 0x65c, 0);
+    spm_add(out, SGX535_ENGINE121_WRITE, 0x630, id);
+    spm_add(out, SGX535_ENGINE121_WRITE, 0x65c, 0);
     return SGX535_ENGINE121_OK;
 }
 
@@ -111,7 +119,7 @@ enum sgx535_engine121_status sgx535_spm_state_build(uint32_t op, struct sgx535_s
     else
         return SGX535_ENGINE121_INVALID;
     out->count = 0;
-    add(out, SGX535_ENGINE121_WRITE, 0x694, op);
+    spm_add(out, SGX535_ENGINE121_WRITE, 0x694, op);
     wait_ack(out, bit);
     return SGX535_ENGINE121_OK;
 }
@@ -161,12 +169,6 @@ void sgx535_spm_mte_unlink(struct sgx535_spm_mte_unlink *u)
         u->next_word = (u->next_word & 0xffffu) | prev << 16;
     else
         u->rgn[1] = (u->rgn[1] & UINT32_C(0xffff0000)) | prev;
-}
-
-static int kept(uint32_t kind, const struct sgx535_engine121_action *a)
-{
-    return kind == SGX535_SPM_RENDER_FINAL || a->kind != SGX535_ENGINE121_WRITE ||
-           (a->offset != 0x658 && a->offset != 0x65c);
 }
 
 /* A render after the job's first (a later partial render, the final) reloads what an earlier render
@@ -228,10 +230,9 @@ static void through_mask(struct sgx535_engine121_action *a, size_t n,
 enum sgx535_engine121_status sgx535_spm_render_build(const struct sgx535_spm_render *r,
                                                      struct sgx535_spm_program *out)
 {
-    struct sgx535_engine121_action tail[SGX535_ENGINE121_RASTER_ACTIONS];
+    struct sgx535_engine121_raster tail = {0};
     enum sgx535_engine121_status status;
-    size_t tail_count, i;
-    uint32_t dropped = 0;
+    size_t i;
     int final;
     if (!out || !r || (r->client_count && !r->client) || !r->planes || r->planes > 3u)
         return SGX535_ENGINE121_INVALID;
@@ -257,16 +258,10 @@ enum sgx535_engine121_status sgx535_spm_render_build(const struct sgx535_spm_ren
         return SGX535_ENGINE121_RANGE;
     if (r->mask.on > 1u || (!r->mask.on && (r->mask.depth | r->mask.stencil)))
         return SGX535_ENGINE121_INVALID;
-    status =
-        sgx535_engine121_raster_build(r->scene, tail, SGX535_ENGINE121_RASTER_ACTIONS, &tail_count);
+    status = sgx535_engine121_regions(sgx535_engine121_scene_build, r->scene, &tail);
     if (status != SGX535_ENGINE121_OK)
         return status;
-    /* A partial or whole-scene render keeps PARTIAL_RENDER and the LSS context as the handoff left
-     * them: the tail's one write of each goes. */
-    for (i = 0; i < tail_count; i++)
-        dropped += kept(r->kind, &tail[i]) ? 0u : 1u;
-    if (!final && dropped != 2)
-        return SGX535_ENGINE121_FAULT;
+    tail.in_split = !final;
 
     out->count = 0;
     for (i = 0; i < r->client_count; i++)
@@ -276,21 +271,19 @@ enum sgx535_engine121_status sgx535_spm_render_build(const struct sgx535_spm_ren
     else if (r->done)
         reload_from_store(out->actions, r->client_count);
     /* Render number done of a chain: one more follows it unless it is the final raster. */
-    add(out, SGX535_SPM_SET_BITS, 0x480,
-        sgx535_zls_render_bits(r->planes, r->done, r->done + (final ? 1u : 2u), 0));
-    add(out, SGX535_SPM_SET_BITS, 0x414, 0x100); /* PROCESSEMPTY */
+    spm_add(out, SGX535_SPM_SET_BITS, 0x480,
+            sgx535_zls_render_bits(r->planes, r->done, r->done + (final ? 1u : 2u), 0));
+    spm_add(out, SGX535_SPM_SET_BITS, 0x414, 0x100); /* PROCESSEMPTY */
     if (r->continuation && r->done)
-        add(out, SGX535_ENGINE121_WRITE, 0x4c4, r->continuation);
-    for (i = 0; i < tail_count; i++)
-        if (kept(r->kind, &tail[i]))
-            out->actions[out->count++] = tail[i];
+        spm_add(out, SGX535_ENGINE121_WRITE, 0x4c4, r->continuation);
+    out->count += (uint32_t)sgx535_engine121_raster_build(&tail, out->actions + out->count);
     return SGX535_ENGINE121_OK;
 }
 
 enum sgx535_engine121_status sgx535_spm_end_build(uint32_t kind, uint32_t steps, uint32_t zls_base,
                                                   uint32_t te_psg, struct sgx535_spm_program *out)
 {
-    if (!out || (kind != SGX535_SPM_END_RESTART && kind != SGX535_SPM_END_WHOLE))
+    if (!out || kind < SGX535_SPM_END_PARTIAL || kind > SGX535_SPM_END_WHOLE)
         return SGX535_ENGINE121_INVALID;
     if (kind == SGX535_SPM_END_WHOLE && steps)
         return SGX535_ENGINE121_INVALID;
@@ -298,22 +291,22 @@ enum sgx535_engine121_status sgx535_spm_end_build(uint32_t kind, uint32_t steps,
         return SGX535_ENGINE121_RANGE;
     out->count = 0;
     if (steps) {
-        add(out, SGX535_ENGINE121_WRITE, 0x624, zls_base);
-        add(out, SGX535_SPM_RELOAD, 0x684, 1);
-        add(out, SGX535_ENGINE121_WRITE, 0x218, te_psg);
+        spm_add(out, SGX535_ENGINE121_WRITE, 0x624, zls_base);
+        spm_add(out, SGX535_SPM_RELOAD, 0x684, 1);
+        spm_add(out, SGX535_ENGINE121_WRITE, 0x218, te_psg);
     }
-    add(out, SGX535_SPM_CLEAR_BITS, 0xa74, 1);
-    add(out, SGX535_ENGINE121_WRITE, 0x698, 2); /* CONTROL CLEAR */
-    add(out, SGX535_ENGINE121_WRITE, 0x658, 0);
+    spm_add(out, SGX535_SPM_CLEAR_BITS, 0xa74, 1);
+    spm_add(out, SGX535_ENGINE121_WRITE, 0x698, 2); /* CONTROL CLEAR */
+    spm_add(out, SGX535_ENGINE121_WRITE, 0x658, 0);
     wait_ack(out, CONTROL_CLEARED);
-    add(out, SGX535_ENGINE121_WRITE, 0x65c, 0);
-    if (kind == SGX535_SPM_END_RESTART) {
-        add(out, SGX535_ENGINE121_WRITE, 0x69c, 1);
+    spm_add(out, SGX535_ENGINE121_WRITE, 0x65c, 0);
+    if (kind == SGX535_SPM_END_RESTART)
+        spm_add(out, SGX535_ENGINE121_WRITE, 0x69c, 1);
+    if (kind != SGX535_SPM_END_WHOLE)
         return SGX535_ENGINE121_OK;
-    }
-    add(out, SGX535_ENGINE121_WRITE, 0x694, 2);
-    add(out, SGX535_ENGINE121_WRITE, 0x698, 2);
-    add(out, SGX535_ENGINE121_WRITE, 0x24c, 1);
+    spm_add(out, SGX535_ENGINE121_WRITE, 0x694, 2);
+    spm_add(out, SGX535_ENGINE121_WRITE, 0x698, 2);
+    spm_add(out, SGX535_ENGINE121_WRITE, 0x24c, 1);
     wait_ack(out, STATE_CLEARED | CONTROL_CLEARED | OTPM_INVALIDATED);
     return SGX535_ENGINE121_OK;
 }
@@ -326,9 +319,9 @@ enum sgx535_engine121_status sgx535_spm_ta_end_build(uint32_t steps, uint32_t zl
     if (zls_base > 0xffffu)
         return SGX535_ENGINE121_RANGE;
     out->count = 0;
-    add(out, SGX535_ENGINE121_WRITE, 0x624, zls_base);
-    add(out, SGX535_SPM_RELOAD, 0x684, 1);
-    add(out, SGX535_SPM_CLEAR_BITS, 0xa74, 0xf); /* every data master on */
+    spm_add(out, SGX535_ENGINE121_WRITE, 0x624, zls_base);
+    spm_add(out, SGX535_SPM_RELOAD, 0x684, 1);
+    spm_add(out, SGX535_SPM_CLEAR_BITS, 0xa74, 0xf); /* every data master on */
     return SGX535_ENGINE121_OK;
 }
 
@@ -338,8 +331,8 @@ enum sgx535_engine121_status sgx535_spm_csm_flush_build(uint32_t base,
     if (!out || (base & 15u)) /* ADDR holds bits 31:4 */
         return SGX535_ENGINE121_INVALID;
     out->count = 0;
-    add(out, SGX535_ENGINE121_WRITE, 0x230, base);
-    add(out, SGX535_ENGINE121_WRITE, 0x24c, 4); /* CSM_FLUSH */
+    spm_add(out, SGX535_ENGINE121_WRITE, 0x230, base);
+    spm_add(out, SGX535_ENGINE121_WRITE, 0x24c, 4); /* CSM_FLUSH */
     wait_ack(out, OTPM_FLUSHED);
     return SGX535_ENGINE121_OK;
 }

@@ -7,6 +7,7 @@
 #include "msvdx_validate.h"
 #include "poulsback_compat.h"
 #include "poulsback_errsite.h"
+#include "poulsback_msvdx_platform.h"
 #include "poulsback_msvdx_regs.h"
 #include "poulsback_video_uapi.h"
 #include "poulsback_vm.h"
@@ -26,7 +27,51 @@
 
 #define MSVDX_RESET_TIMEOUT_US 100000U
 #define MSVDX_DRAIN_TIMEOUT_US 1000U
+#define MSVDX_DRAIN_PULSE_TIMEOUT_US 50000U /* where reads left decide on HOLD */
 #define MSVDX_DRAIN_ZERO_READS 10U
+
+const struct poulsback_msvdx_platform poulsback_msvdx_poulsbo = {
+	.mmio_base = 0x50000U,
+	.mmio_size = 0x8000U,
+	.stride_mask = POULSBACK_VIDEO_STRIDE_512 | POULSBACK_VIDEO_STRIDE_1024 |
+		       POULSBACK_VIDEO_STRIDE_2048 | POULSBACK_VIDEO_STRIDE_4096,
+	.idle_clocks = true,
+};
+
+const struct poulsback_msvdx_platform poulsback_msvdx_oaktrail = {
+	.mmio_base = 0x90000U,
+	.mmio_size = 0x10000U,
+	.stride_mask = POULSBACK_VIDEO_STRIDE_512 | POULSBACK_VIDEO_STRIDE_1024 |
+		       POULSBACK_VIDEO_STRIDE_2048 | POULSBACK_VIDEO_STRIDE_4096 |
+		       POULSBACK_VIDEO_STRIDE_1280,
+	.vdc_clock_gate = MSVDX_VDC_CLOCKGATING_DISABLE,
+	.power_islands = true,
+	.kick_drain = true,
+};
+
+/* Oak Trail's aperture and clock gate, without power islands (HW-TNC-011). */
+const struct poulsback_msvdx_platform poulsback_msvdx_tunnel_creek = {
+	.mmio_base = 0x90000U,
+	.mmio_size = 0x10000U,
+	.stride_mask = POULSBACK_VIDEO_STRIDE_512 | POULSBACK_VIDEO_STRIDE_1024 |
+		       POULSBACK_VIDEO_STRIDE_2048 | POULSBACK_VIDEO_STRIDE_4096,
+	.vdc_clock_gate = MSVDX_VDC_CLOCKGATING_DISABLE,
+	.kick_drain = true,
+};
+
+/* Tunnel Creek's wiring; the 1280 stride, wrong for some H.264 pictures on Oak Trail, stays out. */
+const struct poulsback_msvdx_platform poulsback_msvdx_cedarview = {
+	.mmio_base = 0x90000U,
+	.mmio_size = 0x10000U,
+	.stride_mask = POULSBACK_VIDEO_STRIDE_512 | POULSBACK_VIDEO_STRIDE_1024 |
+		       POULSBACK_VIDEO_STRIDE_2048 | POULSBACK_VIDEO_STRIDE_4096,
+	.vdc_clock_gate = MSVDX_VDC_CLOCKGATING_DISABLE_CDV,
+	.kick_drain = true,
+	.reset_pulse = true,
+	.rendec_at_load = true,
+	.ram_banks = true,
+	.fuses = 0xB4,
+};
 
 static void hw_free_page_array(struct page ***arr, u32 count)
 {
@@ -70,7 +115,7 @@ static int hw_alloc_pt_pages(struct page ***out, u32 count, u32 *pt, u32 pt_base
 	if (!*out)
 		return POULSBACK_ERRSITE(-ENOMEM);
 	for (i = 0; i < count; i++) {
-		struct page *pg = alloc_page(GFP_KERNEL | __GFP_DMA32 | __GFP_ZERO);
+		struct page *pg = alloc_page(POULSBACK_VM_GFP | __GFP_ZERO);
 		if (!pg)
 			return POULSBACK_ERRSITE(-ENOMEM);
 		(*out)[i] = pg;
@@ -87,8 +132,8 @@ static int hw_alloc_rendec(struct poulsback_msvdx_hw *hw)
 	int ret;
 
 	for (s = 0; s < 2; s++) {
-		hw->pd_set[s] = alloc_page(GFP_KERNEL | __GFP_DMA32 | __GFP_ZERO);
-		hw->pt_set[s] = alloc_page(GFP_KERNEL | __GFP_DMA32 | __GFP_ZERO);
+		hw->pd_set[s] = alloc_page(POULSBACK_VM_GFP | __GFP_ZERO);
+		hw->pt_set[s] = alloc_page(POULSBACK_VM_GFP | __GFP_ZERO);
 		if (!hw->pd_set[s] || !hw->pt_set[s]) {
 			ret = POULSBACK_ERRSITE(-ENOMEM);
 			goto fail;
@@ -130,7 +175,8 @@ fail:
  * reset; the MSVDX soft reset resets neither the MTX nor the DMA controller. An MTX thread turned
  * off must read back off, with TOFF or TSTOPPED set (an off thread can show TOFF alone), and every
  * DMA channel's enables must read back clear. The directory is untouched, so a transfer cut short
- * stays inside the job's mappings. A stop that does not take is a failed reset (HOLD). */
+ * stays inside the job's mappings. A stop that does not take is a failed reset (HOLD). All ones
+ * end it before the next write: written back, they would start a transfer. */
 static int hw_stop_writers(struct poulsback_msvdx_hw *hw)
 {
 	const u32 busy = MSVDX_DMAC_COUNT_EN | MSVDX_DMAC_COUNT_LIST_EN;
@@ -138,26 +184,39 @@ static int hw_stop_writers(struct poulsback_msvdx_hw *hw)
 	int ret = 0;
 
 	count = hw_rd(hw, MSVDX_MTX_ENABLE);
+	if (hw_gone(hw, count))
+		return POULSBACK_ERRSITE(-EIO);
 	if (count & MSVDX_MTX_ENABLE_BIT) {
 		hw_wr(hw, MSVDX_MTX_ENABLE, MSVDX_MTX_ENABLE_TOFF);
 		if (readl_poll_timeout_atomic(
 			    hw->regs + MSVDX_MTX_ENABLE, count,
-			    !(count & MSVDX_MTX_ENABLE_BIT) &&
-				    (count & (MSVDX_MTX_ENABLE_TOFF | MSVDX_MTX_ENABLE_TSTOPPED)),
+			    (!(count & MSVDX_MTX_ENABLE_BIT) &&
+			     (count & (MSVDX_MTX_ENABLE_TOFF | MSVDX_MTX_ENABLE_TSTOPPED))) ||
+				    count == U32_MAX,
 			    1, MSVDX_MTX_REG_TIMEOUT_US))
 			ret = POULSBACK_ERRSITE(-ETIMEDOUT);
+		if (hw_gone(hw, count))
+			return POULSBACK_ERRSITE(-EIO);
 	}
 	hw_wr(hw, MSVDX_MTX_SOFT_RESET, MSVDX_MTX_SOFT_RESET_BIT);
 	for (ch = 0; ch < MSVDX_DMAC_CHANNELS; ch++) {
 		off = ch * MSVDX_DMAC_CHANNEL_SPAN;
 		count = hw_rd(hw, MSVDX_DMAC_COUNT_CH0 + off);
+		if (hw_gone(hw, count))
+			return POULSBACK_ERRSITE(-EIO);
 		hw_wr(hw, MSVDX_DMAC_COUNT_CH0 + off, count | MSVDX_DMAC_COUNT_SRST);
-		(void)hw_rd(hw, MSVDX_DMAC_COUNT_CH0 + off);
+		if (hw_gone(hw, hw_rd(hw, MSVDX_DMAC_COUNT_CH0 + off)))
+			return POULSBACK_ERRSITE(-EIO);
 		udelay(10);
 		hw_wr(hw, MSVDX_DMAC_COUNT_CH0 + off, count & ~(busy | MSVDX_DMAC_COUNT_SRST));
 		hw_wr(hw, MSVDX_DMAC_IRQ_STAT_CH0 + off, 0);
-		if (!ret && (hw_rd(hw, MSVDX_DMAC_COUNT_CH0 + off) & busy))
+		if (ret)
+			continue;
+		count = hw_rd(hw, MSVDX_DMAC_COUNT_CH0 + off);
+		if (count & busy)
 			ret = POULSBACK_ERRSITE(-EIO);
+		if (hw_gone(hw, count))
+			return ret;
 	}
 	return ret;
 }
@@ -170,6 +229,8 @@ static int hw_stop_writers(struct poulsback_msvdx_hw *hw)
  * MMU_MEM_REQ; *seen is the most reads any read showed. */
 static u32 hw_wait_reads(struct poulsback_msvdx_hw *hw, u32 *seen)
 {
+	const u32 timeout_us =
+		hw->platform->reset_pulse ? MSVDX_DRAIN_PULSE_TIMEOUT_US : MSVDX_DRAIN_TIMEOUT_US;
 	ktime_t t0 = ktime_get();
 	u32 zeros = 0, raw, left;
 
@@ -179,9 +240,10 @@ static u32 hw_wait_reads(struct poulsback_msvdx_hw *hw, u32 *seen)
 		left = raw & MSVDX_MMU_MEM_REQ_READS;
 		if (left > *seen)
 			*seen = left;
+		if (hw->platform->reset_pulse && raw == U32_MAX)
+			return raw;
 		zeros = left ? 0 : zeros + 1;
-		if (zeros == MSVDX_DRAIN_ZERO_READS ||
-		    ktime_us_delta(ktime_get(), t0) > MSVDX_DRAIN_TIMEOUT_US)
+		if (zeros == MSVDX_DRAIN_ZERO_READS || ktime_us_delta(ktime_get(), t0) > timeout_us)
 			return raw;
 		if (left)
 			usleep_range(10, 20);
@@ -190,15 +252,20 @@ static u32 hw_wait_reads(struct poulsback_msvdx_hw *hw, u32 *seen)
 
 /* Observed on one Poulsbo machine (vendor firmware, garbled MPEG-4): the job after the reset that
  * followed a firmware panic hung with 11 reads outstanding and no MMU fault. So any count found is
- * logged (STAGE names the drain); a drain that does not end is no HOLD. */
-static void hw_drain_reads(struct drm_device *dev, struct poulsback_msvdx_hw *hw, const char *stage)
+ * logged (STAGE names the drain); a drain that does not end is no HOLD, but before and in a reset
+ * by pulses: a reset under memory traffic can stop the bus there, and with it the machine. */
+static int hw_drain_reads(struct drm_device *dev, struct poulsback_msvdx_hw *hw, const char *stage)
 {
 	static DEFINE_RATELIMIT_STATE(drained, DEFAULT_RATELIMIT_INTERVAL, DEFAULT_RATELIMIT_BURST);
 	ktime_t t0 = ktime_get();
 	u32 first, raw = hw_wait_reads(hw, &first), left = raw & MSVDX_MMU_MEM_REQ_READS;
 
 	if (!first)
-		return;
+		return 0;
+	if (hw_gone(hw, raw)) {
+		drm_err(dev, "MSVDX reset%s: the unit reads all ones\n", stage);
+		return POULSBACK_ERRSITE(-EIO);
+	}
 	if (left)
 		hw->drain_left++;
 	/* Reads left are the evidence for a later stall: never rate-limited. A corrupt stream
@@ -208,6 +275,24 @@ static void hw_drain_reads(struct drm_device *dev, struct poulsback_msvdx_hw *hw
 			 "MSVDX reset with %u memory reads in flight%s: %u left after %lld us "
 			 "(MMU_MEM_REQ 0x%08x, drains left %u)\n",
 			 first, stage, left, ktime_us_delta(ktime_get(), t0), raw, hw->drain_left);
+	return left && hw->platform->reset_pulse ? POULSBACK_ERRSITE(-EBUSY) : 0;
+}
+
+/* For a record with reset_pulse, the writers stopped, the MMU paused and its reads drained: every
+ * unit's reset at once and off again, before the core's own bit. */
+static int hw_reset_units(struct drm_device *dev, struct poulsback_msvdx_hw *hw)
+{
+	u32 control1;
+
+	control1 = hw_rd(hw, MSVDX_RENDEC_CONTROL1);
+	if (hw_gone(hw, control1))
+		return POULSBACK_ERRSITE(-EIO);
+	hw_wr(hw, MSVDX_RENDEC_CONTROL1, control1 | MSVDX_RENDEC_CONTROL1_DEC_DISABLE);
+	hw_wr(hw, MSVDX_CONTROL, MSVDX_CONTROL_RESET_UNITS);
+	if (hw_gone(hw, hw_rd(hw, MSVDX_CONTROL)))
+		return POULSBACK_ERRSITE(-EIO);
+	hw_wr(hw, MSVDX_CONTROL, 0);
+	return hw_drain_reads(dev, hw, " after the units' reset");
 }
 
 static int hw_s3_after_drain(struct drm_device *dev, struct poulsback_msvdx_hw *hw);
@@ -227,28 +312,39 @@ static int hw_soft_reset(struct drm_device *dev, struct poulsback_msvdx_hw *hw)
 	 * pause. */
 	hw_wr(hw, MSVDX_MAN_CLK_ENABLE, MSVDX_CLK_ALL);
 	hw_wr(hw, MSVDX_MMU_CONTROL0, MSVDX_MMU_CTRL0_PAUSE);
-	hw_drain_reads(dev, hw, "");
-	ret = hw_stop_writers(hw);
+	ret = hw_drain_reads(dev, hw, "");
+	if (!ret)
+		ret = hw_stop_writers(hw);
 	if (ret)
 		return ret;
 	hw_wr(hw, MSVDX_MMU_CONTROL0, MSVDX_MMU_CTRL0_PAUSE);
-	hw_drain_reads(dev, hw, " after the writer stop");
-	ret = hw_s3_after_drain(dev, hw);
+	ret = hw_drain_reads(dev, hw, " after the writer stop");
+	if (!ret)
+		ret = hw_s3_after_drain(dev, hw);
+	if (!ret && hw->platform->reset_pulse)
+		ret = hw_reset_units(dev, hw);
 	if (ret)
 		return ret;
-	hw_wr(hw, MSVDX_CONTROL, MSVDX_CONTROL_SW_RESET_ALL);
-	ret = hw_poll(hw, MSVDX_CONTROL, MSVDX_CONTROL_SOFT_RESET, 0, MSVDX_RESET_TIMEOUT_US, true);
+	hw_wr(hw, MSVDX_CONTROL,
+	      hw->platform->reset_pulse ? MSVDX_CONTROL_SOFT_RESET : MSVDX_CONTROL_SW_RESET_ALL);
+	ret = hw_poll_live(hw, MSVDX_CONTROL, MSVDX_CONTROL_SOFT_RESET, 0, MSVDX_RESET_TIMEOUT_US,
+			   true);
 	if (ret)
-		return POULSBACK_ERRSITE(-ETIMEDOUT);
+		return ret;
 	/* Reads that return after the reset show here, or a count it keeps: never rate-limited
 	 * either. */
 	raw = hw_rd(hw, MSVDX_MMU_MEM_REQ);
+	if (hw_gone(hw, raw))
+		return POULSBACK_ERRSITE(-EIO);
 	if (raw & MSVDX_MMU_MEM_REQ_READS)
 		drm_warn(dev, "MSVDX reset: MMU_MEM_REQ 0x%08x after the soft reset (%u resets)\n",
 			 raw, ++hw->reset_memreq_left);
 	hw_wr(hw, MSVDX_HOST_INTERRUPT_ENABLE, 0);
 	hw_wr(hw, MSVDX_INTERRUPT_CLEAR, 0xFFFFFFFFU);
-	(void)hw_rd(hw, MSVDX_INTERRUPT_CLEAR);
+	/* What was written may read back: the core's ID then says whether the unit is gone. */
+	if (hw_rd(hw, MSVDX_INTERRUPT_CLEAR) == U32_MAX && hw->platform->reset_pulse &&
+	    hw_gone(hw, hw_rd(hw, MSVDX_CORE_ID)))
+		return POULSBACK_ERRSITE(-EIO);
 	return 0;
 }
 
@@ -283,17 +379,31 @@ static void hw_program_rendec_regs(struct poulsback_msvdx_hw *hw)
 
 static int hw_setup_mmu_rendec(struct poulsback_msvdx_hw *hw)
 {
+	u32 control0;
+
 	hw_wr(hw, MSVDX_MAN_CLK_ENABLE, MSVDX_CLK_ALL);
 	hw_wr(hw, MSVDX_MMU_BANK_INDEX, 0);
 	hw_write_all_dir_bases(hw, hw->msvdx_pd_phys);
 	hw_wr(hw, MSVDX_MMU_CONTROL0, 0);
-	if (poulsback_msvdx_hw_invaldc(hw))
+	/* poulsback_msvdx_hw_invaldc, with a look at each answer. */
+	control0 = hw_rd(hw, MSVDX_MMU_CONTROL0);
+	if (hw_gone(hw, control0))
+		return POULSBACK_ERRSITE(-EIO);
+	control0 &= ~0x0FU;
+	hw_wr(hw, MSVDX_MMU_CONTROL0, control0 | MSVDX_MMU_CTRL0_FLUSH_INVALDC);
+	if (hw_gone(hw, hw_rd(hw, MSVDX_MMU_CONTROL0)))
+		return POULSBACK_ERRSITE(-EIO);
+	hw_wr(hw, MSVDX_MMU_CONTROL0, control0);
+	/* Cedarview's reset leaves the bypass bits set. One that stays would let a requester's
+	 * addresses past the directory. */
+	control0 = hw_rd(hw, MSVDX_MMU_CONTROL0);
+	if (hw_gone(hw, control0) || (control0 & (0x0FU | MSVDX_MMU_CTRL0_BYPASS)))
 		return POULSBACK_ERRSITE(-EIO);
 	hw_program_rendec_regs(hw);
 	return 0;
 }
 
-static void hw_write_clock_gating_off(struct drm_device *dev)
+static void hw_write_clock_gating_off(struct drm_device *dev, u32 bits)
 {
 	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
 	u32 before, after;
@@ -303,10 +413,10 @@ static void hw_write_clock_gating_off(struct drm_device *dev)
 		drm_warn(dev, "MSVDX VDC clock gating unreadable\n");
 		return;
 	}
-	if ((before & MSVDX_VDC_CLOCKGATING_DISABLE) != MSVDX_VDC_CLOCKGATING_DISABLE) {
-		PSB_WVDC32(before | MSVDX_VDC_CLOCKGATING_DISABLE, PSB_MSVDX_CLOCKGATING);
+	if ((before & bits) != bits) {
+		PSB_WVDC32(before | bits, PSB_MSVDX_CLOCKGATING);
 		after = PSB_RVDC32(PSB_MSVDX_CLOCKGATING);
-		if ((after & MSVDX_VDC_CLOCKGATING_DISABLE) != MSVDX_VDC_CLOCKGATING_DISABLE)
+		if ((after & bits) != bits)
 			drm_warn(dev, "MSVDX VDC clock gating unlatched: 0x%08x -> 0x%08x\n",
 				 before, after);
 		else if (sgx535_debug_on(SGX535_DEBUG_DMESG))
@@ -314,20 +424,19 @@ static void hw_write_clock_gating_off(struct drm_device *dev)
 	}
 }
 
-/* Disables the VED's hardware auto-clock-gating on Lincroft and Tunnel Creek; otherwise a
- * single-envelope KICKI can lose the MTX clocks mid-dispatch. On Lincroft only while the caller
- * holds the display's power (VDC_OWNED) and both islands report awake; Tunnel Creek has no power
- * islands (HW-TNC-011). */
-static void hw_disable_clock_gating(struct drm_device *dev, const struct poulsback_msvdx_hw *hw,
-				    bool vdc_owned)
+/* Disables the VED's hardware auto-clock-gating; otherwise a single-envelope KICKI can lose the MTX
+ * clocks mid-dispatch. On a chip with power islands only while the caller holds the display's power
+ * (VDC_OWNED) and both islands report awake. */
+static void hw_open_vdc_clock_gate(struct drm_device *dev, const struct poulsback_msvdx_hw *hw,
+				   bool vdc_owned)
 {
 	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
 	u32 display, decoder;
 
-	if (hw->chip == MSVDX_FW_CHIP_POULSBO)
+	if (!hw->platform->vdc_clock_gate)
 		return;
-	if (hw->chip == MSVDX_FW_CHIP_TUNNEL_CREEK) {
-		hw_write_clock_gating_off(dev);
+	if (!hw->platform->power_islands) {
+		hw_write_clock_gating_off(dev, hw->platform->vdc_clock_gate);
 		return;
 	}
 	if (!vdc_owned || !dev_priv->vdc_reg || !hw->power_on || !dev_priv->ospm_base ||
@@ -344,14 +453,15 @@ static void hw_disable_clock_gating(struct drm_device *dev, const struct poulsba
 			 decoder);
 		return;
 	}
-	hw_write_clock_gating_off(dev);
+	hw_write_clock_gating_off(dev, hw->platform->vdc_clock_gate);
 }
 
 /* Prepares a job in the unbound directory set, which the caller binds in its final admission
  * (poulsback_msvdx_hw_bind_prepared): a HOLD before that leaves the bound set as the unit last saw
  * it. Only the RENDEC pages and registers are both sets'. On a change of file (WIPE_RENDEC) each
- * page is cleared, and the registers are programmed, only while GATE admits. A HOLD inside one
- * page's clear lets that page's zeros follow it: no MMIO, no other file's bytes. */
+ * page is cleared, and the registers are programmed (not with rendec_at_load), only while GATE
+ * admits. A HOLD inside one page's clear lets that page's zeros follow it: no MMIO, no other file's
+ * bytes. */
 int poulsback_msvdx_hw_prepare_job(struct poulsback_msvdx_hw *hw, struct poulsback_vm *vm,
 				   const struct msvdx_validate_bo *bos, u32 bo_count,
 				   const u8 *cmd_buf, u32 cmd_len, struct page *state_page,
@@ -379,11 +489,13 @@ int poulsback_msvdx_hw_prepare_job(struct poulsback_msvdx_hw *hw, struct poulsba
 			memset(p, 0, PAGE_SIZE);
 			clflush_cache_range(p, PAGE_SIZE);
 		}
-		if (!gate->enter(gate->ctx, &flags))
-			return POULSBACK_ERRSITE(-EIO);
-		hw_wr(hw, MSVDX_MAN_CLK_ENABLE, MSVDX_CLK_ALL);
-		hw_program_rendec_regs(hw);
-		gate->exit(gate->ctx, flags);
+		if (!hw->platform->rendec_at_load) {
+			if (!gate->enter(gate->ctx, &flags))
+				return POULSBACK_ERRSITE(-EIO);
+			hw_wr(hw, MSVDX_MAN_CLK_ENABLE, MSVDX_CLK_ALL);
+			hw_program_rendec_regs(hw);
+			gate->exit(gate->ctx, flags);
+		}
 		/* Both sets' command pages: each is cleared before its next use. */
 		hw->cmd_stale[0] = true;
 		hw->cmd_stale[1] = true;
@@ -471,56 +583,56 @@ int poulsback_msvdx_hw_bind_prepared(struct poulsback_msvdx_hw *hw)
 	return poulsback_msvdx_hw_invaldc(hw);
 }
 
+/* Before the unit's first access: what a decoder that is fused off answers is not known. A part
+ * without high definition is refused, too, as no request tells a client of a smaller limit. */
+static int hw_check_fuses(struct drm_device *dev, const struct poulsback_msvdx_hw *hw)
+{
+	u32 fuses = U32_MAX;
+
+	if (!hw->platform->fuses)
+		return 0;
+	pci_read_config_dword(to_pci_dev(dev->dev), hw->platform->fuses, &fuses);
+	if (!(fuses & (MSVDX_FUSE_NO_DECODER | MSVDX_FUSE_NO_HD)))
+		return 0;
+	drm_info_once(dev, "MSVDX refused: this part %s (fuses 0x%08x)\n",
+		      fuses & MSVDX_FUSE_NO_DECODER ? "has no video decoder"
+						    : "decodes standard definition only",
+		      fuses);
+	return POULSBACK_REFUSE(-ENODEV);
+}
+
 int poulsback_msvdx_hw_map(struct drm_device *dev, struct poulsback_msvdx_hw *hw)
 {
 	struct drm_psb_private *dev_priv = to_drm_psb_private(dev);
 	struct pci_dev *pdev = to_pci_dev(dev->dev);
 	int ret;
 
-	/* Tunnel Creek is an IS_MRST() chip too: first. */
-	if (IS_TNC(dev)) {
-		hw->chip = MSVDX_FW_CHIP_TUNNEL_CREEK;
-		hw->mmio_base = MSVDX_LNC_MMIO_BASE;
-		hw->mmio_size = MSVDX_LNC_MMIO_SIZE;
-		hw->stride_mask = POULSBACK_VIDEO_STRIDE_512 | POULSBACK_VIDEO_STRIDE_1024 |
-				  POULSBACK_VIDEO_STRIDE_2048 | POULSBACK_VIDEO_STRIDE_4096;
-	} else if (IS_PSB(dev)) {
-		hw->chip = MSVDX_FW_CHIP_POULSBO;
-		hw->mmio_base = MSVDX_PLB_MMIO_BASE;
-		hw->mmio_size = MSVDX_PLB_MMIO_SIZE;
-		hw->stride_mask = POULSBACK_VIDEO_STRIDE_512 | POULSBACK_VIDEO_STRIDE_1024 |
-				  POULSBACK_VIDEO_STRIDE_2048 | POULSBACK_VIDEO_STRIDE_4096;
-	} else if (IS_MRST(dev)) {
-		hw->chip = MSVDX_FW_CHIP_LINCROFT;
-		hw->mmio_base = MSVDX_LNC_MMIO_BASE;
-		hw->mmio_size = MSVDX_LNC_MMIO_SIZE;
-		hw->stride_mask = POULSBACK_VIDEO_STRIDE_512 | POULSBACK_VIDEO_STRIDE_1024 |
-				  POULSBACK_VIDEO_STRIDE_2048 | POULSBACK_VIDEO_STRIDE_4096 |
-				  POULSBACK_VIDEO_STRIDE_1280;
-	} else {
-		return POULSBACK_REFUSE(-ENODEV);
-	}
+	hw->platform = dev_priv->ops->msvdx;
 	hw->chip_id = pdev->device;
 	pci_read_config_byte(pdev, PCI_REVISION_ID, &hw->pci_rev);
 
+	ret = hw_check_fuses(dev, hw);
+	if (ret)
+		return ret;
 	ret = psb_msvdx_power(dev, true);
 	if (ret)
-		return POULSBACK_ERRSITE(ret);
+		return ret;
 	hw->power_on = true;
 
-	hw->regs = ioremap(dev_priv->vdc_phys_start + hw->mmio_base, hw->mmio_size);
+	hw->regs = ioremap(dev_priv->vdc_phys_start + hw->platform->mmio_base,
+			   hw->platform->mmio_size);
 	if (!hw->regs) {
 		(void)psb_msvdx_power(dev, false);
 		hw->power_on = false;
 		return POULSBACK_ERRSITE(-ENOMEM);
 	}
-	/* HW-TNC-011: before the unit's first register access. Lincroft's follows with the firmware
-	 * load, whose caller holds the display's power. */
-	if (hw->chip == MSVDX_FW_CHIP_TUNNEL_CREEK)
-		hw_disable_clock_gating(dev, hw, false);
+	/* HW-TNC-011: before the unit's first register access. With power islands it follows with
+	 * the firmware load, whose caller holds the display's power. */
+	if (!hw->platform->power_islands)
+		hw_open_vdc_clock_gate(dev, hw, false);
 	hw_wr(hw, MSVDX_MAN_CLK_ENABLE, MSVDX_CLK_ALL);
 	hw->core_id = hw_rd(hw, MSVDX_CORE_ID);
-	hw->core_rev = hw_rd(hw, MSVDX_CORE_REV);
+	hw->core_rev = hw->core_id == U32_MAX ? U32_MAX : hw_rd(hw, MSVDX_CORE_REV);
 	if (!hw->core_id || hw->core_id == U32_MAX || hw->core_rev == U32_MAX) {
 		iounmap(hw->regs);
 		hw->regs = NULL;
@@ -553,7 +665,7 @@ int poulsback_msvdx_hw_reload_fw(struct drm_device *dev, struct poulsback_msvdx_
 	if (!hw->power_on) {
 		ret = psb_msvdx_power(dev, true);
 		if (ret)
-			return POULSBACK_ERRSITE(ret);
+			return ret;
 		hw->power_on = true;
 	}
 	ret = hw_soft_reset(dev, hw);
@@ -562,14 +674,14 @@ int poulsback_msvdx_hw_reload_fw(struct drm_device *dev, struct poulsback_msvdx_
 	ret = hw_setup_mmu_rendec(hw);
 	if (ret)
 		return ret;
-	hw_disable_clock_gating(dev, hw, vdc_owned);
+	hw_open_vdc_clock_gate(dev, hw, vdc_owned);
 
 	ret = poulsback_msvdx_fw_upload(dev, hw);
 	if (ret)
 		return ret;
 	hw_wr(hw, MSVDX_INTERRUPT_CLEAR, 0xFFFFFFFFU);
 	hw_wr(hw, MSVDX_HOST_INTERRUPT_ENABLE, MSVDX_IRQ_ENABLE_MASK);
-	if (hw->chip == MSVDX_FW_CHIP_POULSBO)
+	if (hw->platform->idle_clocks)
 		hw_wr(hw, MSVDX_MAN_CLK_ENABLE, MSVDX_CLK_MINIMAL);
 	hw->fw_ready = true;
 	return 0;
@@ -594,9 +706,11 @@ int poulsback_msvdx_hw_reload_admitted(struct drm_device *dev, struct poulsback_
 	/* A powered-off island (Oak Trail APM) takes no MMIO and raises nothing. */
 	if (hw->power_on) {
 		hw_wr(hw, MSVDX_HOST_INTERRUPT_ENABLE, 0);
-		(void)hw_rd(hw, MSVDX_HOST_INTERRUPT_ENABLE);
+		(void)hw_gone(hw, hw_rd(hw, MSVDX_HOST_INTERRUPT_ENABLE));
 	}
 	live->exit(live->ctx, flags);
+	if (hw->gone)
+		return POULSBACK_ERRSITE(-EIO);
 	ret = admit(live->ctx);
 	if (ret)
 		return ret;
@@ -640,7 +754,7 @@ int poulsback_msvdx_hw_send_msg(struct poulsback_msvdx_hw *hw, const u8 *msg, si
 	hw_wr(hw, MSVDX_COMMS_TO_MTX_WRT, plan.final_write);
 	wmb();
 	hw_wr(hw, MSVDX_MTX_KICKI, 1U);
-	if (hw->chip != MSVDX_FW_CHIP_POULSBO)
+	if (hw->platform->kick_drain)
 		(void)hw_rd(hw, MSVDX_INTERRUPT_STATUS); /* Drain the posted KICKI. */
 	return 0;
 }
@@ -690,7 +804,7 @@ malformed:
 void poulsback_msvdx_hw_set_idle_clocks(struct poulsback_msvdx_hw *hw)
 {
 	u32 fw_stat, rd, wr;
-	if (!hw->mapped || !hw->fw_ready || hw->chip != MSVDX_FW_CHIP_POULSBO)
+	if (!hw->mapped || !hw->fw_ready || !hw->platform->idle_clocks)
 		return;
 	hw_wr(hw, MSVDX_MAN_CLK_ENABLE, MSVDX_CLK_ALL);
 	fw_stat = hw_rd(hw, MSVDX_COMMS_FW_STATUS);
@@ -703,6 +817,15 @@ void poulsback_msvdx_hw_set_idle_clocks(struct poulsback_msvdx_hw *hw)
 static u32 hw_s3_read(void *ctx, u32 reg)
 {
 	return hw_rd(ctx, reg);
+}
+
+/* For the reset, where no register that S3 reads ever holds all ones. */
+static u32 hw_s3_read_live(void *ctx, u32 reg)
+{
+	const u32 val = hw_rd(ctx, reg);
+
+	(void)hw_gone(ctx, val);
+	return val;
 }
 
 static void hw_s3_wait(void *ctx)
@@ -777,16 +900,20 @@ enum msvdx_s3_verdict poulsback_msvdx_hw_check_state(struct poulsback_msvdx_hw *
  * POULSBACK_VM_START, which nothing maps: a fault, not a write. */
 static int hw_s3_after_drain(struct drm_device *dev, struct poulsback_msvdx_hw *hw)
 {
-	const struct msvdx_s3_io io = {hw_s3_read, hw_s3_wait, hw_s3_now, hw,
+	const struct msvdx_s3_io io = {hw_s3_read_live, hw_s3_wait, hw_s3_now, hw,
 				       MSVDX_INTERRUPT_STATUS};
 	struct msvdx_s3_diff diff = {.reg = hw->s3_unread_reg, .want = hw->s3_unread_want};
+	enum msvdx_s3_drain_verdict verdict;
 
 	if (!diff.reg)
 		return 0;
 	hw->s3_unread_reg = 0;
 	hw_wr(hw, MSVDX_INTERRUPT_CLEAR, MSVDX_S3_SYS_COMMAND_TIMEOUT);
 	(void)hw_rd(hw, MSVDX_INTERRUPT_CLEAR);
-	switch (msvdx_s3_after_drain(&io, &diff)) {
+	verdict = msvdx_s3_after_drain(&io, &diff);
+	if (hw->gone) /* all ones of INTERRUPT_STATUS would pass for bit 24 */
+		verdict = MSVDX_S3_DRAIN_HOLD;
+	switch (verdict) {
 	case MSVDX_S3_DRAIN_RECOVERED:
 		drm_warn(dev,
 			 "MSVDX S3 drain re-read: reg 0x%04x programmed value back after the "
@@ -804,18 +931,20 @@ static int hw_s3_after_drain(struct drm_device *dev, struct poulsback_msvdx_hw *
 	}
 	drm_err(dev,
 		"MSVDX state check after the read drain: reg 0x%04x = 0x%08x, programmed 0x%08x, "
-		"re-reads %u\n",
-		diff.reg, diff.got, diff.want, diff.rereads);
+		"re-reads %u%s\n",
+		diff.reg, diff.got, diff.want, diff.rereads, hw->gone ? " (unit unreadable)" : "");
 	return POULSBACK_ERRSITE(-EIO);
 }
 
 u32 poulsback_msvdx_hw_read_pc(const struct poulsback_msvdx_hw *hw)
 {
+	u32 val;
+
 	if (!hw->mapped)
 		return U32_MAX;
 	hw_wr(hw, MSVDX_MTX_RW_REQUEST, MSVDX_MTX_RW_RNW | MSVDX_MTX_REG_PC);
-	if (hw_poll(hw, MSVDX_MTX_RW_REQUEST, MSVDX_MTX_RW_DREADY, MSVDX_MTX_RW_DREADY, 1000U,
-		    false))
+	if (readl_poll_timeout_atomic(hw->regs + MSVDX_MTX_RW_REQUEST, val,
+				      val & MSVDX_MTX_RW_DREADY, 1, 1000U))
 		return U32_MAX;
 	return hw_rd(hw, MSVDX_MTX_RW_DATA);
 }
@@ -834,7 +963,7 @@ int poulsback_msvdx_hw_suspend(struct drm_device *dev, struct poulsback_msvdx_hw
 		drm_err(dev,
 			"MSVDX state check before suspend: reg 0x%04x = 0x%08x, programmed 0x%08x%s\n",
 			diff.reg, diff.got, diff.want,
-			diff.got == U32_MAX ? " (unit unreadable)" : "");
+			hw_gone(hw, diff.got) ? " (unit unreadable)" : "");
 		return POULSBACK_ERRSITE(-EIO);
 	}
 	hw->fw_ready = false;

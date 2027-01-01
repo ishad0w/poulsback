@@ -35,6 +35,7 @@ enum poulsback_mk_chain_refusal {
 
 struct poulsback_mk {
 	void __iomem *regs;
+	const struct poulsback_mk_image *image; /* NULL: not enabled */
 	struct page *directory;
 	struct page *pages[POULSBACK_MK_PAGES];
 	u32 kicker, sw_irqs, ta3d_dpm_id, spm_runs;
@@ -57,7 +58,9 @@ struct poulsback_mk {
 	bool lost;
 };
 
-void poulsback_mk_init(struct poulsback_mk *state, void __iomem *regs, bool enabled);
+/* IMAGE: the core's, or NULL to run without the microkernel. */
+void poulsback_mk_init(struct poulsback_mk *state, void __iomem *regs,
+		       const struct poulsback_mk_image *image);
 /* On failure no page stays. Touches no SGX register. */
 int poulsback_mk_alloc_pages(struct poulsback_mk *state);
 /* The caller flushes the directory. */

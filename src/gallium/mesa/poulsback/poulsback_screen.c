@@ -58,6 +58,8 @@ static const char *name(struct pipe_screen *s)
             return "Intel(R) GMA 500 (PowerVR SGX535) Poulsback";
         if (s->caps.device_id >= 0x4100 && s->caps.device_id <= 0x4108)
             return "Intel(R) GMA 600 (PowerVR SGX535) Poulsback";
+        if (s->caps.device_id >= 0x0be0 && s->caps.device_id <= 0x0bef)
+            return "Intel(R) GMA 3600/3650 (PowerVR SGX545) Poulsback";
     }
     return "poulsback";
 }
@@ -170,7 +172,7 @@ static bool is_format_supported(struct pipe_screen *s, enum pipe_format format,
         return !(bind &
                  ~(target == PIPE_TEXTURE_2D ? color
                                              : PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW));
-    /* Sampled as their stored D24S8 planes, which have no cube form. Z16 is a view of the planes,
+    /* Sampled as their stored depth planes, which have no cube form. Z16 is a view of the planes,
      * 2D only. */
     if (format == PIPE_FORMAT_Z24X8_UNORM || format == PIPE_FORMAT_Z24_UNORM_S8_UINT ||
         (format == PIPE_FORMAT_Z16_UNORM && target == PIPE_TEXTURE_2D))
@@ -234,8 +236,7 @@ static void init_caps(struct pipe_screen *screen)
     }
     c->uma = true;
     c->device_type = PIPE_DEVICE_TYPE_INTEGRATED_GPU;
-    /* every job fence is a kernel sync-file, which EGL_ANDROID_native_fence_sync exports as it
-     * is */
+    /* a job's fence is exported as a kernel sync-file (EGL_ANDROID_native_fence_sync) */
     c->native_fence_fd = true;
     c->max_vertex_buffers = SGX535_VERTEX_INPUTS;
     /* copied into the draw stream before the draw returns */
@@ -513,7 +514,8 @@ struct pipe_screen *poulsback_drm_screen_create(int fd, const struct pipe_screen
 {
     enum poulsback_drm_identity identity = poulsback_drm_identify(fd);
     if (identity != POULSBACK_DRM_NATIVE_UNQUALIFIED) {
-        fprintf(stderr, "poulsback: screen: fd %d is not a poulsback device (identity %d)\n", fd,
+        fprintf(stderr,
+                "poulsback: screen: fd %d is no GPU that this driver draws on (identity %d)\n", fd,
                 identity);
         return NULL;
     }

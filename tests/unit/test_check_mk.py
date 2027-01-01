@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 # SPDX-License-Identifier: MIT
 
-"""Unit tests for the SGX535 USSE microkernel assembler, decoder, and manifest checker."""
+"""Unit tests for the USSE microkernel assembler, decoder, and manifest checker."""
 
 import importlib.util
 import json
@@ -25,7 +25,7 @@ spec.loader.exec_module(check_mk)
 
 class CheckMkTests(unittest.TestCase):
     def test_manifest_matches_assembled_sources(self):
-        self.assertEqual(check_mk.check(), 6)
+        self.assertEqual(check_mk.check(), 12)
 
     def test_image_header_rejects_drift(self):
         with tempfile.TemporaryDirectory(prefix="pb-mk-hdr.") as tmp:
@@ -99,12 +99,21 @@ class CheckMkTests(unittest.TestCase):
         self.assertEqual(len(check_mk.assemble_use("str #691, #67\nnop.end\n")), 16)
 
     def test_pds_doutu_word_must_be_the_target(self):
-        launch = (check_mk.MK_DIR / "launch.pds").read_text()
+        launch = check_mk.for_core(check_mk.SGX535, (check_mk.MK_DIR / "launch.pds").read_text())
         check_mk.assemble_pds(launch, target_offset=0x100)
         swapped = launch.replace("movs doutu, ds0[0], ds0[1]", "movs doutu, ds0[1], ds0[0]")
         self.assertNotEqual(swapped, launch)
         with self.assertRaisesRegex(ValueError, "DOUTU word"):
             check_mk.assemble_pds(swapped, target_offset=0x100)
+
+    def test_lines_for_one_core(self):
+        source = "a\n.core sgx535\nb\n.core sgx545\nc\n.core all\nd\n"
+        self.assertEqual(check_mk.for_core(check_mk.SGX535, source), "a\nb\nd\n")
+        self.assertEqual(check_mk.for_core(check_mk.SGX545, source), "a\nc\nd\n")
+        with self.assertRaisesRegex(ValueError, "no such core"):
+            check_mk.for_core(check_mk.SGX535, ".core sgx999\n.core all\n")
+        with self.assertRaisesRegex(ValueError, "have no end"):
+            check_mk.for_core(check_mk.SGX535, "a\n.core sgx545\nb\n")
 
     def test_doutu_alignment_refused(self):
         with self.assertRaises(ValueError):
@@ -113,7 +122,7 @@ class CheckMkTests(unittest.TestCase):
             check_mk.doutu_address(4096)
 
     def test_standalone_assembler_clis(self):
-        for tool in ("usse535_assemble.py", "pds535_assemble.py"):
+        for tool in ("usse_assemble.py", "pds_assemble.py"):
             res = subprocess.run(
                 [sys.executable, "-I", "-B", str(TOOLS / tool), "--help"],
                 capture_output=True,

@@ -23,6 +23,8 @@ import unittest.mock
 
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/project"))
+from script_root import ScriptRoot  # noqa: E402
 
 
 def commands(text):
@@ -30,19 +32,6 @@ def commands(text):
     indentation removed. A test compares whole lines, so a line commented out is missing."""
     code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
     return [line.strip() for line in re.sub(r"\s*\\\n\s*", " ", code).splitlines()]
-
-
-def script_under(text, places, target):
-    """Write TEXT, a script, to TARGET as a program with every path of PLACES (real: stand-in)
-    replaced. A path that the script no longer names is an error: the script would then work on
-    the machine that runs the test."""
-    for real, fake in places.items():
-        if real not in text:
-            raise AssertionError(f"{real!r} is not in the script {target.name} is made of")
-        text = text.replace(real, str(fake))
-    target.write_text(text)
-    target.chmod(0o755)
-    return target
 
 
 def load_renderer():
@@ -487,6 +476,74 @@ class TestNoShippedSource(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 self.scan([name])
 
+    def test_the_headers_objtool_is_a_built_program(self):
+        self.assertTrue(self.check.GENERATED.match("tools/objtool/objtool"))
+        self.assertFalse(self.check.GENERATED.match("tools/objtool/check.c"))
+
+
+class TestAptCandidate(unittest.TestCase):
+    """check-candidate.py and package-check.py on the architecture of the target."""
+
+    PLATFORMS = {"i386": "linux/386", "amd64": "linux/amd64"}
+
+    @staticmethod
+    def load(name):
+        spec = importlib.util.spec_from_file_location("poulsback_apt_check", ROOT / name)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_the_signed_index_is_the_architectures(self):
+        check = self.load("packaging/tests/check-candidate.py")
+        for arch in self.PLATFORMS:
+            with self.subTest(arch), tempfile.TemporaryDirectory() as work:
+                candidate = Path(work)
+                deb = candidate / "pool/main/t.deb"
+                deb.parent.mkdir(parents=True)
+                deb.write_bytes(b"deb")
+                name = f"main/binary-{arch}/Packages"
+                index = candidate / "dists/bookworm" / name
+                index.parent.mkdir(parents=True)
+                index.write_text(
+                    f"Package: t\nFilename: pool/main/t.deb\nSHA256: {check.digest(deb)}\n"
+                )
+                (candidate / "dists/bookworm/InRelease").write_text(
+                    f"SHA256:\n {check.digest(index)} {index.stat().st_size} {name}\n"
+                )
+                with unittest.mock.patch.object(check.subprocess, "run"):  # gpgv
+                    found = check.deb_packages(candidate, "bookworm", arch, "key")
+                    self.assertEqual([deb], list(found))
+                    index.write_text(index.read_text() + "\n")
+                    with self.assertRaisesRegex(ValueError, "differs from the signed Release"):
+                        check.deb_packages(candidate, "bookworm", arch, "key")
+
+    def test_the_containers_have_the_platform_of_the_target(self):
+        check = self.load("packaging/tests/package-check.py")
+        for arch, platform in self.PLATFORMS.items():
+            with self.subTest(arch), tempfile.TemporaryDirectory() as work:
+                cell = Path(work, "cell")
+                cell.mkdir()
+                (cell / "manifest.json").write_text(
+                    json.dumps({"target": f"debian-12-{arch}", "kernel_release": "6.1-x"})
+                )
+                done = subprocess.CompletedProcess([], 0, "found", "")
+                output = str(Path(work, "out"))
+                arguments = ["", str(cell), output, "--test-image", "t", "--relations"]
+                with (
+                    unittest.mock.patch.object(check.subprocess, "run", return_value=done) as run,
+                    unittest.mock.patch.object(check.sys, "argv", arguments),
+                    unittest.mock.patch("builtins.print"),
+                    self.assertRaises(SystemExit) as ended,
+                ):
+                    check.main()
+                self.assertEqual(ended.exception.code, 0)
+                started = [c.args[0] for c in run.call_args_list if c.args[0][1:2] == ["run"]]
+                # The install and the two cases of the relations.
+                self.assertEqual(
+                    [command[command.index("--platform") + 1] for command in started],
+                    [platform] * 3,
+                )
+
 
 class TestPackageOwners(unittest.TestCase):
     """check_owners on one synthetic archive of each format."""
@@ -754,30 +811,30 @@ class TestDebianCpuCheck(unittest.TestCase):
         " fxsr sse sse2 ss ht tm pbe nx constant_tsc arch_perfmon pebs bts pni dtes64 monitor"
         " ds_cpl est tm2 ssse3 xtpr pdcm movbe lahf_lm dtherm"
     )
+    SHARED = b"\x7fELF\x01\x01\x01" + bytes(9) + b"\x03\x00" + bytes(34)
 
     def setUp(self):
         path = ROOT / "packaging/targets/debian/package-stack.py"
         spec = importlib.util.spec_from_file_location("poulsback_package_stack", path)
         self.stack = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.stack)
+        self.shipped = self.staged_preinst([("a.so", self.SHARED)])
 
     def preinst(self, flags, action="install"):
-        """Run the preinst with /proc/cpuinfo replaced by two CPUs with these flags (a str),
-        CPUs with one flags line each (a tuple) or no file (None)."""
-        source = "cpuinfo=/proc/cpuinfo\n"
-        self.assertEqual(self.stack.CPU_PREINST.count(source), 1)
+        """Run the preinst on two CPUs with these flags (a str), CPUs with one flags line each
+        (a tuple) or without /proc/cpuinfo (None)."""
         with tempfile.TemporaryDirectory() as work:
-            cpuinfo = Path(work) / "cpuinfo"
+            root = ScriptRoot(work, ("sh", "sed", "head"))
+            root.write("/preinst", self.shipped, 0o755)
             if flags is not None:
-                cpuinfo.write_text(
+                root.write(
+                    "/proc/cpuinfo",
                     "".join(
                         f"processor\t: {n}\nvendor_id\t: GenuineIntel\nflags\t\t: {line}\n\n"
                         for n, line in enumerate((flags,) * 2 if isinstance(flags, str) else flags)
-                    )
+                    ),
                 )
-            script = Path(work) / "preinst"
-            script.write_text(self.stack.CPU_PREINST.replace(source, f"cpuinfo={cpuinfo}\n"))
-            return subprocess.run(["sh", script, action], capture_output=True, text=True)
+            return root.run("/preinst", action)
 
     def test_atom_installs_and_upgrades(self):
         for flags in (self.ATOM, "movbe fpu ssse3", "ssse3 fpu movbe"):
@@ -814,7 +871,7 @@ class TestDebianCpuCheck(unittest.TestCase):
     def test_other_actions_do_not_check(self):
         self.assertEqual(self.preinst(None, "abort-upgrade").returncode, 0)
 
-    def staged_preinst(self, files, control=None):
+    def staged_preinst(self, files, scripts=None):
         seen = []
         meta = dict(
             name="t",
@@ -832,29 +889,106 @@ class TestDebianCpuCheck(unittest.TestCase):
                 for name, data in files:
                     (Path(work) / name).write_bytes(data)
                     sources.append((Path(work) / name, f"usr/lib/{name}"))
-                self.stack.package(Path(work), meta, "1", sources, control=control)
+                self.stack.package(Path(work), meta, "1", sources, scripts=scripts)
         finally:
             self.stack.debpkg.build = build
         return seen[0]
 
     def test_the_check_is_the_shared_one(self):
         check = (ROOT / "packaging/files/cpu-preinst.sh").read_text()
-        self.assertEqual(self.stack.CPU_PREINST, "#!/bin/sh\nset -e\n" + check)
+        self.assertEqual(self.shipped, "#!/bin/sh\nset -e\n" + check)
 
-    def test_packages_with_machine_code_get_the_check(self):
-        shared = b"\x7fELF\x01\x01\x01" + bytes(9) + b"\x03\x00" + bytes(34)
-        self.assertEqual(self.staged_preinst([("a.so", shared)]), self.stack.CPU_PREINST)
+    def test_only_packages_with_machine_code_get_the_check(self):
         self.assertIsNone(self.staged_preinst([("a.json", b"{}\n")]))
         self.assertIsNone(self.staged_preinst([]))
         # A package's own preinst (a diversion) runs after the check.
-        own = "#!/bin/sh\nset -e\ndpkg-divert --add /usr/bin/a\n"
+        own = "dpkg-divert --add /usr/bin/a\n"
         self.assertEqual(
-            self.staged_preinst([("a.so", shared)], {"preinst": own}),
-            self.stack.CPU_PREINST + "dpkg-divert --add /usr/bin/a\n",
+            self.staged_preinst([("a.so", self.SHARED)], {"preinst": own}), self.shipped + own
         )
-        # One that starts otherwise would lose its first lines.
-        with self.assertRaisesRegex(ValueError, "preinst of t does not start with"):
-            self.staged_preinst([("a.so", shared)], {"preinst": "#!/bin/bash\ntrue\n"})
+
+
+class TestDebianArchitecture(unittest.TestCase):
+    """The fields that say for which systems a package is, for each architecture."""
+
+    def fields(self, meta, **environment):
+        """The control fields that package-stack.py writes for META under ENVIRONMENT."""
+        written = []
+        with (
+            unittest.mock.patch.dict(os.environ, environment),
+            tempfile.TemporaryDirectory() as work,
+        ):
+            path = ROOT / "packaging/targets/debian/package-stack.py"
+            spec = importlib.util.spec_from_file_location("poulsback_package_stack_arch", path)
+            stack = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(stack)
+            with unittest.mock.patch.object(
+                stack.debpkg,
+                "build",
+                lambda root, *_, **__: written.append((root / "DEBIAN/control").read_text()),
+            ):
+                stack.package(Path(work), meta, "1", [])
+        return stack.debpkg.parse_control(written[0])
+
+    def test_the_libraries_of_a_multi_arch_set_lie_beside_another_architectures(self):
+        renderer = load_renderer()
+        packages = renderer.render_deb(
+            renderer.load_spec(),
+            version="1",
+            kernel_release="6.1.193-poulsback",
+            kernel_version="1",
+        )
+        same = {"poulsback-mesa", "poulsback-vaapi"}
+        for key, meta in packages.items():
+            with self.subTest(package=key):
+                i386 = self.fields(meta, POULSBACK_ARCH="i686", POULSBACK_MULTI_ARCH="")
+                self.assertEqual(i386["Architecture"], "i386")
+                self.assertNotIn("Multi-Arch", i386)
+                amd64 = self.fields(meta, POULSBACK_ARCH="x86_64", POULSBACK_MULTI_ARCH="yes")
+                self.assertEqual(amd64.pop("Multi-Arch", None), "same" if key in same else None)
+                self.assertEqual(amd64, {**i386, "Architecture": "amd64"})
+
+
+class TestDdxModuleCheck(unittest.TestCase):
+    """check-ddx-module.py reads the module data of both pointer sizes."""
+
+    # The layout of XF86ModuleData and XF86ModuleVersionInfo in the server's xf86Module.h.
+    MODULE = """
+typedef struct { const char *name, *vendor; unsigned info1, info2, server;
+    unsigned char major, minor; unsigned short patch; const char *abiclass; unsigned abi;
+    const char *moduleclass; unsigned checksum[4]; } version;
+typedef struct { const version *vers; void *(*setup)(void); void (*teardown)(void *); } data;
+static const version info = { "poulsback", "Poulsback", 1, 2, 3, 4, 5, 6,
+    "X.Org Video Driver", %d << 16 | 2, "X.Org Video Driver", { 0 } };
+static void *setup(void) { return 0; }
+__attribute__((visibility("default"))) const data poulsbackModuleData = { &info, setup, 0 };
+"""
+
+    def test_both_pointer_sizes(self):
+        for flag, arch, abi, expected in (
+            ("-m32", "i686", 25, "abi=25.2"),
+            ("-m64", "x86_64", 25, "abi=25.2"),
+            ("-m64", "x86_64", 24, "expected 25.x"),
+            ("-m64", "i686", 25, "not a little-endian ELF32 file"),
+        ):
+            with self.subTest(flag=flag, arch=arch, abi=abi), tempfile.TemporaryDirectory() as work:
+                module = Path(work) / "poulsback_drv.so"
+                subprocess.run(
+                    [os.environ.get("CC", "cc"), flag, "-shared", "-fPIC", "-nostdlib"]
+                    + ["-o", module, "-x", "c", "-"],
+                    input=self.MODULE % abi,
+                    text=True,
+                    check=True,
+                )
+                done = subprocess.run(
+                    [sys.executable, "-I", "-B", ROOT / "packaging/tools/check-ddx-module.py"]
+                    + [module, "--server", "xorg", "--sdk-dir", work],
+                    capture_output=True,
+                    text=True,
+                    env={**os.environ, "POULSBACK_ARCH": arch},
+                )
+                self.assertIn(expected, done.stdout + done.stderr)
+                self.assertEqual(done.returncode == 0, expected == "abi=25.2")
 
 
 @unittest.skipUnless(shutil.which("dpkg-deb"), "dpkg-deb is not installed")
@@ -875,17 +1009,46 @@ class TestDebianKernelCpuCheck(unittest.TestCase):
             (payload / name).write_text("stub\n")
         (payload / "modules" / cls.RELEASE).mkdir(parents=True)
         (payload / "modules" / cls.RELEASE / "modules.order").write_text("")
-        subprocess.run(
-            ["sh", ROOT / "packaging/targets/debian/package-kernel.sh", cls.RELEASE, "1"]
-            + [payload, work / "debs", "1"],
-            check=True,
-            capture_output=True,
-            env={**os.environ, "SOURCE_DATE_EPOCH": "0"},
-        )
-        (deb,) = (work / "debs").glob("linux-image-*.deb")
-        subprocess.run(["dpkg-deb", "-e", deb, work / "control"], check=True)
-        cls.preinst = (work / "control/preinst").read_text()
-        cls.control = (work / "control/control").read_text()
+        cls.controls = {}
+        for arch, multi_arch in (("i386", ""), ("amd64", "yes")):
+            debs = work / arch
+            subprocess.run(
+                ["sh", ROOT / "packaging/targets/debian/package-kernel.sh", cls.RELEASE, "1"]
+                + [payload, debs, "1", arch],
+                check=True,
+                capture_output=True,
+                env={
+                    **os.environ,
+                    "SOURCE_DATE_EPOCH": "0",
+                    "POULSBACK_MULTI_ARCH": multi_arch,
+                },
+            )
+            for name in ("image", "headers", "initramfs"):
+                control = work / f"control-{arch}-{name}"
+                (deb,) = debs.glob(f"*-{name}*.deb")
+                subprocess.run(["dpkg-deb", "-e", deb, control], check=True)
+                cls.controls[arch, name] = (control / "control").read_text()
+        cls.preinst = (work / "control-i386-image/preinst").read_text()
+        cls.control = cls.controls["i386", "image"]
+
+    def test_amd64_differs_in_its_architecture_and_says_what_ran_it(self):
+        for name in ("image", "headers"):
+            with self.subTest(package=name):
+                released, concept = (self.controls[arch, name] for arch in ("i386", "amd64"))
+                self.assertIn("\nArchitecture: i386\n", released)
+                common, _, note = concept.partition("\n .\n")
+                self.assertEqual(
+                    common.replace("\nArchitecture: amd64\n", "\nArchitecture: i386\n"),
+                    released.rstrip("\n"),
+                )
+                self.assertIn("Only a Fujitsu STYLISTIC Q552", note)
+
+    def test_the_initramfs_package_serves_another_architectures_kernel_in_a_multi_arch_set(self):
+        i386, amd64 = (self.controls[arch, "initramfs"] for arch in ("i386", "amd64"))
+        self.assertIn("\nArchitecture: all\n", i386)
+        self.assertNotIn("Multi-Arch", i386)
+        self.assertEqual(amd64.replace("Multi-Arch: foreign\n", ""), i386)
+        self.assertNotEqual(amd64, i386)
 
     def test_breaks_older_userspace(self):
         renderer = load_renderer()
@@ -904,21 +1067,14 @@ class TestDebianKernelCpuCheck(unittest.TestCase):
         self.assertTrue(self.preinst.startswith("#!/bin/sh -e\n"))
 
     def run_preinst(self, flags, action="install"):
-        """The preinst with /proc/cpuinfo, /lib/modules and /etc/kernel moved under a scratch
-        directory; (exit status, stderr, whether the fresh-install mark was made)."""
-        with tempfile.TemporaryDirectory() as scratch:
-            scratch = Path(scratch)
-            cpuinfo = scratch / "cpuinfo"
+        """(exit status, stderr, whether the preinst made the fresh-install mark)."""
+        with tempfile.TemporaryDirectory() as work:
+            root = ScriptRoot(work, ("sh", "sed", "head", "mkdir", "touch"))
+            root.write("/preinst", self.preinst, 0o755)
             if flags is not None:
-                cpuinfo.write_text(f"processor\t: 0\nflags\t\t: {flags}\n\n")
-            places = {
-                "cpuinfo=/proc/cpuinfo\n": f"cpuinfo={cpuinfo}\n",
-                "/lib/modules/": f"{scratch}/modules/",
-                "/etc/kernel/": f"{scratch}/hooks/",
-            }
-            script = script_under(self.preinst, places, scratch / "preinst")
-            done = subprocess.run([script, action], capture_output=True, text=True)
-            mark = scratch / "modules" / self.RELEASE / ".fresh-install"
+                root.write("/proc/cpuinfo", f"processor\t: 0\nflags\t\t: {flags}\n\n")
+            done = root.run("/preinst", action)
+            mark = root.path(f"/lib/modules/{self.RELEASE}/.fresh-install")
             return done.returncode, done.stderr, mark.exists()
 
     def test_atom_installs(self):
@@ -976,21 +1132,21 @@ class TestReleasePath(unittest.TestCase):
         spec.loader.exec_module(self.tool)
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)
-        self.grub = Path(work.name) / "grub.cfg"
-        self.grub.write_text(self.GRUB)
+        self.root = ScriptRoot(work.name, ("sh", "awk"))
+        self.root.write("/boot/grub/grub.cfg", self.GRUB)
 
     def apk(self):
-        grub = self.grub
+        root = self.root
 
         class Guest:
-            """Runs the guest's commands on the host, on a sample grub.cfg."""
+            """Runs the guest's commands in a root with a sample grub.cfg."""
 
-            def run(self, script, *, data=None, check=True):
-                script = script.replace("/boot/grub/grub.cfg", str(grub))
-                result = subprocess.run(
-                    ["sh", "-c", script], input=data, capture_output=True, check=check
-                )
-                return result.stdout.decode().strip()
+            def run(self, script, *, data, check=True):
+                # /dev/stdin would need /proc: the same bytes as a file. gawk never opens that
+                # name and reads its input instead.
+                root.write("/dev/stdin", data.decode())
+                done = root.run("sh", "-c", script, check=check, input=data.decode())
+                return done.stdout.strip()
 
         options = type("Options", (), {"stock": "7.3.8-0-lts"})()
         return self.tool.Apk(Guest(), options)
@@ -1143,7 +1299,7 @@ class TestAlpineXlibre(unittest.TestCase):
         self.assertEqual(version, self.lock["xlibre"]["alpine_version"])
         self.assertIn("xlibre-xserver-25.2.3", self.lock["xlibre"]["server"]["name"])
         void = self.lock["xlibre"]["void_versions"]
-        self.assertEqual(void["server"], "25.2.3_2")
+        self.assertEqual(void["server"], "25.2.3_3")
         self.assertIn(
             void["input_libinput"].split("_")[0], self.lock["xlibre"]["input_libinput"]["name"]
         )

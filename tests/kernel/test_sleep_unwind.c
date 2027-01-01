@@ -1,14 +1,17 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 /* Executes psb_driver_unload, psb_pci_remove and psb_pci_shutdown from
- * a series' gma500.patch: kept whole while an engine keeps its claim, a
+ * kernel/gma500/psb_drv.c: kept whole while an engine keeps its claim, a
  * decoder in HOLD, a held GEM object or a retained overlay holds the device (each
  * HOLD also takes a PCI enable of its own), then each acquired-only unwind; a PCI
  * shutdown with MSVDX held touches nothing, an ordinary one releases all but the
  * i2c adapters. The I2C transfers close before their registers and buses go. The
  * removal, once, ends the lid's work, turns the outputs off unless the system
- * sleep already has, stops the engine and then unplugs. */
+ * sleep already has, stops the engine and then unplugs. The module's exit returns only
+ * if the unload in it left no module reference. */
 #include <assert.h>
+#include <limits.h>
+#include <setjmp.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,7 +43,7 @@ struct drm_psb_private {
         gtt_initialized, gem_initialized, poulsback_shut_down, poulsback_display_released,
         taken_over;
     const struct ops *ops;
-    void *lvds_i2c_bus, *poulsback_display_wq, *mmu, *scratch_page, *aux_reg, *vdc_reg, *sgx_reg,
+    void *lvds_i2c_bus, *poulsback_display_wq, *scratch_page, *aux_reg, *vdc_reg, *sgx_reg,
         *aux_pdev, *lpc_pdev;
 };
 static bool chip_acquired, gtt_acquired, gem_acquired;
@@ -102,10 +105,11 @@ static int psb_gem_retained(struct drm_device *d)
     (void)d;
     return gem_retained;
 }
+static bool display_retained;
 static int poulsback_display_psb_source_retained(struct drm_device *d)
 {
     (void)d;
-    return 0;
+    return display_retained;
 }
 /* A held or still active overlay keeps the device (HOLD). */
 static bool overlay_retained;
@@ -232,10 +236,13 @@ static void drm_dev_get(struct drm_device *d)
     (void)d;
     device_refs++;
 }
-static void psb_mmu_driver_takedown(void *p)
+static int sgx_finis;
+static void poulsback_sgx_fini(struct drm_device *d)
 {
-    (void)p;
+    (void)d;
+    assert(!gem_calls && !gtt_calls);
     sgx_teardowns++;
+    sgx_finis++;
 }
 static void psb_gem_mm_fini(struct drm_device *d)
 {
@@ -314,6 +321,25 @@ static bool poulsback_video_held(struct drm_device *d)
     (void)d;
     return video_held;
 }
+/* The module's exit. What it does after the unload is counted; its endless wait jumps out. */
+static struct drm_device *exit_device;
+static int exit_steps, exit_waits;
+static jmp_buf exit_wait;
+#define __exit
+#define pci_unregister_driver(driver) psb_driver_unload(exit_device)
+#define gma_pm_notifier_unregister() ((void)0)
+#define rcu_barrier() ((void)0)
+#define poulsback_cpu_power_control_stop() (exit_steps++)
+#define poulsback_metrics_stop() (exit_steps++)
+#define sgx535_diag_stop() (exit_steps++)
+#define module_refcount(module) (module_refs - 1) /* the exit has taken the module's own away */
+#define pr_err(text) (exit_waits++)
+#define MAX_SCHEDULE_TIMEOUT LONG_MAX
+static void schedule_timeout_idle(long timeout)
+{
+    assert(timeout == MAX_SCHEDULE_TIMEOUT);
+    longjmp(exit_wait, 1);
+}
 #include "shutdown.current.inc"
 
 /* A shutdown with MSVDX held: no removal, no unload, bus mastering kept. Then
@@ -360,6 +386,47 @@ static void shutdown_cases(void)
     psb_pci_remove(&qdev);
     assert(removal == 134);
 }
+/* Whether the module's exit returns with D unloaded in it. */
+static bool exits(struct drm_device *d)
+{
+    const int steps = exit_steps, waits = exit_waits;
+
+    exit_device = d;
+    module_refs = device_refs = 0;
+    if (setjmp(exit_wait)) {
+        assert(module_refs == 1 && device_refs == 1 && exit_steps == steps &&
+               exit_waits == waits + 1);
+        return false;
+    }
+    psb_exit();
+    assert(!module_refs && !device_refs && exit_steps == steps + 3 && exit_waits == waits);
+    return true;
+}
+
+/* A decoder in HOLD, a held GEM object, a retained overlay or display owner: the interrupt handler
+ * stays; an engine that keeps its claim: adapters do. The exit returns only after an unload that
+ * released everything. */
+static void exit_cases(struct ops *ops)
+{
+    for (int kept = 0; kept < 6; kept++) {
+        struct drm_psb_private q = {.ops = ops};
+        struct pci_dev qdev = {.master = true};
+        struct drm_device e = {.priv = &q, .dev = &qdev};
+
+        video_retained = kept == 0;
+        gem_retained = kept == 1;
+        overlay_retained = kept == 2;
+        display_retained = kept == 3;
+        epoch_busy = kept == 4;
+        irq_uninstalls = display_finis = asle_pauses = backlight_exits = priority_finis = 0;
+        sgx_teardowns = sgx_finis = gem_calls = gtt_calls = 0;
+        i2c_closed = false;
+        assert(exits(&e) == (kept == 5) && irq_uninstalls == (kept >= 4));
+    }
+    video_retained = gem_retained = overlay_retained = display_retained = epoch_busy = i2c_closed =
+        false;
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
@@ -399,10 +466,11 @@ int main(int argc, char **argv)
         psb_driver_unload(&d);
         assert(engine_calls == hold + 1 && upci.held);
         assert(!chip_calls && !gtt_calls && !gem_calls && !p.poulsback_released);
-        /* An engine that refused its unload holds no module reference:
-         * rmmod frees the text, so the IRQ handler and the display side go
-         * (display registers only), once; the SGX side stays. A decoder in HOLD
-         * or a held GEM object pins the module and keeps everything. */
+        /* An engine that refused its unload: the IRQ handler and the display side
+         * go (display registers only), once; the SGX side and the connectors'
+         * adapters stay. A decoder in HOLD or a held GEM object keeps everything.
+         * Each keeps the device and the module. */
+        assert(module_refs == hold + 2 && device_refs == hold + 2);
         assert(irq_uninstalls == (hold == 2) && display_finis == (hold == 2) && !sgx_teardowns);
         assert(priority_finis == (hold == 2));
         assert(asle_pauses == irq_uninstalls && backlight_exits == irq_uninstalls);
@@ -419,13 +487,14 @@ int main(int argc, char **argv)
     assert(i2c_teardowns == 2 * chip_acquired && !lvds_buses);
     epoch_busy = video_retained = gem_retained = false;
     p.poulsback_display_released = false;
+    /* The PCI shutdown's, too; the later unload took none. */
+    assert(module_refs == 4 && device_refs == 4);
     irq_uninstalls = display_finis = sgx_teardowns = i2c_teardowns = priority_finis = 0;
-    asle_pauses = backlight_exits = scratch_frees = 0;
+    asle_pauses = backlight_exits = scratch_frees = sgx_finis = 0;
     upci.held = i2c_closed = false;
     p.lvds_i2c_bus = &lvds_bus;
     lvds_buses = 1;
-    static int mmu, display_wq;
-    p.mmu = &mmu;
+    static int display_wq;
     p.poulsback_display_wq = &display_wq;
     /* A retained overlay: nothing released, the unload runs again later. The
      * scanout keeps its IRQ, backlight, display workqueue and MMU. */
@@ -434,13 +503,14 @@ int main(int argc, char **argv)
     assert(!chip_calls && !gtt_calls && !gem_calls && !p.poulsback_released && !upci.held);
     assert(lvds_buses == 1 && !priority_finis && !i2c_closed);
     assert(!irq_uninstalls && !display_finis && !asle_pauses && !backlight_exits);
-    assert(!sgx_teardowns && !scratch_frees && p.mmu && p.poulsback_display_wq);
+    assert(!sgx_teardowns && !scratch_frees && p.poulsback_display_wq);
     overlay_retained = false;
     psb_driver_unload(&d);
     /* The ordinary unload deletes the LVDS backlight bus too. */
     assert(!lvds_buses && !p.lvds_i2c_bus && priority_finis == 1);
-    assert(module_refs == 1 && device_refs == 1);
-    assert(irq_uninstalls == 1 && backlight_exits == 1 && !p.mmu && !p.poulsback_display_wq);
+    assert(module_refs == 5 && device_refs == 5); /* and the overlay's */
+    assert(irq_uninstalls == 1 && backlight_exits == 1 && sgx_finis == 1 &&
+           !p.poulsback_display_wq);
     assert(chip_calls == (int)chip_acquired && gtt_calls == (int)gtt_acquired &&
            gem_calls == (int)gem_acquired);
     assert(!p.scratch_page && scratch_frees == (stage == 3));
@@ -449,6 +519,7 @@ int main(int argc, char **argv)
     psb_driver_unload(&d);
     assert(chip_calls == (int)chip_acquired && gtt_calls == (int)gtt_acquired &&
            gem_calls == (int)gem_acquired && priority_finis == 1);
+    exit_cases(&ops);
     puts("acquired-only unwind PASS");
     return 0;
 }

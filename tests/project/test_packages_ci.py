@@ -34,8 +34,23 @@ class TestImages(unittest.TestCase):
         self.build = load("poulsback_build_test", "packaging/build.py")
         self.lock = json.loads((ROOT / "packaging/release.lock.json").read_text())
 
-    def test_every_enabled_target_has_a_recipe_for_each_role(self):
-        for name in self.images.enabled_targets():
+    def test_each_architectures_kernel_has_a_name_that_no_cache_key_confuses(self):
+        names = [self.build.kernel_name("6.1", arch) for arch in self.build.ARCHITECTURES]
+        self.assertEqual(names, ["6.1", "x86_64-6.1"])
+        # The workflow restores the newest cache whose key begins with "kernel-ccache-NAME-".
+        for name in names:
+            self.assertEqual([n for n in names if f"{n}-".startswith(f"{name}-")], [name])
+
+    def test_each_target_names_its_platform_and_its_architecture_has_a_kernel_image(self):
+        self.assertEqual(self.images.platform("alpine-x86"), "linux/386")
+        self.assertEqual(self.images.platform("debian-12-amd64"), "linux/amd64")
+        for arch, name in self.build.KERNEL_TARGETS.items():
+            self.assertEqual(self.lock["targets"][name]["arch"], arch)
+        for name, target in self.lock["targets"].items():
+            self.assertIn(target["arch"], self.build.KERNEL_TARGETS, name)
+
+    def test_every_target_has_a_recipe_for_each_role(self):
+        for name in self.lock["targets"]:
             with self.subTest(target=name):
                 spec = self.images.spec(name)
                 roles = self.build.image_roles(self.lock["targets"][name])
@@ -121,6 +136,30 @@ class TestPlan(unittest.TestCase):
         self.assertEqual(result["cells"], expected)
         self.assertEqual(result["series"], sorted({c["series"] for c in expected}))
         self.assertEqual(result["missing"], [])
+        # The i686 targets package the kernel that is named after the series alone.
+        self.assertEqual(
+            result["kernels"],
+            [
+                {"name": "6.1", "series": "6.1", "arch": "i686", "target": "debian-12-i386"},
+                {
+                    "name": "x86_64-6.1",
+                    "series": "6.1",
+                    "arch": "x86_64",
+                    "target": "debian-12-amd64",
+                },
+            ],
+        )
+        self.assertEqual(
+            result["kernel_of"],
+            {
+                "debian-12-i386-linux-6.1": "6.1",
+                "debian-13-i386-linux-6.1": "6.1",
+                "debian-12-amd64-linux-6.1": "x86_64-6.1",
+                "void-i686-linux-6.1": "6.1",
+                "alpine-x86-linux-6.1": "6.1",
+                "gentoo-i686-linux-6.1": "6.1",
+            },
+        )
         self.assertEqual(result["epoch"], EPOCH)
         self.assertRegex(result["release_id"], r"^\d{8}-0123456-\d+$")
 
@@ -137,6 +176,7 @@ class TestPlan(unittest.TestCase):
             "ghcr.io/owner", check_registry=False, only=["alpine-x86"], commit=COMMIT, epoch=EPOCH
         )
         self.assertEqual(result["cells"], [{"target": "alpine-x86", "series": "6.1"}])
+        self.assertEqual([kernel["name"] for kernel in result["kernels"]], ["6.1"])
         real = plan.load
 
         def absent_registry(name, path):
@@ -146,10 +186,12 @@ class TestPlan(unittest.TestCase):
             return module
 
         with unittest.mock.patch.object(plan, "load", side_effect=absent_registry):
-            missing = plan.plan("ghcr.io/owner", only=["alpine-x86"], commit=COMMIT, epoch=EPOCH)[
-                "missing"
-            ]
-        self.assertEqual(missing, ["alpine-x86", "debian-12-i386"])
+            for only, missing in (
+                (["alpine-x86"], ["alpine-x86", "debian-12-i386"]),
+                (["debian-12-amd64"], ["debian-12-amd64"]),
+            ):
+                result = plan.plan("ghcr.io/owner", only=only, commit=COMMIT, epoch=EPOCH)
+                self.assertEqual(result["missing"], missing)
 
 
 class TestPackageCheck(unittest.TestCase):
@@ -196,7 +238,9 @@ class TestPackageCheck(unittest.TestCase):
             tempfile.TemporaryDirectory() as work,
             unittest.mock.patch.object(self.check, "docker", docker),
         ):
-            problems = self.check.relations("deb", Path(work), "image", "trixie", Path(work))
+            problems = self.check.relations(
+                "deb", Path(work), "image", "linux/386", "trixie", Path(work)
+            )
             self.assertEqual(Path(work, "relations-wayland.log").read_text(), "out\nFAIL x\n")
         script = "/check/deb-relations.sh"
         self.assertEqual(cases, [(script, "switch"), (script, "wayland")])
@@ -234,6 +278,8 @@ class TestPackageCheck(unittest.TestCase):
 
 
 class TestBuildStages(unittest.TestCase):
+    lock = json.loads((ROOT / "packaging/release.lock.json").read_text())
+
     def run_build(self, *arguments):
         return subprocess.run(
             [sys.executable, "-I", "-B", "packaging/build.py", "--inputs", "/nonexistent",
@@ -247,6 +293,8 @@ class TestBuildStages(unittest.TestCase):
             "target on kernel": ("--stage", "kernel", "--series", "6.1", "--build-epoch", "1",
                                  "--target", "alpine-x86"),
             "no target on package": ("--stage", "package", "--series", "6.1", "--build-epoch", "1"),
+            "arch on userspace": ("--stage", "userspace", "--target", "alpine-x86", "--series", "6.1",
+                                  "--build-epoch", "1", "--meson", "/m", "--arch", "x86_64"),
             "matrix": ("--stage", "release", "--matrix", "--series", "6.1", "--build-epoch", "1"),
             "meson": ("--stage", "userspace", "--target", "alpine-x86", "--series", "6.1",
                       "--build-epoch", "1"),
@@ -260,6 +308,114 @@ class TestBuildStages(unittest.TestCase):
             with self.subTest(name):
                 result = self.run_build(*arguments)
                 self.assertEqual(result.returncode, 2, result.stderr)
+
+    def test_a_target_without_images_in_the_lock_needs_them_given(self):
+        target = ("--target", "debian-12-amd64", "--series", "6.1")
+        images = "The release lock names no images of debian-12-amd64: give --images"
+        for arguments in (
+            (*target, "--meson", "/m"),
+            (*target, "--kernel-only"),
+            ("--matrix", "--meson", "/m"),
+        ):
+            with self.subTest(arguments):
+                self.assertIn(images, self.run_build(*arguments).stderr)
+
+    def run_builder(self, lock, root, *arguments):
+        """build.py's main with LOCK in place of the checkout's and without a build: the kernels it
+        would build (directory, architecture, image), the directory of the kernel that each target
+        packages, and the targets of the release file."""
+        build = load("poulsback_build_matrix_test", "packaging/build.py")
+        (root / "packaging").mkdir()
+        (root / "packaging/release.lock.json").write_text(json.dumps(lock))
+        kernels, packaged, released = [], {}, []
+
+        def kernel(options):
+            kernels.append((options.output.name, options.arch, options.kernel_image))
+            return {}
+
+        def target(options, lock, name, output, kernel_output, receipt):
+            packaged[name] = kernel_output.name
+
+        digests = {
+            lock["targets"][name]["image"]: "digest" for name in build.KERNEL_TARGETS.values()
+        }
+        with (
+            unittest.mock.patch.multiple(
+                build,
+                ROOT=root,
+                apply_images=lambda lock, path: digests,
+                build_kernel=kernel,
+                build_target=target,
+                write_release=lambda output, series, receipt, names: released.extend(names),
+            ),
+            unittest.mock.patch.object(
+                sys,
+                "argv",
+                ["build.py", "--inputs", str(root / "inputs"), "--images", "i", "--meson", "m",
+                 "--output", str(root.parent / f"{root.name}-out"), *arguments],
+            ),
+        ):  # fmt: skip
+            build.main()
+        return kernels, packaged, released
+
+    def locked_with_images(self):
+        lock = json.loads(json.dumps(self.lock))
+        for role in ("image", "graphics_image", "xlibre_image"):
+            lock["targets"]["debian-12-amd64"][role] = f"sha256:{role}"
+        return lock
+
+    def test_a_matrix_packages_each_target_with_its_architectures_kernel(self):
+        lock = self.locked_with_images()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary, "tree").resolve()
+            root.mkdir()
+            kernels, packaged, released = self.run_builder(lock, root, "--matrix")
+        self.assertEqual(
+            kernels,
+            [
+                ("linux-6.1", "i686", lock["targets"]["debian-12-i386"]["image"]),
+                ("linux-x86_64-6.1", "x86_64", "sha256:image"),
+            ],
+        )
+        expected = {
+            name: "linux-x86_64-6.1" if target["arch"] == "x86_64" else "linux-6.1"
+            for name, target in lock["targets"].items()
+        }
+        self.assertEqual(packaged, expected)
+        self.assertEqual(sorted(released), sorted(expected))
+
+    def test_a_disabled_target_builds_by_name_outside_a_release(self):
+        lock = self.locked_with_images()
+        lock["targets"]["debian-12-amd64"]["enabled"] = False
+        target = ("--target", "debian-12-amd64", "--series", "6.1")
+        with tempfile.TemporaryDirectory() as temporary:
+            for name, arguments in (("matrix", ("--matrix",)), ("named", target)):
+                root = Path(temporary, name).resolve()
+                root.mkdir()
+                _, packaged, _ = self.run_builder(lock, root, *arguments)
+                self.assertEqual("debian-12-amd64" in packaged, name == "named")
+            root = Path(temporary, "stage").resolve()
+            root.mkdir()
+            stage = ("--stage", "package", "--build-epoch", "2000000000")
+            with (
+                contextlib.redirect_stderr(io.StringIO()) as printed,
+                self.assertRaises(SystemExit),
+            ):
+                self.run_builder(lock, root, *target, *stage)
+            self.assertIn("debian-12-amd64 is disabled in the release lock", printed.getvalue())
+
+    def test_the_scripts_learn_the_architecture_of_the_target(self):
+        build = load("poulsback_build_env_test", "packaging/build.py")
+        # Debian 12 has both architectures, whose libraries share a system.
+        expected = {
+            "debian-12-i386": ("POULSBACK_ARCH=i686", "POULSBACK_MULTI_ARCH=yes"),
+            "debian-12-amd64": ("POULSBACK_ARCH=x86_64", "POULSBACK_MULTI_ARCH=yes"),
+        }
+        for name, target in self.lock["targets"].items():
+            with self.subTest(name):
+                self.assertEqual(
+                    build.target_env(target), expected.get(name, ("POULSBACK_ARCH=i686",))
+                )
 
     def test_apply_images_replaces_roles_and_records_digests(self):
         build = load("poulsback_build_images_test", "packaging/build.py")

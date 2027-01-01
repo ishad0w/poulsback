@@ -4,13 +4,12 @@
 
 """Resolve a kernel series' configuration in a Linux tree: its base merged with its fragments.
 
-Run in the Linux source tree as `kernel_config.py SERIES_DIRECTORY RELEASE`. The series' source
+Run in the Linux source tree as `kernel_config.py SERIES_DIRECTORY ARCH RELEASE`. The series' source
 lock names the base (`config_base`), the fragment of every series (`config_common`), the series'
 own (`config_fragment`) and the resolved configuration (`config`) they must produce;
 docs/development/building.md#kernel-configuration.
 """
 
-import json
 import os
 from pathlib import Path
 import re
@@ -99,15 +98,15 @@ def fragment_errors(fragments, config):
     return errors
 
 
-def resolve(linux, directory, release, env=None, log=None, *, compare=True):
-    """Write LINUX/.config for RELEASE: the series DIRECTORY's base merged with its fragments,
+def resolve(linux, directory, release, env=None, log=None, *, arch="i686", compare=True):
+    """Write LINUX/.config for RELEASE: the series DIRECTORY's ARCH base merged with its fragments,
     given RELEASE's local version and resolved by olddefconfig, then checked against the
     fragments and, with COMPARE, but for the local version against the series' resolved
-    configuration. That needs the patched tree of the kernel build: the integration patch's
-    Kconfig makes gma500 select DRM_SCHED. LOG: a file for the tools' output, else standard
-    output."""
-    lock = json.loads((directory / "sources.lock.json").read_text())
-    expected, base, *fragments = (directory / lock[key] for key in kernel_source.CONFIG_INPUTS)
+    configuration, where the lock names one for ARCH. That needs the kernel build's tree, whose
+    gma500 directory is the module's: kernel/Kconfig selects DRM_SCHED, which Linux's own does
+    not. LOG: a file for the tools' output, else standard output."""
+    lock = kernel_source.load_lock(directory, arch)
+    base, *fragments = (directory / lock[key] for key in kernel_source.CONFIG_INPUTS[1:])
     # merge_config.sh takes its output path and setting prefix from these.
     env = {
         name: value
@@ -138,7 +137,8 @@ def resolve(linux, directory, release, env=None, log=None, *, compare=True):
         raise ValueError("; ".join(errors))
     # The checked-in result carries no local version.
     resolved = config.replace(f'CONFIG_LOCALVERSION="{local}"\n', 'CONFIG_LOCALVERSION=""\n', 1)
-    if compare and resolved != expected.read_text():
+    expected = directory / lock["config"] if compare and "config" in lock else None
+    if expected and resolved != expected.read_text():
         (linux / ".config.resolved").write_text(resolved)
         raise ValueError(
             f"{base.name} with the fragments resolves to .config.resolved in {linux}, not to "
@@ -149,10 +149,10 @@ def resolve(linux, directory, release, env=None, log=None, *, compare=True):
 
 
 def main():
-    if len(sys.argv) != 3:
-        sys.exit(f"usage: {sys.argv[0]} SERIES_DIRECTORY RELEASE (in the Linux source tree)")
+    if len(sys.argv) != 4:
+        sys.exit(f"usage: {sys.argv[0]} SERIES_DIRECTORY ARCH RELEASE (in the Linux source tree)")
     try:
-        resolve(Path.cwd(), Path(sys.argv[1]), sys.argv[2])
+        resolve(Path.cwd(), Path(sys.argv[1]), sys.argv[3], arch=sys.argv[2])
     except ValueError as error:
         sys.exit(f"kernel config: {error}")
 

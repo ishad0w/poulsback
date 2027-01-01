@@ -27,15 +27,22 @@ struct poulsback_exec_file {
 };
 static bool vm_fail, exec_fail, debug_mmu;
 static int vms_live, execs_live;
-struct poulsback_vm *poulsback_vm_create(void)
+static const struct poulsback_gpu gpu;
+struct poulsback_vm *poulsback_vm_create(const struct poulsback_gpu *core)
 {
     struct poulsback_vm *vm;
+    CHECK(core == &gpu);
     if (vm_fail)
         return NULL;
     vm = calloc(1, sizeof(*vm));
     vm->refs = 1;
     vms_live++;
     return vm;
+}
+const struct poulsback_gpu *poulsback_sgx_gpu(struct drm_device *d)
+{
+    (void)d;
+    return &gpu;
 }
 void poulsback_vm_put(struct poulsback_vm *vm)
 {

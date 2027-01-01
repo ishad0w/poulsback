@@ -12,10 +12,5 @@
 #define MSVDX_FW_MPEG4_FE_BASE 0x2000u
 #define MSVDX_FW_VLR_BASE 0x2000u
 #define MSVDX_FW_VLR_RING_FLOOR 0x2440u
-enum msvdx_fw_chip {
-    MSVDX_FW_CHIP_POULSBO = 0,
-    MSVDX_FW_CHIP_LINCROFT = 1,
-    MSVDX_FW_CHIP_TUNNEL_CREEK = 2,
-};
 
 #endif

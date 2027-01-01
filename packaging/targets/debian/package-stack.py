@@ -1,23 +1,24 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 # SPDX-License-Identifier: MIT
-"""Assemble isolated Debian i386 packages from one checked build output."""
+"""Assemble isolated Debian packages from one checked build output, for the architecture in
+POULSBACK_ARCH (tools/build_targets.py)."""
 
 import argparse
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
-from build_targets import I686_LIBDIR  # noqa: E402
+import build_targets  # noqa: E402
 import debpkg  # noqa: E402
 
 COPYRIGHT = Path(__file__).resolve().parents[2] / "files/copyright-poulsback"
@@ -25,29 +26,21 @@ APP_COPYRIGHT = Path(__file__).resolve().parents[2] / "files"
 
 
 DRIVER_ROOT = Path(__file__).resolve().parents[3]
-LIBDIR = f"usr/{I686_LIBDIR}"
+ARCH = build_targets.target_name()
+TARGET = build_targets.target()
+LIBDIR = f"usr/{TARGET.libdir}"
+# Whether the libraries say that those of another architecture may lie beside them (packages.json
+# deb_multi_arch). Debian asks it of both sides, so only a set in which both say it installs so.
+MULTI_ARCH = os.environ.get("POULSBACK_MULTI_ARCH") == "yes"
 
-# How each maintainer script here starts; the CPU check goes between these lines and a preinst's body.
+# package() starts every maintainer script with this.
 SCRIPT_HEAD = "#!/bin/sh\nset -e\n"
-DIVERT_PREINST = """#!/bin/sh
-set -e
-if [ "$1" = install ] || [ "$1" = upgrade ]; then
-@ADD@
-fi
-"""
-DIVERT_POSTRM = """#!/bin/sh
-set -e
-if [ "$1" = remove ] || [ "$1" = abort-install ] || [ "$1" = disappear ]; then
-@REMOVE@
-fi
-"""
 ENV_INSTALL = Path(__file__).resolve().parents[2] / "files/env/install.sh"
 EXCLUSIVE_RULES = (
     Path(__file__).resolve().parents[2] / "files/exclusive/70-poulsback-exclusive.rules"
 )
 EXCLUSIVE_FALLBACK = "/run/poulsback-egl-mesa.json"
-EXCLUSIVE_POSTINST = """#!/bin/sh
-set -e
+EXCLUSIVE_POSTINST = """\
 if [ "$1" = configure ] && command -v udevadm >/dev/null && [ -d /run/udev ]; then
     # udevd may not have read the rules file just unpacked: the trigger would miss it.
     udevadm control --reload-rules || true
@@ -56,23 +49,24 @@ fi
 """
 # Every package that ships our machine code (built for tools/build_targets.py's Bonnell
 # baseline) refuses to install on a CPU below it; the kernel image package runs the same check.
-CPU_PREINST = (
-    SCRIPT_HEAD + (Path(__file__).resolve().parents[2] / "files/cpu-preinst.sh").read_text()
-)
+CPU_CHECK = (Path(__file__).resolve().parents[2] / "files/cpu-preinst.sh").read_text()
 
 
 def divert_scripts(name, paths):
     """preinst/postrm that move PATHS aside to PATH.NAME while NAME is installed."""
-    command = "    dpkg-divert --package {2} --rename --divert {0}.{2} --{1} {0}"
+
+    def divert(states, action):
+        commands = "".join(
+            f"    dpkg-divert --package {name} --rename --divert {path}.{name} --{action} {path}\n"
+            for path in paths
+        )
+        return f"if {states}; then\n{commands}fi\n"
+
     return {
-        script: template.replace(
-            f"@{action.upper()}@",
-            "\n".join(command.format(path, action, name) for path in paths),
-        )
-        for script, template, action in (
-            ("preinst", DIVERT_PREINST, "add"),
-            ("postrm", DIVERT_POSTRM, "remove"),
-        )
+        "preinst": divert('[ "$1" = install ] || [ "$1" = upgrade ]', "add"),
+        "postrm": divert(
+            '[ "$1" = remove ] || [ "$1" = abort-install ] || [ "$1" = disappear ]', "remove"
+        ),
     }
 
 
@@ -85,13 +79,6 @@ def load_renderer():
 
 
 RENDERER = load_renderer()
-
-
-def verify_elf(path):
-    with path.open("rb") as stream:
-        header = stream.read(20)
-    if not header.startswith(b"\x7fELF\x01\x01") or struct.unpack_from("<H", header, 18)[0] != 3:
-        raise ValueError(f"Not an i386 ELF artifact: {path}")
 
 
 def verify_build(directory, names, driver):
@@ -116,6 +103,7 @@ def package(
     private_libdirs=(),
     stage_from=None,
     control=None,
+    scripts=None,
     overrides=(),
     section=None,
     copyright_file=COPYRIGHT,
@@ -137,17 +125,19 @@ def package(
             target = root / destination
             target.parent.mkdir(parents=True, exist_ok=True)
             target.symlink_to(link)
-        control = dict(control or {})
+        scripts = dict(scripts or {})
         if any(debpkg.is_elf_object(path) for path in debpkg.payload(root)):
             # The CPU check runs first; a package's own preinst body follows it.
-            own = control.get("preinst", SCRIPT_HEAD)
-            if not own.startswith(SCRIPT_HEAD):
-                raise ValueError(f"The preinst of {name} does not start with {SCRIPT_HEAD!r}")
-            control["preinst"] = CPU_PREINST + own.removeprefix(SCRIPT_HEAD)
+            scripts["preinst"] = CPU_CHECK + scripts.get("preinst", "")
         fields = [
             f"Package: {name}",
             f"Version: {version}",
-            "Architecture: i386",
+            f"Architecture: {TARGET.debian}",
+            *(
+                [f"Multi-Arch: {meta['multi_arch']}"]
+                if MULTI_ARCH and meta.get("multi_arch")
+                else []
+            ),
             "Maintainer: Poulsback <repo@poulsback.in>",
             f"Section: {section or ('graphics' if files or stage_from else 'metapackages')}",
             "Priority: optional",
@@ -159,10 +149,11 @@ def package(
         fields.extend(
             ["Homepage: https://poulsback.in/", f"Description: {meta['description']}{extended}"]
         )
-        control["control"] = "\n".join(fields) + "\n"
         (root / "DEBIAN").mkdir()
-        for control_name, text in control.items():
+        for control_name, text in {**(control or {}), "control": "\n".join(fields) + "\n"}.items():
             (root / "DEBIAN" / control_name).write_text(text)
+        for script, body in scripts.items():
+            (root / "DEBIAN" / script).write_text(SCRIPT_HEAD + body)
         debpkg.build(root, output, copyright_file=copyright_file, private_libdirs=private_libdirs)
 
 
@@ -183,7 +174,7 @@ def package_apps(output, pkgs, spec, apps, version):
             meta,
             version,
             [(built / path, path) for path in paths],
-            control=divert_scripts(key, meta["divert"]),
+            scripts=divert_scripts(key, meta["divert"]),
             section="video" if key == "poulsback-mpv" else "x11",
             copyright_file=APP_COPYRIGHT / f"copyright-{spec['packages'][key]['app']}",
             # The upstream manual page stays with the system package.
@@ -220,7 +211,7 @@ def package_desktop(output, meta, version):
         version,
         [],
         section="oldlibs",
-        control={script: f"{SCRIPT_HEAD}{helper}" for script in ("preinst", "postinst", "postrm")},
+        scripts=dict.fromkeys(("preinst", "postinst", "postrm"), helper),
         # Packages are built without debhelper; these are the calls dh_installdeb's
         # maintscript support writes.
         overrides=["maintainer-script-should-not-use-dpkg-maintscript-helper *"],
@@ -274,7 +265,7 @@ def main():
         ddx_xlibre / "poulsback_drv.so",
     ]
     for path in elfs:
-        verify_elf(path)
+        build_targets.check_elf(path, ARCH)
 
     spec = renderer.load_spec()
 
@@ -342,7 +333,7 @@ def main():
         args.version,
         [(EXCLUSIVE_RULES, "usr/lib/udev/rules.d/70-poulsback-exclusive.rules")],
         symlinks=[(vendor.lstrip("/"), EXCLUSIVE_FALLBACK)],
-        control={
+        scripts={
             **divert_scripts("poulsback-exclusive", exclusive["divert"]),
             "postinst": EXCLUSIVE_POSTINST,
         },

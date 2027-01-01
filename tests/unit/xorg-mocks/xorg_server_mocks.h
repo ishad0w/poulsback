@@ -308,8 +308,11 @@ typedef int FbStride;
 #define FB_SHIFT 5
 #define FB_MASK ((1 << FB_SHIFT) - 1)
 #define FB_ALLONES ((FbBits) - 1)
-#define fbAnd(alu, fg, pm) ((FbBits)(alu) & (fg) & (pm))
-#define fbXor(alu, fg, pm) ((FbBits)(alu) ^ (fg) ^ (pm))
+/* A fill as (target & and) ^ xor. The four bits of ALU are its results for source and target 1 1,
+ * 1 0, 0 1 and 0 0. */
+#define fbXor(alu, fg, pm) ((((alu) & 2 ? (fg) : 0u) | ((alu) & 8 ? ~(fg) : 0u)) & (pm))
+#define fbAnd(alu, fg, pm)                                                                         \
+    (fbXor(alu, fg, pm) ^ ((((alu) & 1 ? (fg) : 0u) | ((alu) & 4 ? ~(fg) : 0u)) & (pm)) ^ ~(pm))
 int pixman_fill(uint32_t *bits, int stride, int bpp, int x, int y, int width, int height,
                 uint32_t pixel);
 void fbSolid(FbBits *dst, FbStride dstStride, int dstX, int bpp, int width, int height, FbBits and,

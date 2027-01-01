@@ -67,12 +67,13 @@ struct drm_gpu_scheduler {
 };
 struct drm_sched_entity {
     struct drm_gpu_scheduler *sched;
+    u64 fence_context; /* its jobs' scheduled fences; + 1: the finished ones */
 };
 struct drm_sched_fence {
     struct dma_fence finished;
 };
 struct xarray {
-    struct dma_fence *dep;
+    struct dma_fence *dep, *second; /* the engine suite uses only the first */
 };
 struct drm_sched_job {
     struct drm_gpu_scheduler *sched;

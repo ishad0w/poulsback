@@ -71,7 +71,14 @@ static int scene_error;
  * its scene, which it keeps in scene_race_won. */
 static u32 scene_race_handle;
 static struct poulsback_scene *scene_race_won;
-struct poulsback_scene *poulsback_scene_create(struct poulsback_vm *vm)
+static const struct poulsback_gpu gpu = {.programs = (const void *)&dev}; /* a token */
+const struct poulsback_gpu *poulsback_sgx_gpu(struct drm_device *d)
+{
+    CHECK(d == &dev);
+    return &gpu;
+}
+struct poulsback_scene *poulsback_scene_create(struct poulsback_vm *vm,
+                                               const struct poulsback_gpu_programs *programs)
 {
     struct poulsback_scene *scene;
     if (scene_race_handle) {
@@ -79,11 +86,12 @@ struct poulsback_scene *poulsback_scene_create(struct poulsback_vm *vm)
         struct drm_sched_entity *entity;
         u32 handle = scene_race_handle;
         scene_race_handle = 0;
-        CHECK(!poulsback_exec_context(&file, handle, &other, &entity, &scene_race_won));
+        CHECK(!poulsback_exec_context(&dev, &file, handle, &other, &entity, &scene_race_won));
         poulsback_exec_ctx_put(other);
     }
     scene = scene_error ? NULL : kzalloc(sizeof(*scene), GFP_KERNEL);
     (void)vm;
+    CHECK(programs == gpu.programs);
     if (!scene)
         return ERR_PTR(scene_error ? scene_error : -ENOMEM);
     kref_init(&scene->ref);
@@ -122,6 +130,144 @@ static int destroy(u32 handle)
     return poulsback_context_destroy_ioctl(&dev, &args, &file);
 }
 
+/* CONTEXT_STATUS (docs/internals/kernel/execution.md#context-status). */
+static struct poulsback_context_status status_of(u32 handle)
+{
+    struct poulsback_context_status s = {.abi = POULSBACK_EXEC_ABI, .context = handle};
+    CHECK(!poulsback_context_status_ioctl(&dev, &s, &file));
+    return s;
+}
+static bool status_is(u32 handle, u64 done_3d, u64 done_2d, int error)
+{
+    const struct poulsback_context_status s = status_of(handle);
+    return s.done_3d == done_3d && s.done_2d == done_2d && s.error == error;
+}
+struct status_job {
+    struct poulsback_job *job;
+    struct dma_fence *fence;
+};
+static void status_push(struct poulsback_exec_ctx *ctx, struct status_job *j, bool twod)
+{
+    *j = (struct status_job){.job = kzalloc(sizeof(*j->job), GFP_KERNEL),
+                             .fence = kzalloc(sizeof(*j->fence), GFP_KERNEL)};
+    if (!j->job || !j->fence)
+        abort();
+    j->fence->refs = 1;
+    j->fence->lock = &j->fence->lock_storage;
+    spin_lock_init(j->fence->lock);
+    j->job->twod = twod;
+    poulsback_exec_ctx_lock(ctx);
+    poulsback_exec_ctx_job_get(j->job, ctx);
+    poulsback_exec_ctx_track(j->job, j->fence);
+    poulsback_exec_ctx_unlock(ctx);
+}
+static void status_end(struct status_job *j, int error)
+{
+    if (error)
+        dma_fence_set_error(j->fence, error);
+    dma_fence_signal(j->fence);
+    poulsback_exec_ctx_job_put(j->job);
+    kfree(j->job);
+    dma_fence_put(j->fence);
+}
+static void context_status(void)
+{
+    struct poulsback_context_status bad[5] = {{.abi = POULSBACK_EXEC_ABI + 1},
+                                              {.error = 1},
+                                              {.reserved = 1},
+                                              {.done_3d = 1},
+                                              {.done_2d = 1}};
+    struct status_job j[5], other;
+    struct poulsback_exec_ctx *ctx, *ctx2, *ctx3;
+    struct drm_sched_entity *entity;
+    u32 h = 0, h2 = 0, h3 = 0, i;
+
+    exec = poulsback_exec_file_create();
+    CHECK(!create(&h) && !create(&h2) && !create(&h3));
+    CHECK(status_is(h, 0, 0, 0));
+    for (i = 0; i < ARRAY_SIZE(bad); i++) {
+        bad[i].context = h;
+        bad[i].abi = i ? POULSBACK_EXEC_ABI : bad[i].abi;
+        CHECK(poulsback_context_status_ioctl(&dev, &bad[i], &file) == -EINVAL);
+    }
+    bad[0] = (struct poulsback_context_status){.abi = POULSBACK_EXEC_ABI, .context = 999};
+    CHECK(poulsback_context_status_ioctl(&dev, &bad[0], &file) == -ENOENT);
+    CHECK(!poulsback_exec_context(&dev, &file, h, &ctx, &entity, NULL));
+    CHECK(!poulsback_exec_context(&dev, &file, h2, &ctx2, &entity, NULL));
+    CHECK(!poulsback_exec_context(&dev, &file, h3, &ctx3, &entity, NULL));
+
+    /* The number stops at the oldest running job of its kind, whatever ended after it. */
+    status_push(ctx, &j[0], false);
+    status_push(ctx, &j[1], true);
+    status_push(ctx, &j[2], false);
+    status_push(ctx, &j[3], false);
+    status_push(ctx, &j[4], true);
+    CHECK(status_is(h, 0, 0, 0));
+    status_end(&j[0], 0);
+    CHECK(status_is(h, 1, 0, 0));
+    status_end(&j[3], 0);
+    CHECK(status_is(h, 1, 0, 0));
+    status_end(&j[1], 0);
+    CHECK(status_is(h, 1, 1, 0));
+    status_end(&j[2], 0);
+    CHECK(status_is(h, 3, 1, 0));
+    status_end(&j[4], 0);
+    CHECK(status_is(h, 3, 2, 0));
+
+    /* Signalled, and its callback has not run: counted, with its error. */
+    status_push(ctx, &j[0], false);
+    status_push(ctx, &j[1], false);
+    mock_fence_mark(j[0].fence);
+    CHECK(status_is(h, 4, 2, 0));
+    dma_fence_set_error(j[1].fence, -EIO);
+    CHECK(status_is(h, 4, 2, 0));
+    mock_fence_mark(j[1].fence);
+    CHECK(status_is(h, 5, 2, -EIO) && !ctx->snapshot_error);
+    status_end(&j[0], 0);
+    status_end(&j[1], -EIO);
+
+    /* The error shows at once, past an older job that still runs. */
+    status_push(ctx3, &j[0], false);
+    status_push(ctx3, &j[1], false);
+    dma_fence_set_error(j[1].fence, -EIO);
+    mock_fence_mark(j[1].fence);
+    CHECK(status_is(h3, 0, 0, -EIO) && !ctx3->snapshot_error);
+    status_end(&j[1], -EIO);
+    CHECK(status_is(h3, 0, 0, -EIO));
+    /* the older one fails late: running until its own fence says so */
+    status_end(&j[0], -EIO);
+    CHECK(status_is(h3, 2, 0, -EIO));
+
+    /* The first error stays, over later good jobs and another error; the other context has none. */
+    status_push(ctx, &j[0], false);
+    status_push(ctx, &j[1], true);
+    status_push(ctx2, &other, false);
+    status_end(&j[0], 0);
+    status_end(&j[1], -ECANCELED);
+    status_end(&other, 0);
+    CHECK(status_is(h, 6, 3, -EIO) && status_is(h, 6, 3, -EIO));
+    CHECK(status_is(h2, 1, 0, 0));
+
+    /* A loss ends the jobs out of order: the error shows with the first number that passes one. */
+    for (i = 0; i < 3; i++)
+        status_push(ctx2, &j[i], false);
+    status_end(&j[2], -EIO);
+    CHECK(status_is(h2, 1, 0, -EIO));
+    status_end(&j[0], -EIO);
+    CHECK(status_is(h2, 2, 0, -EIO));
+    status_end(&j[1], -EIO);
+    CHECK(status_is(h2, 4, 0, -EIO));
+
+    poulsback_exec_ctx_put(ctx);
+    poulsback_exec_ctx_put(ctx2);
+    poulsback_exec_ctx_put(ctx3);
+    CHECK(!destroy(h) && !destroy(h2) && !destroy(h3));
+    poulsback_exec_file_destroy(exec);
+    exec = NULL;
+    mock_rcu_grace();
+    CHECK(mock_entities_live == 0 && mock_module.refs == 0);
+}
+
 int main(void)
 {
     struct poulsback_exec_ctx *ctx, *ctx2;
@@ -129,7 +275,7 @@ int main(void)
     struct drm_sched_entity *entity, *entity2;
     struct poulsback_scene *scene;
     unsigned puts_before;
-    u32 h, h2, i;
+    u32 h = 0, h2 = 0, i;
 
     exec = poulsback_exec_file_create();
     CHECK(exec != NULL);
@@ -137,11 +283,11 @@ int main(void)
     /* A destroy between a 3D submission's lookup and its push: the context,
      * its entities and its lock stay until the submission drops its hold. */
     CHECK(!create(&h) && h == 1 && mock_entities_live == 2);
-    CHECK(!poulsback_exec_context(&file, h, &ctx, &entity, &scene));
+    CHECK(!poulsback_exec_context(&dev, &file, h, &ctx, &entity, &scene));
     CHECK(entity == &ctx->entity && scene && scenes_live == 1);
     CHECK(!destroy(h));
     CHECK(mock_entities_live == 2 && entity->live);
-    CHECK(poulsback_exec_context(&file, h, &ctx2, &entity2, NULL) == -ENOENT);
+    CHECK(poulsback_exec_context(&dev, &file, h, &ctx2, &entity2, NULL) == -ENOENT);
     CHECK(destroy(h) == -ENOENT);
     poulsback_exec_ctx_lock(ctx);
     poulsback_exec_ctx_unlock(ctx);
@@ -154,10 +300,10 @@ int main(void)
      * context without a scene: the next 3D submission builds it. */
     CHECK(!create(&h));
     scene_error = -ENOSPC;
-    CHECK(poulsback_exec_context(&file, h, &ctx, &entity, &scene) == -ENOSPC);
+    CHECK(poulsback_exec_context(&dev, &file, h, &ctx, &entity, &scene) == -ENOSPC);
     scene_error = 0;
     CHECK(scenes_live == 0 && mock_entities_live == 2);
-    CHECK(!poulsback_exec_context(&file, h, &ctx, &entity, &scene) && scenes_live == 1);
+    CHECK(!poulsback_exec_context(&dev, &file, h, &ctx, &entity, &scene) && scenes_live == 1);
     poulsback_exec_ctx_put(ctx);
     CHECK(!destroy(h) && mock_entities_live == 0 && scenes_live == 1);
     poulsback_scene_put(scene);
@@ -167,7 +313,7 @@ int main(void)
      * context's and both get it; the other build is put. */
     CHECK(!create(&h));
     scene_race_handle = h;
-    CHECK(!poulsback_exec_context(&file, h, &ctx, &entity, &scene));
+    CHECK(!poulsback_exec_context(&dev, &file, h, &ctx, &entity, &scene));
     CHECK(!scene_race_handle && scene == scene_race_won && ctx->scene == scene);
     CHECK(scenes_live == 1 && kref_read(&scene->ref) == 3); /* context and both submissions */
     poulsback_scene_put(scene_race_won);
@@ -209,8 +355,8 @@ int main(void)
 
     /* A 3D and a 2D submission hold it: the last of them destroys it. */
     CHECK(!create(&h));
-    CHECK(!poulsback_exec_context(&file, h, &ctx, &entity, &scene));
-    CHECK(!poulsback_exec_context(&file, h, &ctx2, &entity2, NULL));
+    CHECK(!poulsback_exec_context(&dev, &file, h, &ctx, &entity, &scene));
+    CHECK(!poulsback_exec_context(&dev, &file, h, &ctx2, &entity2, NULL));
     CHECK(ctx == ctx2 && entity2 == &ctx->entity2d && entity != entity2);
     CHECK(!destroy(h));
     poulsback_exec_ctx_put(ctx2);
@@ -224,8 +370,8 @@ int main(void)
     {
         u32 queued3d, queued2d;
         CHECK(!create(&h) && !create(&h2));
-        CHECK(!poulsback_exec_context(&file, h, &ctx, &entity, NULL));
-        CHECK(!poulsback_exec_context(&file, h2, &ctx2, &entity2, NULL));
+        CHECK(!poulsback_exec_context(&dev, &file, h, &ctx, &entity, NULL));
+        CHECK(!poulsback_exec_context(&dev, &file, h2, &ctx2, &entity2, NULL));
         ctx->entity.job_queue = 3;
         ctx2->entity.job_queue = 1;
         ctx2->entity2d.job_queue = 5;
@@ -254,7 +400,7 @@ int main(void)
     /* The file closes while a submission holds a context: the table's
      * references go, the held context stays until the submission drops it. */
     CHECK(!create(&h) && !create(&h));
-    CHECK(!poulsback_exec_context(&file, h, &ctx, &entity, NULL));
+    CHECK(!poulsback_exec_context(&dev, &file, h, &ctx, &entity, NULL));
     poulsback_exec_file_destroy(exec);
     exec = NULL;
     CHECK(mock_entities_live == 2 && entity->live);
@@ -271,10 +417,10 @@ int main(void)
      * release, the memory and the module reference until the grace after. */
     exec = poulsback_exec_file_create();
     CHECK(!create(&h) && mock_module.refs == 1);
-    CHECK(!poulsback_exec_context(&file, h, &ctx, &entity, &scene));
+    CHECK(!poulsback_exec_context(&dev, &file, h, &ctx, &entity, &scene));
     poulsback_exec_ctx_job_get(&job3d, ctx); /* job_push, under the push lock */
     poulsback_exec_ctx_put(ctx);             /* the SUBMIT returns */
-    CHECK(!poulsback_exec_context(&file, h, &ctx2, &entity2, NULL));
+    CHECK(!poulsback_exec_context(&dev, &file, h, &ctx2, &entity2, NULL));
     poulsback_exec_ctx_job_get(&job2d, ctx2);
     poulsback_exec_ctx_put(ctx2);
     puts_before = scene_context_puts;
@@ -292,7 +438,7 @@ int main(void)
 
     /* A job released before the destroy leaves it to the table's reference. */
     CHECK(!create(&h));
-    CHECK(!poulsback_exec_context(&file, h, &ctx, &entity, NULL));
+    CHECK(!poulsback_exec_context(&dev, &file, h, &ctx, &entity, NULL));
     poulsback_exec_ctx_job_get(&job2d, ctx);
     poulsback_exec_ctx_put(ctx);
     poulsback_exec_ctx_job_put(&job2d);
@@ -305,7 +451,7 @@ int main(void)
      * pushed one at its job's release; a create past the table's limit
      * returns its module reference too. */
     CHECK(!create(&h) && !create(&h2) && mock_module.refs == 2);
-    CHECK(!poulsback_exec_context(&file, h, &ctx, &entity, NULL));
+    CHECK(!poulsback_exec_context(&dev, &file, h, &ctx, &entity, NULL));
     poulsback_exec_ctx_job_get(&job2d, ctx);
     poulsback_exec_ctx_put(ctx);
     poulsback_exec_file_destroy(exec);
@@ -367,7 +513,7 @@ int main(void)
         CHECK(poulsback_context_fence_ioctl(&dev, &request, &file) == -ENOENT);
         CHECK(mock_syncobj.fence == first);
         request.out_syncobj = 1;
-        CHECK(!poulsback_exec_context(&file, h, &ctx, &entity, NULL));
+        CHECK(!poulsback_exec_context(&dev, &file, h, &ctx, &entity, NULL));
         poulsback_exec_ctx_lock(ctx);
         poulsback_exec_ctx_job_get(&d, ctx);
         poulsback_exec_ctx_track(&d, fd);
@@ -414,7 +560,7 @@ int main(void)
         dma_fence_set_error(fc, -ECANCELED);
         dma_fence_signal(fc);
         poulsback_exec_ctx_job_put(&c);
-        CHECK(fc->signaled && fc->error == -ECANCELED);
+        CHECK(test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &fc->flags) && fc->error == -ECANCELED);
         CHECK(mock_fence_status(mock_syncobj.fence) < 0);
         poulsback_exec_ctx_job_put(&a);
         poulsback_exec_ctx_job_put(&b);
@@ -431,6 +577,7 @@ int main(void)
         mock_rcu_grace();
         CHECK(mock_entities_live == 0 && mock_module.refs == 0);
     }
+    context_status();
     printf("context: %u checks, %u failures\n", checks, failures);
     return failures != 0;
 }

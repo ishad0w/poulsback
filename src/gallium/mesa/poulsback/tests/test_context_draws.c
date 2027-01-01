@@ -43,12 +43,13 @@ struct taken {
 };
 static struct taken taken[8];
 static unsigned takes, pairs;
-static void take(const poulsback_frame_shape *shape, const struct poulsback_frame_gpu_draw *draw)
+static void take(const struct poulsback_frame_shape *shape,
+                 const struct poulsback_frame_gpu_draw *draw)
 {
     CHECK(takes < ARRAY_SIZE(taken) && draw->fragment);
     const struct poulsback_frame_fragment *f = draw->fragment;
     struct taken *t = &taken[takes++];
-    *t = (struct taken){.cull = shape->scene.foreground.cull,
+    *t = (struct taken){.cull = shape->cull,
                         .isp_groups = f->isp_groups,
                         .constant_count = draw->constant_count,
                         .fragment_constant_count = f->constant_count,
@@ -61,12 +62,14 @@ static void take(const poulsback_frame_shape *shape, const struct poulsback_fram
     if (t->fragment_constant_count)
         memcpy(t->fragment_constants, f->constants, t->fragment_constant_count * 4u);
 }
-int __real_poulsback_frame_draw_gpu(struct poulsback_frame_writer *, const poulsback_frame_shape *,
+int __real_poulsback_frame_draw_gpu(struct poulsback_frame_writer *,
+                                    const struct poulsback_frame_shape *,
                                     const struct poulsback_frame_gpu_draw *);
-int __wrap_poulsback_frame_draw_gpu(struct poulsback_frame_writer *, const poulsback_frame_shape *,
+int __wrap_poulsback_frame_draw_gpu(struct poulsback_frame_writer *,
+                                    const struct poulsback_frame_shape *,
                                     const struct poulsback_frame_gpu_draw *);
 int __wrap_poulsback_frame_draw_gpu(struct poulsback_frame_writer *w,
-                                    const poulsback_frame_shape *shape,
+                                    const struct poulsback_frame_shape *shape,
                                     const struct poulsback_frame_gpu_draw *draw)
 {
     const int e = __real_poulsback_frame_draw_gpu(w, shape, draw);
@@ -75,13 +78,13 @@ int __wrap_poulsback_frame_draw_gpu(struct poulsback_frame_writer *w,
     return e;
 }
 int __real_poulsback_frame_draw_gpu_pair(struct poulsback_frame_writer *,
-                                         const poulsback_frame_shape *const[2],
+                                         const struct poulsback_frame_shape *const[2],
                                          const struct poulsback_frame_gpu_draw[2]);
 int __wrap_poulsback_frame_draw_gpu_pair(struct poulsback_frame_writer *,
-                                         const poulsback_frame_shape *const[2],
+                                         const struct poulsback_frame_shape *const[2],
                                          const struct poulsback_frame_gpu_draw[2]);
 int __wrap_poulsback_frame_draw_gpu_pair(struct poulsback_frame_writer *w,
-                                         const poulsback_frame_shape *const shape[2],
+                                         const struct poulsback_frame_shape *const shape[2],
                                          const struct poulsback_frame_gpu_draw draw[2])
 {
     const uint32_t before = poulsback_frame_draws(w);
@@ -101,12 +104,14 @@ static struct {
     unsigned before; /* the draws taken before it */
 } objects[8];
 static unsigned object_count;
-int __real_poulsback_frame_draw(struct poulsback_frame_writer *, const poulsback_frame_shape *,
+int __real_poulsback_frame_draw(struct poulsback_frame_writer *,
+                                const struct poulsback_frame_shape *,
                                 const struct poulsback_frame_vertices *);
-int __wrap_poulsback_frame_draw(struct poulsback_frame_writer *, const poulsback_frame_shape *,
+int __wrap_poulsback_frame_draw(struct poulsback_frame_writer *,
+                                const struct poulsback_frame_shape *,
                                 const struct poulsback_frame_vertices *);
 int __wrap_poulsback_frame_draw(struct poulsback_frame_writer *w,
-                                const poulsback_frame_shape *shape,
+                                const struct poulsback_frame_shape *shape,
                                 const struct poulsback_frame_vertices *vertices)
 {
     const int e = __real_poulsback_frame_draw(w, shape, vertices);

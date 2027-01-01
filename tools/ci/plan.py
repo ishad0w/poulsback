@@ -3,8 +3,9 @@
 # SPDX-License-Identifier: MIT
 
 """Plan a packages run (.github/workflows/packages.yml) as GitHub output lines: the target x kernel
-series matrix, the kernel series, one build epoch for every job (the commit's committer time, so a
-rerun gives the same versions), the release id and the targets whose build images are missing."""
+series matrix, the kernel series, the kernels of these series for each architecture and which one a
+target packages, one build epoch for every job (the commit's committer time, so a rerun gives the
+same versions), the release id and the targets whose build images are missing."""
 
 import argparse
 from datetime import datetime, timezone
@@ -15,7 +16,6 @@ import subprocess
 
 
 ROOT = Path(__file__).resolve().parents[2]
-KERNEL_TARGET = "debian-12-i386"
 
 
 def load(name, path):
@@ -28,6 +28,7 @@ def load(name, path):
 def plan(registry, check_registry=True, only=None, commit=None, epoch=None):
     """The run's plan; COMMIT and EPOCH (its commit time) default to the checkout's HEAD, so a tree
     without .git (an exported one, such as a release archive) passes them."""
+    build = load("poulsback_build", "packaging/build.py")
     images = load("poulsback_images", "packaging/images/images.py")
     renderer = load("poulsback_render_packages", "packaging/tools/render-packages.py")
     kernel_source = load("poulsback_kernel_source", "tools/kernel_source.py")
@@ -54,13 +55,20 @@ def plan(registry, check_registry=True, only=None, commit=None, epoch=None):
         for series in lock["targets"][name]["kernel_series"]
     ]
     series = sorted({cell["series"] for cell in cells})
+    kernels, kernel_of = {}, {}
+    for cell in cells:
+        arch = lock["targets"][cell["target"]]["arch"]
+        name = build.kernel_name(cell["series"], arch)
+        # The kernel builds in its architecture's Debian 12 image, whichever targets run.
+        target = build.KERNEL_TARGETS[arch]
+        kernels[name] = {"name": name, "series": cell["series"], "arch": arch, "target": target}
+        kernel_of[f"{cell['target']}-linux-{cell['series']}"] = name
     kernel_lock = kernel_source.series_directory(series[0], ROOT) / "sources.lock.json"
     kernel_base = json.loads(kernel_lock.read_text())["version"]
     stamp = datetime.fromtimestamp(epoch, timezone.utc)
     release_id = renderer.versions(stamp, commit, kernel_base)["release_id"]
     missing = []
-    # The kernel builds in the Debian 12 images, whichever targets run.
-    image_targets = list(dict.fromkeys([*targets, KERNEL_TARGET]))
+    image_targets = list(dict.fromkeys([*targets, *(k["target"] for k in kernels.values())]))
     if check_registry:
         missing = [
             name
@@ -72,6 +80,8 @@ def plan(registry, check_registry=True, only=None, commit=None, epoch=None):
     return {
         "cells": cells,
         "series": series,
+        "kernels": list(kernels.values()),
+        "kernel_of": kernel_of,
         "epoch": epoch,
         "release_id": release_id,
         "missing": missing,

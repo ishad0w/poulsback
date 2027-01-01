@@ -6,9 +6,7 @@
  *
  * - A program is scalar F32 SSA: each instruction defines one value or writes one output register.
  *   Literals are constants, which the caller places in SA.
- * - Encodings follow EMGD's vertex programs (docs/re/findings/vertex-fetch-and-output.md).
- * - The vertex PDS (EMGD's form): one DMA per element into PA, from a source address plus vertex
- *   index × stride, then the USE task. */
+ * - Encodings: docs/re/findings/vertex-fetch-and-output.md. */
 #ifndef SGX535_VERTEX_H
 #define SGX535_VERTEX_H
 #include <stddef.h>
@@ -120,9 +118,9 @@ enum {
     SGX535_VERTEX_LOCAL_INDEX,
     SGX535_VERTEX_LOCAL_LOAD,
     SGX535_VERTEX_LOCAL_STORE,
-    /* The clip distance in source 0 as output register OUTPUT (>= 1: the plane's dword, after every
-     * other output) and the flag of MTE plane TARGET (0-7, the draw's enabled planes packed in
-     * order). Defines nothing. */
+    /* The clip distance in source 0 as output register OUTPUT (the plane's dword, after the
+     * position and the coordinates) and the flag of MTE plane TARGET (0-7, the draw's enabled
+     * planes packed in order). Defines nothing. */
     SGX535_VERTEX_CLIP,
     /* A texture read at an explicit LOD: sources 0 and 1 the coordinates, source 2 the LOD as F32,
      * TARGET the first of three consecutive SA registers (not sa0) with the sampler's state words.
@@ -150,7 +148,8 @@ struct sgx535_vertex_instruction {
 };
 struct sgx535_vertex_code {
     uint32_t instruction_count, temps;
-    bool per_instance; /* a conditional branch may differ by vertex */
+    uint8_t core;      /* enum sgx_use_core, whose words these are */
+    bool per_instance; /* a conditional branch may differ by vertex: the task's word says so */
     /* those inside loops: the loop cap's cost per round (sgx535_loop_budget.h) */
     uint32_t loop_instructions;
     /* what they take, in ordinary instructions (a memory access or a fence takes three): all of
@@ -165,64 +164,28 @@ static inline size_t sgx535_vertex_code_bytes(const struct sgx535_vertex_code *c
 }
 /* CHANNEL and SAMPLE_COMPARE (sgx535_vertex_nir.h) included; the sources past these are zero. */
 unsigned sgx535_vertex_source_count(unsigned opcode);
-/* Encodes COUNT instructions, then the emit. Every output register below OUTPUTS is written exactly
- * once, and values are used after their definition. A program with more than TEMP_LIMIT temporaries
- * or CODE_LIMIT instructions is RANGE; PRESSURE (or NULL) tells whether temporaries were what it
- * ran out of. Refusal leaves OUT unchanged. */
-enum sgx535_vertex_status sgx535_vertex_encode_within(const struct sgx535_vertex_instruction *,
-                                                      uint32_t count, uint32_t outputs,
-                                                      uint32_t temp_limit, uint32_t code_limit,
-                                                      bool *pressure,
-                                                      struct sgx535_vertex_code *out);
-/* With the usual ones. */
+/* Encodes COUNT instructions for CORE, then the emit. Every output register below OUTPUTS is written
+ * exactly once, and values are used after their definition. A program with more than TEMP_LIMIT
+ * temporaries or CODE_LIMIT instructions is RANGE; PRESSURE (or NULL) tells whether temporaries
+ * were what it ran out of. Refusal leaves OUT unchanged. */
+enum sgx535_vertex_status
+sgx535_vertex_encode_within(uint8_t core, const struct sgx535_vertex_instruction *, uint32_t count,
+                            uint32_t outputs, uint32_t temp_limit, uint32_t code_limit,
+                            bool *pressure, struct sgx535_vertex_code *out);
+/* For SGX535 with the usual ones. */
 static inline enum sgx535_vertex_status
 sgx535_vertex_encode(const struct sgx535_vertex_instruction *in, uint32_t count, uint32_t outputs,
                      struct sgx535_vertex_code *out)
 {
-    return sgx535_vertex_encode_within(in, count, outputs, SGX535_VERTEX_USUAL_TEMPS,
-                                       SGX535_VERTEX_USUAL_CODE, NULL, out);
+    return sgx535_vertex_encode_within(SGX_USE_SGX535, in, count, outputs,
+                                       SGX535_VERTEX_USUAL_TEMPS, SGX535_VERTEX_USUAL_CODE, NULL,
+                                       out);
 }
 
 /* Consecutive PA words to consecutive outputs, unchanged, 16 an instruction
  * (sgx535_vertex_use_project). */
-enum sgx535_vertex_status sgx535_vertex_passthrough(uint32_t outputs,
+enum sgx535_vertex_status sgx535_vertex_passthrough(uint8_t core, uint32_t outputs,
                                                     struct sgx535_vertex_code *out);
-
-/* The USE task words of a vertex program whose DOUTU0 address fields are LINK
- * (sgx535_pds_use_link.c). The task waits for the PDS DMA (bit 21). */
-void sgx535_vertex_task(uint32_t link, uint32_t temps, bool per_instance, uint32_t task[3]);
-
-#define SGX535_VERTEX_PDS_ELEMENTS 8u
-#define SGX535_VERTEX_PDS_STRIDES 4u
-#define SGX535_VERTEX_PDS_MAX_WORDS 64u
-struct sgx535_vertex_pds_element {
-    uint32_t primary; /* first PA register, a multiple of four */
-    uint32_t dwords;  /* 1..16, reserving whole vec4 PA slots */
-    uint32_t stride;  /* bytes; 0: every vertex reads the same dwords */
-};
-struct sgx535_vertex_pds_layout {
-    uint32_t element_count;
-    struct sgx535_vertex_pds_element element[SGX535_VERTEX_PDS_ELEMENTS];
-    uint32_t task[3];
-};
-struct sgx535_vertex_pds {
-    uint32_t data_words, word_count; /* data first, then code */
-    uint32_t words[SGX535_VERTEX_PDS_MAX_WORDS];
-    uint32_t source_word[SGX535_VERTEX_PDS_ELEMENTS]; /* where each element's source address goes */
-};
-enum sgx535_vertex_status sgx535_vertex_pds_build(const struct sgx535_vertex_pds_layout *,
-                                                  struct sgx535_vertex_pds *out);
-
-/* DWORDS (1..SGX535_VERTEX_CONSTANTS) from a constant block into sa0 and up, then the USE task
- * TASK. */
-#define SGX535_VERTEX_SECONDARY_MAX_WORDS 24u
-struct sgx535_vertex_secondary {
-    uint32_t data_words, word_count;
-    uint32_t words[SGX535_VERTEX_SECONDARY_MAX_WORDS];
-    uint32_t transfer_count, source_word[2], source_offset[2];
-};
-enum sgx535_vertex_status sgx535_vertex_secondary_build(uint32_t dwords, const uint32_t task[3],
-                                                        struct sgx535_vertex_secondary *out);
 
 /* nop.end, the SECONDARY task's USE program */
 #define SGX535_VERTEX_NOP_END_LOW UINT32_C(0x00000000)

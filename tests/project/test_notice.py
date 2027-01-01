@@ -9,57 +9,39 @@ rules name the paths the packages ship."""
 
 from pathlib import Path
 import re
-import shutil
-import subprocess
+import sys
 import tempfile
 import time
 import unittest
 
-from test_packages import commands, script_under
+from test_packages import commands
 
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/project"))
+from script_root import ScriptRoot  # noqa: E402
+
 NOTICE = ROOT / "packaging/files/notice"
-BASE_TOOLS = ("sh", "cat", "tr", "readlink", "mkdir", "basename")
+SCRIPT = "/usr/libexec/poulsback/notice"
 
 
-class Sandbox:
+class Sandbox(ScriptRoot):
     def __init__(self, work):
-        self.work = Path(work)
-        self.bin = self.work / "bin"
-        self.bin.mkdir()
-        self.log = self.work / "calls"
-        self.log.touch()
-        for tool in BASE_TOOLS:
-            (self.bin / tool).symlink_to(shutil.which(tool, path="/usr/bin:/bin"))
-        self.sys = self.work / "sys"
-        self.run_dir = self.work / "run"
-        self.run_dir.mkdir()
-        self.boot = self.work / "boot_id"
-        self.boot.write_text("boot-1\n")
-        self.home = self.work / "home"
-        self.home.mkdir()
+        super().__init__(work, ("sh", "cat", "tr", "readlink", "mkdir", "basename"))
+        self.copy(NOTICE / "notice", SCRIPT)
+        self.write("/calls", "")
+        self.record = self.path("/run/poulsback-sleep")
+        self.record.parent.mkdir()
+        self.boot("boot-1")
         for name in ("logger", "systemd-run", "notify-send", "elogind-inhibit", "setsid"):
-            self.tool(name)
-        (self.bin / "uname").write_text("#!/bin/sh\necho 6.1.0-54-686-pae\n")
-        (self.bin / "uname").chmod(0o755)
-        places = {
-            "/run/poulsback-sleep": self.run_dir / "poulsback-sleep",
-            "/run/systemd/system": self.run_dir / "systemd/system",
-            "/sys/bus/pci/devices": self.sys,
-            "/proc/sys/kernel/random/boot_id": self.boot,
-        }
-        self.script = script_under((NOTICE / "notice").read_text(), places, self.work / "notice")
+            self.tool(name, f'printf "%s|" {name} "$@" >> /calls\necho >> /calls')
+        self.tool("uname", "echo 6.1.0-54-686-pae")
 
-    def tool(self, name):
-        script = self.bin / name
-        script.write_text(
-            f'#!/bin/sh\nprintf "%s|" {name} "$@" >> {self.log}\necho >> {self.log}\n'
-        )
-        script.chmod(0o755)
+    def boot(self, identity):
+        self.write("/proc/sys/kernel/random/boot_id", f"{identity}\n")
 
     def device(self, name, vendor, device, driver=None):
-        path = self.sys / name
+        path = self.path(f"/sys/bus/pci/devices/{name}")
         path.mkdir(parents=True)
         (path / "vendor").write_text(vendor + "\n")
         (path / "device").write_text(device + "\n")
@@ -67,17 +49,12 @@ class Sandbox:
             (path / "driver").symlink_to(f"../../../bus/pci/drivers/{driver}")
 
     def notice(self, *args, env=None):
-        return subprocess.run(
-            [str(self.script), *args],
-            capture_output=True,
-            text=True,
-            env={"PATH": str(self.bin), "HOME": str(self.home), **(env or {})},
-        )
+        return self.run(SCRIPT, *args, env={"HOME": "/user-home", **(env or {})})
 
     def calls(self, count=0):
         """The stand-ins' calls; with COUNT, wait for that many (elogind's runs detached)."""
         for _ in range(200):
-            lines = self.log.read_text().splitlines()
+            lines = self.path("/calls").read_text().splitlines()
             if len(lines) >= count:
                 break
             time.sleep(0.01)
@@ -93,7 +70,7 @@ class TestSleepNotice(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_systemd_inhibitor_names_the_reason_once_per_boot(self):
-        (self.box.run_dir / "systemd/system").mkdir(parents=True)
+        self.box.path("/run/systemd/system").mkdir(parents=True)
         self.assertEqual(self.box.notice("sleep", "held").returncode, 0)
         self.assertEqual(self.box.notice("sleep", "video").returncode, 0)
         calls = self.box.calls()
@@ -103,7 +80,7 @@ class TestSleepNotice(unittest.TestCase):
         self.assertEqual(why, ["--why=" + calls[0][-1]])
         self.assertIn("--what=sleep", calls[1])
         self.assertIn("--mode=block", calls[1])
-        self.assertEqual((self.box.run_dir / "poulsback-sleep").read_text(), "held\n")
+        self.assertEqual(self.box.record.read_text(), "held\n")
 
     def test_elogind_without_systemd(self):
         self.box.notice("sleep", "engine")
@@ -116,7 +93,7 @@ class TestSleepNotice(unittest.TestCase):
         """s2idle or another state, or a lit HDMI output on Oak Trail: the next request
         (deep suspend, HDMI off) works, so nothing is recorded or inhibited, and a
         later lasting refusal still is."""
-        (self.box.run_dir / "systemd/system").mkdir(parents=True)
+        self.box.path("/run/systemd/system").mkdir(parents=True)
         for reason, text in (
             ("s2idle", "mem_sleep"),
             ("state", "deep sleep"),
@@ -125,7 +102,7 @@ class TestSleepNotice(unittest.TestCase):
             self.box.notice("sleep", reason)
             self.assertIn(text, self.box.calls()[-1][-1], reason)
         self.assertEqual({call[0] for call in self.box.calls()}, {"logger"})
-        self.assertFalse((self.box.run_dir / "poulsback-sleep").exists())
+        self.assertFalse(self.box.record.exists())
         self.box.notice("sleep", "video")
         self.assertEqual(self.box.calls()[-1][0], "systemd-run")
 
@@ -133,7 +110,7 @@ class TestSleepNotice(unittest.TestCase):
         for reason in ("", "busy", "held;reboot"):
             self.assertEqual(self.box.notice("sleep", reason).returncode, 0)
         self.assertEqual(self.box.calls(), [])
-        self.assertFalse((self.box.run_dir / "poulsback-sleep").exists())
+        self.assertFalse(self.box.record.exists())
 
     def test_every_kernel_reason_has_a_text(self):
         source = (ROOT / "kernel/integration/poulsback_sleep.c").read_text()
@@ -172,7 +149,7 @@ class TestSessionNotice(unittest.TestCase):
         (message,) = self.notified()
         self.assertIn("not running on this kernel (6.1.0-54-686-pae)", message)
         self.assertIn("GRUB", message)
-        self.box.boot.write_text("boot-2\n")
+        self.box.boot("boot-2")
         self.box.notice("session")
         self.assertEqual(len(self.notified()), 2)
 
@@ -184,6 +161,10 @@ class TestSessionNotice(unittest.TestCase):
         tunnel_creek.device("0000:00:02.0", "0x8086", "0x4108")
         tunnel_creek.notice("session")
         self.assertEqual(len([c for c in tunnel_creek.calls() if c[0] == "notify-send"]), 1)
+        cedar_trail = Sandbox(tempfile.mkdtemp(dir=self.tmp.name))
+        cedar_trail.device("0000:00:02.0", "0x8086", "0x0be1", "gma500_gfx")
+        cedar_trail.notice("session")
+        self.assertEqual(len([c for c in cedar_trail.calls() if c[0] == "notify-send"]), 1)
         other = Sandbox(tempfile.mkdtemp(dir=self.tmp.name))
         other.device("0000:00:02.0", "0x8086", "0x4109")  # no GMA 500/600 ID
         other.notice("session")
@@ -191,15 +172,13 @@ class TestSessionNotice(unittest.TestCase):
 
     def test_stamp_in_the_runtime_directory(self):
         self.box.device("0000:00:02.0", "0x8086", "0x4102", "gma500_gfx")
-        runtime = self.box.work / "user-run"
-        runtime.mkdir()
-        self.box.notice("session", env={"XDG_RUNTIME_DIR": str(runtime)})
-        self.assertEqual((runtime / "poulsback-notice").read_text(), "boot-1\n")
-        self.assertFalse((self.box.home / ".cache").exists())
+        self.box.notice("session", env={"XDG_RUNTIME_DIR": "/run/user/1000"})
+        self.assertEqual(self.box.path("/run/user/1000/poulsback-notice").read_text(), "boot-1\n")
+        self.assertFalse(self.box.path("/user-home/.cache").exists())
 
     def test_sleep_refusal_at_login(self):
         self.box.device("0000:00:02.0", "0x8086", "0x8108", "poulsback")
-        (self.box.run_dir / "poulsback-sleep").write_text("engine\n")
+        self.box.record.write_text("engine\n")
         self.box.notice("session")
         (message,) = self.notified()
         self.assertTrue(message.startswith("System sleep unavailable"), message)

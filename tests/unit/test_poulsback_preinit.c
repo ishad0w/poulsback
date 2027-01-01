@@ -128,10 +128,11 @@ char *drmGetRenderDeviceNameFromFd(int fd)
     return strdup("/dev/dri/renderD128");
 }
 
-/* The kernel's answers to the probe: DISPLAY_INFO of the DDX's abi (0: this uAPI; EINVAL: another
- * abi layout or no such query) and the KMS resources (NULL: the call failed). The probe's fd, for
- * the close checks. */
-static int display_info_errno, probe_fd, crtcs, connectors;
+/* The kernel's answers to the probe: GPU_INFO (gpu_info_errno EINVAL: a kernel without the query),
+ * DISPLAY_INFO of the DDX's abi (0: this uAPI; EINVAL: another abi layout or no such query) and the
+ * KMS resources (NULL: the call failed). The probe's fd, for the close checks. */
+static int gpu_info_errno, display_info_errno, probe_fd, crtcs, connectors;
+static unsigned gpu_caps, gpu_core;
 static Bool no_resources;
 
 drmModeResPtr drmModeGetResources(int fd)
@@ -271,6 +272,15 @@ uint32_t GetTimeInMillis(void)
 }
 int drmIoctl(int fd, unsigned long request, void *arg)
 {
+    if (request == DRM_IOCTL_PB_GPU_INFO) {
+        struct poulsback_gpu_info *info = arg;
+        CHECK(info->abi == POULSBACK_GPU_INFO_ABI && !info->caps && !info->core_id);
+        probe_fd = fd;
+        errno = gpu_info_errno;
+        info->caps = gpu_info_errno ? 0 : gpu_caps;
+        info->core_id = gpu_info_errno ? 0 : gpu_core;
+        return gpu_info_errno ? -1 : 0;
+    }
     if (request == DRM_IOCTL_PB_DISPLAY_INFO) {
         const struct poulsback_display_info *info = arg;
         CHECK(info->abi == POULSBACK_BO_ABI && !info->width && !info->height && !info->stride);
@@ -617,11 +627,14 @@ void xf86AddEntityToScreen(ScrnInfoPtr s, int entity)
     s->entityList = entities;
 }
 
-/* The kernel answers as the poulsback driver does: this uAPI, one CRTC and one connector. */
+/* The kernel answers as the poulsback driver does: a GPU with a 2D core, this uAPI, one CRTC and one
+ * connector. */
 static void kernel_reset(void)
 {
     platform_reset();
-    display_info_errno = 0;
+    gpu_info_errno = display_info_errno = 0;
+    gpu_caps = POULSBACK_GPU_CAP_ENGINE | POULSBACK_GPU_CAP_2D;
+    gpu_core = POULSBACK_GPU_CORE_SGX535;
     no_resources = FALSE;
     crtcs = connectors = 1;
     probe_fd = -1;
@@ -699,6 +712,19 @@ static void probe_declines(void)
     kernel_reset();
     CHECK(!POULSBACK.platformProbe(&POULSBACK, 0, PLATFORM_PROBE_GPU_SCREEN, &platform, 0));
     CHECK(probe_fd == -1 && allocations == 0);
+    /* No engine, with a 2D core or without one, and an engine of a core that the driver does not know. */
+    for (unsigned i = 0; i < 3; i++) {
+        kernel_reset();
+        gpu_caps = i == 1 ? POULSBACK_GPU_CAP_2D : i == 2 ? POULSBACK_GPU_CAP_ENGINE : 0;
+        gpu_core = i == 2 ? 0x01140000U : POULSBACK_GPU_CORE_SGX535;
+        CHECK(!POULSBACK.platformProbe(&POULSBACK, 0, 0, &platform, 0));
+        CHECK(probe_fd == server_node && allocations == 0);
+    }
+    /* An answer that says nothing about the core. */
+    kernel_reset();
+    gpu_info_errno = EACCES;
+    CHECK(!POULSBACK.platformProbe(&POULSBACK, 0, 0, &platform, 0));
+    CHECK(probe_fd == server_node && allocations == 0);
     kernel_reset();
     display_info_errno = EINVAL;
     CHECK(!POULSBACK.platformProbe(&POULSBACK, 0, 0, &platform, 0));
@@ -738,11 +764,24 @@ static void probe_own_fd(void)
     kernel_reset();
     platform.flags = 0;
     platform_path = "/dev/null";
+    gpu_info_errno = EINVAL; /* a kernel from before the query */
     CHECK(POULSBACK.platformProbe(&POULSBACK, 0, 0, &platform, 0));
     CHECK(pb_of(&screen)->fd == probe_fd && !pb_of(&screen)->server_fd);
+    CHECK(pb_of(&screen)->twod);
     CHECK(fcntl(probe_fd, F_GETFD) != -1);
     screen.FreeScreen(&screen);
     CHECK(fcntl(probe_fd, F_GETFD) == -1 && errno == EBADF);
+    /* the core and the 2D core as the kernel tells them */
+    for (unsigned i = 0; i < 3; i++) {
+        const Bool twod = i == 1;
+        kernel_reset();
+        gpu_caps = POULSBACK_GPU_CAP_ENGINE | (twod ? POULSBACK_GPU_CAP_2D : 0);
+        gpu_core = i == 2 ? POULSBACK_GPU_CORE_SGX545 : POULSBACK_GPU_CORE_SGX535;
+        CHECK(POULSBACK.platformProbe(&POULSBACK, 0, 0, &platform, 0));
+        CHECK(pb_of(&screen)->twod == twod &&
+              pb_of(&screen)->core == (i == 2 ? SGX_USE_SGX545 : SGX_USE_SGX535));
+        screen.FreeScreen(&screen);
+    }
 }
 
 /* A recycled BO with a dma-buf is kept once its fences are done (POLLOUT, here a pipe with room)

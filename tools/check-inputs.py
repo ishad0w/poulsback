@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 # SPDX-License-Identifier: MIT
 
-"""Fetch the locked check or release inputs, or materialize the verified Linux fixture source or libva headers."""
+"""Fetch the locked check or release inputs, or materialize the libva headers or the check tools."""
 
 import argparse
 import fcntl
@@ -60,44 +60,6 @@ def checked(path, expected):
     ) != expected["sha256"]:
         raise ValueError(f"{path} differs from the locked input")
     return path
-
-
-def linux_files(source, lock):
-    selected = {}
-    for relative, expected in lock["linux_source_files"].items():
-        path = source / relative
-        if path.resolve(strict=True) != path:
-            raise ValueError("Symlinked Linux input: " + relative)
-        checked(path, expected)
-        selected[relative] = {"path": str(path), **expected}
-    return selected
-
-
-def linux_source(root, directory, build_dir, series=kernel_source.SERIES):
-    """Restore the exact source needed by the display fixtures and ELF attribution."""
-    lock = kernel_lock(root, series)
-    archive = directory / lock["archive"]["name"]
-    build_dir.mkdir(parents=True, exist_ok=True)
-    destination = build_dir / f"linux-source-{lock['archive']['sha256']}"
-    with (build_dir / ".linux-source.lock").open("a") as guard:
-        fcntl.flock(guard, fcntl.LOCK_EX)
-        checked(archive, lock["archive"])
-        if destination.exists():
-            linux_files(destination.resolve(), lock)
-            return destination
-        with tempfile.TemporaryDirectory(prefix="linux-source-", dir=build_dir) as staging:
-            staging = Path(staging)
-            prefix = f"linux-{lock['version']}"
-            subprocess.run(
-                [
-                    "tar", "-xf", str(archive), "-C", str(staging), "--strip-components=1",
-                    "--", *(f"{prefix}/{path}" for path in lock["linux_source_files"]),
-                ],
-                check=True,
-            )  # fmt: skip
-            linux_files(staging.resolve(), lock)
-            staging.rename(destination)
-    return destination
 
 
 def libva_headers(root, directory, build_dir):
@@ -234,19 +196,17 @@ def fetch(root, directory, artifacts=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "command", choices=("fetch", "release", "libva-headers", "linux-source", "tools")
-    )
+    parser.add_argument("command", choices=("fetch", "release", "libva-headers", "tools"))
     parser.add_argument("--inputs", type=Path, default=ROOT / "build/inputs")
     parser.add_argument("--build-dir", type=Path, default=ROOT / "build")
     parser.add_argument(
         "--series",
         choices=kernel_source.all_series(),
-        help="fetch: only this kernel series' source; linux-source: this series'",
+        help="fetch: only this kernel series' source",
     )
     args = parser.parse_args()
-    if args.series and args.command not in ("fetch", "linux-source"):
-        parser.error("--series is for fetch and linux-source")
+    if args.series and args.command != "fetch":
+        parser.error("--series is for fetch")
     directory = args.inputs.resolve()
     if args.command == "fetch":
         lock = args.series and kernel_lock(ROOT, args.series)
@@ -256,11 +216,8 @@ def main():
         print(meson_tree(ROOT, directory))
     elif args.command == "tools":
         prepare_tools(ROOT, directory, args.build_dir.resolve())
-    elif args.command == "libva-headers":
-        print(libva_headers(ROOT, directory, args.build_dir.resolve()))
     else:
-        series = args.series or kernel_source.SERIES
-        print(linux_source(ROOT, directory, args.build_dir.resolve(), series))
+        print(libva_headers(ROOT, directory, args.build_dir.resolve()))
 
 
 if __name__ == "__main__":

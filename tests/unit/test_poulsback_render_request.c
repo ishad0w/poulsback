@@ -10,11 +10,15 @@
  * would also copy a window's rectangle from outside its pixmap. The driver's own CheckComposite
  * takes for the 3D core a picture whose filter samples texel centres.
  * Then each operator's blend factors.
- * Then the window state of a draw and the fragment programs, compiled as the driver does.
+ * Then the window state of a draw and the fragment programs, compiled as the driver does, and every
+ * program that X can ask for, on each core.
  * Then the composites of the 2D core, from CheckComposite to what it is told to draw: which plain
- * Overs and turned copies it gets, which stay with fb, and none on a kernel without the feature. */
+ * Overs and turned copies it gets, which stay with fb, and none on a kernel without the feature.
+ * Then what a job of the 3D core leaves behind by its submit's result, a composite's and Xv's. */
 #include "poulsback_render.c"
-#include "sgx535_scene.h"
+
+#include "sgx545_pixel_pds.h"
+#include "sgx_frame_core.h"
 
 static unsigned long checks;
 #define CHECK(x)                                                                                   \
@@ -68,7 +72,7 @@ void *poulsback_exa_cpu_access(PixmapPtr pixmap, Bool write)
     s->written |= write;
     return hidden;
 }
-/* What no composite here may reach: the 3D core's side of the driver, and regions. */
+/* What no composite here may reach: the rest of the 3D core's side of the driver, and regions. */
 static __attribute__((used)) void unreached(void)
 {
     fprintf(stderr, "FAIL: a call that no case here may make\n");
@@ -80,28 +84,14 @@ static __attribute__((used)) void unreached(void)
 UNREACHED(RegionInit);
 UNREACHED(RegionIntersect);
 UNREACHED(RegionUninit);
-UNREACHED(poulsback_engine_abort);
-UNREACHED(poulsback_engine_create);
-UNREACHED(poulsback_engine_draw_gpu);
 UNREACHED(poulsback_engine_idle);
-UNREACHED(poulsback_engine_load);
-UNREACHED(poulsback_engine_prepare);
-UNREACHED(poulsback_engine_sequence);
-UNREACHED(poulsback_engine_stream);
-UNREACHED(poulsback_engine_submit);
+UNREACHED(poulsback_engine_submit_copy);
 UNREACHED(poulsback_exa_copy);
-UNREACHED(poulsback_exa_export);
 UNREACHED(poulsback_exa_flush);
-UNREACHED(poulsback_exa_lost);
-UNREACHED(poulsback_fence_reference);
-UNREACHED(poulsback_frame_fragment_init);
-UNREACHED(sgx535_isp_words);
-UNREACHED(sgx535_texture_layout_init);
-UNREACHED(sgx535_texture_layout_pitched);
-UNREACHED(sgx535_texture_words);
+UNREACHED(xf86Msg);
 
 /* The pitch of a pixmap that create_pixmap() makes. */
-uint32_t sgx535_background_stride_load_pitch(uint32_t width, uint32_t height)
+uint32_t poulsback_frame_load_pitch(uint32_t width, uint32_t height)
 {
     (void)height;
     return width * 4;
@@ -181,6 +171,22 @@ int RegionNumRects(RegionPtr region)
 BoxPtr RegionRects(RegionPtr region)
 {
     return &region->extents;
+}
+/* CompositeRequest names these three; no request here reaches its exact copy. */
+void RegionInit(RegionPtr region, BoxPtr box, int size)
+{
+    (void)region, (void)box, (void)size;
+    abort();
+}
+Bool RegionIntersect(RegionPtr dst, RegionPtr a, RegionPtr b)
+{
+    (void)dst, (void)a, (void)b;
+    abort();
+}
+void RegionUninit(RegionPtr region)
+{
+    (void)region;
+    abort();
 }
 
 /* The blue byte alone: the surfaces hold grey, opaque texels. */
@@ -628,21 +634,18 @@ static void checks_stage(void)
     CHECK(!render.stage && !render.stage_priv && stages_freed == 3);
 }
 
-/* The window state of a target is one the scene builder takes, at the target's own size, without
- * depth and with an opaque black solid. */
+/* The window state of a target has the target's own size, no depth and an opaque black solid. */
 static void checks_shape(void)
 {
     static const uint32_t sizes[][2] = {{1, 1}, {640, 360}, {2048, 1024}};
     for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
-        struct sgx535_scene scene;
-        poulsback_frame_shape s;
+        struct poulsback_frame_shape s;
         memset(&s, 0xa5, sizeof(s));
         shape(sizes[i][0], sizes[i][1], &s);
-        CHECK(sgx535_scene_build(&s, &scene));
-        CHECK(s.no_depth && !s.scene.packed_background_argb && !s.scene.foreground.cull);
-        CHECK(s.scene.foreground.width == sizes[i][0] && s.scene.foreground.height == sizes[i][1]);
+        CHECK(s.shade == POULSBACK_FRAME_SOLID && s.no_depth && !s.clear_argb && !s.cull);
+        CHECK(s.width == sizes[i][0] && s.height == sizes[i][1]);
         float black[4];
-        memcpy(black, s.scene.foreground.uniforms, sizeof(black));
+        memcpy(black, s.colour, sizeof(black));
         CHECK(!black[0] && !black[1] && !black[2] && black[3] == 1.0f);
     }
 }
@@ -688,24 +691,260 @@ static void checks_programs(void)
     CHECK(sum && sum != composed);
     same_program(&sum->variant, &argb, &add);
     CHECK(program(&own, PictOpOver, &argb) == composed && program(&own, PictOpAdd, &argb) == sum);
-    CHECK(poulsback_video_program(&nv12, &copy, &variant));
+    CHECK(poulsback_video_program(SGX_USE_SGX535, &nv12, &copy, &variant));
     same_program(&variant, &nv12, &copy);
     CHECK(sgx535_render_ir(&nv12, &ir) == SGX535_FS_OK);
     memset(&variant, 0, sizeof(variant));
-    CHECK(poulsback_video_program_ir(&ir, &copy, &variant));
+    CHECK(poulsback_video_program_ir(SGX_USE_SGX535, &ir, &copy, &variant));
     same_program(&variant, &nv12, &copy);
 
     none.source = SGX535_RENDER_YUV_NV12 + 1;
-    CHECK(!poulsback_video_program(&none, &over, &variant) && !program(&own, PictOpOver, &none));
+    CHECK(!poulsback_video_program(SGX_USE_SGX535, &none, &over, &variant) &&
+          !program(&own, PictOpOver, &none));
     CHECK(own.programs == sum && sum->next == composed && !composed->next);
     struct sgx535_fs_epilogue_key refused = copy;
     refused.alpha_test = 1;
-    CHECK(!poulsback_video_program(&argb, &refused, &variant) && variant.phase2);
+    CHECK(!poulsback_video_program(SGX_USE_SGX535, &argb, &refused, &variant) && variant.phase2);
     refused = copy;
     refused.colormask = 0;
-    CHECK(!poulsback_video_program(&argb, &refused, &variant) && variant.no_color);
+    CHECK(!poulsback_video_program(SGX_USE_SGX535, &argb, &refused, &variant) && variant.no_color);
     free(composed);
     free(sum);
+}
+
+/* The engine of the 3D core's jobs: every call succeeds, and a submit has the case's result. */
+static int submit_error;
+static enum poulsback_publication submit_publication;
+static unsigned submits, losses;
+int poulsback_engine_create(int fd, struct poulsback_engine **out)
+{
+    static char engine;
+    (void)fd;
+    *out = (struct poulsback_engine *)(void *)&engine;
+    return 0;
+}
+void poulsback_engine_abort(struct poulsback_engine *e)
+{
+    (void)e;
+}
+int poulsback_engine_prepare(struct poulsback_engine *e, const struct poulsback_frame_space *space,
+                             const struct poulsback_frame_prepare *items, uint32_t count)
+{
+    (void)e, (void)space, (void)items, (void)count;
+    return 0;
+}
+int poulsback_engine_load(struct poulsback_engine *e, bool from_texture)
+{
+    (void)e, (void)from_texture;
+    return 0;
+}
+int poulsback_engine_stream(struct poulsback_engine *e, uint32_t bytes, uint32_t alignment,
+                            void **cpu, uint64_t *address, uint32_t *handle)
+{
+    static uint32_t stream[6 * POULSBACK_VIDEO_DRAW_FLOATS];
+    (void)e, (void)alignment;
+    CHECK(bytes <= sizeof(stream));
+    *cpu = stream;
+    *address = *handle = 1;
+    return 0;
+}
+void poulsback_engine_sequence(struct poulsback_engine *e, uint64_t *address, uint32_t *handle)
+{
+    (void)e;
+    *address = *handle = 1;
+}
+int poulsback_engine_draw_gpu(struct poulsback_engine *e, const struct poulsback_frame_shape *s,
+                              const struct poulsback_frame_gpu_draw *draw)
+{
+    (void)e, (void)s, (void)draw;
+    return 0;
+}
+int poulsback_engine_submit(struct poulsback_engine *e, const struct poulsback_engine_buffer *to,
+                            const struct poulsback_engine_buffer *depth,
+                            struct pipe_fence_handle **completion,
+                            enum poulsback_publication *publication)
+{
+    (void)e, (void)completion;
+    CHECK(to->handle == target.priv.handle && !depth);
+    submits++;
+    *publication = submit_publication;
+    return submit_error;
+}
+void poulsback_fence_reference(struct pipe_fence_handle **out, struct pipe_fence_handle *fence)
+{
+    *out = fence;
+}
+void poulsback_frame_fragment_init(const struct sgx535_fs_variant *v, uint64_t id,
+                                   const uint32_t *constants, struct poulsback_frame_fragment *f)
+{
+    (void)v, (void)id, (void)constants;
+    memset(f, 0, sizeof(*f));
+}
+bool sgx535_isp_words(enum sgx_use_core core, const struct sgx535_isp_state *state,
+                      struct sgx535_isp_words *words)
+{
+    (void)state;
+    memset(words, 0, sizeof(*words));
+    return true;
+}
+static enum sgx535_texture_status texture_layout(struct sgx535_texture_layout *out,
+                                                 enum sgx535_texture_target kind,
+                                                 enum sgx535_texel_format format, uint32_t width,
+                                                 uint32_t height, uint32_t depth,
+                                                 uint32_t last_level, bool stride)
+{
+    CHECK(kind == SGX535_TEXTURE_2D && depth == 1 && !last_level && stride);
+    memset(out, 0, sizeof(*out));
+    out->width = width;
+    out->height = height;
+    out->level_pitch[0] = width * (format == SGX535_TEXEL_U8 ? 1 : 4);
+    out->size = out->level_pitch[0] * height;
+    return SGX535_TEXTURE_OK;
+}
+static enum sgx535_texture_status texture_words(const struct sgx535_texture_layout *layout,
+                                                const struct sgx535_texture_sampler *sampler,
+                                                const struct sgx535_texture_view *view,
+                                                uint32_t gpu_va, struct sgx_texture_words *words)
+{
+    (void)layout, (void)sampler, (void)view;
+    *words = (struct sgx_texture_words){{0, 0, gpu_va}};
+    return SGX535_TEXTURE_OK;
+}
+/* What X asks of the cores' records: the textures, and its programs' iterations. */
+const struct sgx_frame_core sgx535_frame_core = {.iterate = sgx535_pixel_pds_douti,
+                                                 .texture_layout = texture_layout,
+                                                 .texture_words = texture_words},
+                            sgx545_frame_core = {.iterate = sgx545_pixel_pds_iterate,
+                                                 .texture_layout = texture_layout,
+                                                 .texture_words = texture_words};
+int poulsback_exa_export(struct poulsback *ddx, struct poulsback_pixmap *priv)
+{
+    (void)ddx, (void)priv;
+    return 0;
+}
+void poulsback_exa_lost(struct poulsback *ddx, int error)
+{
+    CHECK(error > 0);
+    ddx->accel = FALSE;
+    ddx->lost = TRUE;
+    losses++;
+}
+
+/* Every program that a composite, a copy, a fill or a video frame can ask for is made for CORE, and
+ * its fragment takes all that the draw has: words for each texture it reads, a solid's channels and
+ * a packed frame's width. */
+static void checks_every_program(enum sgx_use_core core)
+{
+    static struct sgx535_fs_variant variant;
+    static uint32_t constants[SGX535_FS_MAX_CONSTANTS];
+    static struct poulsback_render own;
+    const struct sgx_texture_words words[RENDER_SAMPLERS] = {{{1}}, {{2}}, {{3}}};
+    const struct poulsback_video_sources src = {
+        .words = words, .samplers = RENDER_SAMPLERS, .constant = render_constant, .user = &own};
+    unsigned made = 0;
+    for (unsigned n = 0; n < 9u * 4 * 3 * 3 * 2 * 2; n++) {
+        const struct sgx535_render_key key = {.source = (uint8_t)(n % 9),
+                                              .mask = (uint8_t)(n / 9 % 4),
+                                              .source_repeat = (uint8_t)(n / 36 % 3),
+                                              .mask_repeat = (uint8_t)(n / 108 % 3),
+                                              .target_opaque = (uint8_t)(n / 324 % 2),
+                                              .matrix = (uint8_t)(n / 648)};
+        struct sgx535_render_ir ir;
+        if ((!key.mask && key.mask_repeat) || sgx535_render_ir(&key, &ir) != SGX535_FS_OK)
+            continue; /* a video frame with a mask or a repeat, a matrix without a video frame */
+        for (int op = PictOpClear; op <= PictOpAdd; op++) {
+            struct sgx535_fs_epilogue_key epilogue;
+            struct poulsback_frame_fragment f;
+            /* X answers PictOpDst itself, without a program: it writes no colour. */
+            if (op == PictOpDst || (key.source >= SGX535_RENDER_YUV_PLANAR && op != PictOpSrc))
+                continue;
+            CHECK(blend(op, key.target_opaque, &epilogue));
+            CHECK(poulsback_video_program(core, &key, &epilogue, &variant));
+            CHECK(variant.core == core && variant.instruction_count);
+            CHECK(poulsback_video_fragment(&variant, 1, 1, &src, constants, &f));
+            for (unsigned i = 0; i < variant.iteration_count; i++)
+                CHECK(!variant.iteration[i].texture ||
+                      (f.texture_mask >> i & 1u &&
+                       f.texture[i].word[0] == variant.iteration[i].sampler + 1u));
+            made++;
+        }
+    }
+    /* 5 sources in 3 repeats, alone or under 3 masks in 3 repeats, onto 2 targets by 12 operators; 4
+     * kinds of video frame by 2 matrices onto 2 targets */
+    CHECK(made == 5u * 3 * (1 + 3 * 3) * 2 * 12 + 4u * 2 * 2);
+}
+
+/* A W x H surface that the 3D core reads and draws, of BYTES a pixel. */
+static PixmapPtr on_3d(struct surface *s, uint32_t handle, uint32_t format, int bytes)
+{
+    surface(s, format, W, H);
+    s->pixmap.drawable.bitsPerPixel = (unsigned char)(bytes * 8);
+    s->pixmap.devKind = W * bytes;
+    s->priv = (struct poulsback_pixmap){.fd = -1,
+                                        .map = texels,
+                                        .handle = handle,
+                                        .gpu_va = handle << 20,
+                                        .size = sizeof(texels),
+                                        .flags = POULSBACK_BO_CPU_WC};
+    return &s->pixmap;
+}
+
+/* A job that is or may be on the GPU leaves every BO it names pending, whatever its submit
+ * returned, so that a CPU access waits for it, and is never drawn again. One known not to be
+ * submitted leaves none pending; a composite's is fb's while the GPU is not lost. */
+static void checks_job_results(void)
+{
+    static const struct {
+        int error;
+        enum poulsback_publication publication;
+        Bool pending, by_fb;
+    } results[] = {
+        {0, POULSBACK_PUBLICATION_CONFIRMED, TRUE, FALSE},
+        {-EINVAL, POULSBACK_PUBLICATION_NOT, FALSE, TRUE},
+        {-EIO, POULSBACK_PUBLICATION_NOT, FALSE, FALSE},
+        {-EFAULT, POULSBACK_PUBLICATION_MAY, TRUE, FALSE},
+        /* submitted, but its fence was not exported */
+        {-EMFILE, POULSBACK_PUBLICATION_CONFIRMED, TRUE, FALSE},
+    };
+    for (unsigned video = 0; video < 2; video++)
+        for (unsigned i = 0; i < sizeof(results) / sizeof(results[0]); i++) {
+            const Bool accepted = !results[i].error;
+            const Bool lost = !accepted && !results[i].by_fb;
+            const int bytes = video ? 1 : 4;
+            PixmapPtr planes[POULSBACK_VIDEO_PLANES] = {on_3d(&source, 1, PICT_a8r8g8b8, bytes),
+                                                        on_3d(&second, 2, PICT_a8r8g8b8, bytes),
+                                                        on_3d(&alpha, 3, PICT_a8r8g8b8, bytes)};
+            PixmapPtr to = on_3d(&target, 4, PICT_x8r8g8b8, 4);
+            submit_error = results[i].error;
+            submit_publication = results[i].publication;
+            submits = losses = by_fb = by_2d = 0;
+            if (video) {
+                const struct poulsback_video_quad quad = {0, 0, W, H, {{0, 0}, {W, H}}};
+                unsigned long jobs = 0;
+                CHECK(poulsback_render_video(&pb, SGX535_RENDER_YUV_PLANAR, SGX535_RENDER_BT601,
+                                             planes, to, &quad, 1, &jobs) == accepted);
+                CHECK(jobs == accepted && !by_fb);
+            } else {
+                CHECK(PrepareComposite(PictOpOver, &source.picture, &second.picture,
+                                       &target.picture, planes[0], planes[1], to));
+                Composite(to, 0, 0, 0, 0, 0, 0, W, H);
+                DoneComposite(to);
+                CHECK(by_fb == results[i].by_fb);
+            }
+            CHECK(submits == 1 && !by_2d);
+            CHECK(source.priv.pending == results[i].pending &&
+                  second.priv.pending == results[i].pending &&
+                  target.priv.pending == results[i].pending);
+            CHECK(alpha.priv.pending == (video && results[i].pending)); /* the third plane */
+            CHECK(losses == lost && render.held == lost && pb.accel == !lost);
+            render.held = pb.lost = FALSE;
+            pb.accel = TRUE;
+        }
+    while (render.programs) {
+        struct render_program *next = render.programs->next;
+        free(render.programs);
+        render.programs = next;
+    }
 }
 
 int main(void)
@@ -756,6 +995,11 @@ int main(void)
     counting = pb.accel = pb.twod_turn = pb.twod_over = TRUE;
     checks_turned_copies();
     checks_overs();
+    checks_job_results();
+    render.core = SGX_USE_SGX545;
+    checks_job_results();
+    checks_every_program(SGX_USE_SGX535);
+    checks_every_program(SGX_USE_SGX545);
     printf("PASS: DDX composite requests above EXA (%lu checks)\n", checks);
     return 0;
 }

@@ -654,7 +654,7 @@ static void changed_early(bool levels)
     }
     case_ends(&t.name, 1, 0);
 }
-/* One PDS and one fragment template chunk leave 105 places. A quiet picture
+/* The first PDS and fragment chunks of the frame state's arenas leave 105 places. A quiet picture
  * between trials clears the prediction so the same images stay separate. */
 static void pressure_edges(void)
 {

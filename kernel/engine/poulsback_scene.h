@@ -13,6 +13,7 @@
 #include <linux/types.h>
 
 struct page;
+struct poulsback_gpu_programs;
 struct poulsback_vm;
 
 /* Whether the scene's tail-pointer area, the root pages a TA starts from, is zero before its next
@@ -56,7 +57,8 @@ struct poulsback_scene {
  * region area, then one page whose start is the DPM state table (0x88 bytes) the hardware stores,
  * clears and loads at a partial render's handoff. A failure releases everything it took: -ENOSPC
  * for the budget or with every slot taken, -ENOMEM for an allocation. */
-struct poulsback_scene *poulsback_scene_create(struct poulsback_vm *vm);
+struct poulsback_scene *poulsback_scene_create(struct poulsback_vm *vm,
+					       const struct poulsback_gpu_programs *programs);
 void poulsback_scene_put(struct poulsback_scene *scene);
 /* The context's reference goes; the jobs that still hold the scene own it. */
 void poulsback_scene_put_context(struct poulsback_scene *scene);

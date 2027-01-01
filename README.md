@@ -5,24 +5,24 @@
   </a>
 </p>
 
-`poulsback` is an experimental open Linux driver for Intel GMA 500 (Poulsbo) and
-GMA 600 (Oak Trail and, experimentally, Tunnel Creek).
+`poulsback` is an experimental open Linux driver for Intel GMA 500 (Poulsbo),
+GMA 600 (Oak Trail and Tunnel Creek) and GMA 3600/3650 (Cedar Trail).
 
-It contains a DRM/KMS kernel module, a Mesa Gallium driver for SGX535,
+It contains a DRM/KMS kernel module, a Mesa Gallium driver for SGX535 and SGX545,
 an Xorg DDX and libraries that prepare MSVDX video decode commands. The resident
 SGX microkernel and the MSVDX video firmware are our own and are assembled from
 sources in this repository.
 
 ## The stack
 
-The base layers come first: poulsback drives the GPU's 2D core and its 3D core
-(SGX535) directly, through its own kernel module and libraries. Mesa, X11 and
+The base layers come first: poulsback drives the GPU's 2D core, where it has
+one, and its 3D core (SGX535 or SGX545) directly, through its own kernel module and libraries. Mesa, X11 and
 the graphics APIs are built on those layers.
 
 | Layer | What it provides | Documentation |
 | --- | --- | --- |
 | 2D hardware | Fills, copies, turns by 180 degrees and blends for X11 acceleration | [Native 2D](docs/hardware/2d.md) |
-| 3D hardware | SGX535 geometry, rasterization and partial renders, driven by our own resident microkernel | [Native 3D](docs/hardware/3d.md), [microkernel](docs/hardware/microkernel.md) |
+| 3D hardware | SGX535 and SGX545 geometry, rasterization and partial renders, driven by our own resident microkernel | [Native 3D](docs/hardware/3d.md), [microkernel](docs/hardware/microkernel.md) |
 | Kernel / display | DRM/KMS, panel scanout, VGA (GMA 500) and HDMI (GMA 600) outputs, overlay plane | [Kernel display](docs/internals/kernel/display.md), [display hardware](docs/hardware/display.md) |
 | Mesa / Gallium | Gallium driver with its own USE shader compiler | [Graphics](docs/internals/mesa/index.md), [compiler](docs/internals/compiler/index.md) |
 | X11 | Xorg and XLibre DDX with EXA, DRI3, Present and Xv | [Xorg DDX](docs/internals/xorg.md) |
@@ -46,10 +46,10 @@ the graphics APIs are built on those layers.
 
 ## Kernel
 
-Poulsback ships its own kernel: Linux 6.1.y, with the GMA 500/600 driver built as
+Poulsback ships its own kernel: Linux 6.1.y, with the driver built as
 `poulsback.ko` in place of the stock `gma500_gfx` (the two never exist in one kernel).
-Distribution kernels are not supported, and neither is Cedar Trail (GMA 3600/3650), which
-the stock gma500 driver also handles.
+Distribution kernels are not supported. What works on Cedar Trail (GMA 3600/3650) is in
+[its limits](docs/using/limits.md#cedar-trail).
 
 Kernel security fixes, upstream's included, reach you only through new Poulsback kernel
 packages. Upstream maintains Linux 6.1 until December 2027. The

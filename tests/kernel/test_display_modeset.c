@@ -3,9 +3,9 @@
 
 /* The display path's register sequences.
  *
- * tools/check-display-modeset.py applies the integration patch to the locked
- * gma500 source and compiles the patched bodies (the atomic check, commit and
- * tail, CRTC mode_set, DPMS, base, cursor, the LVDS encoder) against the
+ * tools/check-display-modeset.py extracts the bodies of kernel/gma500 as one
+ * kernel series compiles them (the atomic check, commit and tail, CRTC
+ * mode_set, DPMS, base, cursor, the LVDS encoder) and runs them against the
  * register model below. Every register read and write, delay, vblank switch,
  * pin and cursor copy prints one line, in order; the printed log of all
  * scenarios is the golden sequence (display-modeset.golden): that of
@@ -39,7 +39,10 @@
  * the vblank interrupt from drm_handle_vblank (drm_vblank.c:1891-1960). Last, a
  * typed framebuffer on the cursor plane (a wlroots hardware cursor) on each
  * panel and on both chips' cursor rules: its copy, registers, writers and the
- * ADDFB2 matrix (cursor_typed_checks). */
+ * ADDFB2 matrix (cursor_typed_checks).
+ *
+ * With the argument "cedarview" the program runs that chip's mode sets alone
+ * (cedarview_checks), for display-modeset-cedarview.golden. */
 
 #include <errno.h>
 #include <stdarg.h>
@@ -56,7 +59,7 @@ typedef uint32_t u32;
 typedef unsigned long long u64; /* int-ll64.h, as the kernel on both arches */
 
 typedef int32_t s32;
-typedef int64_t s64;
+typedef long long s64;
 typedef s64 ktime_t;    /* ktime.h */
 typedef u32 sgx535_u32; /* sgx535_types.h */
 typedef u64 sgx535_u64;
@@ -362,12 +365,10 @@ struct drm_crtc_state {
     struct drm_property_blob *gamma_lut;
     struct drm_pending_vblank_event *event;
     struct drm_crtc_commit *commit;
+    u32 encoder_mask; /* bit 0 the panel's, bit 1 pipe A's output (check_modeset) */
 };
-#if LINUX_SERIES >= 703
-#define drm_atomic_commit drm_atomic_state
-#define drm_atomic_commit_get drm_atomic_state_get
-#define drm_atomic_commit_put drm_atomic_state_put
-#endif
+/* As kernel/compat/poulsback_compat.h has it from 6.18 on. */
+typedef const struct drm_display_mode poulsback_checked_mode;
 struct drm_atomic_state;
 /* drm_modes.h's mode status values the source returns. */
 enum drm_mode_status {
@@ -381,6 +382,8 @@ enum drm_mode_status {
 };
 struct drm_crtc_helper_funcs {
     enum drm_mode_status (*mode_valid)(struct drm_crtc *crtc, const struct drm_display_mode *mode);
+    bool (*mode_fixup)(struct drm_crtc *crtc, const struct drm_display_mode *mode,
+                       struct drm_display_mode *adjusted_mode);
     void (*dpms)(struct drm_crtc *crtc, int mode);
     void (*prepare)(struct drm_crtc *crtc);
     void (*commit)(struct drm_crtc *crtc);
@@ -453,6 +456,8 @@ struct drm_encoder {
 struct gma_encoder {
     struct drm_encoder base;
     int type;
+    u32 ddi_select;
+    void *dev_priv;
 };
 struct drm_connector_state {
     struct drm_crtc *crtc;
@@ -546,10 +551,19 @@ struct psb_intel_mode_device {
 struct bdb_lvds_backlight {
     int pol;
 };
+#include "chip-data.current.inc" /* each chip's plane data */
 struct psb_ops {
     int lvds_mask;
     int hdmi_mask;
     int cursor_needs_phys;
+    u32 max_vblank_count;
+    int vblank_late;
+    bool scan_lines;
+    bool no_xrgb1555, plane_surf, lvds_center, center_timings, pfit_mode;
+    int rotate_mask;
+    u32 pgetbl_mask, dspfw4;
+    enum poulsback_overlay_chip overlay;
+    void (*update_wm)(struct drm_device *dev, struct drm_crtc *crtc);
 };
 struct workqueue_struct;
 struct work_struct {
@@ -595,9 +609,8 @@ struct drm_psb_private {
     struct psb_intel_mode_device mode_dev;
     struct bdb_lvds_backlight *lvds_bl;
     struct drm_property *backlight_property;
-    /* The SDVO property body compares against these; the fixture leaves them unset. */
-    struct drm_property *broadcast_rgb_property, *force_audio_property;
-    bool lvds_dither;
+    bool lvds_dither, dplla_96mhz, lvds_use_ssc;
+    int lvds_ssc_freq;
     int core_freq;
     u8 *vram_addr;
     u32 stolen_base;
@@ -619,12 +632,10 @@ struct drm_psb_private {
 #define to_gma_encoder(e) container_of((e), struct gma_encoder, base)
 #define to_psb_gem_object(o) container_of((o), struct psb_gem_object, base)
 static bool model_mrst;
-#define IS_PSB(d) ((void)(d), !model_mrst)
 #define IS_MRST(d) ((void)(d), model_mrst)
 /* Tunnel Creek (4108) never runs in the recorded sequences: the golden log stays the other IDs'.
  * test_oaktrail_system_sleep.c runs its setup and panel power, test_tunnel_creek.c its own display
- * code; here only the checks of pipe B's clocks, of the SDVO port's word and wake, and of the
- * primary plane's formats set model_tnc. */
+ * code; here only the checks of pipe B's clocks and of the SDVO port's word and wake set model_tnc. */
 static bool model_tnc;
 #define IS_TNC(d) ((void)(d), model_tnc)
 #define DRM_MODE_DPMS_ON 0
@@ -652,48 +663,76 @@ static const struct {
     FIELD(fp0),    FIELD(fp1),    FIELD(cntr),   FIELD(conf),   FIELD(src),
     FIELD(dpll),   FIELD(htotal), FIELD(hblank), FIELD(hsync),  FIELD(vtotal),
     FIELD(vblank), FIELD(vsync),  FIELD(stride), FIELD(size),   FIELD(pos),
-    FIELD(surf),   FIELD(base),   FIELD(status), FIELD(linoff), FIELD(tileoff),
+    FIELD(surf),   FIELD(base),   FIELD(status), FIELD(linoff),
 #undef FIELD
 };
-static const struct {
+/* The names of the log at their addresses, as literals: a register of the driver's at another address
+ * loses its name there. */
+struct named_register {
     const char *name;
     u32 at;
-} others[] = {
-    {"LVDS", LVDS},
-    {"PFIT_CONTROL", PFIT_CONTROL},
-    {"PFIT_PGM_RATIOS", PFIT_PGM_RATIOS},
-    {"PFIT_AUTO_RATIOS", PFIT_AUTO_RATIOS},
-    {"BCLRPAT_A", BCLRPAT_A},
-    {"BCLRPAT_B", BCLRPAT_B},
-    {"PP_STATUS", PP_STATUS},
-    {"PP_CONTROL", PP_CONTROL},
-    {"BLC_PWM_CTL", BLC_PWM_CTL},
-    {"VGACNTRL", VGACNTRL},
-    {"DSPARB", DSPARB},
-    {"DSPFW1", DSPFW1},
-    {"DSPFW2", DSPFW2},
-    {"DSPFW3", DSPFW3},
-    {"DSPFW4", DSPFW4},
-    {"DSPFW5", DSPFW5},
-    {"DSPFW6", DSPFW6},
-    {"DSPCHICKENBIT", DSPCHICKENBIT},
-    {"FW_BLC1", PSB_FW_BLC1},
-    {"FW_BLC2", PSB_FW_BLC2},
-    {"FW_BLC_SELF", FW_BLC_SELF},
-    {"MI_ARB_STATE", PSB_MI_ARB_STATE},
-    {"FW_BLC3", PSB_FW_BLC3},
-    {"G_DEBUG", PSB_G_DEBUG},
-    {"CURACNTR", CURACNTR},
-    {"CURABASE", CURABASE},
-    {"CURAPOS", CURAPOS},
-    {"CURBCNTR", CURBCNTR},
-    {"CURBBASE", CURBBASE},
-    {"CURBPOS", CURBPOS},
-    {"PGETBL_CTL", PSB_PGETBL_CTL},
-    {"PIPEBFRAMEHIGH", PIPEBFRAMEHIGH},
-    {"PIPEBFRAMEPIXEL", PIPEBFRAMEPIXEL},
-    {"PIPEBCONF-8", PIPEBCONF - 8}, /* the scanline psb_pipe_position reads */
 };
+static const struct named_register others[] = {
+    {"LVDS", 0x61180},
+    {"PFIT_CONTROL", 0x61230},
+    {"PFIT_PGM_RATIOS", 0x61234},
+    {"PFIT_AUTO_RATIOS", 0x61238},
+    {"BCLRPAT_A", 0x60020},
+    {"BCLRPAT_B", 0x61020},
+    {"PP_STATUS", 0x61200},
+    {"PP_CONTROL", 0x61204},
+    {"BLC_PWM_CTL", 0x61254},
+    {"VGACNTRL", 0x71400},
+    {"DSPARB", 0x70030},
+    {"DSPFW1", 0x70034},
+    {"DSPFW2", 0x70038},
+    {"DSPFW3", 0x7003c},
+    {"DSPFW4", 0x70050},
+    {"DSPFW5", 0x70054},
+    {"DSPFW6", 0x70058},
+    {"DSPCHICKENBIT", 0x70400},
+    {"FW_BLC1", 0x020d8},
+    {"FW_BLC2", 0x020dc},
+    {"FW_BLC_SELF", 0x020e0},
+    {"MI_ARB_STATE", 0x020e4},
+    {"FW_BLC3", 0x020ec},
+    {"G_DEBUG", 0x020fc},
+    {"CURACNTR", 0x70080},
+    {"CURABASE", 0x70084},
+    {"CURAPOS", 0x70088},
+    {"CURBCNTR", 0x700c0},
+    {"CURBBASE", 0x700c4},
+    {"CURBPOS", 0x700c8},
+    {"PGETBL_CTL", 0x02020},
+    {"PIPEBFRAMEHIGH", 0x71040},
+    {"PIPEBFRAMEPIXEL", 0x71044},
+    {"PIPEBCONF-8", 0x71000}, /* the scanline psb_pipe_position reads */
+    {"DPLL_A_MD", 0x0601c},
+    {"DPLL_B_MD", 0x06020},
+    {"SB_PCKT", 0x02100},
+    {"SB_ADDR", 0x02108},
+    {"SB_DATA", 0x02104},
+    {"DPIO_CFG", 0x02110},
+};
+
+/* Cedarview's, before those: it has the last three FIFO words elsewhere, and there pipe A's
+ * DisplayPort ratios. */
+static const struct named_register cdv_others[] = {
+    {"DSPFW4", 0x70070},   {"DSPFW5", 0x70074},   {"DSPFW6", 0x70078},
+    {"A.DATA_M", 0x70050}, {"A.DATA_N", 0x70054},
+};
+static bool model_cdv; /* the chip is Cedarview */
+
+static bool name_from(const struct named_register *list, size_t count, u32 where, char *name,
+                      size_t size)
+{
+    for (size_t i = 0; i < count; i++)
+        if (list[i].at == where) {
+            snprintf(name, size, "%s", list[i].name);
+            return true;
+        }
+    return false;
+}
 
 static void name_of(u32 where, char *name, size_t size)
 {
@@ -704,11 +743,9 @@ static void name_of(u32 where, char *name, size_t size)
                 snprintf(name, size, "%s.%s", pipe_names[p], fields[i].name);
                 return;
             }
-    for (i = 0; i < sizeof(others) / sizeof(others[0]); i++)
-        if (others[i].at == where) {
-            snprintf(name, size, "%s", others[i].name);
-            return;
-        }
+    if ((model_cdv && name_from(cdv_others, ARRAY_SIZE(cdv_others), where, name, size)) ||
+        name_from(others, ARRAY_SIZE(others), where, name, size))
+        return;
     snprintf(name, size, "0x%05x", (unsigned int)where);
 }
 
@@ -753,6 +790,37 @@ static unsigned int model_pipe_state;
 /* Set: this PIPECONF keeps its ENABLE bit whatever is written (a Poulsbo pipe
  * whose stop did not take: the witness reads ENABLE still set). */
 static u32 model_enable_stuck;
+/* Cedarview: the display sideband's registers, the DPLL's lock bit and
+ * PIPECONF's state bit, each of the last two missing for as many starts as set. */
+static u32 sideband[0x9000 / 4];
+static unsigned int model_no_lock, model_no_start;
+static void cdv_written(u32 where, u32 value, u32 old)
+{
+    if (where == SB_PCKT) {
+        u32 at = *slot(SB_ADDR) / 4;
+        if (at >= sizeof(sideband) / sizeof(sideband[0])) {
+            fail("a sideband register outside the model");
+            exit(2);
+        }
+        if (GET_FIELD(value, SB_OPCODE) == SB_OPCODE_WRITE)
+            sideband[at] = *slot(SB_DATA);
+        else
+            *slot(SB_DATA) = sideband[at];
+    } else if ((where == DPLL_A || where == DPLL_B) && value & DPLL_VCO_ENABLE) {
+        if (old & DPLL_VCO_ENABLE)
+            *slot(where) |= old & DPLL_LOCK;
+        else if (model_no_lock)
+            model_no_lock--;
+        else
+            *slot(where) |= DPLL_LOCK;
+    } else if (where == PIPEACONF || where == PIPEBCONF) {
+        *slot(where) &= ~PIPEACONF_PIPE_STATE;
+        if (value & PIPEACONF_ENABLE && model_no_start)
+            model_no_start--;
+        else if (value & PIPEACONF_ENABLE)
+            *slot(where) |= PIPEACONF_PIPE_STATE;
+    }
+}
 static u32 reg_read(struct drm_device *dev, u32 where)
 {
     char name[32];
@@ -797,6 +865,8 @@ static void reg_write(struct drm_device *dev, u32 where, u32 value)
     }
     if (model_enable_stuck && where == model_enable_stuck)
         *slot(where) |= PIPEACONF_ENABLE;
+    if (model_cdv)
+        cdv_written(where, value, old);
     /* The panel sequencer settles at once. */
     if (where == PP_CONTROL)
         *slot(PP_STATUS) = value & POWER_TARGET_ON ? PP_ON : 0;
@@ -809,7 +879,7 @@ static bool pipe_found_off; /* a scenario stops the pipe behind the driver */
 static void stopped_pipe_read(u32 where)
 {
     unsigned int p, i;
-    if (pipe_found_off)
+    if (pipe_found_off || model_cdv)
         return;
     for (p = 0; p < 2; p++) {
         const struct psb_offset *map = &psb_regmap[p];
@@ -947,6 +1017,14 @@ static u32 ioread32(const void *where)
 #define udelay(us) event("udelay", (us))
 #define usleep_range(min, max) event("usleep_range", (min))
 #define mdelay(ms) event("mdelay", (ms))
+/* iopoll.h's, which gives up after three reads: the log needs no more. */
+#define read_poll_timeout(op, val, cond, sleep_us, timeout_us, before, ...)                        \
+    ({                                                                                             \
+        int left_ = 3;                                                                             \
+        while ((val) = op(__VA_ARGS__), !(cond) && --left_)                                        \
+            usleep_range(sleep_us, sleep_us);                                                      \
+        left_ ? 0 : -ETIMEDOUT;                                                                    \
+    })
 #define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
 
 /* --- Kernel services the bodies call ------------------------------------- */
@@ -1050,6 +1128,18 @@ static void drm_crtc_vblank_off(struct drm_crtc *crtc)
 }
 
 /* Locked linux 6.1 drivers/gpu/drm/drm_modes.c:870-930 for a progressive mode. */
+#define DIV_ROUND_CLOSEST(n, d) (((n) + (d) / 2) / (d))
+static struct drm_display_mode *drm_mode_create(struct drm_device *dev)
+{
+    (void)dev;
+    return calloc(1, sizeof(struct drm_display_mode));
+}
+static void drm_mode_destroy(struct drm_device *dev, struct drm_display_mode *mode)
+{
+    (void)dev;
+    free(mode);
+}
+#define drm_mode_set_name(mode) ((void)(mode))
 static void drm_mode_set_crtcinfo(struct drm_display_mode *p, int adjust_flags)
 {
     if (p->flags & DRM_MODE_FLAG_INTERLACE)
@@ -1168,6 +1258,9 @@ static int poulsback_framebuffer_cursor_copy(struct drm_framebuffer *fb, void *d
     } else
 #define drm_for_each_encoder(encoder, drm)                                                         \
     list_for_each_entry(encoder, &(drm)->mode_config.encoder_list, head)
+static u32 drm_encoder_mask(const struct drm_encoder *encoder);
+#define drm_for_each_encoder_mask(encoder, drm, mask)                                              \
+    drm_for_each_encoder(encoder, drm) for_each_if((mask) & drm_encoder_mask(encoder))
 static struct drm_crtc *crtc_at(unsigned int index);
 #define drm_for_each_crtc(crtc, drm)                                                               \
     for (unsigned int crtc_index_ = 0; ((crtc) = crtc_at(crtc_index_)); crtc_index_++)
@@ -1328,6 +1421,10 @@ static int drm_atomic_helper_check_modeset(struct drm_device *drm, struct drm_at
         if (!crtc || !n->enable || !drm_atomic_crtc_needs_modeset(n))
             continue;
         n->adjusted_mode = n->mode;
+        n->encoder_mask = 0;
+        for (j = 0; j < 2; j++)
+            if (s->connectors[j].ptr && s->connectors[j].new_state->crtc == crtc)
+                n->encoder_mask |= drm_encoder_mask(s->connectors[j].new_state->best_encoder);
         for (j = 0; j < 2; j++) {
             struct drm_connector_state *cs = s->connectors[j].new_state;
             const struct drm_encoder_helper_funcs *f;
@@ -1339,6 +1436,9 @@ static int drm_atomic_helper_check_modeset(struct drm_device *drm, struct drm_at
                                       !f->mode_fixup(cs->best_encoder, &n->mode, &n->adjusted_mode))
                 return -EINVAL;
         }
+        if (crtc->helper_private->mode_fixup &&
+            !crtc->helper_private->mode_fixup(crtc, &n->mode, &n->adjusted_mode))
+            return -EINVAL;
     }
     return 0;
 }
@@ -1662,7 +1762,7 @@ static bool warn_expected;
 #define wmb() mark("wmb")
 #define msleep(ms) event("msleep", (ms))
 static unsigned int drm_warnings;
-#define drm_warn(drm, ...) ((void)(drm), (void)snprintf(NULL, 0, __VA_ARGS__), (void)drm_warnings++)
+#define drm_warn(drm, ...) ((void)(drm), message(__VA_ARGS__), (void)drm_warnings++)
 #define spin_lock_irqsave(lock, flags) ((void)++*(lock), local_irq_save(flags))
 #define spin_unlock_irqrestore(lock, flags) ((void)--*(lock), local_irq_restore(flags))
 #define drm_info(drm, ...) message(__VA_ARGS__)
@@ -2629,7 +2729,7 @@ static ssize_t simple_read_from_buffer(void *to, size_t count, loff_t *ppos, con
 #undef psb_gem_display_unpin
 #pragma GCC diagnostic pop
 
-/* --- The locked, patched bodies ------------------------------------------ */
+/* --- The driver's own bodies --------------------------------------------- */
 
 /* The atomic helper the cursor's update_plane falls back to (below). */
 static int drm_atomic_helper_update_plane(struct drm_plane *plane, struct drm_crtc *crtc,
@@ -2863,6 +2963,44 @@ static u32 tnc_lvds_prepare(struct drm_encoder *encoder, const struct drm_displa
     return 0;
 }
 #include "oaktrail_lvds-c.current.inc"
+#define outb(value, port) event((port) == VGA_SR_INDEX ? "VGA index" : "VGA data", (value))
+#define inb(port) (event("VGA read", (port)), (u8)0)
+#include "cdv_device-c-defines.current.inc"
+#include "cdv_device-c.current.inc"
+#include "cdv_intel_crt-c.current.inc"
+#include "cdv_intel_display-c.current.inc"
+#include "cdv_intel_hdmi-c-defines.current.inc"
+/* The InfoFrames have their own test (test_cedarview.c); this sink gets none. */
+struct cdv_infoframe {
+    int unused;
+};
+struct cdv_hdmi;
+enum hdmi_quantization_range { HDMI_QUANTIZATION_RANGE_LIMITED = 1, HDMI_QUANTIZATION_RANGE_FULL };
+static enum hdmi_quantization_range cdv_hdmi_range(const struct cdv_hdmi *hdmi,
+                                                   const struct drm_display_mode *mode)
+{
+    (void)hdmi;
+    (void)mode;
+    return HDMI_QUANTIZATION_RANGE_FULL;
+}
+static void cdv_hdmi_build_infoframes(struct cdv_hdmi *hdmi, const struct drm_display_mode *mode,
+                                      enum hdmi_quantization_range range)
+{
+    (void)hdmi;
+    (void)mode;
+    (void)range;
+}
+static void cdv_hdmi_send_infoframes(struct drm_device *dev, const struct cdv_hdmi *hdmi)
+{
+    (void)dev;
+    (void)hdmi;
+}
+static void cdv_hdmi_stop_infoframes(struct drm_device *dev, const struct cdv_hdmi *hdmi)
+{
+    (void)dev;
+    (void)hdmi;
+}
+#include "cdv_intel_hdmi-c.current.inc"
 /* The SDVO device on its I2C bus (psb_intel_sdvo_write_cmd and
  * psb_intel_sdvo_read_response; the bus is not modelled): each command prints
  * with its argument bytes, and each answer is success with zero bytes but
@@ -2953,15 +3091,9 @@ static bool psb_intel_sdvo_read_response(struct psb_intel_sdvo *psb_intel_sdvo, 
         *(u8 *)response = sdvo_power;
     return true;
 }
-/* The property body's helpers: no HDMI sink (force_audio is not set here),
- * and the SDVO connector of a fixture connector (sdvo_property_checks), which
+/* The property body's SDVO connector: a fixture connector's (sdvo_property_checks), which
  * carries its gma part inline instead of being embedded in it. */
 #include "psb_intel_sdvo-c-defines.current.inc"
-static bool psb_intel_sdvo_detect_hdmi_audio(struct drm_connector *connector)
-{
-    (void)connector;
-    return false;
-}
 struct psb_intel_sdvo_connector;
 static struct psb_intel_sdvo_connector *
 to_psb_intel_sdvo_connector(struct drm_connector *connector);
@@ -3023,7 +3155,12 @@ static void drm_handle_vblank(struct drm_device *dev, unsigned int pipe)
 
 /* psb_device.c's psb_chip_ops: the panel on pipe B; the cursor is copied into
  * its own memory. */
-static const struct psb_ops chip_ops = {.lvds_mask = 1 << 1, .cursor_needs_phys = 1};
+static const struct psb_ops chip_ops = {.lvds_mask = 1 << 1,
+                                        .cursor_needs_phys = 1,
+                                        .update_wm = poulsback_display_psb_fifo,
+                                        PSB_CHIP_DATA};
+/* Oak Trail's CRTC functions below run gma_crtc_dpms, so they take its FIFO step too. */
+#define OAKTRAIL_MODEL_OPS .update_wm = poulsback_display_psb_fifo, OAKTRAIL_CHIP_DATA
 static struct drm_psb_private owner;
 static struct gma_crtc crtcs[2];
 static struct drm_plane planes[2], cursors[2];
@@ -3076,6 +3213,10 @@ static void sdvo_dpms(struct drm_encoder *encoder, int mode)
 static const struct drm_encoder_helper_funcs sdvo_funcs = {.dpms = sdvo_dpms};
 static struct gma_encoder lvds = {.type = INTEL_OUTPUT_LVDS};
 static struct gma_encoder vga_encoder = {.type = INTEL_OUTPUT_SDVO};
+static u32 drm_encoder_mask(const struct drm_encoder *encoder)
+{
+    return encoder == &lvds.base ? 1U << 0 : 1U << 1;
+}
 static struct drm_connector lvds_connector = {
     .name = "LVDS-1", .gma = {psb_intel_lvds_apply}, .attached = &lvds};
 static struct drm_connector vga_connector = {
@@ -5229,35 +5370,6 @@ static void atomic_late_pipe(const struct panel *panel)
  * the late owner's pipe, admitted, the owner kept) and lights the pipe again. In the first
  * round fbdev's hotplug relights the stopped late pipe too. Once the compositor's framebuffer is gone, the next legacy change finishes
  * the late owner. The console holds one scanout pin while it is shown, none after. */
-/* A late owner's regmap is checked as a console owner's is, before
- * any plane register is written: a map whose stride register is another one refuses the first
- * show (EXDEV) with nothing written, created or left. */
-static void atomic_late_regmap(const struct panel *panel)
-{
-    struct psb_offset map[2];
-    struct buffer front;
-    struct capture c, inner;
-    char *log, *hw;
-    int ret;
-    capture_begin(&c);
-    reset_device(panel);
-    memcpy(map, psb_regmap, sizeof(map));
-    map[1].stride = map[1].size;
-    owner.regmap = map;
-    typed_init(&front, &xrgb8888, 1280, 800, 0);
-    capture_begin(&inner);
-    ret = set_config(1, &front, &panel_mode, 0, 0);
-    log = capture_end(&inner);
-    hw = hardware_lines(log);
-    if (ret != -EXDEV || *hw || owner.poulsback_display_owners[1] || front.image.window ||
-        owner.poulsback_display_users)
-        fail("a late show under a wrong regmap was not refused with nothing done");
-    free(hw);
-    free(log);
-    owner.regmap = psb_regmap;
-    typed_free(&front);
-    free(capture_end(&c));
-}
 /* fbdev's restore as drm_client_modeset_commit_atomic makes it, one
  * commit over both CRTCs. Pipe A's console owner gets its console back (the return's store on
  * the running pipe), pipe B's late owner gets fbdev's console in the forced mode set; with the
@@ -8354,6 +8466,7 @@ static void atomic_foreign_plane_oaktrail(const struct panel *panel)
         u32 surf, linoff;
         bool lost;
     } rows[] = {{0, 0, false}, {pan, 0, true}, {0x100000, 0, true}, {0, 0x1000, true}};
+    static const struct psb_ops ops = {.lvds_mask = 1 << 1, OAKTRAIL_MODEL_OPS};
     struct buffer console, wide, front;
     struct drm_atomic_state s;
     struct capture c;
@@ -8363,6 +8476,7 @@ static void atomic_foreign_plane_oaktrail(const struct panel *panel)
     typed_init(&front, &xrgb8888, 1280, 800, 0);
     buffer_init(&wide, &xrgb8888, 1344, 832, MODEL_CONSOLE_OFFSET, false);
     model_mrst = true;
+    owner.ops = &ops;
     owner.regmap = oaktrail_regmap;
     if (set_config(1, &wide, &panel_mode, 64, 32) || *slot(DSPBSURF) != MODEL_CONSOLE_OFFSET ||
         *slot(DSPBLINOFF) != pan)
@@ -8430,16 +8544,34 @@ static void atomic_first_show_over_panned(const struct panel *panel)
     free(capture_end(&c));
 }
 
+/* Each chip's regmap names the plane and pipe registers that the typed path writes. */
+static void regmaps(void)
+{
+    const struct psb_offset *const maps[3] = {psb_regmap, oaktrail_regmap, cdv_regmap};
+    unsigned int chip, p;
+    for (chip = 0; chip < 3; chip++)
+        for (p = 0; p < 2; p++) {
+            const struct psb_offset *map = &maps[chip][p];
+            const u32 surface = p ? DSPBSURF : DSPASURF, linear = p ? DSPBBASE : DSPABASE;
+            if (map->cntr != (p ? DSPBCNTR : DSPACNTR) || map->base != (chip ? surface : linear) ||
+                map->surf != surface || map->linoff != (p ? DSPBLINOFF : DSPALINOFF) ||
+                map->stride != (p ? DSPBSTRIDE : DSPASTRIDE) ||
+                map->size != (p ? DSPBSIZE : DSPASIZE) || map->src != (p ? PIPEBSRC : PIPEASRC) ||
+                map->conf != (p ? PIPEBCONF : PIPEACONF))
+                fail("a chip's regmap names another register");
+        }
+}
+
 static void atomic_checks(void)
 {
     unsigned int i;
+    regmaps();
     for (i = 0; i < ARRAY_SIZE(panels); i++) {
         atomic_test_only(&panels[i]);
         atomic_first_show(&panels[i]);
         atomic_first_show_over_panned(&panels[i]);
         atomic_late_pipe(&panels[i]);
         atomic_late_vt(&panels[i]);
-        atomic_late_regmap(&panels[i]);
         atomic_late_shows(&panels[i]);
         atomic_late_two_pipes(&panels[i]);
         atomic_late_fbdev_both(&panels[i]);
@@ -8508,9 +8640,7 @@ static const struct drm_format_info *drm_get_format_info(struct drm_device *dev,
                                                       : NULL;
 }
 static void drm_helper_mode_fill_fb_struct(struct drm_device *dev, struct drm_framebuffer *fb,
-#if LINUX_SERIES >= 618
                                            const struct drm_format_info *info,
-#endif
                                            const struct drm_mode_fb_cmd2 *cmd)
 {
     fb->dev = dev;
@@ -8557,7 +8687,6 @@ static struct drm_property *drm_property_create_enum(struct drm_device *dev, u32
     created_enum_count = num_values;
     return &created_scaling;
 }
-#if LINUX_SERIES >= 703
 /* The object of the client's handle, which names it for one lookup only: another thread's
  * GEM_CLOSE can give the handle to another object at once. */
 static struct drm_gem_object *drm_gem_object_lookup(struct drm_file *file, u32 handle)
@@ -8585,12 +8714,14 @@ static bool poulsback_framebuffer_yuv(u32 format)
 {
     return format != DRM_FORMAT_XRGB8888 && format != DRM_FORMAT_XBGR8888;
 }
+#if LINUX_SERIES >= 703
 /* The planes' lists: XRGB8888 stands for the primary's, which has no XBGR8888. */
 static bool drm_any_plane_has_format(struct drm_device *dev, u32 format, u64 modifier)
 {
     (void)dev;
     return format == DRM_FORMAT_XRGB8888 && modifier == DRM_FORMAT_MOD_LINEAR;
 }
+#endif
 static struct drm_framebuffer *poulsback_framebuffer_create(struct drm_device *dev,
                                                             struct drm_gem_object *obj,
                                                             const struct drm_mode_fb_cmd2 *cmd)
@@ -8599,7 +8730,6 @@ static struct drm_framebuffer *poulsback_framebuffer_create(struct drm_device *d
     fail("a legacy framebuffer made a typed one");
     return NULL;
 }
-#endif
 #include "framebuffer-c.current.inc"
 
 /* The legacy ADDFB2 of CMD over OBJECT into FB. */
@@ -8607,7 +8737,6 @@ static int addfb(struct drm_framebuffer *fb, const struct drm_mode_fb_cmd2 *cmd,
                  struct drm_gem_object *object)
 {
     addfb_object = object;
-#if LINUX_SERIES >= 703
     int ret;
     addfb_refs = 0;
     struct drm_framebuffer *made =
@@ -8620,13 +8749,6 @@ static int addfb(struct drm_framebuffer *fb, const struct drm_mode_fb_cmd2 *cmd,
         kfree(made);
     }
     return ret;
-#elif LINUX_SERIES >= 618
-    addfb_refs = 1;
-    return psb_framebuffer_init(&owner.dev, fb, drm_get_format_info(&owner.dev, cmd), cmd, object);
-#else
-    addfb_refs = 1;
-    return psb_framebuffer_init(&owner.dev, fb, cmd, object);
-#endif
 }
 
 /* IGT kms_addfb_basic's refusals on a 1024x768 XRGB8888 dumb object of
@@ -8739,122 +8861,8 @@ static void legacy_checks(void)
     }
 }
 
-/* mmu.c on RAM registers and owned allocations. */
-struct rw_semaphore {
-    int initialized, held;
-};
-#include "mmu-h.current.inc"
-#include "psb_reg-h-defines.current.inc"
-static unsigned int mmu_refuse; /* this allocation, from 1, fails */
-static void *mmu_owned[4];
-static unsigned int mmu_allocations, mmu_frees;
-static u32 mmu_regs[0x1000 / 4];
-static void *mmu_alloc(size_t size)
+static void framebuffer_identity(void)
 {
-    void *p;
-    if (mmu_refuse && !--mmu_refuse)
-        return NULL;
-    p = malloc(size);
-    if (!p || mmu_allocations == ARRAY_SIZE(mmu_owned))
-        exit(2);
-    memset(p, 0xa5, size);
-    mmu_owned[mmu_allocations++] = p;
-    return p;
-}
-static void mmu_free(void *p)
-{
-    unsigned int i;
-    for (i = 0; i < mmu_allocations; i++)
-        if (mmu_owned[i] == p) {
-            printf("MMU free %u\n", i);
-            mmu_owned[i] = NULL;
-            mmu_frees++;
-            free(p);
-            return;
-        }
-    fail("MMU freed an unowned allocation");
-}
-static void init_rwsem(struct rw_semaphore *sem)
-{
-    sem->initialized = 1;
-    sem->held = 0;
-}
-static void down_write(struct rw_semaphore *sem)
-{
-    if (!sem->initialized || sem->held)
-        fail("MMU semaphore acquisition");
-    sem->held = 1;
-}
-static void up_write(struct rw_semaphore *sem)
-{
-    if (!sem->held)
-        fail("MMU semaphore release");
-    sem->held = 0;
-}
-#define down_read down_write
-#define up_read up_write
-static u32 mmu_read(u32 offset)
-{
-    printf("MMU R %04x %08x\n", offset, mmu_regs[offset / 4]);
-    return mmu_regs[offset / 4];
-}
-static void mmu_write(u32 value, u32 offset)
-{
-    printf("MMU W %04x %08x\n", offset, value);
-    mmu_regs[offset / 4] = value;
-}
-#define PSB_RSGX32(offset) ((void)dev_priv, mmu_read(offset))
-#define PSB_WSGX32(value, offset) ((void)dev_priv, mmu_write((value), (offset)))
-/* The directory's page: its bytes reach memory by the flush alone. */
-static u8 mmu_memory[PAGE_SIZE];
-#define GFP_DMA32 0
-static struct page *alloc_page(int flags)
-{
-    struct page *page = mmu_alloc(sizeof(*page));
-    if (page)
-        page->pfn = 0x34567;
-    return page;
-}
-static void *kmap_local_page(struct page *page)
-{
-    return page->bytes;
-}
-static void kunmap_local(void *p)
-{
-    (void)p;
-}
-static void clear_page(void *p)
-{
-    memset(p, 0, PAGE_SIZE);
-}
-static void clflush_cache_range(void *p, unsigned int size)
-{
-    memcpy(mmu_memory, p, size);
-}
-#undef kfree
-#define kfree(p) mmu_free(p)
-#define kmalloc(size, flags) mmu_alloc(size)
-#define __free_page(p) mmu_free(p)
-#define kmalloc_obj(object) kmalloc(sizeof(object), GFP_KERNEL)
-#include "mmu-c.current.inc"
-#undef kmalloc
-#undef kfree
-#define kfree(p) free(p)
-static void mmu_begin(const char *name)
-{
-    puts(name);
-    if (mmu_allocations != mmu_frees)
-        fail("MMU leaked an allocation");
-    mmu_allocations = mmu_frees = 0;
-    memset(mmu_regs, 0, sizeof(mmu_regs));
-    mmu_regs[0xc00 / 4] = 0x12340020;
-}
-static void run_mmu(void)
-{
-    struct psb_mmu_driver *driver;
-    struct psb_mmu_pd *pd;
-    unsigned int i;
-    int used;
     struct drm_framebuffer fb = {.funcs = &psb_fb_funcs};
     puts("framebuffer identity: null, legacy, typed, foreign, no funcs");
     if (psb_framebuffer_is_legacy(NULL) || !psb_framebuffer_is_legacy(&fb))
@@ -8871,32 +8879,6 @@ static void run_mmu(void)
     fb.funcs = NULL;
     if (psb_framebuffer_is_legacy(&fb))
         fail("missing framebuffer funcs");
-    for (i = 1; i <= 3; i++) {
-        mmu_begin("MMU driver, directory or page allocation refused");
-        mmu_refuse = i;
-        if (psb_mmu_driver_init(&owner.dev) || mmu_refuse)
-            fail("MMU allocation refusal");
-    }
-    for (used = 0; used < 2; used++) {
-        mmu_begin(used ? "MMU with a context set" : "MMU without a context set");
-        memset(mmu_memory, 0xa5, sizeof(mmu_memory));
-        driver = psb_mmu_driver_init(&owner.dev);
-        if (!driver)
-            exit(2);
-        if (driver->dev != &owner.dev || driver->sem.held || driver->bif_ctrl != 0x12340020)
-            fail("MMU initialized state");
-        for (i = 0; i < PAGE_SIZE; i++)
-            if (mmu_memory[i])
-                fail("MMU directory entry in memory not invalid");
-        pd = psb_mmu_get_default_pd(driver);
-        if (used) {
-            psb_mmu_set_pd_context(pd, 0);
-            if (pd->hw_context != 0 || mmu_regs[0xc84 / 4] != 0x34567000 || driver->sem.held)
-                fail("MMU context zero");
-        }
-        psb_mmu_driver_takedown(driver);
-    }
-    mmu_begin("MMU allocations released");
 }
 
 /* drm_vblank.c's scanout query (drm_crtc_vblank_helper_get_vblank_timestamp)
@@ -9725,7 +9707,7 @@ static int hdmi_set_config(struct buffer *front, const struct drm_display_mode *
 
 static void oaktrail_checks(void)
 {
-    static const struct psb_ops mrst_ops = {.lvds_mask = 1 << 0};
+    static const struct psb_ops mrst_ops = {.lvds_mask = 1 << 0, OAKTRAIL_MODEL_OPS};
     static const struct drm_encoder_helper_funcs oaktrail_lvds_funcs = {
         .mode_fixup = psb_intel_lvds_mode_fixup,
         .atomic_check = psb_intel_lvds_atomic_check,
@@ -10021,12 +10003,6 @@ static void oaktrail_checks(void)
      * on pipe B as on pipe A. */
     {
         struct buffer pan_fb;
-        unsigned int p;
-        for (p = 0; p < 2; p++)
-            if (oaktrail_regmap[p].base != oaktrail_regmap[p].surf ||
-                oaktrail_regmap[p].surf != (p ? DSPBSURF : DSPASURF) ||
-                oaktrail_regmap[p].linoff != (p ? DSPBLINOFF : DSPALINOFF))
-                fail("oaktrail regmap base is not the surface register");
         buffer_init(&pan_fb, &xrgb8888, 1280, 800, 0x01000000U, false);
         *slot(DSPALINOFF) = 0xdeadbeefU;
         if (set_config(0, &pan_fb, &panel_mode, 0, 0) != 0 || *slot(DSPALINOFF) != 0 ||
@@ -10202,7 +10178,8 @@ static void oaktrail_checks(void)
      * console in its own mode while the compositor runs, shows it back unturned in that mode,
      * and the compositor's relight and exit follow. */
     for (int pipe = 0; pipe < 2; pipe++) {
-        static const struct psb_ops weston_ops = {.lvds_mask = 1 << 0, .hdmi_mask = 1 << 1};
+        static const struct psb_ops weston_ops = {
+            .lvds_mask = 1 << 0, .hdmi_mask = 1 << 1, OAKTRAIL_MODEL_OPS};
         static const struct drm_encoder_helper_funcs weston_hdmi_funcs = {0};
         struct buffer console, small;
         struct drm_display_mode small_mode = user_mode(1024, 600);
@@ -10286,7 +10263,8 @@ static void oaktrail_checks(void)
      * then the surface in gma500's base; the store follows on the running pipe. fbdev's restore
      * puts its console there in a mode set, its exit stops the pipe, and nothing is left. */
     {
-        static const struct psb_ops hdmi_ops = {.lvds_mask = 1 << 0, .hdmi_mask = 1 << 1};
+        static const struct psb_ops hdmi_ops = {
+            .lvds_mask = 1 << 0, .hdmi_mask = 1 << 1, OAKTRAIL_MODEL_OPS};
         static const struct drm_encoder_helper_funcs hdmi_encoder_funcs = {0};
         struct drm_atomic_state s;
         struct buffer console, front;
@@ -10603,7 +10581,8 @@ static void oaktrail_checks(void)
  * physically (Poulsbo, cursor_needs_phys), its GTT offset otherwise (Oak
  * Trail's rule, modelled on pipe B by the chip ops alone). Each scenario runs
  * psb_intel_cursor_init itself: one cursor memory per CRTC. */
-static const struct psb_ops oaktrail_cursor_ops = {.lvds_mask = 1 << 1, .cursor_needs_phys = 0};
+static const struct psb_ops oaktrail_cursor_ops = {
+    .lvds_mask = 1 << 1, .update_wm = poulsback_display_psb_fifo, PSB_CHIP_DATA};
 
 static u32 cursor_base(unsigned int pipe)
 {
@@ -11664,7 +11643,7 @@ static void underrun_checks(void)
 
     /* Oak Trail's pipe enable clears it as Poulsbo's does; a DPMS on of a
      * pipe already running leaves it. */
-    static const struct psb_ops mrst_ops = {.lvds_mask = 1 << 0};
+    static const struct psb_ops mrst_ops = {.lvds_mask = 1 << 0, OAKTRAIL_MODEL_OPS};
     puts("=== FIFO underrun: oaktrail pipe enable");
     reset_device(&panels[0]);
     model_mrst = true;
@@ -11686,15 +11665,15 @@ static void underrun_checks(void)
 /* A primary plane is the lowest one, and only Oak Trail's pipe A turns: 0 or 180 degrees. */
 static void plane_property_checks(void)
 {
+    static const struct psb_ops chips[] = {{PSB_CHIP_DATA}, {OAKTRAIL_CHIP_DATA}, {TNC_CHIP_DATA}};
     static const struct {
-        bool mrst;
-        int pipe;
+        int chip, pipe;
         unsigned int turns;
-    } rows[] = {{false, 0, 0}, {false, 1, 0}, {true, 0, 1}, {true, 1, 0}};
+    } rows[] = {{0, 0, 0}, {0, 1, 0}, {1, 0, 1}, {1, 1, 0}, {2, 0, 0}, {2, 1, 0}};
     struct drm_plane plane = {.dev = &owner.dev};
     for (size_t i = 0; i < ARRAY_SIZE(rows); i++) {
         const struct plane_properties *got = &plane_properties;
-        model_mrst = rows[i].mrst;
+        owner.ops = &chips[rows[i].chip];
         plane_properties = (struct plane_properties){.zpos = 9};
         if (poulsback_display_psb_plane_init(&plane, rows[i].pipe) || got->zpos_calls != 1 ||
             got->zpos || got->rotation_calls != rows[i].turns)
@@ -11707,7 +11686,7 @@ static void plane_property_checks(void)
             fail("a primary plane without its properties");
         plane_property_error = 0;
     }
-    model_mrst = false;
+    owner.ops = &chip_ops;
 }
 
 /* A pipe's primary and cursor plane, the cursor topmost; whichever of the calls is refused, none
@@ -11737,9 +11716,11 @@ static void plane_creation_checks(void)
     if (planes_live)
         fail("a freed plane is live");
     /* HW-TNC-016: Tunnel Creek's primary offers no XRGB1555, and all that the others do beside it. */
+    static const struct psb_ops tnc_ops = {TNC_CHIP_DATA};
+    const struct psb_ops *ops = owner.ops;
     for (int tnc = 0; tnc < 2; tnc++) {
         unsigned int rest = 0, x1555 = 0;
-        model_tnc = tnc;
+        owner.ops = tnc ? &tnc_ops : ops;
         if (psb_intel_planes_create(&owner.dev, 1, &primary, &cursor)) {
             fail("a pipe's planes");
             continue;
@@ -11756,7 +11737,7 @@ static void plane_creation_checks(void)
         psb_intel_plane_free(cursor);
         psb_intel_plane_free(primary);
     }
-    model_tnc = false;
+    owner.ops = ops;
 }
 
 /* HW-OVL-007: the unload clears G_DEBUG bit 11 only where this driver found it
@@ -11769,8 +11750,8 @@ static void priority_checks(void)
     for (u32 found = 0; found <= PSB_G_DEBUG_DISPLAY_FIRST; found += PSB_G_DEBUG_DISPLAY_FIRST) {
         *slot(PSB_G_DEBUG) = 0x1000020f | found;
         owner.poulsback_display_priority_set = false;
-        poulsback_display_psb_fifo(dev);
-        poulsback_display_psb_fifo(dev);
+        poulsback_display_psb_fifo(dev, NULL);
+        poulsback_display_psb_fifo(dev, NULL);
         poulsback_display_psb_priority_fini(dev);
         if (*slot(PSB_G_DEBUG) != (0x1000020f | found))
             fail("unload left G_DEBUG other than the driver found it");
@@ -11840,21 +11821,23 @@ static void lvds_connector_checks(void)
 }
 
 /* The "scaling mode" lists exactly the modes the chip's panel has a path for: Full and Full aspect,
- * and Center on Oak Trail. Every listed value is one that the set takes: KWin sets the core's None
+ * and Center on Oak Trail and Tunnel Creek. Every listed value is one that the set takes: KWin sets the core's None
  * when it is listed, and leaves the panel off when the commit is refused. */
 static void scaling_property_checks(void)
 {
     static const struct drm_prop_enum_list want[] = {{DRM_MODE_SCALE_FULLSCREEN, "Full"},
                                                      {DRM_MODE_SCALE_ASPECT, "Full aspect"},
                                                      {DRM_MODE_SCALE_CENTER, "Center"}};
+    static const struct psb_ops chips[] = {{PSB_CHIP_DATA}, {OAKTRAIL_CHIP_DATA}, {TNC_CHIP_DATA}};
     puts("=== scaling mode property");
-    for (int chip = 0; chip < 2; chip++) {
-        const char *name = chip ? "oak trail" : "poulsbo";
+    for (int chip = 0; chip < 3; chip++) {
+        const char *name = chip == 2 ? "tunnel creek" : chip ? "oak trail" : "poulsbo";
         const int count = chip ? 3 : 2;
         struct drm_object_properties props = {1, {&created_scaling}, {DRM_MODE_SCALE_FULLSCREEN}};
         struct gma_connector_state state = {0};
         reset_device(&panels[0]);
         model_mrst = chip;
+        owner.ops = &chips[chip];
         created_enum = NULL;
         created_enum_count = 0;
         owner.dev.mode_config.scaling_mode_property = NULL;
@@ -12086,10 +12069,331 @@ static void tnc_sdvo_wake(void)
     sdvo_power = 0x11;
 }
 
-int main(void)
+/* --- Cedarview ------------------------------------------------------------ */
+
+/* Its writes come from Linux's gma500; no hardware has confirmed the sequence.
+ * What is checked beside the log: the PLL words make the mode's clock from the
+ * reference, a start that fails once is repeated, and one that fails twice
+ * leaves the pipe and its output off until the next mode set. */
+static bool cdv_clock_near(unsigned int pipe, int refclk, int target)
+{
+    static const int p2[] = {[SB_P2_10] = 10, [SB_P2_5] = 5, [SB_P2_14] = 14, [SB_P2_7] = 7};
+    u32 m = sideband[SB_M(pipe) / 4], n = sideband[SB_N_VCO(pipe) / 4],
+        p = sideband[SB_P(pipe) / 4];
+    long long dot = (long long)refclk * (GET_FIELD(m, SB_M_DIVIDER) + 2) /
+                    GET_FIELD(n, SB_N_DIVIDER) / GET_FIELD(p, SB_P1_DIVIDER) /
+                    p2[GET_FIELD(p, SB_P2_DIVIDER)];
+    printf("pipe %u clock %lld for %d\n", pipe, dot, target);
+    return dot > target - target / 50 && dot < target + target / 50;
+}
+
+static bool cdv_off(unsigned int pipe)
+{
+    return !((*slot(cdv_regmap[pipe].conf)) & PIPEACONF_ENABLE) &&
+           !((*slot(cdv_regmap[pipe].dpll)) & DPLL_VCO_ENABLE) && !crtcs[pipe].active;
+}
+
+static void cdv_reset(const struct drm_encoder_helper_funcs *output, struct cdv_hdmi *hdmi)
+{
+    static const struct psb_ops cdv_ops = {
+        .lvds_mask = 1 << 1, .hdmi_mask = 1 << 0, .update_wm = cdv_update_wm, CDV_CHIP_DATA};
+    unsigned int p;
+    reset_device(&panels[0]);
+    memset(sideband, 0, sizeof(sideband));
+    owner.ops = &cdv_ops;
+    owner.regmap = cdv_regmap;
+    owner.dplla_96mhz = !hdmi;
+    owner.lvds_use_ssc = true;
+    owner.lvds_ssc_freq = 100;
+    vga_encoder.base.helper_private = output;
+    vga_encoder.ddi_select = hdmi ? DDI1_SELECT : 0;
+    vga_encoder.dev_priv = hdmi;
+    for (p = 0; p < 2; p++) {
+        crtcs[p].clock_funcs = &cdv_clock_funcs;
+        crtcs[p].base.helper_private = &cdv_intel_helper_funcs;
+        crtcs[p].cursor_addr = cursor_memory.offset;
+    }
+}
+
+/* 1366x768 as a firmware sets it, then a pipe that is off, broken words and a clock out of range. */
+static void lit_panel(void)
+{
+    static const struct {
+        u32 conf, htotal, hsync, vtotal, vsync;
+        int clock;
+    } lit[] = {
+        {PIPEACONF_ENABLE, 1499U << 16 | 1365, 1435U << 16 | 1403, 799U << 16 | 767,
+         775U << 16 | 770, 72000},
+        {0, 1499U << 16 | 1365, 1435U << 16 | 1403, 799U << 16 | 767, 775U << 16 | 770, 0},
+        {PIPEACONF_ENABLE, 0, 0, 0, 0, 0},
+        {PIPEACONF_ENABLE, 1499U << 16 | 1365, 1300U << 16 | 1200, 799U << 16 | 767,
+         775U << 16 | 770, 0},
+        {PIPEACONF_ENABLE, 2199U << 16 | 1919, 2051U << 16 | 2007, 1124U << 16 | 1079,
+         1088U << 16 | 1083, 0},
+    };
+    for (size_t i = 0; i < sizeof(lit) / sizeof(lit[0]); i++) {
+        struct drm_display_mode *mode;
+        *slot(PIPEBCONF) = lit[i].conf;
+        *slot(HTOTAL_B) = lit[i].htotal, *slot(HSYNC_B) = lit[i].hsync;
+        *slot(VTOTAL_B) = lit[i].vtotal, *slot(VSYNC_B) = lit[i].vsync;
+        mode = cdv_lit_panel_mode(&owner.dev, &crtcs[1].base);
+        if (!mode != !lit[i].clock ||
+            (mode &&
+             (mode->clock != lit[i].clock || mode->hdisplay != 1366 || mode->htotal != 1500 ||
+              mode->hsync_start != 1404 || mode->hsync_end != 1436 || mode->vdisplay != 768 ||
+              mode->vtotal != 800 || mode->vsync_start != 771 || mode->vsync_end != 776)))
+            fail("cedarview: the firmware's panel mode was read wrong");
+        if (mode)
+            drm_mode_destroy(&owner.dev, mode);
+    }
+}
+
+/* PGETBL_CTL reads back without its enable bit. The first owner on the panel's pipe takes the
+ * plane as FB's mode set left it with the driver's own table, and with no other one. */
+static void owner_table(struct drm_framebuffer *fb)
+{
+    const u32 table = owner.gtt.gtt_phys_start;
+    const struct {
+        u32 live;
+        int ret;
+    } rows[] = {{table, 0},
+                {table | _PSB_PGETBL_ENABLED, 0},
+                {table - 0x40000, -ESTALE},
+                {0, -ESTALE},
+                {U32_MAX, -ESTALE}};
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        struct poulsback_display_owner o = {
+            .crtc = &crtcs[1].base, .pipe = 1, .legacy = fb, .mode = crtcs[1].base.mode};
+        if (poulsback_display_window_init(&o.window, &owner.dev, MODEL_EPOCH)) {
+            fail("cedarview: no window for the owner's test");
+            return;
+        }
+        *slot(PSB_PGETBL_CTL) = rows[i].live;
+        if (psb_owner_words(&o, false) != rows[i].ret)
+            fail("cedarview: the display page table's root was judged wrong");
+        poulsback_display_window_fini(&o.window);
+    }
+    *slot(PSB_PGETBL_CTL) = table;
+}
+
+/* The scaling modes on a tablet's panel: the fitter, the pipe's source, the timings and the border
+ * bit. Center leaves the fitter off and shrinks the timings, but keeps a side one pixel or line
+ * short of the panel's and scales then; the others keep the panel's. The driver only sets the border
+ * bit, so each row starts without it. */
+static void cedarview_scaling(void)
+{
+    static const struct drm_display_mode tablet = {.clock = 69300,
+                                                   .hdisplay = 1280,
+                                                   .hsync_start = 1328,
+                                                   .hsync_end = 1360,
+                                                   .htotal = 1408,
+                                                   .vdisplay = 800,
+                                                   .vsync_start = 804,
+                                                   .vsync_end = 811,
+                                                   .vtotal = 822};
+    static const struct {
+        int w, h, form;
+        u32 pfit, htotal, hblank, hsync, vtotal, vblank, vsync;
+    } rows[] = {
+        {1024, 768, DRM_MODE_SCALE_CENTER, 0x20000000, 0x057f03ff, 0x04ff047f, 0x04cf04af,
+         0x033502ff, 0x0325030f, 0x031e0317},
+        {1280, 720, DRM_MODE_SCALE_CENTER, 0x20000000, 0x057f04ff, 0x057f04ff, 0x054f052f,
+         0x033502cf, 0x030d02f7, 0x030602ff},
+        {640, 480, DRM_MODE_SCALE_CENTER, 0x20000000, 0x057f027f, 0x043f03bf, 0x040f03ef,
+         0x033501df, 0x0295027f, 0x028e0287},
+        {1279, 800, DRM_MODE_SCALE_CENTER, 0xa0000000, 0x057f04ff, 0x057f04ff, 0x054f052f,
+         0x0335031f, 0x0335031f, 0x032a0323},
+        {1280, 799, DRM_MODE_SCALE_CENTER, 0xa0000000, 0x057f04ff, 0x057f04ff, 0x054f052f,
+         0x0335031f, 0x0335031f, 0x032a0323},
+        {1279, 700, DRM_MODE_SCALE_CENTER, 0xa0000000, 0x057f04ff, 0x057f04ff, 0x054f052f,
+         0x033502bb, 0x030302ed, 0x02fc02f5},
+        {1024, 768, DRM_MODE_SCALE_ASPECT, 0xa8000000, 0x057f04ff, 0x057f04ff, 0x054f052f,
+         0x0335031f, 0x0335031f, 0x032a0323},
+        {1280, 720, DRM_MODE_SCALE_ASPECT, 0xac000000, 0x057f04ff, 0x057f04ff, 0x054f052f,
+         0x0335031f, 0x0335031f, 0x032a0323},
+        {640, 400, DRM_MODE_SCALE_ASPECT, 0xa0000000, 0x057f04ff, 0x057f04ff, 0x054f052f,
+         0x0335031f, 0x0335031f, 0x032a0323},
+        {640, 480, DRM_MODE_SCALE_FULLSCREEN, 0xa0000000, 0x057f04ff, 0x057f04ff, 0x054f052f,
+         0x0335031f, 0x0335031f, 0x032a0323},
+    };
+    struct drm_property *scaling = owner.dev.mode_config.scaling_mode_property;
+    struct buffer pictures[ARRAY_SIZE(rows)];
+
+    panel_mode = tablet;
+    drm_mode_set_crtcinfo(&panel_mode, 0);
+    created_enum_count = 0;
+    psb_create_scaling_property(&owner.dev);
+    if (created_enum_count != 3 || created_enum[2].type != DRM_MODE_SCALE_CENTER)
+        fail("cedarview: the panel does not list Center");
+    owner.dev.mode_config.scaling_mode_property = scaling;
+    for (size_t i = 0; i < ARRAY_SIZE(rows); i++) {
+        struct drm_display_mode mode = user_mode(rows[i].w, rows[i].h);
+        const bool border = (u16)rows[i].hblank != (u16)rows[i].htotal ||
+                            (u16)rows[i].vblank != (u16)rows[i].vtotal;
+        *slot(LVDS) &= ~LVDS_BORDER_EN;
+        psb_lvds_props.values[0] = (u64)rows[i].form;
+        buffer_init(&pictures[i], &xrgb8888, (u32)rows[i].w, (u32)rows[i].h, 0x01000000U, false);
+        if (set_config(1, &pictures[i], &mode, 0, 0) || *slot(PFIT_CONTROL) != rows[i].pfit ||
+            *slot(PIPEBSRC) != ((u32)(rows[i].w - 1) << 16 | (u32)(rows[i].h - 1)))
+            fail("cedarview: a scaling mode's fitter word or source");
+        if (*slot(HTOTAL_B) != rows[i].htotal || *slot(HBLANK_B) != rows[i].hblank ||
+            *slot(HSYNC_B) != rows[i].hsync || *slot(VTOTAL_B) != rows[i].vtotal ||
+            *slot(VBLANK_B) != rows[i].vblank || *slot(VSYNC_B) != rows[i].vsync)
+            fail("cedarview: a scaling mode's timings");
+        if (!!(*slot(LVDS) & LVDS_BORDER_EN) != border)
+            fail("cedarview: the border bit without a border, or a border without it");
+    }
+    psb_lvds_props.values[0] = DRM_MODE_SCALE_FULLSCREEN;
+}
+
+static void cedarview_checks(void)
+{
+    static const struct drm_encoder_helper_funcs crt = {
+        .dpms = cdv_intel_crt_dpms,
+        .prepare = gma_encoder_prepare,
+        .commit = gma_encoder_commit,
+        .mode_set = cdv_intel_crt_mode_set,
+    };
+    static const struct drm_encoder_helper_funcs port = {
+        .dpms = cdv_hdmi_dpms,
+        .prepare = gma_encoder_prepare,
+        .commit = gma_encoder_commit,
+        .mode_set = cdv_hdmi_mode_set,
+    };
+    struct cdv_hdmi hdmi = {.reg = SDVOC, .sink = true, .audio = true};
+    struct drm_display_mode small = user_mode(800, 600);
+    struct buffer front, scaled, second;
+    struct capture silent;
+
+    model_cdv = true;
+    buffer_init(&front, &xrgb8888, 1280, 800, 0x00800000U, false);
+    buffer_init(&scaled, &xrgb8888, 800, 600, 0x01000000U, false);
+    buffer_init(&second, &xrgb8888, 1280, 800, 0x01800000U, false);
+
+    puts("=== the firmware's self-refresh and console plane off");
+    cdv_reset(&crt, NULL);
+    *slot(FW_BLC_SELF) = FW_BLC_SELF_EN;
+    *slot(0x30000) = 0x1000; /* OVADD: any write would load the overlay's registers */
+    cdv_firmware_off(&owner.dev);
+    if (*slot(FW_BLC_SELF) || *slot(VGACNTRL) != VGA_DISP_DISABLE)
+        fail("cedarview: the firmware's self-refresh or console plane stayed on");
+    if (*slot(0x30000) != 0x1000)
+        fail("cedarview: the overlay's address was written");
+
+    puts("=== the panel's pipe and PLL as the firmware left them");
+    cdv_reset(&crt, NULL);
+    cdv_lit_panel_report(&owner.dev);
+
+    puts("=== the panel's mode as the firmware left it");
+    cdv_reset(&crt, NULL);
+    lit_panel();
+    /* A 24-bit panel is not dithered; the 18-bit one below is, by the port and not by the fitter. */
+    cdv_reset(&crt, NULL);
+    *slot(LVDS) = LVDS_A3_POWER_UP;
+    capture_begin(&silent);
+    if (set_config(1, &front, &panel_mode, 0, 0) || *slot(PIPEBCONF) & PIPE_6BPC ||
+        *slot(LVDS) & MRST_PANEL_8TO6_DITHER_ENABLE)
+        fail("cedarview: a 24-bit panel's depth");
+    free(capture_end(&silent));
+    puts("=== the panel on pipe B, native, then scaled");
+    cdv_reset(&crt, NULL);
+    owner.lvds_dither = true;
+    if (set_config(1, &front, &panel_mode, 0, 0) || !(*slot(PIPEBCONF) & PIPEACONF_PIPE_STATE) ||
+        !cdv_clock_near(1, 100000, panel_mode.clock) || *slot(DSPBSURF) != front.object.offset ||
+        !(*slot(DSPBCNTR) & DISPLAY_PLANE_ENABLE) || !(*slot(PP_CONTROL) & POWER_TARGET_ON) ||
+        !(*slot(PIPEBCONF) & PIPE_6BPC) || !(*slot(LVDS) & MRST_PANEL_8TO6_DITHER_ENABLE))
+        fail("cedarview: the panel's mode set did not show its framebuffer");
+    capture_begin(&silent);
+    owner_table(&front.fb);
+    free(capture_end(&silent));
+    if (set_config(1, &scaled, &small, 0, 0) ||
+        *slot(PFIT_CONTROL) != (PFIT_ENABLE | 1U << PFIT_PIPE_SHIFT) ||
+        *slot(PIPEBSRC) != (799U << 16 | 599U))
+        fail("cedarview: the panel's fitter does not scale on pipe B");
+    puts("=== the panel's DPMS off and on: a mode set");
+    connector_dpms(DRM_MODE_DPMS_OFF);
+    if (!cdv_off(1) || *slot(PP_CONTROL) & POWER_TARGET_ON)
+        fail("cedarview: DPMS off left the panel's pipe on");
+    connector_dpms(DRM_MODE_DPMS_ON);
+    if (cdv_off(1) || !(*slot(PP_CONTROL) & POWER_TARGET_ON))
+        fail("cedarview: DPMS on did not light the panel");
+    puts("=== VGA on pipe A beside it");
+    if (set_config_vga(&front) || !cdv_clock_near(0, 96000, panel_mode.clock) ||
+        !(*slot(ADPA) & ADPA_DAC_ENABLE) || *slot(DSPFW3) != 0x24000000U ||
+        *slot(PFIT_CONTROL) != (PFIT_ENABLE | 1U << PFIT_PIPE_SHIFT))
+        fail("cedarview: VGA beside the panel");
+    puts("=== the panel off, VGA stays");
+    if (set_config(1, NULL, NULL, 0, 0) || !cdv_off(1) || cdv_off(0) ||
+        *slot(DSPFW3) != 0x36000000U)
+        fail("cedarview: the panel's disable");
+
+    puts("=== HDMI on pipe A from the second port, 27 MHz reference");
+    cdv_reset(&port, &hdmi);
+    if (set_config_vga(&front) || !cdv_clock_near(0, 27000, panel_mode.clock) ||
+        !(*slot(SDVOC) & HDMIB_PORT_EN) ||
+        sideband[PSB_LANE2 / 4] != (LANE_PLL_ENABLE | LANE_PLL_PIPE(0)) ||
+        sideband[PSB_LANE0 / 4] || sideband[SB_ALT_REF(0) / 4] != 0x10100300U ||
+        sideband[SB_REF_AMP(0) / 4] != 0x1ffb0010U || sideband[SB_ALT_REF(1) / 4])
+        fail("cedarview: HDMI on the second port");
+
+    puts("=== a clock above the panel's PLL");
+    cdv_reset(&crt, NULL);
+    panel_mode.clock = 400000;
+    if (set_config(1, &front, &panel_mode, 0, 0) != -EINVAL || crtcs[1].programmed)
+        fail("cedarview: a mode that the PLL cannot make was not refused");
+
+    puts("=== one lost lock and one lost pipe start: tried again");
+    cdv_reset(&crt, NULL);
+    model_no_lock = 1;
+    if (set_config(1, &front, &panel_mode, 0, 0) || cdv_off(1) || crtcs[1].mode_failed)
+        fail("cedarview: a lost lock was not tried again");
+    model_no_start = 1;
+    if (set_config_vga(&second) || cdv_off(0) || crtcs[0].mode_failed)
+        fail("cedarview: a lost pipe start was not tried again");
+    puts("=== a lock but no state bit twice: the pipe and the panel are on");
+    cdv_reset(&crt, NULL);
+    model_no_start = 2;
+    if (set_config(1, &front, &panel_mode, 0, 0) || crtcs[1].mode_failed || model_no_start ||
+        !(*slot(PIPEBCONF) & PIPEACONF_ENABLE) || !(*slot(DPLL_B) & DPLL_VCO_ENABLE) ||
+        *slot(DSPARB) != 0x3f3eU || !(*slot(PP_CONTROL) & POWER_TARGET_ON))
+        fail("cedarview: a pipe with a locked clock was turned off");
+    puts("=== no lock twice: the pipe and the panel stay off");
+    cdv_reset(&crt, NULL);
+    model_no_lock = 2;
+    set_config(1, &front, &panel_mode, 0, 0);
+    if (!crtcs[1].mode_failed || !cdv_off(1) || *slot(PP_CONTROL) & POWER_TARGET_ON)
+        fail("cedarview: a pipe without a clock was turned on");
+    puts("=== and the next DPMS on is a mode set");
+    connector_dpms(DRM_MODE_DPMS_OFF);
+    connector_dpms(DRM_MODE_DPMS_ON);
+    if (crtcs[1].mode_failed || cdv_off(1) || !(*slot(PP_CONTROL) & POWER_TARGET_ON))
+        fail("cedarview: DPMS on after a failed mode set did not light the panel");
+    puts("=== VGA without a lock beside the panel: the panel keeps its watermarks");
+    model_no_lock = 2;
+    set_config_vga(&second);
+    if (!crtcs[0].mode_failed || !cdv_off(0) || cdv_off(1) || *slot(DSPFW3) != 0x36000000U ||
+        *slot(0x70070) != 0x08030202U || *slot(0x70074) != 0x00040330U)
+        fail("cedarview: a failed mode set took the other pipe's watermarks");
+    puts("=== the FIFO words in debugfs");
+    psb_display_show_fifo(&(struct seq_file){&owner.dev}, &owner.dev);
+
+    cdv_reset(&crt, NULL);
+    capture_begin(&silent);
+    cedarview_scaling();
+    free(capture_end(&silent));
+}
+
+int main(int argc, char **argv)
 {
     tnc_sdvo_divisors();
     unsigned int i;
+    if (argc == 2 && !strcmp(argv[1], "cedarview")) {
+        puts("=== UNVERIFIED ON HARDWARE: what the code writes, after Linux's gma500");
+        cedarview_checks();
+        if (failures)
+            fprintf(stderr, "%u failures\n", failures);
+        return failures != 0;
+    }
     for (i = 0; i < sizeof(panels) / sizeof(panels[0]); i++)
         run_panel(&panels[i]);
     for (i = 0; i < sizeof(panels) / sizeof(panels[0]); i++)
@@ -12364,7 +12668,7 @@ int main(void)
     puts("=== typed pipe B beside a VGA mode set end");
     legacy_checks();
     flush_palette();
-    run_mmu();
+    framebuffer_identity();
     scanout_checks();
     puts("=== drain absent pipes");
     owner.pipe_to_crtc_mapping[0] = NULL;

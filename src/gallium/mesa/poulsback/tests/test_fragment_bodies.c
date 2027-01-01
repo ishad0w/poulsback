@@ -178,6 +178,11 @@ enum program {
     TABLE, /* a texel x an element of a constant array at a uniform index */
     WORK,  /* a texel x the product of two uniform colours, its alpha x the sum of their reds */
     GLOW,  /* TINT plus the sum of two uniforms */
+    SIDES, /* a texel x COL0 + COL1 */
+    THREE, /* the same + BFC0 */
+    EDGE,  /* a texel's colour, half of COL0's alpha */
+    POINT, /* a texel at the point's own coordinate x COL0 */
+    SPOTS, /* the same + COL1 */
     SIZED  /* a texel x the product of a uniform colour and the texture's width */
 };
 static nir_def *texel(nir_builder *b, nir_def *uv, unsigned unit)
@@ -205,8 +210,11 @@ static struct poulsback_fragment *try_create(enum program program, const char **
 {
     static const nir_shader_compiler_options options = {0};
     nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "bodies");
-    nir_def *zero = nir_imm_int(&b, 0), *uv = varying(&b, 2, VARYING_SLOT_TEX0), *out;
-    nir_def *colour = program == COL0 || program == LIT ? varying(&b, 4, VARYING_SLOT_COL0)
+    const bool own = program == POINT || program == SPOTS;
+    nir_def *zero = nir_imm_int(&b, 0);
+    nir_def *uv = varying(&b, 2, own ? VARYING_SLOT_PNTC : VARYING_SLOT_TEX0), *out;
+    nir_def *colour = program == COL0 || program == LIT || (program >= SIDES && program <= SPOTS)
+                          ? varying(&b, 4, VARYING_SLOT_COL0)
                       : program == BYTES || program == BYTES_LIT || program == WEIGHTED
                           ? varying(&b, 4, VARYING_SLOT_VAR0)
                           : nir_load_uniform(&b, 4, 32, zero, .base = 4, .range = 4,
@@ -249,6 +257,16 @@ static struct poulsback_fragment *try_create(enum program program, const char **
         out = nir_vector_insert_imm(&b, out, nir_fmul_imm(&b, alpha, 0.3), 3);
         break;
     }
+    case SIDES:
+    case THREE:
+    case SPOTS:
+        out = nir_fadd(&b, nir_fmul(&b, t0, colour), varying(&b, 4, VARYING_SLOT_COL1));
+        if (program == THREE)
+            out = nir_fadd(&b, out, varying(&b, 4, VARYING_SLOT_BFC0));
+        break;
+    case EDGE:
+        out = nir_vector_insert_imm(&b, t0, nir_fmul_imm(&b, nir_channel(&b, colour, 3), 0.5), 3);
+        break;
     case COLUMN:
         out = nir_fmul(&b, t0,
                        nir_fmul_imm(&b, nir_channel(&b, nir_load_frag_coord(&b), 0), 1.0 / 1024.0));
@@ -296,7 +314,7 @@ static struct poulsback_fragment *try_create(enum program program, const char **
                      .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
     b.shader->info.io_lowered = true;
     nir_validate_shader(b.shader, "bodies");
-    struct poulsback_fragment *f = poulsback_fragment_create(b.shader, why);
+    struct poulsback_fragment *f = poulsback_fragment_create(SGX_USE_SGX535, b.shader, why);
     ralloc_free(b.shader);
     return f;
 }
@@ -347,8 +365,11 @@ static const struct poulsback_fragment_state *state(struct draw *d, unsigned epi
     struct poulsback_fragment_state *s = &d->state;
     memset(d, 0, sizeof(*d));
     memcpy(d->cb + 4, colours[colour], sizeof(colours[colour]));
-    d->texture = (struct poulsback_fragment_texture){
-        .words = {0x11221122u, 0x22332233u, 0x33443344u}, .width = 32, .height = 32, .handle = 77};
+    d->texture =
+        (struct poulsback_fragment_texture){.words = {{0x11221122u, 0x22332233u, 0x33443344u}},
+                                            .width = 32,
+                                            .height = 32,
+                                            .handle = 77};
     d->reordered = d->texture;
     memcpy(d->reordered.form.swizzle, (const uint8_t[4]){3, 2, 1, 4}, 4); /* B G R A */
     *s = (struct poulsback_fragment_state){
@@ -487,9 +508,7 @@ static bool linked_same(const struct sgx535_fs_variant *a, const struct sgx535_f
                 a->no_color == b->no_color && a->stencil_pt == b->stencil_pt &&
                 !memcmp(a->words, b->words, a->instruction_count * 8u);
     for (uint32_t i = 0; same && i < a->iteration_count; i++)
-        same = a->iteration[i].douti == b->iteration[i].douti &&
-               a->iteration[i].texture == b->iteration[i].texture &&
-               a->iteration[i].sampler == b->iteration[i].sampler;
+        same = !memcmp(&a->iteration[i], &b->iteration[i], sizeof(a->iteration[i]));
     for (uint32_t c = 0; same && c < a->constant_count; c++)
         same = a->constant[c].kind == b->constant[c].kind &&
                a->constant[c].value == b->constant[c].value;
@@ -675,6 +694,107 @@ static void refused_body(void)
     puts("refused body: no form asked for");
 }
 
+/* On SGX545 a discard or alpha test of a line or point feeds back the depth it has, a triangle's
+ * takes pass type 4. The faces of one polygon share their program, so they are of one kind. The
+ * counters leave such a program out: under a query an object of the same kind counts for it. */
+static void visibility_of_lines(void)
+{
+    for (unsigned n = 0; n < 2u * 2u * 4u * (SGX535_ISP_POINTTRI + 1u); n++) {
+        const unsigned kills = n & 1u, query = n >> 1 & 1u, test = n >> 2 & 3u, object = n >> 4;
+        struct poulsback_fragment *f = create(kills ? KILL : REPLACE);
+        struct poulsback_frame_fragment count;
+        struct draw d;
+        const char *why = NULL;
+        const bool visible = kills || test & 1u, back = test & 2u,
+                   line = object != SGX535_ISP_TRIANGLES;
+        /* a polygon's edges or corners: the frame has no words for them yet */
+        const bool edges = object >= SGX535_ISP_LINETRI;
+        const char *const refused = !visible || !line ? NULL
+                                    : back            ? "one face filled"
+                                    : edges           ? "with a polygon mode"
+                                                      : NULL;
+        f->ir.key.core = SGX_USE_SGX545;
+        state(&d, test & 1u ? ALPHA_TEST : BGRA8, 0);
+        d.state.isp.object = (uint8_t)object;
+        d.state.isp.back_own = back; /* a filled back face */
+        d.state.isp.vistest = (uint8_t)query;
+        const struct poulsback_frame_fragment *drawn = poulsback_fragment_draw(f, &d.state, &why);
+        CHECK(!drawn == !!refused);
+        if (drawn) {
+            CHECK(f->last_variant->pass_type == (!visible ? 0 : line ? 5 : 4));
+            /* bit 3 of ISPB: the object counts */
+            CHECK((drawn->isp[1] >> 3 & 1u) == (query && !visible));
+            CHECK(poulsback_fragment_count(f, &count) == (query && visible));
+            CHECK(!(query && visible) ||
+                  (count.isp[1] >> 3 & 1u && (count.isp[0] >> 15 & 15u) == object));
+        } else {
+            CHECK(strstr(why, refused));
+        }
+        destroy(f);
+    }
+    puts("SGX545: a visibility test on lines and points feeds back their depth, counted apart");
+}
+
+/* On SGX545 GL_FLAT takes the colours as bytes through V0 and V1, two at most, whether the state
+ * clamps vertex colours (desktop GL) or not (OpenGL ES 1). A colour of an alpha that nothing reads
+ * keeps its place in the vertices without being iterated. A point's stay as in a smooth draw, and
+ * its own coordinate has the first slot, so that no flat colour fits beside it. */
+static void flat_colours(void)
+{
+    static const struct {
+        enum program program;
+        unsigned state;
+        bool flat;
+        unsigned base, read; /* 0, 0 of a flat draw of no sprite: refused */
+        uint8_t object;
+    } rows[] = {{COL0, RGB8, true, 1, 1},
+                {COL0, UNCLAMPED, true, 1, 1},
+                {SIDES, RGB8, true, 2, 2},
+                {SIDES, UNCLAMPED, true, 2, 2},
+                {EDGE, RGB8, true, 1, 0},
+                {EDGE, UNCLAMPED, true, 1, 0},
+                {EDGE, BGRA8, true, 1, 1},
+                {THREE, RGB8, true, 0, 0},
+                {THREE, UNCLAMPED, true, 0, 0},
+                {SIDES, BGRA8, false, 0, 0},
+                {SIDES, UNCLAMPED, false, 0, 0},
+                {THREE, RGB8, true, 0, 0, SGX535_ISP_SPRITES},
+                {POINT, RGB8, true, 0, 0, SGX535_ISP_SPRITE01UV},
+                {SPOTS, RGB8, true, 0, 0, SGX535_ISP_SPRITE01UV},
+                {POINT, RGB8, true, 0, 0},
+                {SPOTS, RGB8, true, 0, 0, SGX535_ISP_LINES},
+                {SPOTS, RGB8, false, 0, 0}};
+    for (unsigned r = 0; r < ARRAY_SIZE(rows); r++) {
+        struct poulsback_fragment *f = create(rows[r].program);
+        struct draw d;
+        const char *why = NULL;
+        f->ir.key.core = SGX_USE_SGX545;
+        state(&d, rows[r].state, 0);
+        const bool flat = rows[r].flat && (rows[r].object == SGX535_ISP_TRIANGLES ||
+                                           rows[r].object == SGX535_ISP_LINES);
+        d.state.flat = rows[r].flat;
+        d.state.isp.object = rows[r].object;
+        const struct poulsback_frame_fragment *drawn = poulsback_fragment_draw(f, &d.state, &why);
+        CHECK(!drawn == (flat && !rows[r].base));
+        if (!drawn) {
+            CHECK(strstr(why, "a third flat colour"));
+        } else {
+            unsigned colours = 0;
+            for (uint32_t i = 0; i < f->last_variant->iteration_count; i++) {
+                const struct sgx535_fs_iteration *it = &f->last_variant->iteration[i];
+                if (it->varying == SGX535_FS_NO_VARYING || it->source > SGX535_FS_FROM_PACKED_V1)
+                    continue;
+                CHECK(it->source == SGX535_FS_FROM_PACKED_V0 + it->varying && it->dwords == 1);
+                CHECK(flat && it->interp == SGX535_FS_FLAT);
+                colours++;
+            }
+            CHECK(colours == rows[r].read && drawn->base == rows[r].base);
+        }
+        destroy(f);
+    }
+    puts("SGX545: flat colours, two at most");
+}
+
 /* A new body and a new variant take the slot not drawn with for longest: here the second filled,
  * after the first has been drawn with again. */
 static void oldest_slot(void)
@@ -825,7 +945,7 @@ static void changed_words(void)
             if (turn % 4)
                 d.cb[4 + turn % 3] = 0.5f + 0.03125f * (float)turn;
             if (turn % 3 == 0 || turn % 4 == 0)
-                d.texture.words[turn % 2] += 16u, d.texture.handle++;
+                d.texture.words.word[turn % 2] += 16u, d.texture.handle++;
             CHECK(poulsback_fragment_draw(f, &d.state, &why) == drawn && !why);
             const unsigned generation = drawn->generation;
             CHECK(generation != before && (frames == made) == !POULSBACK_SELFCHECK);
@@ -958,6 +1078,8 @@ int main(void)
     refused_forms();
     without_memory();
     refused_body();
+    visibility_of_lines();
+    flat_colours();
     evicted_form();
     oldest_slot();
     work_on_uniforms();

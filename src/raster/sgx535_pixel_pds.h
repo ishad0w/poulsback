@@ -7,6 +7,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "sgx_texture_words.h"
+
 /* The pixel PDS program of a fragment program variant
  * (docs/hardware/3d.md#pixel-pds-and-isp-words): its data, one MOVS per output, then HALT.
  *
@@ -29,6 +31,11 @@
 #define SGX535_PIXEL_PDS_MAX_TEMPS 96u
 #define SGX535_PIXEL_PDS_MAX_WORDS 160u
 
+struct sgx535_fs_iteration;
+/* The DOUTI word of an iteration, without the last issue's marks, which the program's builder adds.
+ * COLOR: a colour-class iteration, the only one FLATSHADE acts on; a packed colour is never one. */
+uint32_t sgx535_pixel_pds_douti(const struct sgx535_fs_iteration *iteration, bool color);
+
 struct sgx535_pixel_pds_request {
     /* The code address's fields (sgx535_pds_use_link_project): bank, entry
      * high and low, the task's other bits 0 */
@@ -36,13 +43,12 @@ struct sgx535_pixel_pds_request {
     uint32_t temps;  /* temporaries the program uses */
     uint32_t phase2; /* 0, or the instruction where phase 2 starts (even) */
     uint32_t iteration_count;
-    uint32_t iteration[SGX535_PIXEL_PDS_MAX_ITERATIONS]; /* DOUTI words */
-    /* bit k: iteration k is a non-dependent texture read, its DOUTI followed
-     * by a DOUTT of TEXTURE[k] (DOUTT0-2; EMGD's texture draws): the
-     * last such DOUTI marked TEXLASTISSUE (11), DOUTU0 waiting for the
-     * texture (20) */
+    uint32_t iteration[SGX535_PIXEL_PDS_MAX_ITERATIONS]; /* sgx535_pixel_pds_douti() */
+    /* bit k: iteration k is a non-dependent texture read, its DOUTI followed by a DOUTT of
+     * TEXTURE[k] (its first three words, the fourth is 0): the last such DOUTI marked TEXLASTISSUE
+     * (11), DOUTU0 waiting for the texture (20) */
     uint32_t texture_mask;
-    uint32_t texture[SGX535_PIXEL_PDS_MAX_ITERATIONS][3];
+    struct sgx_texture_words texture[SGX535_PIXEL_PDS_MAX_ITERATIONS];
     uint32_t per_instance; /* 0/1: each pixel branches by itself (per-pixel flow) */
 };
 

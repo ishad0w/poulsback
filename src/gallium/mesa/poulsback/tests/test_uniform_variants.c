@@ -82,16 +82,19 @@ void __wrap_poulsback_metrics_loop_truncated(const char *name)
 }
 /* the next program or variant is refused as it is made */
 static const char *refuse;
-struct poulsback_fragment *__real_poulsback_fragment_create(const nir_shader *, const char **);
+struct poulsback_fragment *__real_poulsback_fragment_create(enum sgx_use_core core,
+                                                            const nir_shader *, const char **);
 static struct poulsback_context *context;
 /* the first program made since this was NULL */
 static const struct poulsback_fragment *first_made;
-struct poulsback_fragment *__wrap_poulsback_fragment_create(const nir_shader *, const char **);
-struct poulsback_fragment *__wrap_poulsback_fragment_create(const nir_shader *nir, const char **why)
+struct poulsback_fragment *__wrap_poulsback_fragment_create(enum sgx_use_core core,
+                                                            const nir_shader *, const char **);
+struct poulsback_fragment *__wrap_poulsback_fragment_create(enum sgx_use_core core,
+                                                            const nir_shader *nir, const char **why)
 {
     count.made++;
     if (!refuse) {
-        struct poulsback_fragment *f = __real_poulsback_fragment_create(nir, why);
+        struct poulsback_fragment *f = __real_poulsback_fragment_create(core, nir, why);
         first_made = first_made ? first_made : f;
         return f;
     }
@@ -115,11 +118,14 @@ void __wrap_poulsback_fragment_destroy(struct poulsback_fragment *f)
             roomy_alive[k] = NULL;
     __real_poulsback_fragment_destroy(f);
 }
-struct poulsback_fragment *__real_poulsback_fragment_create_reserved(const nir_shader *, uint32_t,
+struct poulsback_fragment *__real_poulsback_fragment_create_reserved(enum sgx_use_core core,
+                                                                     const nir_shader *, uint32_t,
                                                                      const char **);
-struct poulsback_fragment *__wrap_poulsback_fragment_create_reserved(const nir_shader *, uint32_t,
+struct poulsback_fragment *__wrap_poulsback_fragment_create_reserved(enum sgx_use_core core,
+                                                                     const nir_shader *, uint32_t,
                                                                      const char **);
-struct poulsback_fragment *__wrap_poulsback_fragment_create_reserved(const nir_shader *nir,
+struct poulsback_fragment *__wrap_poulsback_fragment_create_reserved(enum sgx_use_core core,
+                                                                     const nir_shader *nir,
                                                                      uint32_t reserved,
                                                                      const char **why)
 {
@@ -128,7 +134,8 @@ struct poulsback_fragment *__wrap_poulsback_fragment_create_reserved(const nir_s
         *why = "memory";
         return NULL;
     }
-    struct poulsback_fragment *f = __real_poulsback_fragment_create_reserved(nir, reserved, why);
+    struct poulsback_fragment *f =
+        __real_poulsback_fragment_create_reserved(core, nir, reserved, why);
     CHECK(count.roomy < ARRAY_SIZE(roomy_alive));
     roomy_variant[count.roomy] = nir != context->bound[FS]->u.fs.nir;
     roomy_alive[count.roomy++] = f;

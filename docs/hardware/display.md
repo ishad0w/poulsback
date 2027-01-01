@@ -3,8 +3,10 @@
 A display pipe supplies timing; its planes fetch images for that timing.
 This chapter explains the Poulsbo and Oak Trail panel, scanout, overlay
 and external-output contracts; where Tunnel Creek differs is under
-[Tunnel Creek](platforms.md#tunnel-creek). [Kernel display](../internals/kernel/display.md)
-owns the driver's commits, modeset admission and buffer custody.
+[Tunnel Creek](platforms.md#tunnel-creek), Cedar Trail's display under
+[Cedarview](../internals/kernel/display.md#cedarview).
+[Kernel display](../internals/kernel/display.md) owns the driver's commits, modeset admission and
+buffer custody.
 
 <a id="panel-descriptions"></a>
 
@@ -56,6 +58,9 @@ The kernel timestamps IRQ delivery. Individual intervals include IRQ jitter.
 
 Cursor position is sign-magnitude. The 64×64 ARGB cursor and gamma palette
 use their display-plane interfaces.
+
+The driver takes a framebuffer of at most 4096 pixels a side, on every
+chip ([HW-DISP-007](../re/register.md#hw-disp-007)). A mode is bounded by its pipe and output instead.
 
 On Poulsbo, clearing bit 31 of `DSPxCNTR` and writing the plane base
 again arms plane disable at the next vblank. Setting the bit and rewriting
@@ -430,7 +435,7 @@ single-pipe DPMS having run first.
 Each Oak Trail DPMS also sets bits `0xc040` of `DSPCHICKENBIT` after these words, keeping the
 others.
 
-The matched Oak Trail sources and the project's [display setup](../../kernel/linux/6.1/gma500.patch)
+The matched Oak Trail sources and the project's [display setup](../../kernel/gma500/oaktrail_crtc.c)
 carry those panel and dual-pipe cases.
 
 Using stock gma500's single-pipe split on the Q550/C, NV12 overlay

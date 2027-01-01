@@ -10,9 +10,11 @@
 #include <linux/types.h>
 
 struct page;
+struct poulsback_gpu;
 struct poulsback_vm;
 
-struct poulsback_vm *poulsback_vm_create(void);
+/* A space for this core: its layout and code windows and, with a 2D core, the scratch page. */
+struct poulsback_vm *poulsback_vm_create(const struct poulsback_gpu *gpu);
 /* References: the file's, put at close, and each job's and scene's. The VM goes with the last put,
  * when every mapping must be gone; a held VM (below) never goes. */
 struct poulsback_vm *poulsback_vm_get(struct poulsback_vm *vm);
@@ -55,8 +57,20 @@ bool poulsback_vm_held(const struct poulsback_vm *vm);
 /* What held spaces kept; counts both kinds of hold. */
 void poulsback_vm_kept(u32 *maps, u64 *bytes, u32 *spaces);
 
-/* The space's serial: unique per boot, never 0 (the engine's DPM owner). */
-u64 poulsback_vm_serial(const struct poulsback_vm *vm);
+/* The space's own links of the parameter memory's free list, one word for each page of the pool, and
+ * the PTEs that map them. WHOLE: every page is in LIST, its first page | its last << 16, with
+ * PREVIOUS before the last; never while the list is loaded. The engine's, changed from its ordered
+ * queue and the scheduler's worker. */
+#define POULSBACK_VM_LINK_PAGES 8U
+struct poulsback_vm_links {
+	struct page *pages[POULSBACK_VM_LINK_PAGES];
+	u32 ptes[POULSBACK_VM_LINK_PAGES];
+	u32 list, previous;
+	bool whole;
+};
+/* Before a job with a TA is queued: gives the space its links once; they go with it. -ENOMEM. */
+int poulsback_vm_links_alloc(struct poulsback_vm *vm);
+struct poulsback_vm_links *poulsback_vm_links(const struct poulsback_vm *vm);
 /* For a BIF directory slot. */
 u32 poulsback_vm_directory(const struct poulsback_vm *vm);
 /* va's PDE and PTE in the CPU's page tables, not the BIF cache; IRQ-safe, serialized with table

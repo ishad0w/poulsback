@@ -43,7 +43,7 @@ struct ring_buffer {
 struct poulsback_xv_overlay {
     ScrnInfoPtr scrn;
     int fd;
-    uint32_t plane, possible_crtcs, colorkey_prop;
+    uint32_t plane, possible_crtcs, colorkey_prop, downscale;
     /* The ring's frame geometry (count 0: none) and the next buffer to fill. */
     enum poulsback_overlay_image image;
     unsigned width, height, count, next;
@@ -304,7 +304,7 @@ static int place_of(struct poulsback_xv_overlay *ov, const struct poulsback_vide
     uint32_t ids[8];
     const unsigned n = crtcs_of(ov, crtcs, ids, 8);
     enum poulsback_overlay_fallback why =
-        poulsback_overlay_place(put, width, height, crtcs, n, ov->pin, place);
+        poulsback_overlay_place(put, width, height, crtcs, n, ov->pin, ov->downscale, place);
     if (why)
         return (int)why;
     const struct poulsback_overlay_crtc *c = &crtcs[place->crtc];
@@ -322,7 +322,7 @@ static int place_of(struct poulsback_xv_overlay *ov, const struct poulsback_vide
             .height = max(0, min(c->y + c->height, e->y2) - cy1),
             .usable = c->usable,
         };
-        if ((why = poulsback_overlay_place(put, width, height, &cut, 1, -1, place)))
+        if ((why = poulsback_overlay_place(put, width, height, &cut, 1, -1, ov->downscale, place)))
             return (int)why;
         place->crtc = index;
         place->dst_x += cut.x - c->x;
@@ -916,6 +916,8 @@ struct poulsback_xv_overlay *poulsback_xv_overlay_init(ScreenPtr screen, struct 
     ov->key = KEY_DEFAULT;
     ov->autopaint = TRUE;
     ov->pin = -1;
+    ov->downscale = pb->core == SGX_USE_SGX545 ? POULSBACK_OVERLAY_DOWNSCALE_SGX545
+                                               : POULSBACK_OVERLAY_DOWNSCALE;
     RegionNull(&ov->clip);
     xorg_list_init(&ov->surfaces);
     images[5] = pbs1_image;

@@ -651,8 +651,11 @@ def validate_devices(root):
     require(bool(disk_devices), 'no device pages found under docs/devices/')
 
     metrics = _device_metrics(root)
-    register_text = ordinary(root, 'docs/re/register.md').read_text(encoding='utf-8')
-    register_claims = set(DEVICE_HW_CLAIM_RE.findall(register_text))
+    register_claims = set()
+    for page in ('docs/re/register.md', 'docs/re/register-sgx545.md'):
+        register_claims.update(
+            DEVICE_HW_CLAIM_RE.findall(ordinary(root, page).read_text(encoding='utf-8'))
+        )
 
     index_text = ordinary(root, 'docs/devices/index.md').read_text(encoding='utf-8')
     index_sections = dict(_split_h2_sections(index_text))
@@ -757,8 +760,7 @@ NOTICES_GPL = 'The following files declare `GPL-2.0-only`'
 
 
 def validate_notices(root, declared):
-    """NOTICES.md lists exactly the files whose SPDX line is `GPL-2.0-only` (the Linux
-    integration patch has its own paragraph there)."""
+    """NOTICES.md lists exactly the files whose SPDX line is `GPL-2.0-only`."""
     text = (root / 'NOTICES.md').read_text(encoding='utf-8')
     require(NOTICES_GPL in text, f'NOTICES.md has no "{NOTICES_GPL}" list')
     listed = []
@@ -793,14 +795,16 @@ def patched_files(text):
 
 
 def validate_patches(root):
-    """No patch changes a file of ours: that file is changed itself. In a patched tree ours are the
-    driver's directory in Mesa and the module's sources, which the kernel build puts beside gma500."""
+    """No patch changes a file of ours: that file is changed itself. In another project's tree ours are
+    the driver's directory in Mesa and the kernel's gma500 directory, which the module's sources replace."""
     quality = quality_module(root)
-    overlay = quality.load_tool(root, '../packaging/tools/mesa.py').OVERLAY
-    module = quality.load_tool(root, 'kernel_paths.py').shared_sources(root)
+    staged = (
+        quality.load_tool(root, '../packaging/tools/mesa.py').OVERLAY,
+        quality.load_tool(root, 'kernel_source.py').GMA500,
+    )
     files = {relative: path for path, relative in project_files(root)}
     # Another project has a Makefile and a README.md too, so a name without a directory is its own.
-    own = {name for name in files if '/' in name} | {PurePosixPath(name).name for name in module}
+    own = {name for name in files if '/' in name}
     errors = []
     for relative, path in files.items():
         if path.suffix not in ('.patch', '.diff'):
@@ -810,7 +814,7 @@ def validate_patches(root):
         errors += [
             f'{relative} changes {name}'
             for name in sorted(patched)
-            if name in own or PurePosixPath(name).is_relative_to(overlay)
+            if name in own or any(PurePosixPath(name).is_relative_to(path) for path in staged)
         ]
     require(not errors, 'patch of a file of ours, change the file itself: ' + ', '.join(errors))
 

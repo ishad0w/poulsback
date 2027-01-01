@@ -22,19 +22,19 @@ Two registers recur below:
 
 ### Formats
 
-Every chip has one `DRM_PLANE_TYPE_OVERLAY` plane named `overlay`
-whose `possible_crtcs` names every CRTC (`poulsback_overlay.c`, HW-OVL-001..005,
+Every chip has one `DRM_PLANE_TYPE_OVERLAY` plane named `overlay` whose `possible_crtcs` names every
+CRTC (`poulsback_overlay.c`, HW-OVL-001..005,
 [HW-TNC-016](../../hardware/platforms.md#hw-tnc-016)).
 
 - Formats: NV12, YUYV, UYVY, YUV420 (I420) and YVU420 (YV12), LINEAR only.
-- Scaling: any upscale, and a downscale below 4.0 per axis.
+- Scaling: any upscale, and a downscale below 4.0 per axis, on Cedarview to 2.0.
 - Source: at least 4x4, for YUV at most 1920x1088. Its origin and size are rounded down to even
   pixels.
 - Destination, after clipping to the mode: even origin and size, at least 2x2. An odd edge is
   refused, not rounded.
-- Dot clock: below 340 MHz ([overlay image](../../hardware/display.md#overlay-image)).
+- Dot clock: below 340 MHz, on Cedarview at most 90 % of the display clock ([overlay image](../../hardware/display.md#overlay-image)).
 
-The plane also lists XRGB8888, on Poulsbo and Oak Trail but not on Tunnel Creek:
+The plane also lists XRGB8888, on Poulsbo and Oak Trail but not on Tunnel Creek or Cedarview:
 
 - Its words follow EMGD's Poulsbo code (whose admission list is YUV only) and EMGD 1.13's Tunnel
   Creek code (HW-OVL-003); the Oak Trail words are this project's measurement (HW-OVL-006).
@@ -291,6 +291,7 @@ double-precision model.
 | Poulsbo | EMGD's PLB rules | three, up to 1024/1280 source pixels | phases, colour defaults |
 | Oak Trail | psb_video's | two | its scale rounding, zero phases |
 | Tunnel Creek | Poulsbo's | as Poulsbo | split picture addresses, whole fetch counts, vertical filter tables with two line buffers too, its own colour defaults (HW-TNC-016) |
+| Cedarview | Oak Trail's | two | without OCONFIG bits 3 and 27, which it reserves |
 
 The polyphase coefficients are a Hann-windowed sinc, 17 phases, rounded to the register's 16-bit
 float so that each phase sums to exactly 1.0. The method, with its order of rounding corrections,
@@ -311,10 +312,132 @@ While an image is mapped or the overlay is on, a session holds:
 - the window;
 - a display user;
 - a runtime-PM reference;
-- on Oak Trail and Tunnel Creek, the register page's 64 KiB-aligned GTT slot.
+- on every chip but Poulsbo, the register page's 64 KiB-aligned GTT slot. The engine takes
+  whatever stands at OVADD for its registers, so a session whose slot does not read back as that page
+  fails (`-EIO`) before OVADD is written.
 
-The last unmapped image of an overlay that is off ends it. System sleep therefore refuses while
-the overlay shows a frame (as for a shown typed primary) and parks once it is off.
+The last unmapped image of an overlay that is off ends it. System sleep therefore refuses while the
+overlay shows a frame (as for a shown typed primary) and parks once it is off.
+
+After a session OVADD keeps the slot's address, and only a session writes it. On Oak Trail and Tunnel
+Creek the slot then leads to the scratch page and is given back. On Cedarview the page
+[stays](#cedarview).
+
+### Cedarview
+
+The GMA 3600 and 3650 have the same engine with the same register page, but limits of their own.
+OVADD is not written before the first picture is shown. Trials on one tablet with the i386 kernel,
+with the panel at 1280x800:
+
+- With the overlay off, the page was loaded 303 times: every load was seen within 17.5 ms, and the
+  picture and the pipe stayed as they were.
+- Twelve NV12 stills, each shown from off, stood still without a FIFO underrun, and after each the
+  panel showed exactly what it had shown before. Unscaled: 640x400, 640x480, 1024x576 and 1280x800.
+  Enlarged, up to twice and with unlike factors for width and height. Made smaller: 1920x1080 to
+  1280x720, and 1280x800 to 640x400, the limit. The sixteen words we compared in the engine's own
+  copy were the page's.
+- A write to OVADD alone turns the overlay on. With the overlay off, OVADD keeps the page's address
+  while the pipe goes off and on.
+- Two 640x400 pictures in turn, unscaled: 1,773 flips in 30 seconds and 35,473 in ten minutes, 59 a
+  second, as many as that panel has frames. The longest flip took two frames. Every load was seen,
+  without a FIFO underrun. In the 30 seconds the checksum of each frame was one whole picture or the
+  other; in the ten minutes nobody looked at the frames.
+- No read of a replaced picture was seen after DOVSTA bit 31 said that the new one is loaded. In a
+  minute with 595 pictures, 74 of them shown from off, a program overwrote the old picture as soon as
+  it saw the bit, and no frame showed the new words. It needed up to 0.8 ms for a picture and up to
+  0.09 ms for its last lines, which the engine reads last: a read that ended earlier would not have
+  shown.
+- NV12, YU12, YV12, YUYV and UYVY: the same 640x400 picture, unscaled, gave one checksum in all
+  five.
+- A 640x400 picture stood unchanged, by its checksum, after a mode set to 800x600 and back, and
+  after the panel's power went off and on. The driver turns the overlay off before each and on again
+  after it, as on every chip. In the smaller mode the picture stood still, but nothing told whether
+  it was right.
+- A program killed with its picture on left the overlay off and the console as before.
+- A suspend tried with a picture shown was refused, and the picture stood unchanged.
+- After an unload of the driver and the next load, a 1280x800 picture gave the same checksum as
+  before.
+
+With the engine in use for its page tables, but without a job, and with NV12 pictures that the
+processor wrote, the first tablet also showed, by the checksum of its frames:
+
+- Buffer objects of the driver look like dumb buffers, 1280x800 and 640x400 unscaled, and 640x400
+  enlarged twice. So do unscaled ones in the layout of a VA surface: lines of 1024 or 2048 bytes,
+  the colour after a multiple of 32 lines.
+- Two buffer objects in turn, unscaled: 591 flips in ten seconds, each frame one whole picture or
+  the other. A program that wrote into a shown buffer object, with a barrier after it, needed no
+  call to the driver: the new picture was seen.
+- The colour key over an XRGB8888 primary, with unscaled pictures: the picture shows where the
+  primary has the key's colour, to the pixel, and nowhere else. A colour one step beside it hides
+  the picture. The key held through 591 flips, went off under a shown picture, and did not outlive
+  the picture.
+
+On a second tablet, with the amd64 kernel, two pictures over the whole panel gave the same checksums
+as on the first: 1280x800 unscaled, and 640x400 enlarged twice. Of the other trials without the
+engine it repeated these, with the same answers: the flips for 30 seconds and for ten minutes, the
+overwritten old pictures, the five formats, the mode set, the panel off and on, the killed program,
+and the unload with the next load. Not repeated there: the other sizes, unlike factors, pictures
+made smaller, and the refused suspend.
+
+Under an X server, Xv showed NV12 pictures through this plane on the first tablet, each under the
+colour key, and the checksum of the panel's frames was that of the same picture shown without X:
+
+- 1280x800 unscaled, 640x400 enlarged twice, and 1280x800 and 1920x1080 made half as large;
+- a black window over the middle of the picture, gone, and there again: the program put its picture
+  once more when the server told it that the area is bare;
+- two 1280x800 pictures in turn, 59 a second for ten seconds. No frame seen was anything but one of
+  the two; the longest wait for a picture was 52 ms;
+- the change to the console and back, the end of a killed player, and the end of X with a picture on:
+  the overlay was off after each, and after the way back the next picture was right.
+
+The 3D core had no job in these trials, and no FIFO underrun was seen.
+
+With the VA driver and the decoder's own surfaces, the panel's checksum was the same as for the
+software decoder's picture put by Xv at the same place: 640x360 as it is and enlarged twice,
+1920x1080 made half as large, and 1920x1080 at 1280x720. Four films, 72 frames of H.264, VC-1, MPEG-4
+and MPEG-2, changed on the plane frame by frame without a missed load. The end of X with a decoded
+picture on left the overlay off and the panel as before.
+
+Not tried:
+
+- flips of a scaled picture, or of one larger than 1280x800, flips that change the size or the format, and the memory of a
+  larger picture;
+- an enlargement beyond twice, and a cropped or clipped picture;
+- the four formats other than NV12 scaled or in flips;
+- BT.709, brightness, contrast and saturation;
+- the colour key over a 16-bit primary;
+- buffer objects that the 3D core has written, and a picture beside jobs that run without a pause;
+- pipe A, and a second display that goes on beside the picture: the FIFO's words then change under the
+  running overlay, whose own watermark falls from 8 to 2
+  ([watermarks](display.md#watermarks-vblank-and-power));
+- a system sleep after a picture was shown.
+
+A shown picture refuses system sleep ([`busy`](../../using/limits.md#when-suspend-is-refused)), as
+on every chip, [before the pipes are turned off](execution.md#prepare-and-display-users).
+
+Its limits and open points:
+
+- No RGB format, and no downscale beyond 2.0 per axis: a larger one is refused with `-ERANGE`, and Xv
+  shows that frame through the 3D path.
+- The dot clock is at most 90 % of the display clock, which the load reads from `0x20c8` bits 7:4:
+  180 MHz at 200 MHz, as on the two tablets we read. A code we do not know counts as 160 MHz, the
+  slowest.
+- The engine has no interrupt of its own. As on the other chips, a load is seen in DOVSTA bit 31,
+  which comes in the pipe's vblank. The driver lets go of the replaced picture's memory as soon as it
+  sees the bit; the trial above found no read after that.
+- DOVSTA bit 17 tells the driver nothing: it was set before the first load, stayed set through all
+  loads with the overlay off, and cleared when the first picture came on. Later pictures and loads
+  did not set it again.
+- The register page stays in its slot after the session, for as long as the driver is loaded: with
+  the overlay off for a second, the engine took no word of the page over without a write to OVADD,
+  but that does not prove that it reads no memory there. The page of an overlay that is off turns
+  nothing on. After an unload its 4 KiB stay allocated until the restart, and in the table until the
+  restart or the next load of the driver, which points every entry of the table at its scratch page.
+  That page is clear.
+- Memory self-refresh must be off while the overlay runs. The driver never turns it on there
+  ([watermarks](display.md#watermarks-vblank-and-power)).
+- In a scaled picture the last row and column are faint or missing: the scale is (source - 1) /
+  window, as on Oak Trail, so they are barely reached. Unscaled, every edge is whole.
 
 ### Waiting for the display to release a buffer
 
@@ -436,7 +559,7 @@ The first cycle of a load logs the clock-gating word and the interrupt registers
 left them.
 
 After a successful cycle, a held overlay's images are unmapped and its session ends, and a stuck
-one can be shown again. Without overlay use, a drop changes nothing. Poulsbo, Tunnel Creek, and an Oak Trail
+one can be shown again. Without overlay use, a drop changes nothing. Poulsbo, Tunnel Creek, Cedarview, and an Oak Trail
 board whose island ports were not read and checked, never cycle.
 
 System sleep stops pipe A outside a commit and relies on the display island's power cycle that
@@ -467,7 +590,7 @@ These failures hold the overlay until a permitted successful island cycle:
 - a failed unmap;
 - a held [display owner](display.md#typed-display-lifetime-foundation) of the pipe it is on.
 
-On Poulsbo, on Tunnel Creek, and on an Oak Trail board whose island ports were not read and checked, it
+On Poulsbo, Tunnel Creek and Cedarview, and on an Oak Trail board whose island ports were not read and checked, it
 stays held for the boot. On the others a failed unmap may be retried after a successful cycle, but an unknown island
 state remains held until reboot.
 
@@ -497,7 +620,7 @@ The read-only debugfs file `poulsback_overlay` prints:
 - `cycle` (a cycle is due), `cycles` (those done) and `refused` (drops that refused a due cycle
   for now), with `reason` and the last one's reason until a drop that does not defer.
 
-On Oak Trail and Tunnel Creek two of buffer 1 in a row are the stuck state (on Oak Trail the one above,
+On every chip but Poulsbo two of buffer 1 in a row are the stuck state (on Oak Trail the one above,
 should the cycle not have prevented it): an error line and `stuck 1`.
 
 - Loads still latch then, so the overlay is not held.
@@ -506,7 +629,7 @@ should the cycle not have prevented it): an error line and `stuck 1`.
 - Every visible commit is then refused with `-EIO`, so Xv and VA show their video through the 3D
   path instead of the key colour, at a higher CPU cost.
 - The images retire and the session ends as usual, so the module still unloads.
-- On Oak Trail the next master's drop cycles the island and clears the flag; on Tunnel Creek it stays until
+- On Oak Trail the next master's drop cycles the island and clears the flag; elsewhere it stays until
   the restart.
 
 On Poulsbo it is logged once a session.

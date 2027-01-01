@@ -3,6 +3,7 @@
 
 #include "poulsback_texture.h"
 #include "poulsback_resource.h"
+#include "sgx_frame_core.h"
 #include "util/format/u_format.h"
 #include "util/macros.h"
 #include <errno.h>
@@ -54,6 +55,17 @@ enum sgx535_texel_format poulsback_texture_texel(enum pipe_format format)
     default:
         return SGX535_TEXEL_NONE;
     }
+}
+
+const struct poulsback_texture_facts *poulsback_texture_facts(enum sgx_use_core core)
+{
+    static const struct poulsback_texture_facts facts[SGX_USE_CORES] = {
+        [SGX_USE_SGX535] = {.rows_two_filters = true,
+                            .srgb = true,
+                            .volume_slices = true,
+                            .any_block_order = true},
+        [SGX_USE_SGX545] = {.any_size = true, .any_pitch = true}};
+    return &facts[core];
 }
 
 static uint32_t minify(uint32_t size, unsigned level)
@@ -223,8 +235,10 @@ int poulsback_texture_view(const struct sgx535_texture_layout *texture,
     return 0;
 }
 
-bool poulsback_texture_layout(const struct pipe_resource *t, struct sgx535_texture_layout *out)
+bool poulsback_texture_layout(enum sgx_use_core core, const struct pipe_resource *t,
+                              struct sgx535_texture_layout *out)
 {
+    const struct sgx_frame_core *const frame = sgx_frame_core_of(core);
     /* Depth chains keep Gallium's packed low-24-bit words, so they take the BGRA8 stride layout.
      * The one-level depth template checks the rest. */
     if ((t->format == PIPE_FORMAT_Z24X8_UNORM || t->format == PIPE_FORMAT_Z16_UNORM ||
@@ -236,9 +250,8 @@ bool poulsback_texture_layout(const struct pipe_resource *t, struct sgx535_textu
         return t->target != PIPE_TEXTURE_RECT && !t->nr_samples && !t->nr_storage_samples &&
                (t->bind & PIPE_BIND_SAMPLER_VIEW) &&
                poulsback_texture_depth_capture(&one, &depth) &&
-               sgx535_texture_layout_init(out, SGX535_TEXTURE_2D, SGX535_TEXEL_B8G8R8A8_UNORM,
-                                          t->width0, t->height0, 1, t->last_level,
-                                          true) == SGX535_TEXTURE_OK;
+               frame->texture_layout(out, SGX535_TEXTURE_2D, SGX535_TEXEL_B8G8R8A8_UNORM, t->width0,
+                                     t->height0, 1, t->last_level, true) == SGX535_TEXTURE_OK;
     }
     const unsigned allowed = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET;
     const enum sgx535_texel_format format = poulsback_texture_texel(t->format);
@@ -275,14 +288,14 @@ bool poulsback_texture_layout(const struct pipe_resource *t, struct sgx535_textu
          (t->format == PIPE_FORMAT_B8G8R8A8_UNORM || t->format == PIPE_FORMAT_B8G8R8X8_UNORM)))
         return false;
     /* DXT with a side not a power of two: decoded stride levels, or a cube decoded into a
-     * padded one */
-    if (target != SGX535_TEXTURE_3D && util_format_is_compressed(t->format) &&
-        !(t->bind & PIPE_BIND_RENDER_TARGET) &&
+     * padded one, where the core has no levels of that size */
+    if (!poulsback_texture_facts(core)->any_size && target != SGX535_TEXTURE_3D &&
+        util_format_is_compressed(t->format) && !(t->bind & PIPE_BIND_RENDER_TARGET) &&
         sgx535_texture_layout_encoded(out, target, format, t->width0, t->height0, t->last_level) ==
             SGX535_TEXTURE_OK)
         return true;
     /* the PBE writes stride rows at any size */
-    return sgx535_texture_layout_init(
+    return frame->texture_layout(
                out, target, format, t->width0, t->height0, t->depth0, t->last_level,
                mono_target || (target == SGX535_TEXTURE_2D && !t->last_level &&
                                (t->bind & PIPE_BIND_RENDER_TARGET))) == SGX535_TEXTURE_OK;
@@ -417,6 +430,29 @@ void *poulsback_texture_rows(const struct sgx535_texture_layout *layout, void *s
     *stride = layout->level_pitch[level];
     return (uint8_t *)storage + sgx535_texture_offset(layout, 0, 0, level) +
            (size_t)(unsigned)box->y * *stride + (size_t)(unsigned)box->x * layout->element_bytes;
+}
+
+void poulsback_texture_order_blocks(enum sgx_use_core core, enum pipe_format format,
+                                    uint8_t *blocks, size_t bytes)
+{
+    if (poulsback_texture_facts(core)->any_block_order ||
+        (format != PIPE_FORMAT_DXT3_RGBA && format != PIPE_FORMAT_DXT5_RGBA))
+        return;
+    /* the alpha, then two end colours and 16 indices */
+    for (uint8_t *at = blocks + 8; at < blocks + bytes; at += 16) {
+        uint32_t word[2];
+        memcpy(word, at, 8);
+        const uint32_t first = word[0] & 0xffffu, second = word[0] >> 16;
+        if (first < second) { /* 0 and 1 change places, and so do 2 and 3 */
+            word[0] = first << 16 | second;
+            word[1] ^= 0x55555555u;
+        } else if (first == second && word[1] & word[1] >> 1 & 0x55555555u) {
+            word[1] = 0; /* one colour, which index 3 would not read */
+        } else {
+            continue;
+        }
+        memcpy(at, word, 8);
+    }
 }
 
 bool poulsback_texture_write(const struct sgx535_texture_layout *layout, void *storage,

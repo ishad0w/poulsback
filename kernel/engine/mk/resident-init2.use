@@ -4,11 +4,27 @@
 ; Resident init step 2 (runs after secondary.pds loads sa0..sa47).
 ; Install steady-state event PDS (sa4 -> 0xa68, sa5 -> 0xa6c), publish
 ; init_done = 1 at ctrl +0xc0 ([sa0, #48]), fence, and signal SW_EVENT.
+; On the SGX545 it is the only init step: nothing is loaded before it, and tools/check-mk.py fills
+; in the event PDS's address and data size.
+.core sgx535
 mov.wm1 r0, sa4
 str #666, r0
 mov.wm1 r0, sa5
 str #667, r0
 mov.wm1 r1, sa0
+.core sgx545
+phas.wait7 #0, #0
+nop
+; Take the event tasks' mutex once: if a reset had left it taken, this start would not answer and
+; the host would know at once, before it sends a job.
+lock #0
+release #0
+limm r0, #{event_pds}
+str #666, r0
+limm r0, #{event_chunks}
+str #667, r0
+limm r1, #0xe0400000
+.core all
 limm r0, #1
 stad.bpcache [r1, #48], r0
 idf drc0, st

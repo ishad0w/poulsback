@@ -7,6 +7,7 @@
 #include "pipe/p_state.h"
 #include "poulsback_image.h"
 #include "sgx535_texture_layout.h"
+#include "sgx535_use_encode.h"
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -24,6 +25,31 @@ static inline uint16_t z16_of_z24(uint32_t z24)
     const int n = (int)((z24 & 255u) * 257u + 32896u) - (int)hi;
     return (uint16_t)(hi + (n >= 65793) - (n < 0));
 }
+/* A float depth as 24 bits, rounded, and back. Every 24-bit value comes back as it was. */
+static inline uint32_t z24_of_float(float z)
+{
+    return !(z > 0.0f) ? 0 : z >= 1.0f ? Z24_MAX : (uint32_t)((double)z * Z24_MAX + 0.5);
+}
+static inline float float_of_z24(uint32_t z24)
+{
+    return (float)((double)z24 / Z24_MAX);
+}
+
+/* What the texture unit of a core does itself. Where it does not, USE or a copy does it. */
+struct poulsback_texture_facts {
+    /* A texture of any size has levels, faces and slices, and the unit repeats, mirrors and picks
+     * levels in it. False: of power-of-two sides alone, and another is stored in rows, padded or
+     * decoded. */
+    bool any_size;
+    bool any_pitch;        /* rows of any pitch are read in place */
+    bool rows_two_filters; /* rows can have a minification and another magnification filter */
+    bool srgb;             /* the unit decodes sRGB */
+    bool volume_slices;    /* the jobs that write a slice of a volume know its order */
+    /* A DXT3 or DXT5 block has four colours in either order of its end colours. False: only with the
+     * larger one first. */
+    bool any_block_order;
+};
+const struct poulsback_texture_facts *poulsback_texture_facts(enum sgx_use_core core);
 
 /* Textures in EMGD's layouts (docs/hardware/3d.md#texture-memory): a mipmapped 2D texture, a cube
  * map or a 3D texture is stored as sgx535_texture_layout says, all its levels and faces in one
@@ -71,8 +97,9 @@ int poulsback_texture_view(const struct sgx535_texture_layout *texture,
 
 /* The layout of a sampled texture, or of a one-level R8 or R8G8 render target. FALSE for another
  * use or format, and for a B8G8R8A8 or B8G8R8X8 2D texture of one level, which is an image. A
- * render target of one 2D level has a stride layout. */
-bool poulsback_texture_layout(const struct pipe_resource *t, struct sgx535_texture_layout *out);
+ * render target of one 2D level has a stride layout. The rest is as CORE stores it. */
+bool poulsback_texture_layout(enum sgx_use_core core, const struct pipe_resource *t,
+                              struct sgx535_texture_layout *out);
 
 /* The layout's size rounded up to 128 bytes; FALSE above POULSBACK_IMAGE_MAX_BYTES. */
 bool poulsback_texture_storage_bytes(const struct sgx535_texture_layout *layout, uint32_t *out);
@@ -93,6 +120,11 @@ void *poulsback_texture_staging(const struct sgx535_texture_layout *layout, cons
  * linear, of one plane and in the format's own bytes. NULL otherwise. */
 void *poulsback_texture_rows(const struct sgx535_texture_layout *layout, void *storage,
                              unsigned level, const struct pipe_box *box, unsigned *stride);
+
+/* Puts BYTES of FORMAT's blocks into the order that CORE's unit reads right, before they are stored:
+ * DXT3 and DXT5 where it lacks any_block_order. The colours stay the same, the bytes do not. */
+void poulsback_texture_order_blocks(enum sgx_use_core core, enum pipe_format format,
+                                    uint8_t *blocks, size_t bytes);
 
 /* Writes linear rows into BOX; FALSE when the layout refuses the box. */
 bool poulsback_texture_write(const struct sgx535_texture_layout *layout, void *storage,

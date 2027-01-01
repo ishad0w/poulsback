@@ -101,7 +101,7 @@ if with_tests
   poulsback_fence_test = executable(
     'poulsback-fence-callbacks', ['test_fence.c', '../poulsback_fence.c', '../poulsback_lost.c'],
     include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_poulsback],
-    dependencies : [dep_thread, idep_mesautil, idep_xmlconfig],
+    dependencies : [dep_libdrm, dep_thread, idep_mesautil, idep_xmlconfig],
     c_args : [poulsback_selfcheck],
   )
   test('poulsback-fence-callbacks', poulsback_fence_test, suite : 'poulsback')
@@ -147,7 +147,7 @@ if with_tests
     dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
     link_with : [libpoulsback, libgallium],
     link_args : ['-Wl,--wrap=drmIoctl,--wrap=ioctl,--wrap=poulsback_frame_extent,--wrap=poulsback_frame_end',
-                 '-Wl,--wrap=poulsback_frame_continuation'],
+                 '-Wl,--wrap=poulsback_frame_end_copy,--wrap=poulsback_frame_continuation'],
     c_args : [poulsback_selfcheck],
   )
   test('poulsback-engine-wait', poulsback_engine_wait_test, suite : 'poulsback')
@@ -321,6 +321,7 @@ if with_tests
     include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_poulsback],
     dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
     link_with : [libpoulsback, libgallium],
+    link_args : ['-Wl,--wrap=poulsback_metrics_skipped'],
     c_args : [poulsback_selfcheck],
   )
   test('poulsback-depth-copy', poulsback_depth_copy_test, suite : 'poulsback')
@@ -351,7 +352,7 @@ if with_tests
     include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_poulsback],
     dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
     link_with : [libpoulsback, libgallium],
-    link_args : ['-Wl,--wrap=poulsback_context_flush_frame,--wrap=poulsback_ws_render_destroy,--wrap=poulsback_resource_texture,--wrap=poulsback_resource_layout,--wrap=poulsback_metrics_skipped,--wrap=poulsback_vertex_shader_position_input,--wrap=poulsback_vertex_shader_position_passed,--wrap=poulsback_resource_depth_writes,--wrap=poulsback_resource_texture_move'],
+    link_args : ['-Wl,--wrap=poulsback_context_flush_frame,--wrap=poulsback_ws_render_destroy,--wrap=poulsback_ws_render_has_2d,--wrap=poulsback_resource_texture,--wrap=poulsback_resource_layout,--wrap=poulsback_metrics_skipped,--wrap=poulsback_vertex_shader_position_input,--wrap=poulsback_vertex_shader_position_passed,--wrap=poulsback_resource_depth_writes,--wrap=poulsback_resource_texture_move'],
     c_args : [poulsback_selfcheck],
   )
   test('poulsback-fanout', poulsback_fanout_test, suite : 'poulsback')
@@ -527,7 +528,7 @@ if with_tests
     include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
     link_with : [libpoulsback, libmesa, libglapi, libgallium],
     dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
-    link_args : ['-Wl,--wrap=poulsback_ws_render_draw_gpu,--wrap=poulsback_metrics_kept,--wrap=poulsback_metrics_fold_generic,--wrap=poulsback_metrics_skipped'],
+    link_args : ['-Wl,--wrap=poulsback_ws_render_draw_gpu,--wrap=poulsback_vertex_stream_memory,--wrap=poulsback_context_textures_capture,--wrap=poulsback_metrics_kept,--wrap=poulsback_metrics_fold_generic,--wrap=poulsback_metrics_skipped'],
     c_args : [poulsback_selfcheck],
   )
   test('poulsback-kept-draws', poulsback_kept_draws_test, suite : 'poulsback')
@@ -669,6 +670,19 @@ if with_tests
     c_args : [poulsback_selfcheck],
   )
   test('poulsback-context-draws', poulsback_context_draws_test, suite : 'poulsback')
+
+  # The GPU's core through screen, context, programs and frame, on the capability table's kernel.
+  poulsback_gpu_core_test = executable(
+    'poulsback-gpu-core', ['test_gpu_core.c', 'test_captable_kernel.c'],
+    include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libgallium],
+    dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
+    link_args : ['-Wl,--wrap=poulsback_drm_identify,--wrap=poulsback_frame_draw_gpu,--wrap=poulsback_frame_draw_gpu_pair',
+                 '-Wl,--wrap=poulsback_metrics_skipped,--wrap=poulsback_metrics_draws',
+                 '-Wl,--wrap=poulsback_context_textures_capture'],
+    c_args : [poulsback_selfcheck],
+  )
+  test('poulsback-gpu-core', poulsback_gpu_core_test, suite : 'poulsback')
 
   # Client vertex arrays through a GL context on the published screen (patches/index-bounds.patch and
   # patches/generic0-client-array.patch).

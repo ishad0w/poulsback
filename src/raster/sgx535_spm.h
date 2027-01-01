@@ -16,8 +16,8 @@ enum sgx535_spm_step {
     SGX535_SPM_CLEAR_BITS,    /* offset &= ~value */
     /* Allocation pause: 0xa74 |= 1, then 0x700 read until two reads agree. */
     SGX535_SPM_PAUSE,
-    /* Free-list reload: 0x61c = 0x700, 0x648 = 0x710 << 16, 0x638 = 0x724 >> 16 |
-     * 0x72c & 0xffff0000, 0x684 = 1, wait 0x118 bit 0, ack it. */
+    /* The TA's free list is loaded anew from what its live registers say: head, tail and the page
+     * before the tail; the step ends with the load's event, acknowledged. */
     SGX535_SPM_RELOAD
 };
 
@@ -38,6 +38,11 @@ struct sgx535_spm_program {
  * caller writes the DPM's RESTART (0x69c = 1) after it. */
 enum sgx535_engine121_status sgx535_spm_te_step_build(uint32_t zls, uint32_t ceiling,
                                                       struct sgx535_spm_program *out);
+
+/* The global list's limit alone (0x628) = word, with the allocations paused. go_on: the vertex data
+ * master works again after it; the caller writes RESTART. */
+enum sgx535_engine121_status sgx535_spm_global_build(uint32_t word, int go_on,
+                                                     struct sgx535_spm_program *out);
 
 /* A, the MTE was denied: invalidate the OTPM, ABORTALL, pause the vertex data
  * master. TA_TERMINATE follows by IRQ. */
@@ -149,11 +154,12 @@ enum sgx535_engine121_status sgx535_spm_render_build(const struct sgx535_spm_ren
                                                      struct sgx535_spm_program *out);
 
 enum sgx535_spm_end_kind {
-    SGX535_SPM_END_RESTART = 1, /* D after a partial render, ending in RESTART */
+    SGX535_SPM_END_PARTIAL = 1, /* D after a partial render; the caller writes RESTART later */
+    SGX535_SPM_END_RESTART,     /* the same, ending in RESTART */
     SGX535_SPM_END_WHOLE        /* route E's state-free end after the whole-scene render */
 };
 
-/* D or route E's end. RESTART: with steps (TE steps since the last render) the ZLS goes
+/* D or route E's end. PARTIAL, RESTART: with steps (TE steps since the last render) the ZLS goes
  * back to zls_base and the job's TE_PSG comes back first. The engine checks
  * progress before this program. */
 enum sgx535_engine121_status sgx535_spm_end_build(uint32_t kind, uint32_t steps, uint32_t zls_base,

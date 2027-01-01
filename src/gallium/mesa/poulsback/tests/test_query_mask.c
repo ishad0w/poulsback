@@ -91,7 +91,7 @@ static struct poulsback_fragment *fragment(bool empty)
 {
     const char *refusal = NULL;
     nir_shader *nir = program(empty);
-    struct poulsback_fragment *f = poulsback_fragment_create(nir, &refusal);
+    struct poulsback_fragment *f = poulsback_fragment_create(SGX_USE_SGX535, nir, &refusal);
     CHECK(f && !refusal);
     ralloc_free(nir);
     return f;
@@ -160,14 +160,15 @@ static struct bound bind_draw(struct poulsback_context *c)
     struct poulsback_fragment_texture textures[SGX535_FS_MAX_SAMPLERS];
     const struct poulsback_frame_fragment *f;
     const char *refusal = NULL;
-    bool stencil, dirty;
+    uint8_t wants = 0;
+    bool dirty;
     struct bound r = {0};
     memset(textures, 0, sizeof(textures));
     /* the counter as gpu_operation takes it */
     const uint8_t counter = poulsback_context_query_counter_peek(c);
     draw_calls = sink_calls = 0;
     draw_tag = sink_tag = 0xff;
-    f = gpu_fragment_bind(c, &info, textures, false, false, counter, 0, 0, &stencil, &dirty,
+    f = gpu_fragment_bind(c, &info, textures, false, false, counter, 0, 0, &wants, &dirty,
                           &refusal);
     CHECK(f && !refusal);
     r.draws = draw_calls, r.sinks = sink_calls;

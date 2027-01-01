@@ -11,7 +11,7 @@ There are two sets, for GStreamer players and for GTK 3 programs under Wayland. 
 | Set | Variables | Default | What it does |
 | --- | --- | --- | --- |
 | `gstreamer-va` | `GST_VA_ALL_DRIVERS=1`, `GST_PLUGIN_FEATURE_RANK=vah264dec:MAX` | on | GStreamer's `va` plugin accepts only VA drivers it knows by name, and GStreamer 1.22 (Debian 12) ranks its decoders below the software ones; this lets GStreamer players (Totem, Parole, WebKitGTK browsers such as Epiphany) decode video on the GPU instead of the CPU. See [playback](playback.md#gstreamer-with-the-va-plugin). |
-| `gtk3-gles` | `GDK_GL=gles:legacy` | off | GTK 3 under Wayland asks for desktop OpenGL 3.2, then 3.0, and this GPU has 2.1; this makes it take OpenGL ES 2.0 instead. Without it WebKitGTK browsers built with GTK 3 (Epiphany before 44) draw on the CPU; with it and GTK 3 before 3.24.39 (Debian 12) Epiphany's pages have red and blue swapped. See [GTK programs](#gtk-programs-and-opengl). |
+| `gtk3-gles` | `GDK_GL=gles:legacy` | off | GTK 3 under Wayland asks for desktop OpenGL 3.2, then 3.0, and the driver offers 2.1; this makes it take OpenGL ES 2.0 instead. Without it WebKitGTK browsers built with GTK 3 (Epiphany before 44) draw on the CPU; with it and GTK 3 before 3.24.39 (Debian 12) Epiphany's pages have red and blue swapped. See [GTK programs](#gtk-programs-and-opengl). |
 
 ## See and change the sets
 
