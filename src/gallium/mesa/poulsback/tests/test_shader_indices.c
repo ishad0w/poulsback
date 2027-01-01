@@ -454,12 +454,12 @@ static void fragment_selects(void)
 /* The fragment stage on struct { float a; int n[4]; float b; } at TABLE without its variable: n[k]
  * selects among a and b too, but a constant is kept for each kind of read, so a and b stay floats
  * beside their integer copies. The variant folded for a draw's values (sgx535_fs_nir_fold) computes
- * what the program does, zeros of either sign and all. */
+ * what the program does, zeros of either sign and 1.0 and all. */
 static void struct_integer_folds(void)
 {
     static struct sgx535_fs_nir ir;
     static struct sgx535_fs_program p;
-    static const float floats[] = {0.0f, -0.0f, 1.5f, -3.0f};
+    static const float floats[] = {0.0f, -0.0f, 1.0f, -3.0f};
     struct sgx535_fs_fold fold[SGX535_FS_FOLDS];
     nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "folds");
     nir_def *zero = nir_imm_int(&b, 0), *one = nir_imm_float(&b, 1.0f);
@@ -506,7 +506,11 @@ static void struct_integer_folds(void)
             uniforms[TABLE + w] = w * (c & 1u ? 1u : 3u);
         for (uint32_t i = 0; i < folds; i++) { /* as a draw's key has them */
             const uint32_t u = uniforms[fold[i].dword];
-            key[i] = fold[i].kind == 1 ? u : fold[i].kind == 2 ? u != 0 : u == 0;
+            key[i] = fold[i].kind == 1   ? u
+                     : fold[i].kind == 2 ? u != 0
+                     : u == 0            ? SGX535_FS_FOLD_ZERO
+                     : u == fui(1.0f)    ? SGX535_FS_FOLD_ONE
+                                         : 0;
         }
         nir_shader *folded = nir_shader_clone(NULL, b.shader);
         sgx535_fs_nir_fold(folded, fold, key, folds);
@@ -514,6 +518,52 @@ static void struct_integer_folds(void)
         run(b.shader, want);
         run(folded, got);
         CHECK(!memcmp(want, got, sizeof(want)));
+        ralloc_free(folded);
+    }
+    ralloc_free(b.shader);
+}
+
+/* A float that a condition tests and that the colour is computed from as well: the variant folded for
+ * its value computes what the program does, for the two values that fold (0.0 and 1.0) and for
+ * others, which leave the read. */
+static void float_folds(void)
+{
+    static struct sgx535_fs_nir ir;
+    static const float floats[] = {0.0f, 1.0f, -0.0f, 0.5f, 2.0f};
+    struct sgx535_fs_fold fold[SGX535_FS_FOLDS];
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "float folds");
+    nir_def *zero = nir_imm_int(&b, 0);
+    nir_def *value =
+        nir_load_uniform(&b, 1, 32, zero, .base = TABLE, .range = 1, .dest_type = nir_type_float32);
+    nir_def *on = nir_flt(&b, nir_imm_float(&b, 0.5f), value);
+    nir_def *sum = nir_fadd_imm(&b, value, 3.0);
+    nir_store_output(&b,
+                     nir_vec4(&b, nir_bcsel(&b, on, sum, value), sum, nir_frcp(&b, value),
+                              nir_bcsel(&b, on, zero, sum)),
+                     zero, .write_mask = 15, .src_type = nir_type_float32,
+                     .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+    b.shader->info.io_lowered = true;
+    nir_validate_shader(b.shader, "float folds fixture");
+    CHECK(sgx535_fs_from_nir(SGX_USE_SGX535, b.shader, &ir) == SGX535_FS_OK);
+    CHECK(sgx535_fs_fold_candidates(ir.ir, ir.count, fold) == 1 && fold[0].dword == TABLE &&
+          !fold[0].kind);
+    for (unsigned k = 0; k < ARRAY_SIZE(floats); k++) {
+        const uint32_t key[SGX535_FS_FOLDS] = {k == 0   ? SGX535_FS_FOLD_ZERO
+                                               : k == 1 ? SGX535_FS_FOLD_ONE
+                                                        : 0};
+        uint32_t want[4], got[4];
+        bool reads = false;
+        memcpy(&uniforms[TABLE], &floats[k], 4);
+        nir_shader *folded = nir_shader_clone(NULL, b.shader);
+        sgx535_fs_nir_fold(folded, fold, key, 1);
+        nir_validate_shader(folded, "float folded");
+        run(b.shader, want);
+        run(folded, got);
+        CHECK(!memcmp(want, got, sizeof(want)));
+        CHECK(sgx535_fs_from_nir(SGX_USE_SGX535, folded, &ir) == SGX535_FS_OK);
+        for (uint32_t i = 0; i < ir.count; i++)
+            reads |= ir.ir[i].op == SGX535_FS_UNIFORM;
+        CHECK(reads == !key[0]);
         ralloc_free(folded);
     }
     ralloc_free(b.shader);
@@ -651,6 +701,7 @@ int main(void)
     bounded_phi_selects();
     fragment_selects();
     struct_integer_folds();
+    float_folds();
     texture_size_queries();
     glsl_type_singleton_decref();
     printf("shader indices: %u checks\n", checks);

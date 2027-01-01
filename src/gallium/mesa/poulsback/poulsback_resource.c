@@ -81,6 +81,9 @@ struct poulsback_resource {
     /* a job wrote it after it had been packed: it keeps a BO of its own, as the next picture may
      * write it again and each way is a copy */
     bool unpacked;
+    /* the rows of a poulsback_texture_drawn_square() that no job has drawn into yet
+     * (poulsback_resource_target), and whether nobody had its storage so far */
+    bool square_due, unused;
     uint32_t move_asked;
     uint32_t targets; /* poulsback_resource_targets */
     /* made here for scanout: a refused KMS handle on a KMS fd is reported */
@@ -131,6 +134,7 @@ struct poulsback_resource {
     struct sgx535_texture_box shadow_dirty[SHADOW_BOXES];
 };
 static atomic_uint_fast64_t next_resource_serial = 1;
+uint32_t poulsback_resource_layouts;
 static struct poulsback_resource *resource_alloc(void)
 {
     struct poulsback_resource *r = CALLOC_STRUCT_CL(poulsback_resource);
@@ -1024,6 +1028,9 @@ static struct pipe_resource *construct(struct pipe_screen *screen, const struct 
     r->format = t->format;
     r->shadow_disqualified = !allow_private_mip;
     r->external = handle != NULL;
+    r->square_due =
+        allow_private_mip && !handle && !usage && poulsback_texture_drawn_square(d->core, t);
+    r->unused = true;
     r->move_due = laid_out && !(t->bind & SHARED_BINDS) && storage_bytes <= MOVE_BYTES_MAX &&
                   chip_only(storage_bytes) != POULSBACK_WS_PLACEMENT_WB;
     pipe_reference_init(&r->base.reference, 1);
@@ -1254,6 +1261,7 @@ static bool export_resource(struct pipe_screen *screen, struct pipe_context *ctx
         (handle->type == WINSYS_HANDLE_TYPE_FD || handle->type == WINSYS_HANDLE_TYPE_KMS)) {
         struct poulsback_transfer *t;
         bool mapped = false;
+        r->square_due = false; /* before the wait, which gives the lock away */
         ret = handle->type == WINSYS_HANDLE_TYPE_FD ? wait_jobs(screen, d, base, &r) : 0;
         for (t = d->transfers; !ret && t; t = t->next)
             mapped |= same_storage(t->owner, r);
@@ -1583,6 +1591,7 @@ static void *map_texture_internal(struct pipe_context *ctx, struct pipe_resource
         goto done;
     }
     t->owner = r;
+    r->unused = false;
     t->base.level = (uint8_t)level; /* 0 but for a texture, by the check above */
     t->base.usage = usage & UINT32_C(0x00ffffff);
     t->base.box = *box;
@@ -2782,6 +2791,7 @@ int poulsback_resource_image_acquire_at(struct pipe_resource *base, struct pouls
         return -EINVAL;
     if (offset)
         *offset = r->plane_offset;
+    r->unused = false;
     int ret = wait_unmapped(d, r);
     /* A packed texture leaves its shared BO before a job may write it. The frame's holds keep the
      * slot that earlier draws sample until SUBMIT. */
@@ -2836,6 +2846,83 @@ void poulsback_resource_shadow_disqualify(struct pipe_resource *base)
         int ret = drop_shadow_storage(r);
         if (ret)
             error(d, ret);
+    }
+    pthread_mutex_unlock(&d->lock);
+}
+
+/* R's rows into the texture unit's own order, in new storage. Frames and jobs that read the rows
+ * keep them. On a failure R stays as it was. */
+static int twiddle(struct poulsback_resource_domain *d, struct poulsback_resource *r)
+{
+    const struct pipe_box all = {
+        .width = (int)r->base.width0, .height = (int16_t)r->base.height0, .depth = 1};
+    struct sgx535_texture_layout *layout = malloc(sizeof(*layout));
+    struct poulsback_ws_image *fresh = NULL;
+    struct poulsback_ws_storage_info storage = {0};
+    uint32_t bytes = 0;
+    int ret = layout ? 0 : -ENOMEM;
+    if (!ret && (sgx535_texture_layout_init(layout, SGX535_TEXTURE_2D,
+                                            poulsback_texture_texel(r->base.format), r->base.width0,
+                                            r->base.height0, 1, 0, false) != SGX535_TEXTURE_OK ||
+                 !poulsback_texture_storage_bytes(layout, &bytes)))
+        ret = -EINVAL;
+    if (!ret) {
+        poulsback_ws_creation_nowait(d->ws, true);
+        ret = poulsback_ws_image_create_storage(d->ws, bytes, POULSBACK_WS_PLACEMENT_WB, &fresh);
+        poulsback_ws_creation_nowait(d->ws, false);
+    }
+    if (!ret)
+        ret = poulsback_ws_image_storage_info(fresh, &storage);
+    void *in, *out;
+    uint64_t in_size, out_size;
+    if (!ret && !r->unused &&
+        !(ret = poulsback_ws_image_cpu_begin(r->image, POULSBACK_WS_CPU_READ, &in, &in_size))) {
+        unsigned stride = r->info.stride;
+        const void *rows =
+            r->texture ? poulsback_texture_rows(r->texture, in, 0, &all, &stride) : in;
+        ret = poulsback_ws_image_cpu_begin(fresh, POULSBACK_WS_CPU_WRITE, &out, &out_size);
+        if (!ret) {
+            const uint64_t size = (uint64_t)stride * r->base.height0;
+            if (!rows || in_size < size || out_size < layout->size ||
+                !poulsback_texture_write(layout, out, 0, &all, rows, stride, (uintptr_t)size))
+                ret = -EPROTO;
+            poulsback_ws_image_cpu_end(fresh);
+        }
+        poulsback_ws_image_cpu_end(r->image);
+    }
+    if (ret) {
+        if (fresh)
+            (void)poulsback_ws_image_unref(fresh);
+        free(layout);
+        return ret;
+    }
+    (void)drop_image_spare(d, r);
+    (void)poulsback_ws_image_unref(r->image);
+    r->image = fresh;
+    free(r->texture);
+    r->texture = layout;
+    memset(&r->info, 0, sizeof(r->info));
+    r->storage_bytes = storage.bytes;
+    r->move_due = chip_only(bytes) != POULSBACK_WS_PLACEMENT_WB;
+    p_atomic_inc(&poulsback_resource_layouts);
+    return 0;
+}
+void poulsback_resource_target(struct pipe_resource *base)
+{
+    struct poulsback_resource *r = (struct poulsback_resource *)base;
+    struct poulsback_resource_domain *d;
+    if (!r || !r->square_due || !(r = lock_image_resource(base, &d)))
+        return;
+    /* A 2D job may have written the rows. The wait gives the lock away: what another context did with
+     * the texture meanwhile, this function or an export, shows after it. */
+    const int ret = r->square_due && !r->unused ? wait_jobs(base->screen, d, base, &r) : 0;
+    if (ret) {
+        ((struct poulsback_resource *)base)->square_due = false;
+    } else if (r->square_due) {
+        r->square_due = false; /* once: a refusal leaves the rows for good */
+        if (!p_atomic_read(&r->targets) && !has_transfer_locked(d, r) && !twiddle(d, r))
+            POULSBACK_TRACE("texture %ux%u twiddled as it becomes a target\n", base->width0,
+                            base->height0);
     }
     pthread_mutex_unlock(&d->lock);
 }

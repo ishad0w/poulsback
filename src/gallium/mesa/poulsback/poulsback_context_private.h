@@ -76,8 +76,7 @@ struct poulsback_reasons {
 };
 /* A CSO: one reference of its creator, one per binding or draw that uses it. */
 enum state_kind { RASTER, BLEND, DEPTH, ELEMENTS, VS, FS, STATE_KINDS };
-#define POULSBACK_FOLD_SLOTS 4u         /* of a program that can draw itself */
-#define POULSBACK_FOLD_SLOTS_REFUSED 8u /* of one that only its variants draw */
+#define POULSBACK_FOLD_SLOTS 12u /* the uniform-value variants a program keeps */
 #define POULSBACK_FOLD_NOTES 128u
 /* the programs of a state that are made again for constants (room_make) */
 enum { ROOM_BOUND, ROOM_UNGUARDED, ROOM_POLYGONS, ROOM_LINES, ROOM_SPRITE, ROOMS };
@@ -162,12 +161,12 @@ struct state {
             /* a form of the program has such an if (poulsback_fragment_guarded) */
             bool guarded;
             /* Uniform-value variants (docs/internals/mesa/draw-state.md#uniform-value-variants):
-             * the FOLDS dwords the guards test, the cached variants (USED 0: empty; FRAGMENT NULL:
+             * the FOLDS dwords that key them, the FOLD_HELD cached variants (FRAGMENT NULL:
              * not made, or refused at a draw that the program drew: the program draws, where it is
              * not refused), the compile budget (FOLD_FRAME: the context's FRAMES at the last
              * compile, 0: none), and FOLD_CURRENT, set only while a draw is prepared. */
             struct sgx535_fs_fold fold[SGX535_FS_FOLDS];
-            uint8_t folds, fold_last, fold_spent;
+            uint8_t folds, fold_held, fold_last, fold_spent;
             struct {
                 uint32_t key[SGX535_FS_FOLDS];
                 struct poulsback_fragment *fragment;
@@ -176,7 +175,7 @@ struct state {
                 /* it had too few constant words for a draw that the program drew, and the program
                  * draws first */
                 bool aside;
-            } fold_slot[POULSBACK_FOLD_SLOTS_REFUSED];
+            } fold_slot[POULSBACK_FOLD_SLOTS];
             uint64_t fold_uses, fold_refill, fold_frame;
             struct poulsback_fragment *fold_current;
             /* Coordinates of their own (docs/internals/mesa/resources.md#coordinates-of-their-own):
@@ -722,7 +721,8 @@ struct poulsback_mipmap_pass {
 };
 struct poulsback_slice;
 /* A unit's kept texture words T, valid for the resource's image at GPU address VA (for a POT or
- * apron copy, SHADOW, its generation SHADOW_GEN instead) and for box verdict BOX. */
+ * apron copy, SHADOW, its generation SHADOW_GEN instead) and for box verdict BOX, until a texture
+ * changes its layout (poulsback_resource_layouts). */
 struct poulsback_texture_kept {
     bool shadow, box;
     /* The words last until the picture ends: the storage may move in a later one, or a mipmap pass
@@ -1123,7 +1123,8 @@ struct poulsback_context {
     /* Some of these words read a texture without the copy it had no memory for: they last until the
      * frame ends, and the next frame asks again. */
     bool texture_no_memory;
-    bool texture_move_due; /* some of them are kept with MOVE_DUE */
+    uint32_t texture_layouts; /* poulsback_resource_layouts as these words were kept */
+    bool texture_move_due;    /* some of them are kept with MOVE_DUE */
     /* A container was read (SGX535_FS_APRON_CONTAINER): only then do draws look for one that they
      * read within one period (docs/internals/mesa/resources.md#npot-chain-within-one-period). */
     bool container_seen;
@@ -1185,6 +1186,7 @@ struct poulsback_context {
     /* borrowed during a blit whose draw writes every texel of its level opaquely: the frame begins
      * cleared, not loaded */
     const struct pipe_blit_info *cover_copy;
+    bool small_blit; /* during a blit's draw over less than wide_blit(), which leaves rows */
     /* the PBE's target in depth-only jobs, never a cbuf */
     struct pipe_resource *depth_only_sink;
     struct {

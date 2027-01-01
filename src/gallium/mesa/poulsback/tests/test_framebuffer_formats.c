@@ -156,9 +156,8 @@ static void undecoded(const struct image *image, GLenum srgb, GLenum unorm)
 /* The jobs of one copy from a texture framebuffer in FROM into a slice of a volume in TO; FLIP: a
  * blit that turns it over. */
 enum way { TEXTURE_COPY, BLIT, FLIP };
-static unsigned copy_jobs(GLenum from, GLenum to, enum way way)
+static unsigned copy_jobs(GLenum from, GLenum to, enum way way, GLsizei side)
 {
-    enum { SIZE = 32 };
     GLuint texture[2], framebuffer[2];
     GL(GenTextures)(2, texture);
     GL(GenFramebuffers)(2, framebuffer);
@@ -168,12 +167,12 @@ static unsigned copy_jobs(GLenum from, GLenum to, enum way way)
         GL(TexParameteri)(target, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         GL(BindFramebuffer)(GL_FRAMEBUFFER, framebuffer[i]);
         if (i) {
-            GL(TexImage3D)(GL_TEXTURE_3D, 0, to, SIZE, SIZE, 4, 0, GL_BGRA,
+            GL(TexImage3D)(GL_TEXTURE_3D, 0, to, side, side, 4, 0, GL_BGRA,
                            GL_UNSIGNED_INT_8_8_8_8_REV, NULL);
             GL(FramebufferTexture3D)(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, target, texture[i], 0,
                                      2);
         } else {
-            GL(TexImage2D)(GL_TEXTURE_2D, 0, from, SIZE, SIZE, 0, GL_BGRA,
+            GL(TexImage2D)(GL_TEXTURE_2D, 0, from, side, side, 0, GL_BGRA,
                            GL_UNSIGNED_INT_8_8_8_8_REV, NULL);
             GL(FramebufferTexture2D)(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, target, texture[i], 0);
         }
@@ -184,10 +183,10 @@ static unsigned copy_jobs(GLenum from, GLenum to, enum way way)
     GL(Finish)();
     skipped = captable_kernel.submits = 0;
     if (way == TEXTURE_COPY)
-        GL(CopyTexSubImage3D)(GL_TEXTURE_3D, 0, 0, 0, 1, 0, 0, SIZE, SIZE);
+        GL(CopyTexSubImage3D)(GL_TEXTURE_3D, 0, 0, 0, 1, 0, 0, side, side);
     else
-        GL(BlitFramebuffer)(0, way == FLIP ? SIZE : 0, SIZE, way == FLIP ? 0 : SIZE, 0, 0, SIZE,
-                            SIZE, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        GL(BlitFramebuffer)(0, way == FLIP ? side : 0, side, way == FLIP ? 0 : side, 0, 0, side,
+                            side, GL_COLOR_BUFFER_BIT, GL_NEAREST);
     GL(Finish)();
     CHECK(GL(GetError)() == GL_NO_ERROR && !skipped);
     const unsigned jobs = captable_kernel.submits;
@@ -236,9 +235,12 @@ static void copies(struct pipe_context *p)
     static const GLenum internal[] = {GL_RGBA8, GL_SRGB8_ALPHA8};
     for (unsigned from = 0; from < 2; from++)
         for (unsigned to = 0; to < 2; to++) {
-            CHECK(!copy_jobs(internal[from], internal[to], TEXTURE_COPY));
-            CHECK(!copy_jobs(internal[from], internal[to], BLIT));
-            CHECK(copy_jobs(internal[from], internal[to], FLIP));
+            /* A square of 128 is drawn into in place. */
+            for (GLsizei side = 32; side <= 128; side *= 4) {
+                CHECK(!copy_jobs(internal[from], internal[to], TEXTURE_COPY, side));
+                CHECK(!copy_jobs(internal[from], internal[to], BLIT, side));
+            }
+            CHECK(copy_jobs(internal[from], internal[to], FLIP, 32));
         }
 }
 

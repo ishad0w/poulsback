@@ -6,6 +6,7 @@
 #include "sgx_frame_core.h"
 #include "util/format/u_format.h"
 #include "util/macros.h"
+#include "util/u_math.h"
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -63,6 +64,7 @@ const struct poulsback_texture_facts *poulsback_texture_facts(enum sgx_use_core 
         [SGX_USE_SGX535] = {.rows_two_filters = true,
                             .srgb = true,
                             .volume_slices = true,
+                            .drawn_squares = true,
                             .any_block_order = true},
         [SGX_USE_SGX545] = {.any_size = true, .any_pitch = true}};
     return &facts[core];
@@ -233,6 +235,32 @@ int poulsback_texture_view(const struct sgx535_texture_layout *texture,
     }
     *out = view;
     return 0;
+}
+
+/* Above 512 a side, what the CPU writes or reads there costs more than the unit's wrap and filter
+ * save. A small 32-bit one is drawn in short frames, which load rows without a quad. */
+bool poulsback_texture_drawn_square(enum sgx_use_core core, const struct pipe_resource *t)
+{
+    unsigned least;
+    switch (t->format) {
+    case PIPE_FORMAT_B8G8R8A8_UNORM:
+    case PIPE_FORMAT_B8G8R8X8_UNORM:
+        least = 128;
+        break;
+    case PIPE_FORMAT_B5G6R5_UNORM:
+    case PIPE_FORMAT_B4G4R4A4_UNORM:
+    case PIPE_FORMAT_B5G5R5A1_UNORM:
+    case PIPE_FORMAT_B5G5R5X1_UNORM:
+        least = 32;
+        break;
+    default:
+        return false;
+    }
+    return poulsback_texture_facts(core)->drawn_squares && t->target == PIPE_TEXTURE_2D &&
+           !t->last_level && t->usage == PIPE_USAGE_DEFAULT &&
+           t->bind == (PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW) &&
+           (t->flags & PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY) && t->width0 == t->height0 &&
+           t->width0 >= least && t->width0 <= 512 && util_is_power_of_two_nonzero(t->width0);
 }
 
 bool poulsback_texture_layout(enum sgx_use_core core, const struct pipe_resource *t,

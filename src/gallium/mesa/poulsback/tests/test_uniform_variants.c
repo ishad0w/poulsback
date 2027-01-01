@@ -44,6 +44,8 @@ static struct {
     unsigned refused; /* programs, for good */
     unsigned made;    /* programs and variants tried */
     unsigned roomy;   /* programs tried with more room for constants */
+    unsigned links;   /* of a vertex program */
+    unsigned discard; /* draws in the pass of a discard */
     const char *skip; /* why the last skipped draw was */
 } count;
 void __real_poulsback_metrics_compiled(enum poulsback_metrics_compile);
@@ -51,6 +53,7 @@ void __wrap_poulsback_metrics_compiled(enum poulsback_metrics_compile);
 void __wrap_poulsback_metrics_compiled(enum poulsback_metrics_compile what)
 {
     count.folds += what == POULSBACK_METRICS_FS_FOLD;
+    count.links += what == POULSBACK_METRICS_VS_LINK;
     __real_poulsback_metrics_compiled(what);
 }
 void __real_poulsback_metrics_fold_generic(void);
@@ -181,7 +184,9 @@ const struct poulsback_frame_fragment *
 __wrap_poulsback_fragment_draw(struct poulsback_fragment *f,
                                const struct poulsback_fragment_state *s, const char **why)
 {
-    asked++;
+    /* The target's colour load is independent of the application's program trials. */
+    if (!context || f != context->load_fragment)
+        asked++;
     *why = f == first_made && (first_always || s->key.stencil_pt) ? first_refusal : NULL;
     for (unsigned k = 0; k < ARRAY_SIZE(roomy_alive); k++)
         if (f == roomy_alive[k])
@@ -195,6 +200,7 @@ __wrap_poulsback_fragment_draw(struct poulsback_fragment *f,
     const struct poulsback_frame_fragment *drawn =
         *why ? NULL : __real_poulsback_fragment_draw(f, s, why);
     plain_stencil += drawn && s->key.stencil_pt && !drawn->phase2;
+    count.discard += drawn && (drawn->isp[0] >> 25 & 7u) == 4u;
     return drawn;
 }
 struct poulsback_fragment *
@@ -559,6 +565,89 @@ static void between_draws(const char *text, GLint low, GLint high, unsigned skip
         end(st);
     }
 }
+/* Switches that are floats, as a program has them that serves every state of a fixed pipeline: 0.0
+ * and 1.0 have variants, any other value, -0.0 too, leaves the dword to the program. Three of them
+ * choose what the program reads of the vertex program's outputs. */
+static const char switched_vertex[] =
+    "#version 120\n"
+    "varying vec4 at, one, two, three;\n"
+    "void main() {\n"
+    "    gl_Position = gl_Vertex; at = gl_MultiTexCoord0;\n"
+    "    one = at * at; two = at * gl_Vertex; three = gl_Vertex * gl_Vertex;\n"
+    "}\n";
+static const char switched[] = "#version 120\n"
+                               "uniform float a, b, c, d; varying vec4 at, one, two, three;\n"
+                               "void main() {\n"
+                               "    vec4 v = at;\n"
+                               "    if (a > 0.5) v = v.wzyx * one;\n"
+                               "    if (b > 0.5) v = v * two + vec4(0.25);\n"
+                               "    if (c > 0.5) v = fract(v * three);\n"
+                               "    if (d > 0.5 && v.w < 0.5) discard;\n"
+                               "    gl_FragColor = v;\n"
+                               "}\n";
+static void draw_switches(GLuint name, unsigned on)
+{
+    static const char *const uniform[4] = {"a", "b", "c", "d"};
+    GL(UseProgram)(name);
+    for (unsigned k = 0; k < ARRAY_SIZE(uniform); k++)
+        GL(Uniform1f)(GL(GetUniformLocation)(name, uniform[k]), on >> k & 1u ? 1.0f : 0.0f);
+    draw();
+}
+/* SETS sets of switches in every frame: one variant a frame, until each has its own or the budget
+ * is spent. What is left to the program after that, in the last frame, is LEFT draws, and the vertex
+ * program is linked no more, though the variants read eight different sets of its outputs. DISCARD
+ * draws are in the pass of a discard: those whose switch for it is on, and the program's. */
+static void switch_sets(const char *what, unsigned sets, unsigned compiles, unsigned left,
+                        unsigned discard)
+{
+    struct st_context *st = begin(NULL);
+    const GLuint name = linked(switched_vertex, switched);
+    GL(Finish)();
+    unsigned folds = 0;
+    for (unsigned frame = 0; frame < 40; frame++) {
+        count_reset();
+        for (unsigned k = 0; k < sets; k++)
+            draw_switches(name, k);
+        GL(Flush)();
+        folds += count.folds;
+        CHECK(count.folds <= 1 && !count.skipped);
+    }
+    const bool ok =
+        folds == compiles && count.generic == left && !count.links && count.discard == discard;
+    printf("%s: %s, %s: %u of %u variants, %u of %u draws left to the program, "
+           "%u links in the last frame, %u of %u draws with a discard\n",
+           ok ? "ok" : "FAILED", title, what, folds, compiles, count.generic, left, count.links,
+           count.discard, discard);
+    failed += !ok;
+    end(st);
+}
+static void switch_values(void)
+{
+    static const GLfloat other[] = {-0.0f, 0.5f, 2.0f, -1.0f};
+    struct st_context *st = begin(NULL);
+    const GLuint name = linked(switched_vertex, switched);
+    GL(Finish)();
+    count_reset();
+    for (unsigned k = 0; k < ARRAY_SIZE(other); k++) {
+        GL(UseProgram)(name);
+        for (const char *u = "a\0b\0c\0d\0"; *u; u += 2)
+            GL(Uniform1f)(GL(GetUniformLocation)(name, u), other[k]);
+        draw();
+        GL(Flush)();
+        CHECK(!context->bound[FS]->u.fs.fold_current);
+    }
+    expect("other values", 0, 0, 0, 0);
+    count_reset();
+    for (unsigned k = 0; k < 2; k++) {
+        draw_switches(name, 15u * k);
+        draw_switches(name, 15u * k);
+        GL(Flush)();
+    }
+    draw_switches(name, 15);
+    GL(Flush)();
+    expect("0.0, then 1.0", 2, 0, 1, 0);
+    end(st);
+}
 /* FRAMES frames in which PROGRAMS programs of TEXT draw once each, with VALUES values in turn (0: a
  * new one each time), each for HOLD frames. MIXED: every other frame begins with another draw. The
  * variants expected after 16 frames (EARLY) and in the end. */
@@ -793,8 +882,8 @@ static void among_decoys(void)
     }
     end(st);
 }
-/* Programs with a steady value each, not their first, beside one whose values pass its four
- * variants and the notes: every steady value gets its variant, though a key may lose its note in a
+/* Programs with a steady value each, not their first, beside one whose values pass its variants
+ * and the notes: every steady value gets its variant, though a key may lose its note in a
  * frame. Which one does hangs on the hash, so there are many frames. */
 static void among_many(void)
 {
@@ -948,13 +1037,13 @@ static void value_pairs(void)
         for (unsigned frame = 0; frame < 4; frame++) {
             frame_begin(place);
             GL(UseProgram)(name);
-            for (unsigned k = 0; k < POULSBACK_FOLD_SLOTS_REFUSED; k++) {
+            for (unsigned k = 0; k < POULSBACK_FOLD_SLOTS; k++) {
                 GL(Uniform1i)(GL(GetUniformLocation)(name, "more"), k & 1u);
                 draw_value(name, 2 + (GLint)(k >> 1));
             }
             GL(Flush)();
         }
-        expect(place_name[place], POULSBACK_FOLD_SLOTS_REFUSED, 0, 0, 0);
+        expect(place_name[place], POULSBACK_FOLD_SLOTS, 0, 0, 0);
         end(st);
     }
 }
@@ -971,7 +1060,7 @@ static void small_draws(void)
  * where that is the first one, which has drawn by then, is no draw of the frame skipped. */
 static void one_value_more(void)
 {
-    enum { VALUES = POULSBACK_FOLD_SLOTS_REFUSED + 1u, MORE_FRAMES = 640 };
+    enum { VALUES = POULSBACK_FOLD_SLOTS + 1u, MORE_FRAMES = 720 };
     struct st_context *st = begin(NULL);
     const GLuint name = program(slopes);
     small_draws();
@@ -988,7 +1077,7 @@ static void one_value_more(void)
             failed++;
         }
     }
-    expect("640 frames", 16 + (MORE_FRAMES - 1) / 64, 0, MORE_FRAMES - 2, MORE_FRAMES - 2);
+    expect("720 frames", 16 + (MORE_FRAMES - 1) / 64, 0, MORE_FRAMES - 2, MORE_FRAMES - 2);
     end(st);
 }
 /* The refused programs of a context share the compiles of a frame, beside the first of each: of 30
@@ -1845,9 +1934,17 @@ int main(void)
     over_frames("two values in turn from the draw's copy", chosen_copy, 1, 2, 1, false, 2, 2, 1, 0);
     over_frames("two bounds in turn from the draw's copy, each half of a value", bound_copy(), 1, 2,
                 1, false, 2, 2, 1, 0);
-    /* four of the six have a variant; the draws left are those of the others, and of the ones whose
-     * place a refilled compile took */
-    over_frames("six values in turn", chosen, 1, 6, 1, false, 10, 31, 327, 0);
+    over_frames("as many values in turn as variants", chosen, 1, POULSBACK_FOLD_SLOTS, 1, false, 4,
+                POULSBACK_FOLD_SLOTS, POULSBACK_FOLD_SLOTS - 1u, 0);
+    /* the draws left are those of the value without a variant, and of the ones whose place a
+     * refilled compile took */
+    over_frames("one value more in turn than variants", chosen, 1, POULSBACK_FOLD_SLOTS + 1u, 1,
+                false, 3, 31, 86, 0);
+    title = "switches that are floats";
+    switch_values();
+    switch_sets("as many sets as variants", POULSBACK_FOLD_SLOTS, POULSBACK_FOLD_SLOTS, 0, 4);
+    switch_sets("one set more", POULSBACK_FOLD_SLOTS + 1u, 16, 1, 6);
+    title = "1000 frames";
     over_frames("a value for three frames", chosen, 1, 0, 3, false, 5, 31, 942, 0);
     /* at first sight, within the budget */
     over_frames("a new value each, the program refused", read_beside, 1, 0, 1, false, 16, 31, 969,

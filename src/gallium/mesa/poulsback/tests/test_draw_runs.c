@@ -4787,7 +4787,7 @@ static void fold_slots_free(struct state *fs)
         poulsback_fragment_destroy(fs->u.fs.fold_slot[k].room.other);
     }
     memset(fs->u.fs.fold_slot, 0, sizeof(fs->u.fs.fold_slot));
-    fs->u.fs.fold_last = fs->u.fs.fold_spent = 0;
+    fs->u.fs.fold_held = fs->u.fs.fold_last = fs->u.fs.fold_spent = 0;
     fs->u.fs.fold_uses = fs->u.fs.fold_refill = fs->u.fs.fold_frame = 0;
 }
 static uint32_t fold_cb[2];
@@ -4807,11 +4807,11 @@ static bool fold_draw(struct poulsback_context *c, uint64_t frame, uint32_t bool
 }
 /* A program whose guards test a bool and an int: the draws alternate variants with and without the
  * discard (pass types 0 and 4) and every draw is drawn; a folded int is no SA word; ~0 and 1 are
- * one key; the program's first key compiles at once, a later one in its second frame; six keys in
- * turn compile once a frame at most, 16 times from a full budget, then two of the six run the
- * program, and one compile per 64 frames after that; ten map changes (two keys each, twenty in all)
- * each end on variants; a dword past the constant buffer leaves the draw to the program, refused as
- * without folds. */
+ * one key; the program's first key compiles at once, a later one in its second frame; two keys
+ * more than variants in turn compile once a frame at most, 16 times from a full budget, then two
+ * of them run the program, and one compile per 64 frames after that; ten map changes (two keys
+ * each, twenty in all) each end on variants; a dword past the constant buffer leaves the draw to
+ * the program, refused as without folds. */
 static void fold_draws(struct poulsback_context *c)
 {
     nir_shader *nir = fold_program();
@@ -4864,19 +4864,20 @@ static void fold_draws(struct poulsback_context *c)
     fs->u.fs.folds = 2;
     CHECK(got.draws == 1 && got.fragment[0] == program && got.three[0]);
 
-    /* an int that changes on every draw (six values, four slots): at most one compile a frame, the
-     * first for the program's first key, sixteen from the full budget, then the program; one per
-     * 64 frames after */
+    /* an int that changes on every draw (two values more than slots): at most one compile a
+     * frame, the first for the program's first key, sixteen from the full budget, then the
+     * program; one per 64 frames after */
+    enum { TURNS = POULSBACK_FOLD_SLOTS + 2u };
     fold_slots_free(fs);
     unsigned compiles = 0;
     for (uint64_t frame = 100; frame < 120; frame++) {
         unsigned in_frame = 0, program_draws = 0;
         reset(c);
-        for (unsigned k = 0; k < 6; k++)
+        for (unsigned k = 0; k < TURNS; k++)
             in_frame += fold_draw(c, frame, 0, 10u + k);
-        CHECK(in_frame == (frame < 116 ? 1u : 0u) && got.draws == 6);
+        CHECK(in_frame == (frame < 116 ? 1u : 0u) && got.draws == TURNS);
         compiles += in_frame;
-        for (unsigned k = 0; k < 6; k++)
+        for (unsigned k = 0; k < TURNS; k++)
             program_draws += got.pass[k] == 4; /* the program, discard and all */
         CHECK(frame < 116 || program_draws == 2);
     }
@@ -4885,7 +4886,7 @@ static void fold_draws(struct poulsback_context *c)
     compiles = 0;
     for (uint64_t frame = 120; frame < 120 + 640; frame++) {
         reset(c);
-        for (unsigned k = 0; k < 6; k++)
+        for (unsigned k = 0; k < TURNS; k++)
             compiles += fold_draw(c, frame, 0, 10u + k);
     }
     CHECK(compiles == 10);
@@ -5185,7 +5186,7 @@ static nir_shader *fold_world_program(void)
 }
 /* A world frame's key mix (alpha test and fullbright on and off; lightmap, overbright and fog
  * fixed), eight draws a frame: its four keys compile in its first four frames, one a frame, and
- * then fit the four variants: no compile, no draw of the program and no variant replaced over the
+ * then have their variants: no compile, no draw of the program and no variant replaced over the
  * next 200 frames; each draw is opaque unless its alpha test is on. All six dwords are candidates.
  */
 static void fold_world_draws(struct poulsback_context *c)
@@ -5249,7 +5250,7 @@ static void fold_world_draws(struct poulsback_context *c)
             CHECK(variant[j] != variant[k]);
     }
     for (unsigned k = 0; k < POULSBACK_FOLD_SLOTS; k++)
-        CHECK(fs->u.fs.fold_slot[k].fragment);
+        CHECK(!fs->u.fs.fold_slot[k].fragment == (k >= 4));
 
     c->constant[1].data = NULL, c->constant[1].bytes = 0;
     c->vb[0].is_user_buffer = false;

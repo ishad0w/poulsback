@@ -1741,14 +1741,14 @@ A draw keys a variant on their values:
 | --- | --- |
 | bool | being nonzero |
 | int | its bits |
-| float | only on its bits being +0.0 |
+| float | only on its bits being +0.0 or 1.0 |
 
 #### Folding
 
 `sgx535_fs_nir_fold` replaces the reads of those dwords at constant
 offsets (`uniform_first`'s dword rule) in a clone of the program's NIR
 by the key: a bool's bool reads by NIR's true or false, every read of an
-int by its bits, every read of a float by +0.0.
+int by its bits, every read of a float by +0.0 or 1.0.
 
 The adapter's own `optimize()` then removes what the values decide
 (constant folding, dead control flow, the algebraic rules under GLSL's
@@ -2395,6 +2395,9 @@ one by rotating each triangle's indices.
 The draw supplies uniforms, literals, orientation/facing, texture and
 feedback constants. COL0 uses the current vertex/PBE channel convention.
 
+Mesa's link packs a program's varyings, those of four components first if the
+program reads at most five slots
+([varying-whole-vec4.patch](../../development/building.md#mesa)).
 The varyings take texture-coordinate slots in location order, except
 `gl_PointCoord`, which is the first (TC0, two components: the sprite
 coordinate the ISP fills,

@@ -3,6 +3,7 @@
 
 #include "poulsback_nir.h"
 #include "nir_lowering.h"
+#include "sgx535_fs.h"
 #include "sgx535_vertex_nir.h"
 #include "pipe/p_screen.h"
 #include "nir/nir_draw_helpers.h"
@@ -20,6 +21,10 @@
 static const nir_shader_compiler_options fragment_options = {
     .coarse_ddx = true,
     SGX535_NIR_FRAGMENT_LOWERING(LOWERED).io_options = nir_io_has_intrinsics,
+    /* A colour split over two varyings has no byte form and iterates both. What the link does
+     * not see still finds a slot: two back colours, a line stipple's coordinate and SGX545's two
+     * for clip planes. */
+    .max_fs_inputs_keep_vec4s = SGX535_FS_MAX_VARYINGS - 5u,
 };
 #undef LOWERED
 

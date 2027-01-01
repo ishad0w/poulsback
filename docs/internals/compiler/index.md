@@ -116,16 +116,17 @@ that core's word or a refusal:
 
 All other instructions have the same word on both.
 
-The words are checked on the CPU, against words packed by hand and in the model of
-the USE. SGX545 gives the model's results for arithmetic and its repeats, for the
-register that `FDP` writes, for a NaN in a minimum, a maximum, a test or a
-conditional move, for packs, hardware constants, branches and loops, the pipe's
-number and a program of two phases. Texture reads before a pixel program and in
-it are right ([which ones](../../hardware/3d.md#texture-memory-of-the-sgx545)),
-also at a LOD or with a bias of the program's own, and so are a vertex's reads.
-Gradients, loads, stores and the phases that wait for a visibility test have run
-there, too. Not yet compared there are reads with gradients of the program's own, the
-mix with a border's colour, the integer blends, and a phase that waits for culling.
+The words are checked on the CPU, against words packed by hand and in the model
+of the USE. SGX545 gives the model's results for arithmetic and its repeats, for
+the register that `FDP` writes, for a NaN in a minimum, a maximum, a test or a
+conditional move, for packs, gradients, hardware constants, branches and loops,
+the pipe's number, the integer blends and a program of two phases. Texture reads
+before a pixel program and in it are right ([which
+ones](../../hardware/3d.md#texture-memory-of-the-sgx545)), also at a LOD or with
+a bias of the program's own, and so are a vertex's reads. Loads, stores and the
+phases that wait for a visibility test have run there, too, and so has the phase
+that waits for culling, in every vertex program. Not yet compared there are
+reads with gradients of the program's own and the mix with a border's colour.
 
 A program that loads constants has no instructions of ours on either core. On
 SGX545 one that had some would need a load and a fence before them.

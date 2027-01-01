@@ -2715,6 +2715,66 @@ static void check_packable_varyings()
     remove_pair(directory);
 }
 
+/* A colour declared behind shorter varyings stays one varying (varying-whole-vec4.patch), which its
+ * byte form needs, and the program takes no more slots than its components fill. */
+static void check_whole_colour()
+{
+    static const struct {
+        const char *a, *b;
+        unsigned slots;
+    } shorter[] = {{"vec2", "float", 2}, {"vec3", "vec2", 3}};
+    static struct sgx535_fs_nir ir;
+    static struct sgx535_fs_program body;
+    char directory[] = "/tmp/poulsback-fs-whole-XXXXXX";
+    assert(mkdtemp(directory));
+    for (const auto &c : shorter) {
+        const std::string a = c.a, b = c.b,
+                          head = "#version 120\nvarying " + a + " a;\nvarying " + b +
+                                 " b;\nvarying vec4 colour;\n",
+                          vertex = head +
+                                   "attribute vec4 p, c;\nvoid main()\n{\n"
+                                   "    gl_Position = p;\n    a = sin(" +
+                                   a + "(p));\n    b = cos(" + b + "(p));\n    colour = c;\n}\n",
+                          fragment = head +
+                                     "uniform sampler2D t;\nvoid main()\n{\n    gl_FragColor = "
+                                     "texture2D(t, a.xy * dot(b, b) + dot(a, a)) * colour;\n}\n";
+        screen_varying_limits = true;
+        compile_pair(directory, 120, vertex.c_str(), fragment.c_str(), ir, body);
+        screen_varying_limits = false;
+        unsigned slots = 0;
+        for (const auto &v : ir.key.varying)
+            slots += v.components != 0;
+        assert(slots == c.slots);
+        ir.key.unorm = sgx535_fs_color_varyings(ir.ir, ir.count);
+        assert(sgx535_fs_compile(ir.ir, ir.count, &ir.key, &body) == SGX535_FS_OK &&
+               body.color_form != SGX535_FS_COLOR_FLOAT);
+    }
+    /* Ten slots, the last of them read in part: with the vec4s first there would be eleven. */
+    std::string head = "#version 120\nvarying vec2 v;\n", writes, reads;
+    for (unsigned i = 0; i < 7; i++) {
+        const std::string n = std::to_string(i);
+        head += "varying vec4 w" + n + ";\n";
+        writes += "    w" + n + " = sin(p * " + n + ".37);\n";
+        reads += i < 6 ? " + w" + n : " + w6.xyxy";
+    }
+    const std::string vertex = head +
+                               "attribute vec4 p;\nvoid main()\n{\n    gl_Position = p;\n"
+                               "    gl_FrontColor = cos(p);\n"
+                               "    gl_FrontSecondaryColor = cos(p * 2.0);\n"
+                               "    v = cos(p.xy * 3.0);\n" +
+                               writes + "}\n",
+                      fragment = head +
+                                 "void main()\n{\n    gl_FragColor = gl_Color + "
+                                 "gl_SecondaryColor + vec4(v, gl_PointCoord)" +
+                                 reads + ";\n}\n";
+    screen_varying_limits = true;
+    compile_pair(directory, 120, vertex.c_str(), fragment.c_str(), ir, body);
+    screen_varying_limits = false;
+    for (const auto &v : ir.key.varying)
+        assert(v.components);
+    remove_pair(directory);
+}
+
 static void check_spill_plan()
 {
     static gl_context context;
@@ -3705,6 +3765,7 @@ static void self_checks()
     check_split_limits();
     check_spill_plan();
     check_packable_varyings();
+    check_whole_colour();
     check_logic_of_uniforms();
     check_loop_trips();
     check_loop_exits();

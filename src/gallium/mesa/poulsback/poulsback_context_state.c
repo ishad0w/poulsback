@@ -69,7 +69,7 @@ void poulsback_context_release_state(struct poulsback_context *c, struct state *
         poulsback_fragment_destroy(s->u.fs.unguarded);
         for (unsigned i = 0; i < ROOMS; i++)
             poulsback_fragment_destroy(s->u.fs.room[i].other);
-        for (unsigned i = 0; i < POULSBACK_FOLD_SLOTS_REFUSED; i++) {
+        for (unsigned i = 0; i < POULSBACK_FOLD_SLOTS; i++) {
             poulsback_fragment_destroy(s->u.fs.fold_slot[i].fragment);
             poulsback_fragment_destroy(s->u.fs.fold_slot[i].room.other);
         }
@@ -651,6 +651,9 @@ static void framebuffer(struct pipe_context *p, const struct pipe_framebuffer_st
         !fb->zsbuf.texture && fb->width == c->fb.width && fb->height == c->fb.height &&
         fb->cbufs[0].format == c->fb.cbufs[0].format)
         return;
+    /* small pieces copied into rows one by one would each load and store a whole twiddled level */
+    for (unsigned i = 0; !c->small_blit && i < fb->nr_cbufs; i++)
+        poulsback_resource_target(fb->cbufs[i].texture);
     /* a held clear the new binding uses otherwise than whole is rendered first */
     if (!pending_outcome(c, poulsback_context_pending_bind(c, fb)))
         return;
@@ -1814,6 +1817,13 @@ const char *poulsback_context_utility_sample(const struct poulsback_context *c,
                                      b->src.level);
     return NULL;
 }
+/* Whether B covers a quarter of its destination's level or more. */
+static bool wide_blit(const struct pipe_blit_info *b)
+{
+    const struct pipe_resource *d = b->dst.resource;
+    return 4u * (uint64_t)abs(b->dst.box.width) * (unsigned)abs(b->dst.box.height) >=
+           (uint64_t)u_minify(d->width0, b->dst.level) * u_minify(d->height0, b->dst.level);
+}
 /* One util_blitter rectangle on this context's own state objects. */
 static void blitter_pass(struct poulsback_context *c, const struct pipe_blit_info *info,
                          bool depth_copy)
@@ -1826,10 +1836,12 @@ static void blitter_pass(struct poulsback_context *c, const struct pipe_blit_inf
                         info->dst.box.width, info->dst.box.height);
     }
     c->cover_copy = !depth_copy && blit_covers(info) ? info : NULL;
+    c->small_blit = !wide_blit(info);
     poulsback_ws_render_utility(c->render, true);
     util_blitter_blit(c->blitter, info, NULL);
     poulsback_ws_render_utility(c->render, false);
     c->cover_copy = NULL;
+    c->small_blit = false;
     if (depth_copy)
         c->depth_copy = NULL;
     /* a cleared frame the copy's draw did not join ends here, dropped, before other work
@@ -2314,10 +2326,29 @@ static void blit_other(struct poulsback_context *c, const struct pipe_blit_info 
         !((blitter_reaches(c, info) && blitter_blit(c, info, &why)) || cpu_copy(&c->base, info)))
         blit_skip(c, why);
 }
+/* Whether R is a square that the 3D core draws into in place. */
+static bool drawn_square(const struct poulsback_context *c, struct pipe_resource *r)
+{
+    struct sgx535_texture_layout layout;
+    return poulsback_texture_drawn_square(c->core, r) && !poulsback_resource_texture(r, &layout) &&
+           layout.type == SGX535_TEXTYPE_2D;
+}
+/* Whether the plain copy B, which involves a texture in EMGD's layouts, is the 3D core's: one from or
+ * into a square that it draws into in place, where the CPU would wait for the job that drew it. But
+ * a job loads and stores all of a destination in these layouts, so a small box is the CPU's, also
+ * into a square that is still rows, as the draw would twiddle it. So is a volume, whose whole mip a
+ * draw rewrites for each slice. */
+static bool copy_drawn(const struct poulsback_context *c, const struct pipe_blit_info *b)
+{
+    struct pipe_resource *d = b->dst.resource, *s = b->src.resource;
+    return d != s && d->target != PIPE_TEXTURE_3D && (drawn_square(c, d) || drawn_square(c, s)) &&
+           (wide_blit(b) ||
+            (poulsback_resource_texture(d, NULL) && !poulsback_texture_drawn_square(c->core, d)));
+}
 /* An unscaled whole-pixel copy is a 2D-core job in this context's order; the CPU does not wait. A
- * copy that involves a texture in EMGD's layouts goes through the CPU; any other blit is
- * util_blitter's where its draw reaches the destination, else the CPU's (flipped, converting, depth
- * and stencil), or skipped. */
+ * copy that involves a texture in EMGD's layouts goes through the CPU, but for copy_drawn()'s. Those
+ * and any other blit are util_blitter's where its draw reaches the destination, else the CPU's
+ * (flipped, converting, depth and stencil), or skipped. */
 static void blit(struct pipe_context *p, const struct pipe_blit_info *info)
 {
     struct poulsback_context *c = ctx(p);
@@ -2325,8 +2356,11 @@ static void blit(struct pipe_context *p, const struct pipe_blit_info *info)
     int e;
     if (c->error)
         return;
-    if (info && info->dst.resource)
+    if (info && info->dst.resource) {
+        if (info->src.resource != info->dst.resource && wide_blit(info))
+            poulsback_resource_target(info->dst.resource);
         poulsback_resource_shadow_disqualify(info->dst.resource);
+    }
     if (info && (!pending_used(c, info->src.resource) || !pending_used(c, info->dst.resource)))
         return;
     if (info) {
@@ -2342,11 +2376,11 @@ static void blit(struct pipe_context *p, const struct pipe_blit_info *info)
         blit_other(c, info, "a stencil blit neither util_blitter nor the CPU takes");
         return;
     }
-    /* a texture in EMGD's layouts: copied through the CPU */
+    /* a texture in EMGD's layouts: a plain copy is the CPU's unless the 3D core does it better */
     if (info && info->dst.resource && info->src.resource &&
         (!poulsback_resource_texture(info->dst.resource, NULL) ||
          !poulsback_resource_texture(info->src.resource, NULL))) {
-        if (!(plain_copy(info) && cpu_copy(p, info)))
+        if (!(plain_copy(info) && !copy_drawn(c, info) && cpu_copy(p, info)))
             blit_other(c, info, "a blit of a texture neither util_blitter nor the CPU takes");
         return;
     }
