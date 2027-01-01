@@ -390,10 +390,9 @@ Fujitsu STYLISTIC Q552 tablets alone, with Linux 6.1, one i386 and one amd64, so
 in the boot menu. Both have revision 1.0.13 of the GPU; the driver does not load on another one.
 Install the kernel and Mesa packages of one release: an older Mesa does not know this GPU.
 
-- Works there: the panel at 1280x800, page flips, the cursor, the screen's power off and on, and the
-  driver's unload and load.
-- Not tested: HDMI and VGA, how a smaller mode looks when it is scaled to the panel, and whether the
-  brightness setting changes the light.
+- Works there: the panel at 1280x800, its brightness, which the firmware sets, page flips, the cursor,
+  the screen's power off and on, and the driver's unload and load.
+- Not tested: HDMI and VGA, and how a smaller mode looks when it is scaled to the panel.
 - OpenGL 2.1 in windows ran on the amd64 tablet, under Xfce's window manager: gears, Quake and
   OpenArena. Their pictures were looked at, not compared with a reference. Some of what OpenGL allows
   is [not drawn](#what-opengl-skips-on-cedar-trail).
