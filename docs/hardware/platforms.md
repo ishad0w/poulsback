@@ -361,10 +361,11 @@ buffers, scales, phases and filter tables) with these differences:
 - Without a colour key the key's mask word is 0.
 - With two line buffers it gets vertical filter tables too, of two taps.
 - The register page lies at a 64 KiB-aligned GTT offset, as on Oak Trail.
-- The colour words have defaults of their own: brightness -19, contrast `0x4b`, saturation `0x91`. The
-  converter does not stretch luma from 16..235 to 0..255: in captures with five settings of these words a
-  grey came out as contrast / `0x40` times the stored luma plus brightness. The defaults do the stretch,
-  by calculation 16 to 0 and 234 to 255; luma outside that range is cut.
+
+The colour words have the same defaults as on Poulsbo: brightness -19, contrast `0x4b`, saturation
+`0x91`. The converter does not stretch luma from 16..235 to 0..255: in captures with five settings of
+these words a grey came out as contrast / `0x40` times the stored luma plus brightness. The defaults do
+the stretch, by calculation 16 to 0 and 234 to 255; luma outside that range is cut.
 
 It shows the YUV formats only. The display FIFO keeps the words of HW-TNC-007. No power cycle can reset the
 engine, so one that stops taking loads stays as it is, and is refused, until the machine restarts.
@@ -376,8 +377,8 @@ XRGB8888 the overlay goes on and off, and over C8 too.
 Measured on one board on pipe B at 1920x1080 with NV12, in captures of the HDMI output: 1:1, enlarged
 and reduced pictures have the right place, size and colours, 50 times off and on again included. 75 %
 colour bars lie within 6 steps of 255 of the same bars on the primary plane in BT.601 and within 2 in
-BT.709, in the capture's values; the white bar is 2 steps brighter. With Poulsbo's colour defaults the
-white bar was 10 steps darker and other bars were up to 12 off. The capture cuts black and the brightest
+BT.709, in the capture's values; the white bar is 2 steps brighter. With EMGD's Poulsbo values,
+brightness -5 and contrast `0x43`, the white bar was 10 steps darker and other bars were up to 12 off. The capture cuts black and the brightest
 greys, so the ends of the range are not measured. With a colour key the overlay shows only where an
 XRGB8888 primary has the key. A 1920x1080 clip in BT.601 played at 30 frames per second for 30 seconds
 without a picture left out, a missed load or a FIFO underrun. Beside a 3D program, which kept 48 of its

@@ -2,10 +2,10 @@
 /* SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors */
 
 /* The display overlay's register image (docs/internals/kernel/overlay.md, HW-OVL-001..005): the
- * 0x700 bytes one update loads at the bound pipe's vblank. Poulsbo takes EMGD's PLB overlay values,
- * Oak Trail psb_video's, Tunnel Creek Poulsbo's with its own picture addresses, fetch counts,
- * key mask, vertical tables and colour defaults (HW-TNC-016), Cedarview Oak Trail's but for OCONFIG.
- * No device access. */
+ * 0x700 bytes one update loads at the bound pipe's vblank. Poulsbo takes EMGD's PLB overlay values
+ * but for the colour defaults, Oak Trail psb_video's, Tunnel Creek Poulsbo's with its own picture
+ * addresses, fetch counts, key mask and vertical tables (HW-TNC-016), Cedarview Oak Trail's but for
+ * OCONFIG. No device access. */
 #ifndef POULSBACK_OVERLAY_REGS_H
 #define POULSBACK_OVERLAY_REGS_H
 
