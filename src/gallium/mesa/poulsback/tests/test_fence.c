@@ -58,6 +58,11 @@ int fcntl(int fd, int cmd, ...)
 {
     va_list ap;
     va_start(ap, cmd);
+    if (cmd == F_SETLKW) { /* gcov's, which locks its count files at the exit */
+        void *lock = va_arg(ap, void *);
+        va_end(ap);
+        return (int)syscall(SYS_fcntl, fd, cmd, lock);
+    }
     const int lowest = va_arg(ap, int);
     va_end(ap);
     assert((fd == 17 || fd == 27) && cmd == F_DUPFD_CLOEXEC && lowest == 3);
