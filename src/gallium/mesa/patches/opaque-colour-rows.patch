@@ -2,7 +2,7 @@ Description: Upstream candidate (driver-agnostic): 8-bit RGB and BGR pixels conv
 Forwarded: no
 --- a/src/mesa/main/format_utils.c
 +++ b/src/mesa/main/format_utils.c
-@@ -970,6 +970,35 @@
+@@ -970,6 +970,39 @@
     }
  }
  
@@ -10,10 +10,14 @@ Forwarded: no
 +static ALWAYS_INLINE void
 +opaque_row(uint8_t *dst, const uint8_t *src, bool swap, int count)
 +{
++   /* The word at a pixel reaches into the next one, which the last lacks. Each copy has a length
++    * that the compiler knows: with one chosen per pixel it may call memcpy for every pixel. */
 +   for (int i = 0; i < count; i++) {
 +      uint32_t v = 0;
-+      /* the word at a pixel reaches into the next one, which the last lacks */
-+      memcpy(&v, src + i * 3, i < count - 1 ? 4 : 3);
++      if (likely(i < count - 1))
++         memcpy(&v, src + i * 3, 4);
++      else
++         memcpy(&v, src + i * 3, 3);
 +      if (swap)
 +         v = util_bswap32(v) >> 8;
 +      v |= 0xff000000;
@@ -38,7 +42,7 @@ Forwarded: no
  static void
  convert_ubyte(void *void_dst, int num_dst_channels,
                const void *void_src, GLenum src_type, int num_src_channels,
-@@ -993,6 +1022,9 @@
+@@ -993,6 +1026,9 @@
        }
        break;
     case MESA_ARRAY_FORMAT_TYPE_UBYTE:
