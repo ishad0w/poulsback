@@ -78,7 +78,7 @@ Suggests: grub-pc | extlinux
 Provides: poulsback-kernel-uapi (= $uapi)
 Breaks: $breaks
 Homepage: https://poulsback.in/
-Description: Linux $release for Intel GMA 500/600/3600/3650 netbooks
+Description: Linux $release for GMA 500/600/3600/3650
  Upstream Linux with the Poulsback GMA500 driver, installed in the stock
  Debian kernel layout. The boot loader and initramfs follow the system's
  /etc/kernel hooks.$note
