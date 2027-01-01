@@ -13,9 +13,9 @@ struct poulsback_frame_prepare;
 struct pipe_fence_handle;
 
 /* A frame opens in a slot only after that slot's previous job has completed, so at most this many
- * frames are in flight beside the utility ring's. When a slot is made:
+ * frames are in flight beside the utility ring's. Why four, and when a slot is made:
  * docs/internals/mesa/frames.md#frame-slots-and-utility-slots. */
-#define POULSBACK_ENGINE_FRAME_SLOTS 8u
+#define POULSBACK_ENGINE_FRAME_SLOTS 4u
 
 /* What a call queued, apart from its completion. After MAY (-EFAULT, or an errno outside the
  * ioctl's contract) the job is never cancelled or submitted again, nor its buffers reused. */

@@ -24,7 +24,7 @@ the engine handles capacity shortages.
 
 ### Frame slots and utility slots
 
-Each context owns an engine context, a frame writer, up to eight frame slots and, from
+Each context owns an engine context, a frame writer, up to four frame slots and, from
 its first util_blitter pass, a ring of 32 utility slots. An engine that draws none,
 as a slice's, has none; one that cannot make them keeps every frame in frame slots.
 
@@ -36,9 +36,7 @@ waits for its own passes' jobs.
 The engine makes the first frame slot with the context. It makes another (initially 1.52 MiB)
 only when a frame wraps onto slot 0 while its job still runs, without the kernel's
 wait. A frame at another slot waits for that slot's job, and a made slot stays until the
-engine's end. A picture with five regular submissions can have all five in flight
-without waiting for its own first job on a four-slot wrap. Four extra slots cost
-about 6.1 MiB at their initial size when the context grows to eight.
+engine's end.
 
 So a context pins one slot at creation and more only once its frames ran ahead, and a
 process grows at most 24 slots in all, so many contexts fit the BO budget. A capacity
@@ -56,7 +54,7 @@ those jobs. Utility jobs neither change the target nor resize their slots.
 A slot takes the new size after its fence, before the writer opens. The engine tries
 the new BO before freeing the old one, without waiting for capacity. A capacity
 refusal keeps the old BO and defers speculative replacements for 120 regular jobs.
-Eight regular slots can hold 32 MiB of streams per engine. A replacement can temporarily
+Four regular slots can hold 16 MiB of streams per engine. A replacement can temporarily
 need up to another 4 MiB.
 
 On a capacity miss the writer checks whether a full-size stream alone would let the
