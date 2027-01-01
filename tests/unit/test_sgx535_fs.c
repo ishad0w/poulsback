@@ -10764,8 +10764,12 @@ static void cube_quad(const struct sgx535_fs_program *p, const uint32_t *code,
     CHECK(unit.reads ==
           4u * sgx535_fs_planes(&(struct sgx535_fs_sampler){.result = (uint8_t)cc->result}));
     for (unsigned px = 0; px < 4; px++) {
-        const double q32[3] = {(double)(float)q[px][0], (double)(float)q[px][1],
-                               (double)(float)q[px][2]};
+        double q32[3];
+        for (unsigned k = 0; k < 3; k++) {
+            /* volatile: GCC 12 for x86_64 vectorises these and leaves one of them in F64. */
+            volatile float f32 = (float)q[px][k];
+            q32[k] = (double)f32;
+        }
         double lambda = comp == SGX535_FS_TEX_LOD ? (double)extra
                         : cc->form == SGX535_FS_PADDED_REMAP
                             ? 0.0
