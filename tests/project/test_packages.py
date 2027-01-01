@@ -196,6 +196,16 @@ class TestPackages(unittest.TestCase):
                     f"{key} long_description line {lineno} exceeds 78 chars ({len(line)}): {line!r}",
                 )
 
+    def test_debian_synopses_fit(self):
+        """Lintian warns of a synopsis over 80 characters, and a package set with a warning fails."""
+        synopses = [p["description"] for p in self.spec["packages"].values()]
+        for script in sorted((ROOT / "packaging/targets/debian").glob("*.sh")):
+            for line in re.findall(r"^Description: (.+)$", script.read_text(), re.M):
+                release = "6.12.123-poulsback-20270101-0123456-1234567"
+                synopses.append(line.replace("$release", release))
+        self.assertGreater(len(synopses), len(self.spec["packages"]) + 3)
+        self.assertEqual([s for s in synopses if len(s) > 80], [])
+
     def test_va_alias_follows_the_dri2_driver_name(self):
         # libva < 2.20 loads <DRI2 driver name>_drv_video.so; the DDX names "poulsback_glx".
         self.assertIn(
