@@ -892,7 +892,7 @@ static void copy_source(GLenum format, unsigned width, unsigned height, bool cha
 static void copy_source_late(void)
 {
     GLuint name;
-    struct pipe_resource *r = levels_new(&name, GL_RGB5, 256, 128, 0);
+    struct pipe_resource *r = levels_new(&name, GL_RGB5, 128, 128, 0);
     GL(TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     GL(TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     draw();
@@ -920,23 +920,160 @@ static void draw_into(GLuint framebuffer, GLuint name)
     GL(Enable)(GL_TEXTURE_2D);
     GL(BindFramebuffer)(GL_FRAMEBUFFER, (GLuint)bound);
 }
-static void packed_square(void)
+/* A square keeps its rows, and the copies of them that the unit wraps, until the chip draws into it.
+ * Then it has the unit's own order and needs no copy, also after an upload. Without DRAWS nothing is
+ * drawn into it after the change of its layout, which keeps the texels. */
+static void square_drawn(GLenum format, unsigned side, bool draws)
 {
-    static const uint8_t texels[20 * 12 * 4] = {255};
+    static const uint8_t some[20 * 12 * 4] = {255};
+    uint8_t *texels = malloc((size_t)side * side * 4), *before = malloc((size_t)side * side * 4);
+    const unsigned texel = format == GL_RGBA8 ? 4 : 2;
+    struct pipe_context *p = &context->base;
+    const struct pipe_box all = {.width = (int)side, .height = (int16_t)side, .depth = 1};
+    struct pipe_transfer *transfer;
+    struct sgx535_texture_layout layout;
     GLuint name, fb;
-    struct pipe_resource *r = levels_new(&name, GL_RGB5, 128, 128, 0);
+    struct pipe_resource *r = levels_new(&name, format, side, side, 0);
+    CHECK(texels && before);
+    for (unsigned i = 0; i < side * side * 4; i++)
+        texels[i] = (uint8_t)((i * 2654435761u) >> 24);
+    GL(TexSubImage2D)(GL_TEXTURE_2D, 0, 0, 0, side, side, GL_BGRA, GL_UNSIGNED_BYTE, texels);
+    draw();
+    CHECK(context->texture_unit[0].resource == r && context->texture_unit[0].kept.shadow);
     GL(GenFramebuffers)(1, &fb);
-    for (unsigned step = 0; step < 3; step++) {
-        if (step == 1)
-            GL(TexSubImage2D)(GL_TEXTURE_2D, 0, 9, 7, 20, 12, GL_BGRA, GL_UNSIGNED_BYTE, texels);
-        if (step == 2)
-            draw_into(fb, name);
-        draw();
-        CHECK(context->texture_unit[0].resource == r && !context->texture_unit[0].kept.shadow);
+    for (unsigned turn = 0; turn < 3; turn++) {
+        const uint8_t *map = p->texture_map(p, r, 0, PIPE_MAP_READ, &all, &transfer);
+        CHECK(map);
+        for (unsigned y = 0; y < side; y++) {
+            if (!turn)
+                memcpy(before + y * side * texel, map + y * transfer->stride, side * texel);
+            CHECK(turn > (draws ? 0 : 1) ||
+                  !memcmp(before + y * side * texel, map + y * transfer->stride, side * texel));
+        }
+        p->texture_unmap(p, transfer);
+        CHECK((!poulsback_resource_texture(r, &layout) && layout.type == SGX535_TEXTYPE_2D) ==
+              (turn > 0));
+        if (!turn) {
+            if (draws)
+                draw_into(fb, name);
+            else
+                poulsback_resource_target(r);
+        } else {
+            draw();
+            CHECK(context->texture_unit[0].resource == r && !context->texture_unit[0].kept.shadow);
+            GL(TexSubImage2D)(GL_TEXTURE_2D, 0, 9, 7, 20, 12, GL_BGRA, GL_UNSIGNED_BYTE, some);
+        }
         GL(Finish)();
     }
     GL(DeleteFramebuffers)(1, &fb);
+    free(before);
+    free(texels);
+    slow_reads = 0;
     case_ends(&name, 1, 0);
+}
+/* Words kept for the rows are not taken for the twiddled texels where an image made later has the
+ * rows' place in memory: their address and handle, which are given again once they are free. */
+static void square_reused(GLenum format, unsigned side)
+{
+    struct poulsback_ws_image *image;
+    struct poulsback_texture_kept *const kept = &context->texture_unit[0].kept;
+    GLuint name;
+    struct pipe_resource *r = levels_new(&name, format, side, side, 0);
+    GL(TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    GL(TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    draw();
+    const struct poulsback_texture_kept rows = *kept;
+    CHECK(context->texture_unit[0].resource == r && !rows.shadow);
+    GL(Finish)();
+    poulsback_resource_target(r);
+    *kept = rows;
+    CHECK(!poulsback_resource_image_acquire(r, &image) &&
+          !poulsback_ws_image_gpu(image, &kept->t.handle, &kept->va));
+    kept->image = image;
+    CHECK(!poulsback_ws_image_unref(image));
+    for (unsigned i = 0; i < ARRAY_SIZE(context->texture_cache); i++)
+        if (context->texture_cache[i].key.resource == r)
+            context->texture_cache[i].kept = *kept;
+    draw();
+    CHECK(context->texture_unit[0].resource == r && !kept->shadow &&
+          memcmp(&kept->t.words, &rows.t.words, sizeof(rows.t.words)));
+    GL(Finish)();
+    case_ends(&name, 1, 0);
+}
+/* A blit that turns its box over is a draw into the destination. Over less than a quarter of a square
+ * it leaves the rows, over a quarter or more it twiddles them. */
+static void square_blits(GLenum format, unsigned side)
+{
+    struct sgx535_texture_layout layout;
+    GLuint name[2], fb[2];
+    GLint bound;
+    (void)levels_new(&name[0], format, 2 * side, side, 0);
+    struct pipe_resource *r = levels_new(&name[1], format, side, side, 0);
+    GL(GenFramebuffers)(2, fb);
+    GL(GetIntegerv)(GL_FRAMEBUFFER_BINDING, &bound);
+    draw_into(fb[0], name[0]);
+    GL(BindFramebuffer)(GL_DRAW_FRAMEBUFFER, fb[1]);
+    GL(FramebufferTexture2D)(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, name[1], 0);
+    GL(BindFramebuffer)(GL_READ_FRAMEBUFFER, fb[0]);
+    for (unsigned part = 4; part > 1; part /= 2) {
+        const GLint box = (GLint)(side / part);
+        const unsigned skipped = context->skipped;
+        GL(BlitFramebuffer)(0, 0, box, box, 0, box, box, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        GL(Flush)();
+        CHECK(context->skipped == skipped);
+        CHECK((!poulsback_resource_texture(r, &layout) && layout.type == SGX535_TEXTYPE_2D) ==
+              (part == 2));
+    }
+    GL(BindFramebuffer)(GL_FRAMEBUFFER, (GLuint)bound);
+    GL(Finish)();
+    GL(DeleteFramebuffers)(2, fb);
+    slow_reads = 0;
+    case_ends(name, 2, 0);
+}
+/* A plain copy from or into a square that the chip draws into is a draw of its own, which waits for
+ * none of the jobs before it. One of a small box into a level in the chip's layouts, and one between
+ * two other such textures, is the CPU's, which waits. */
+static void square_copies(GLenum format, unsigned side)
+{
+    enum { SQUARE, TWIN, ROWS, CHAIN, TEXTURES };
+    static const struct {
+        unsigned from, to, part; /* a box of a PARTth of the side */
+        bool waits;
+    } copies[] = {{SQUARE, TWIN, 1, false},  {SQUARE, TWIN, 2, false}, {SQUARE, TWIN, 4, true},
+                  {SQUARE, CHAIN, 1, false}, {SQUARE, CHAIN, 4, true}, {CHAIN, SQUARE, 2, false},
+                  {ROWS, SQUARE, 2, false},  {CHAIN, CHAIN, 2, true},  {SQUARE, ROWS, 4, false}};
+    GLuint name[TEXTURES], fb;
+    GLint bound;
+    for (unsigned i = 0; i < TEXTURES; i++)
+        levels_new(&name[i], format, i == ROWS ? 2 * side : side, side,
+                   i == CHAIN ? util_logbase2(side) : 0);
+    GL(GenFramebuffers)(1, &fb);
+    GL(GetIntegerv)(GL_FRAMEBUFFER_BINDING, &bound);
+    for (unsigned i = 0; i < ARRAY_SIZE(copies); i++) {
+        const GLsizei box = (GLsizei)(side / copies[i].part);
+        const unsigned skipped = context->skipped;
+        /* rows of 16 bits are a level in these layouts, too */
+        const bool waits = copies[i].waits || (copies[i].to == ROWS && format != GL_RGBA8);
+        GL(Finish)();
+        captable_jobs_run(true);
+        draw_into(fb, name[copies[i].from]);
+        GL(Flush)();
+        const unsigned ended = captable_jobs_ended();
+        GL(BindFramebuffer)(GL_READ_FRAMEBUFFER, fb);
+        GL(BindTexture)(GL_TEXTURE_2D, name[copies[i].to]);
+        GL(CopyTexSubImage2D)(GL_TEXTURE_2D, 0, 0, 0, 0, 0, box, box);
+        GL(Flush)();
+        if ((captable_jobs_ended() != ended) != waits)
+            fprintf(stderr, "copy %u: %u jobs ended, before it %u\n", i, captable_jobs_ended(),
+                    ended);
+        CHECK((captable_jobs_ended() != ended) == waits);
+        CHECK(context->skipped == skipped);
+        captable_jobs_run(false);
+        GL(BindFramebuffer)(GL_FRAMEBUFFER, (GLuint)bound);
+    }
+    GL(DeleteFramebuffers)(1, &fb);
+    slow_reads = 0;
+    case_ends(name, TEXTURES, 0);
 }
 /* A crowded first picture enables sharing on the second. Alternate two
  * packable sizes, a tiny chain and one too large to share. */
@@ -1334,9 +1471,17 @@ int main(void)
     title = "RGB565 levels made by the CPU", mipmaps(GL_RGB5, 256, 256, false);
     title = "a texture mapped as it would move", mapped();
     title = "an odd-sized chain's copy", copy_source(GL_RGBA8, 100, 60, true);
-    /* Keep the rows and shadow above 16 KiB on a rectangle. The square needs no copy. */
-    title = "an RGB5 rectangle's copy", copy_source(GL_RGB5, 256, 128, false);
-    title = "a packed square after an upload and a draw", packed_square();
+    title = "an RGB565 texture's copy", copy_source(GL_RGB5, 128, 128, false);
+    title = "a square of 32 bits that is drawn into", square_drawn(GL_RGBA8, 128, false),
+    square_drawn(GL_RGBA8, 128, true);
+    title = "a square of 16 bits that is drawn into", square_drawn(GL_RGB5, 64, false),
+    square_drawn(GL_RGB5, 64, true);
+    title = "a square's kept words of 32 bits", square_reused(GL_RGBA8, 128);
+    title = "a square's kept words of 16 bits", square_reused(GL_RGB5, 64);
+    title = "blits into a square of 32 bits", square_blits(GL_RGBA8, 128);
+    title = "blits into a square of 16 bits", square_blits(GL_RGB5, 64);
+    title = "copies of squares of 32 bits", square_copies(GL_RGBA8, 128);
+    title = "copies of squares of 16 bits", square_copies(GL_RGB5, 64);
     title = "an R8 texture's copy", copy_source(GL_R8, 256, 128, false);
     title = "a copy after its source has moved", copy_source_late();
     title = "a target first, then drawn", target(128, 128, false, false);

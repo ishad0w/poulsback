@@ -721,7 +721,8 @@ struct poulsback_mipmap_pass {
 };
 struct poulsback_slice;
 /* A unit's kept texture words T, valid for the resource's image at GPU address VA (for a POT or
- * apron copy, SHADOW, its generation SHADOW_GEN instead) and for box verdict BOX. */
+ * apron copy, SHADOW, its generation SHADOW_GEN instead) and for box verdict BOX, until a texture
+ * changes its layout (poulsback_resource_layouts). */
 struct poulsback_texture_kept {
     bool shadow, box;
     /* The words last until the picture ends: the storage may move in a later one, or a mipmap pass
@@ -1122,7 +1123,8 @@ struct poulsback_context {
     /* Some of these words read a texture without the copy it had no memory for: they last until the
      * frame ends, and the next frame asks again. */
     bool texture_no_memory;
-    bool texture_move_due; /* some of them are kept with MOVE_DUE */
+    uint32_t texture_layouts; /* poulsback_resource_layouts as these words were kept */
+    bool texture_move_due;    /* some of them are kept with MOVE_DUE */
     /* A container was read (SGX535_FS_APRON_CONTAINER): only then do draws look for one that they
      * read within one period (docs/internals/mesa/resources.md#npot-chain-within-one-period). */
     bool container_seen;
@@ -1184,6 +1186,7 @@ struct poulsback_context {
     /* borrowed during a blit whose draw writes every texel of its level opaquely: the frame begins
      * cleared, not loaded */
     const struct pipe_blit_info *cover_copy;
+    bool small_blit; /* during a blit's draw over less than wide_blit(), which leaves rows */
     /* the PBE's target in depth-only jobs, never a cbuf */
     struct pipe_resource *depth_only_sink;
     struct {

@@ -45,6 +45,7 @@ struct poulsback_texture_facts {
     bool rows_two_filters; /* rows can have a minification and another magnification filter */
     bool srgb;             /* the unit decodes sRGB */
     bool volume_slices;    /* the jobs that write a slice of a volume know its order */
+    bool drawn_squares;    /* poulsback_texture_drawn_square has any */
     /* A DXT3 or DXT5 block has four colours in either order of its end colours. False: only with the
      * larger one first. */
     bool any_block_order;
@@ -54,7 +55,8 @@ const struct poulsback_texture_facts *poulsback_texture_facts(enum sgx_use_core 
 /* Textures in EMGD's layouts (docs/hardware/3d.md#texture-memory): a mipmapped 2D texture, a cube
  * map or a 3D texture is stored as sgx535_texture_layout says, all its levels and faces in one
  * image that holds bytes only. A 2D B8G8R8A8 or B8G8R8X8 texture of one level stays a stride image,
- * which the frame also renders into. CPU only: no Gallium context or GPU state. */
+ * which the frame also renders into, but for a square that it has drawn into
+ * (poulsback_texture_drawn_square). CPU only: no Gallium context or GPU state. */
 
 /* A target stored as one 2D image: st normalizes a rectangle's coordinates, and a 1D texture has
  * height 1. */
@@ -94,6 +96,11 @@ int poulsback_texture_view(const struct sgx535_texture_layout *texture,
                            const struct poulsback_image_info *linear, enum pipe_format format,
                            uint64_t storage_bytes, unsigned level, unsigned layer,
                            struct poulsback_resource_view *out);
+
+/* Whether T, a square colour texture of one level, is twiddled from the first time on that the chip
+ * draws into it (poulsback_resource_target, docs/internals/mesa/resources.md#drawn-squares): the 3D
+ * core writes it in place, and the texture unit wraps and filters what it wrote. */
+bool poulsback_texture_drawn_square(enum sgx_use_core core, const struct pipe_resource *t);
 
 /* The layout of a sampled texture, or of a one-level R8 or R8G8 render target. FALSE for another
  * use or format, and for a B8G8R8A8 or B8G8R8X8 2D texture of one level, which is an image. A

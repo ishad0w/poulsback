@@ -505,9 +505,9 @@ exact:
 
 - twiddled square levels, 512 x 512: the -Y face of a BGRA8 and of an R5G6B5 cube, and level 0
   of an R5G6B5, A1R5G5B5 and A4R4G4B4 2D mipmap chain;
-- stride rows, 2D textures of one level (a render target of one level is laid out as rows):
-  R5G6B5, A1R5G5B5, A4R4G4B4, A8, R8 and R8G8, at 512 x 512 and at 400 x 400 (rows of
-  416 texels, read at the frame's width).
+- stride rows, 2D textures of one level (a render target of one level is laid out as rows, but for
+  [some squares](resources.md#drawn-squares)): A8, R8 and R8G8 at 512 x 512; A8, R8, R8G8, R5G6B5,
+  A1R5G5B5 and A4R4G4B4 at 400 x 400 (rows of 416 texels, read at the frame's width).
 
 Every form passes on the Dell Inspiron 1210 and the Fujitsu LOOX U/C50N with one and with two
 partial renders and no reserve resume. With the continuation withheld

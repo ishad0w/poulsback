@@ -94,6 +94,43 @@ static struct pipe_resource sampled(enum pipe_format format, enum pipe_texture_t
     return t;
 }
 
+/* The squares that the 3D core draws into in place: each bound of the rule, and none on an SGX545. */
+static void drawn_squares(void)
+{
+    static const struct {
+        enum pipe_format format;
+        unsigned least; /* 0: never */
+    } formats[] = {{PIPE_FORMAT_B8G8R8A8_UNORM, 128}, {PIPE_FORMAT_B8G8R8X8_UNORM, 128},
+                   {PIPE_FORMAT_B5G6R5_UNORM, 32},    {PIPE_FORMAT_B4G4R4A4_UNORM, 32},
+                   {PIPE_FORMAT_B5G5R5A1_UNORM, 32},  {PIPE_FORMAT_B5G5R5X1_UNORM, 32},
+                   {PIPE_FORMAT_B8G8R8A8_SRGB, 0},    {PIPE_FORMAT_R8_UNORM, 0},
+                   {PIPE_FORMAT_R8G8_UNORM, 0},       {PIPE_FORMAT_R8G8B8A8_UNORM, 0}};
+    for (unsigned i = 0; i < ARRAY_SIZE(formats); i++)
+        for (unsigned side = 8; side <= 4096; side *= 2) {
+            struct pipe_resource t = texture(PIPE_TEXTURE_2D, side, side, 1, 0);
+            const unsigned least = formats[i].least;
+            const bool drawn = least && side >= least && side <= 512;
+            t.format = formats[i].format;
+            t.flags = PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY;
+            CHECK(poulsback_texture_drawn_square(SGX_USE_SGX535, &t) == drawn);
+            CHECK(!poulsback_texture_drawn_square(SGX_USE_SGX545, &t));
+            if (!drawn)
+                continue;
+            struct pipe_resource other[] = {t, t, t, t, t, t, t, t, t};
+            other[0].height0 = (uint16_t)(side / 2);
+            other[1].width0 = other[1].height0 = (uint16_t)(side - side / 4);
+            other[2].last_level = 1;
+            other[3].target = PIPE_TEXTURE_RECT;
+            other[4].usage = PIPE_USAGE_STAGING;
+            other[5].flags = 0;
+            other[6].bind = PIPE_BIND_RENDER_TARGET;
+            other[7].bind = PIPE_BIND_SAMPLER_VIEW;
+            other[8].bind |= PIPE_BIND_SHARED;
+            for (unsigned k = 0; k < ARRAY_SIZE(other); k++)
+                CHECK(!poulsback_texture_drawn_square(SGX_USE_SGX535, &other[k]));
+        }
+}
+
 /* Creation hints cannot admit another format, bind or layout, or change the
  * bytes of an existing layout. Exercise the complete pipe-format namespace. */
 static void creation_hints(void)
@@ -1279,6 +1316,7 @@ int main(int argc, char **argv)
     }
     view_formats();
     window_images();
+    drawn_squares();
     creation_hints();
     imported_pitches();
     staging_float_hint();

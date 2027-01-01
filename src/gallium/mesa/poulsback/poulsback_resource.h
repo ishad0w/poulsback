@@ -301,6 +301,13 @@ int poulsback_resource_copy_acquire(struct pipe_resource *, uint64_t frame,
                                     struct poulsback_ws_image **);
 /* No shadow for the resource from now on. */
 void poulsback_resource_shadow_disqualify(struct pipe_resource *);
+/* The chip is about to draw into R, or to copy into much of it: a square
+ * (poulsback_texture_drawn_square) turns from rows into the twiddled layout the first time, with its
+ * texels. R may be NULL. */
+void poulsback_resource_target(struct pipe_resource *);
+/* How many textures of the process have changed their layout so. Nothing else of a texture tells it
+ * for sure: its new or a later storage may have the address and handle that the rows had. */
+extern uint32_t poulsback_resource_layouts;
 bool poulsback_resource_shadow_disqualified(const struct pipe_resource *);
 /* Levels written without a transfer, by GPU mipmap generation for one: their shadow is refreshed
  * before its next use. */

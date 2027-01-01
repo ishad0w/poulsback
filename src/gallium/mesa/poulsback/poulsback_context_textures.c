@@ -3,9 +3,10 @@
 
 /* The textures a draw samples (docs/hardware/3d.md#texture-memory,
  * docs/internals/mesa/resources.md) and the open frame's holds on their images. A 2D colour texture
- * of one level is a stride surface (rows of 32 texels); a mipmapped 2D, cube or 3D one is in EMGD's
- * layouts (poulsback_texture.h), twiddled when its sides are powers of two, which the hardware
- * wraps and filters across levels. */
+ * of one level is a stride surface (rows of 32 texels), but for a square that the chip has drawn into
+ * (poulsback_resource_target); a mipmapped 2D, cube or 3D one is in EMGD's layouts
+ * (poulsback_texture.h), twiddled when its sides are powers of two, which the hardware wraps and
+ * filters across levels. */
 
 #include "poulsback_context_private.h"
 #include "poulsback_metrics.h"
@@ -1568,8 +1569,14 @@ static int texture(struct poulsback_context *c, mesa_shader_stage stage,
          b->format == PIPE_FORMAT_Z24_UNORM_S8_UINT);
     uint8_t channels[4];
     uint32_t width, height;
+    const uint32_t layouts = p_atomic_read(&poulsback_resource_layouts);
     int e = depth ? depth_texture(c, b, t, refusal, cap)
                   : colour_texture(c, cap, stage, b, mixed_filters, box, t, refusal);
+    if (layouts != p_atomic_read(&poulsback_resource_layouts)) {
+        /* another context may have twiddled it between the looks at its layout and its image */
+        memset(t, 0, sizeof(*t));
+        return texture(c, stage, binding, box, t, refusal, cap);
+    }
     /* what a vertex read's explicit LOD does with a word's bias is not measured */
     t->rows_bias = !e && !depth && stage == MESA_SHADER_FRAGMENT
                        ? (uint8_t)sgx535_texture_rows_bias(&t->words)
@@ -2157,6 +2164,17 @@ static bool vertex_lod_use(const struct poulsback_sampler_binding *b)
            (s->lod_bias != 0.0f || clamped ||
             (vertex_lod_cutoff(s) && (s->min_lod > 0.0f || s->max_lod < last)));
 }
+void poulsback_context_texture_units_release(struct poulsback_context *c)
+{
+    for (uint32_t u = 0; u < SGX535_FS_MAX_SAMPLERS; u++)
+        pipe_resource_reference(&c->texture_unit[u].resource, NULL);
+}
+static void kept_words_drop(struct poulsback_context *c)
+{
+    poulsback_context_texture_units_release(c);
+    for (uint32_t i = 0; i < POULSBACK_TEXTURE_CACHE_SIZE; i++)
+        c->texture_cache[i].valid = false;
+}
 int poulsback_context_textures_capture(struct poulsback_context *c, mesa_shader_stage stage,
                                        uint32_t mask, uint32_t box_units,
                                        struct poulsback_fragment_texture *t, const char **refusal,
@@ -2167,6 +2185,11 @@ int poulsback_context_textures_capture(struct poulsback_context *c, mesa_shader_
     const uint32_t binds = poulsback_sampler_bank_binds(c->samplers);
     /* the cache is the fragment units' */
     const bool cached = stage == MESA_SHADER_FRAGMENT;
+    const uint32_t layouts = p_atomic_read(&poulsback_resource_layouts);
+    if (unlikely(c->texture_layouts != layouts)) {
+        kept_words_drop(c);
+        c->texture_layouts = layouts;
+    }
     cap->no_memory = false;
     for (uint32_t left = mask; left; left &= left - 1u) {
         const uint32_t u = (uint32_t)__builtin_ctz(left);
@@ -2258,12 +2281,6 @@ bool poulsback_context_samples(const struct poulsback_context *c, const struct p
     return false;
 }
 
-void poulsback_context_texture_units_release(struct poulsback_context *c)
-{
-    for (uint32_t u = 0; u < SGX535_FS_MAX_SAMPLERS; u++)
-        pipe_resource_reference(&c->texture_unit[u].resource, NULL);
-}
-
 void poulsback_context_picture_ended(struct poulsback_context *c)
 {
     /* A newly sampled texture cannot move until its second picture. */
@@ -2286,9 +2303,7 @@ int poulsback_context_textures_release(struct poulsback_context *c)
 {
     int e = 0;
     if (c->texture_no_memory) {
-        poulsback_context_texture_units_release(c);
-        for (uint32_t i = 0; i < POULSBACK_TEXTURE_CACHE_SIZE; i++)
-            c->texture_cache[i].valid = false;
+        kept_words_drop(c);
         c->texture_no_memory = false;
     }
     while (c->frame_texture_count) {

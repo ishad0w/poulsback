@@ -92,6 +92,12 @@ bool __wrap_poulsback_resource_texture_move(struct pipe_resource *r,
     assert(r && moves && target);
     return false;
 }
+/* nor rows that a first draw turns into another layout */
+void __wrap_poulsback_resource_target(struct pipe_resource *r);
+void __wrap_poulsback_resource_target(struct pipe_resource *r)
+{
+    (void)r;
+}
 int __wrap_poulsback_vertex_shader_position_passed(const struct poulsback_vertex_shader *vs,
                                                    float *w, uint32_t *clamped, uint32_t *colour);
 int __wrap_poulsback_vertex_shader_position_passed(const struct poulsback_vertex_shader *vs,

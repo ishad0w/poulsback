@@ -29,21 +29,39 @@ Canonical colour resources are one-level, one-layer LINEAR B8G8R8A8/B8G8R8X8
 images with FD import/export and CPU maps. Modifier allocation makes LINEAR images only: it takes a
 list that holds LINEAR, whatever else is in it, or INVALID alone.
 
-For a private one-level 2D BGRA8 or BGRX8 UNORM image bound for exactly rendering and sampling,
-the state tracker's TEXTURING_MORE_LIKELY hint selects the square twiddled layout. This applies
-to DEFAULT usage and a power-of-two side from 128 through 2048. The hint distinguishes GL
-textures from renderbuffers. For RGB565, RGBA4, RGB5_A1 and RGB5 UNORM the same
-rule applies from 32 through 2048. A direct Gallium allocation without the hint keeps rows.
-The PBE writes the level that the sampler wraps and filters directly. A stride target loses
-its POT shadow after rendering and can need four nearest reads per filtered read under REPEAT.
-The trade-off is a separate draw to load the old colour where rows can use the sampled
-background, and staging on a CPU map. A plain copy involving this layout takes the existing texture
-copy path in place of a two-dimensional transfer between rows. Smaller targets keep rows
-for frequent short draws. On an SGX545 every such target keeps rows.
+<a id="drawn-squares"></a>
+A private one-level 2D square that is bound for exactly rendering and sampling starts as rows, like
+any other. When the chip first draws into it, or copies into a quarter of it or more, it moves into
+the unit's twiddled layout with its texels, once and for good (`poulsback_resource_target`). Small
+pieces that are copied into it leave the rows, as each would load and store the whole level. The PBE
+then writes the level that the sampler wraps and filters directly. Rows lose their POT shadow after
+rendering and can need four nearest reads per filtered read under REPEAT: a draw into a square of
+256 texels a side and a layer that repeats it took 58 ms on a GMA 500, and 6 ms twiddled.
 
-As for a private mip chain, there is no LINEAR descriptor for later export. A caller needing
-one requests SHARED, LINEAR or a modifier at creation. Imports, scanout, display targets and
-allocations with an explicit modifier list retain their original layout.
+The rule (`poulsback_texture_drawn_square`) takes BGRA8 and BGRX8 UNORM with a power-of-two side
+from 128 through 512, and RGB565, RGBA4, RGB5_A1 and RGB5 UNORM from 32 through 512, with DEFAULT
+usage and the state tracker's TEXTURING_MORE_LIKELY hint, which distinguishes GL textures from
+renderbuffers. A direct Gallium allocation without the hint keeps rows, and so does every such
+texture on an SGX545.
+
+The trade-off is a separate draw to load the old colour where rows can use the sampled
+background, and staging on a CPU map: the CPU writes or reads the texels through a second copy in
+their order. That is why a texture that only the CPU writes keeps its rows, such as a light map,
+which a game can change in each picture, and why larger squares do. At 1024 a side a write of the
+whole texture and the draw after it took four times as long as with rows, and the unit's wrap saved
+less than half of a draw. Smaller 32-bit targets keep rows for frequent short draws. The 2D core has
+no such layout, so most plain copies from or into a twiddled square are draws of the 3D core
+([Blits](draw-state.md#blits)).
+
+The move makes new storage and waits for the jobs that still use the rows. An open frame that reads
+them keeps them. The move is counted, and every context drops its kept texture words when the count
+has changed: words of the rows could else be taken for the new storage. A square that is mapped, the
+target of an open frame or without memory for the copy at that moment stays rows for good.
+
+As for a private mip chain, there is no LINEAR descriptor for an export after the move. A caller
+needing one requests SHARED, LINEAR or a modifier at creation. A square whose export was asked for
+before keeps its rows. Imports, scanout, display targets and allocations with an explicit modifier list retain their
+original layout.
 
 `resource_get_param` supports plane/layer/level zero. It returns stride, offset,
 modifier, plane count or an owned FD.
@@ -527,8 +545,9 @@ held image under the resource lock, without a writer or an open transfer.
   intact and stops this pass.
 
 Only private sampled 2D textures up to 128 KiB in the chip's own layouts qualify.
-A one-level RGBA8 texture is rows of texels and stays where it is. Their only other
-allowed binding is as a render target. The levels and texel layout stay intact.
+Their only other allowed binding is as a render target. A one-level RGBA8 texture is rows of
+texels and stays where it is, unless it is a [square that was drawn into](#drawn-squares).
+The levels and texel layout stay intact.
 A texture that the application has deleted is not copied, nor one that a job has
 written since it was packed: it may be written in the next picture again.
 GPU addresses and CPU mappings start at the image's slot. The job lists the

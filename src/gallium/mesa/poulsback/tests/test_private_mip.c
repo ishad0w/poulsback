@@ -12532,37 +12532,27 @@ static void pending_clears(int fd)
     p->flush_resource(p, window);
     CHECK(!c->error && !c->pending_clears && frame_submits == ++jobs);
 
-    /* a blit from it: the clear first, then the blit's own work */
-    HOLD();
-    const unsigned before_blit = frame_submits;
-    struct pipe_blit_info blit = {.dst = {.resource = fbo,
-                                          .format = fbo->format,
-                                          .box = {.width = 16, .height = 16, .depth = 1}},
-                                  .src = {.resource = window,
-                                          .format = window->format,
-                                          .box = {.width = 16, .height = 16, .depth = 1}},
-                                  .mask = PIPE_MASK_RGBA,
-                                  .filter = PIPE_TEX_FILTER_NEAREST};
-    const unsigned copies = copy_calls;
-    const unsigned skipped = c->skipped;
-    /* A private texture's blit still consumes the held clear, without a 2D copy. */
-    p->blit(p, &blit);
-    CHECK(!c->error && !c->pending_clears && frame_submits == before_blit + 1u &&
-          c->skipped == skipped && !c->blit_refusal && copy_calls == copies);
-    jobs = frame_submits;
-
-    /* Between rows the same blit takes one 2D job after the clear. */
+    /* a blit from it into rows: the clear first, then one 2D job */
     engine_alloc = false;
     struct pipe_resource *rows =
         cpu_make(&screen, fbo->format, 128, 128, 0,
                  PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_LINEAR);
     engine_alloc = true;
-    blit.dst.resource = rows;
     HOLD();
+    const unsigned before_blit = frame_submits;
+    const struct pipe_blit_info blit = {.dst = {.resource = rows,
+                                                .format = rows->format,
+                                                .box = {.width = 16, .height = 16, .depth = 1}},
+                                        .src = {.resource = window,
+                                                .format = window->format,
+                                                .box = {.width = 16, .height = 16, .depth = 1}},
+                                        .mask = PIPE_MASK_RGBA,
+                                        .filter = PIPE_TEX_FILTER_NEAREST};
+    const unsigned copies = copy_calls;
     copy_any = true;
     p->blit(p, &blit);
     copy_any = false;
-    CHECK(!c->error && !c->pending_clears && frame_submits == jobs + 1u && c->skipped == skipped &&
+    CHECK(!c->error && !c->pending_clears && frame_submits == before_blit + 1u &&
           copy_calls == copies + 1u);
     pipe_resource_reference(&rows, NULL);
     jobs = frame_submits;
@@ -17229,6 +17219,8 @@ static void private_storage_forms(int fd)
         bool twiddled;
     } sampled_squares[] = {{256, 256, both, true},
                            {128, 128, both, true},
+                           {512, 512, both, true},
+                           {1024, 1024, both, false},
                            {64, 64, both, false},
                            {192, 192, both, false},
                            {256, 128, both, false},
@@ -17250,6 +17242,9 @@ static void private_storage_forms(int fd)
         struct poulsback_resource_view v;
         CHECK(r && screen.can_create_resource(&screen, &t));
         CHECK(!poulsback_resource_view_get(r, 0, 0, &v));
+        CHECK(v.layout == SGX535_TEXTYPE_STRIDE); /* until the chip draws into it */
+        poulsback_resource_target(r);
+        CHECK(!poulsback_resource_view_get(r, 0, 0, &v));
         CHECK(v.layout ==
               (sampled_squares[i].twiddled ? SGX535_TEXTYPE_2D : SGX535_TEXTYPE_STRIDE));
         pipe_resource_reference(&r, NULL);
@@ -17257,12 +17252,16 @@ static void private_storage_forms(int fd)
             struct pipe_resource plain = t;
             plain.flags = 0;
             r = screen.resource_create(&screen, &plain);
-            CHECK(r && !poulsback_resource_view_get(r, 0, 0, &v));
+            CHECK(r);
+            poulsback_resource_target(r);
+            CHECK(!poulsback_resource_view_get(r, 0, 0, &v));
             CHECK(v.layout == SGX535_TEXTYPE_STRIDE);
             pipe_resource_reference(&r, NULL);
             const uint64_t linear = DRM_FORMAT_MOD_LINEAR;
             r = screen.resource_create_with_modifiers(&screen, &t, &linear, 1);
-            CHECK(r && !poulsback_resource_view_get(r, 0, 0, &v));
+            CHECK(r);
+            poulsback_resource_target(r);
+            CHECK(!poulsback_resource_view_get(r, 0, 0, &v));
             CHECK(v.layout == SGX535_TEXTYPE_STRIDE);
             pipe_resource_reference(&r, NULL);
         }
@@ -17285,6 +17284,9 @@ static void private_storage_forms(int fd)
             struct pipe_resource *r = screen.resource_create(&screen, &t);
             struct poulsback_resource_view v;
             CHECK(r && screen.can_create_resource(&screen, &t));
+            CHECK(!poulsback_resource_view_get(r, 0, 0, &v));
+            CHECK(v.layout == SGX535_TEXTYPE_STRIDE);
+            poulsback_resource_target(r);
             CHECK(!poulsback_resource_view_get(r, 0, 0, &v));
             CHECK(v.layout == (j ? SGX535_TEXTYPE_STRIDE : SGX535_TEXTYPE_2D));
             pipe_resource_reference(&r, NULL);

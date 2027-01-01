@@ -6,6 +6,7 @@
 #include "sgx_frame_core.h"
 #include "util/format/u_format.h"
 #include "util/macros.h"
+#include "util/u_math.h"
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -63,6 +64,7 @@ const struct poulsback_texture_facts *poulsback_texture_facts(enum sgx_use_core 
         [SGX_USE_SGX535] = {.rows_two_filters = true,
                             .srgb = true,
                             .volume_slices = true,
+                            .drawn_squares = true,
                             .any_block_order = true},
         [SGX_USE_SGX545] = {.any_size = true, .any_pitch = true}};
     return &facts[core];
@@ -235,6 +237,32 @@ int poulsback_texture_view(const struct sgx535_texture_layout *texture,
     return 0;
 }
 
+/* Above 512 a side, what the CPU writes or reads there costs more than the unit's wrap and filter
+ * save. A small 32-bit one is drawn in short frames, which load rows without a quad. */
+bool poulsback_texture_drawn_square(enum sgx_use_core core, const struct pipe_resource *t)
+{
+    unsigned least;
+    switch (t->format) {
+    case PIPE_FORMAT_B8G8R8A8_UNORM:
+    case PIPE_FORMAT_B8G8R8X8_UNORM:
+        least = 128;
+        break;
+    case PIPE_FORMAT_B5G6R5_UNORM:
+    case PIPE_FORMAT_B4G4R4A4_UNORM:
+    case PIPE_FORMAT_B5G5R5A1_UNORM:
+    case PIPE_FORMAT_B5G5R5X1_UNORM:
+        least = 32;
+        break;
+    default:
+        return false;
+    }
+    return poulsback_texture_facts(core)->drawn_squares && t->target == PIPE_TEXTURE_2D &&
+           !t->last_level && t->usage == PIPE_USAGE_DEFAULT &&
+           t->bind == (PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW) &&
+           (t->flags & PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY) && t->width0 == t->height0 &&
+           t->width0 >= least && t->width0 <= 512 && util_is_power_of_two_nonzero(t->width0);
+}
+
 bool poulsback_texture_layout(enum sgx_use_core core, const struct pipe_resource *t,
                               struct sgx535_texture_layout *out)
 {
@@ -294,19 +322,11 @@ bool poulsback_texture_layout(enum sgx_use_core core, const struct pipe_resource
         sgx535_texture_layout_encoded(out, target, format, t->width0, t->height0, t->last_level) ==
             SGX535_TEXTURE_OK)
         return true;
-    /* The PBE writes stride rows at any size. A private packed colour level that it writes in place
-     * keeps the unit's wrap and bilinear filter after rendering. */
-    const bool rows =
-        target == SGX535_TEXTURE_2D && !t->last_level && (t->bind & PIPE_BIND_RENDER_TARGET);
-    const bool packed_square =
-        rows && !poulsback_texture_facts(core)->any_size && t->target == PIPE_TEXTURE_2D &&
-        t->usage == PIPE_USAGE_DEFAULT && (t->flags & PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY) &&
-        t->width0 == t->height0 && t->width0 >= 32 && t->width0 <= 2048 &&
-        !(t->width0 & (t->width0 - 1)) &&
-        (format == SGX535_TEXEL_B5G6R5_UNORM || format == SGX535_TEXEL_B4G4R4A4_UNORM ||
-         format == SGX535_TEXEL_B5G5R5A1_UNORM);
-    return frame->texture_layout(out, target, format, t->width0, t->height0, t->depth0,
-                                 t->last_level, rows && !packed_square) == SGX535_TEXTURE_OK;
+    /* the PBE writes stride rows at any size */
+    return frame->texture_layout(
+               out, target, format, t->width0, t->height0, t->depth0, t->last_level,
+               mono_target || (target == SGX535_TEXTURE_2D && !t->last_level &&
+                               (t->bind & PIPE_BIND_RENDER_TARGET))) == SGX535_TEXTURE_OK;
 }
 
 bool poulsback_texture_storage_bytes(const struct sgx535_texture_layout *layout, uint32_t *out)
