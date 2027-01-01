@@ -6,6 +6,7 @@
 
 #include "poulsback_compat.h"
 #include <asm/set_memory.h>
+#include <linux/math64.h>
 #include <linux/memcontrol.h>
 #include <linux/ktime.h>
 #include <linux/mm.h>
@@ -72,7 +73,7 @@ static void pool_setup(struct poulsback_wcpool *pool, struct wc_entry *ring, voi
 
 static u32 pool_bound(u64 lowmem_pages)
 {
-	u64 bound = lowmem_pages / POULSBACK_WCPOOL_LOWMEM_DIV;
+	u64 bound = div_u64(lowmem_pages, POULSBACK_WCPOOL_LOWMEM_DIV);
 
 	return bound < POULSBACK_WCPOOL_MAX_PAGES ? (u32)bound : POULSBACK_WCPOOL_MAX_PAGES;
 }
