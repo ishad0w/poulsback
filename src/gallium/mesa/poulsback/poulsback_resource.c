@@ -996,8 +996,25 @@ static struct pipe_resource *construct(struct pipe_screen *screen, const struct 
     }
     /* An import takes plane 0 at offset 0, LINEAR or with DRM_FORMAT_MOD_INVALID, the implicit
      * layout, which is LINEAR. The caller keeps its fd. */
-    if (!handle && !usage && t && !poulsback_texture_linear_layout(t, 0, &image_layout))
-        laid_out = texture_storage_plan(d->core, t, allow_private_mip, &texture, &storage_bytes);
+    if (!handle && !usage && t) {
+        if (!poulsback_texture_linear_layout(t, 0, &image_layout))
+            laid_out =
+                texture_storage_plan(d->core, t, allow_private_mip, &texture, &storage_bytes);
+        else if (allow_private_mip && t->target == PIPE_TEXTURE_2D &&
+                 !poulsback_texture_facts(d->core)->any_size && t->usage == PIPE_USAGE_DEFAULT &&
+                 (t->flags & PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY) &&
+                 t->bind == (PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW) &&
+                 t->width0 == t->height0 && t->width0 >= 128 && t->width0 <= 2048 &&
+                 !(t->width0 & (t->width0 - 1)) &&
+                 (t->format == PIPE_FORMAT_B8G8R8A8_UNORM ||
+                  t->format == PIPE_FORMAT_B8G8R8X8_UNORM))
+            /* A large private square target can keep the sampler's native wrap and filter after
+             * rendering, as a mip level does. Modifiers and shared images still take rows. */
+            laid_out = sgx535_texture_layout_init(&texture, SGX535_TEXTURE_2D,
+                                                  poulsback_texture_texel(t->format), t->width0,
+                                                  t->height0, 1, 0, false) == SGX535_TEXTURE_OK &&
+                       poulsback_texture_storage_bytes(&texture, &storage_bytes);
+    }
     if ((usage & ~SUPPORTED_HANDLE_USAGE) ||
         (!laid_out &&
          !poulsback_texture_linear_layout(t, handle ? handle->stride : 0, &image_layout)) ||

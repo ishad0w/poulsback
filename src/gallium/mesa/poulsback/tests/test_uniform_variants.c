@@ -181,7 +181,9 @@ const struct poulsback_frame_fragment *
 __wrap_poulsback_fragment_draw(struct poulsback_fragment *f,
                                const struct poulsback_fragment_state *s, const char **why)
 {
-    asked++;
+    /* The target's colour load is independent of the application's program trials. */
+    if (!context || f != context->load_fragment)
+        asked++;
     *why = f == first_made && (first_always || s->key.stencil_pt) ? first_refusal : NULL;
     for (unsigned k = 0; k < ARRAY_SIZE(roomy_alive); k++)
         if (f == roomy_alive[k])

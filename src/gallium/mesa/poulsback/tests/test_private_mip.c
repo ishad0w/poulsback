@@ -12535,20 +12535,36 @@ static void pending_clears(int fd)
     /* a blit from it: the clear first, then the blit's own work */
     HOLD();
     const unsigned before_blit = frame_submits;
-    const struct pipe_blit_info blit = {.dst = {.resource = fbo,
-                                                .format = fbo->format,
-                                                .box = {.width = 16, .height = 16, .depth = 1}},
-                                        .src = {.resource = window,
-                                                .format = window->format,
-                                                .box = {.width = 16, .height = 16, .depth = 1}},
-                                        .mask = PIPE_MASK_RGBA,
-                                        .filter = PIPE_TEX_FILTER_NEAREST};
+    struct pipe_blit_info blit = {.dst = {.resource = fbo,
+                                          .format = fbo->format,
+                                          .box = {.width = 16, .height = 16, .depth = 1}},
+                                  .src = {.resource = window,
+                                          .format = window->format,
+                                          .box = {.width = 16, .height = 16, .depth = 1}},
+                                  .mask = PIPE_MASK_RGBA,
+                                  .filter = PIPE_TEX_FILTER_NEAREST};
     const unsigned copies = copy_calls;
+    const unsigned skipped = c->skipped;
+    /* A private texture's blit still consumes the held clear, without a 2D copy. */
+    p->blit(p, &blit);
+    CHECK(!c->error && !c->pending_clears && frame_submits == before_blit + 1u &&
+          c->skipped == skipped && !c->blit_refusal && copy_calls == copies);
+    jobs = frame_submits;
+
+    /* Between rows the same blit takes one 2D job after the clear. */
+    engine_alloc = false;
+    struct pipe_resource *rows =
+        cpu_make(&screen, fbo->format, 128, 128, 0,
+                 PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_LINEAR);
+    engine_alloc = true;
+    blit.dst.resource = rows;
+    HOLD();
     copy_any = true;
     p->blit(p, &blit);
     copy_any = false;
-    CHECK(!c->error && !c->pending_clears && frame_submits == before_blit + 1u &&
+    CHECK(!c->error && !c->pending_clears && frame_submits == jobs + 1u && c->skipped == skipped &&
           copy_calls == copies + 1u);
+    pipe_resource_reference(&rows, NULL);
     jobs = frame_submits;
 
     /* the target bound at another size: the clear is rendered, not replayed */
@@ -17207,6 +17223,73 @@ static void private_storage_forms(int fd)
     multi_next = multi_live = 0;
     multi_end = 0;
     CHECK(!poulsback_resource_domain_create(&screen, fd, &domain));
+    const unsigned both = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW;
+    const struct {
+        unsigned width, height, bind;
+        bool twiddled;
+    } sampled_squares[] = {{256, 256, both, true},
+                           {128, 128, both, true},
+                           {64, 64, both, false},
+                           {192, 192, both, false},
+                           {256, 128, both, false},
+                           {256, 256, PIPE_BIND_SAMPLER_VIEW, false},
+                           {256, 256, PIPE_BIND_RENDER_TARGET, false},
+                           {256, 256, both | PIPE_BIND_SHARED, false},
+                           {256, 256, both | PIPE_BIND_LINEAR, false}};
+    for (unsigned i = 0; i < ARRAY_SIZE(sampled_squares); i++) {
+        const struct pipe_resource t = {.target = PIPE_TEXTURE_2D,
+                                        .format = i & 1 ? PIPE_FORMAT_B8G8R8X8_UNORM
+                                                        : PIPE_FORMAT_B8G8R8A8_UNORM,
+                                        .width0 = sampled_squares[i].width,
+                                        .height0 = sampled_squares[i].height,
+                                        .depth0 = 1,
+                                        .array_size = 1,
+                                        .bind = sampled_squares[i].bind,
+                                        .flags = PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY};
+        struct pipe_resource *r = screen.resource_create(&screen, &t);
+        struct poulsback_resource_view v;
+        CHECK(r && screen.can_create_resource(&screen, &t));
+        CHECK(!poulsback_resource_view_get(r, 0, 0, &v));
+        CHECK(v.layout ==
+              (sampled_squares[i].twiddled ? SGX535_TEXTYPE_2D : SGX535_TEXTYPE_STRIDE));
+        pipe_resource_reference(&r, NULL);
+        if (sampled_squares[i].twiddled) {
+            struct pipe_resource plain = t;
+            plain.flags = 0;
+            r = screen.resource_create(&screen, &plain);
+            CHECK(r && !poulsback_resource_view_get(r, 0, 0, &v));
+            CHECK(v.layout == SGX535_TEXTYPE_STRIDE);
+            pipe_resource_reference(&r, NULL);
+            const uint64_t linear = DRM_FORMAT_MOD_LINEAR;
+            r = screen.resource_create_with_modifiers(&screen, &t, &linear, 1);
+            CHECK(r && !poulsback_resource_view_get(r, 0, 0, &v));
+            CHECK(v.layout == SGX535_TEXTYPE_STRIDE);
+            pipe_resource_reference(&r, NULL);
+        }
+    }
+    static const enum pipe_format packed_colours[] = {
+        PIPE_FORMAT_B5G6R5_UNORM, PIPE_FORMAT_B4G4R4A4_UNORM, PIPE_FORMAT_B5G5R5A1_UNORM,
+        PIPE_FORMAT_B5G5R5X1_UNORM};
+    for (unsigned i = 0; i < ARRAY_SIZE(packed_colours); i++) {
+        struct pipe_resource t = {.target = PIPE_TEXTURE_2D,
+                                  .format = packed_colours[i],
+                                  .width0 = 64,
+                                  .height0 = 64,
+                                  .depth0 = 1,
+                                  .array_size = 1,
+                                  .bind = both,
+                                  .flags = PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY};
+        for (unsigned j = 0; j < 3; j++) {
+            t.height0 = j == 1 ? 32 : 64;
+            t.flags = j == 2 ? 0 : PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY;
+            struct pipe_resource *r = screen.resource_create(&screen, &t);
+            struct poulsback_resource_view v;
+            CHECK(r && screen.can_create_resource(&screen, &t));
+            CHECK(!poulsback_resource_view_get(r, 0, 0, &v));
+            CHECK(v.layout == (j ? SGX535_TEXTYPE_STRIDE : SGX535_TEXTYPE_2D));
+            pipe_resource_reference(&r, NULL);
+        }
+    }
     for (unsigned i = 0; i < sizeof(forms) / sizeof(*forms); i++) {
         const struct pipe_resource t = {.target = forms[i].target,
                                         .format = forms[i].format,
