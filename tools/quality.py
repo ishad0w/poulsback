@@ -1781,7 +1781,8 @@ def refuse_warnings(log):
 def series(args):
     """The module against one kernel series for one architecture as the module gate builds it
     (build_module), and no warning in our sources. On i686 it is built for size as well: GCC turns
-    a division by a constant into a multiplication at -O2, and into a call of libgcc at -Os."""
+    a 64-bit division by a constant into multiplications at -O2, and into a call of libgcc at
+    -Os."""
     root = args.root.resolve()
     build_dir = (root / args.build_dir).resolve()
     build_dir.mkdir(parents=True, exist_ok=True)
