@@ -421,6 +421,16 @@ class DeadAndStatic(Tree):
             with self.subTest(warning), self.assertRaisesRegex(ValueError, "Compiler warnings"):
                 QUALITY.refuse_warnings(known + warning + "\n")
 
+    def test_a_module_build_refuses_calls_of_libgcc(self):
+        known = "".join(
+            f"                 U {name}\n"
+            for name in ("__kmalloc", "__x86_indirect_thunk_eax", "__sw_hweight32", "kvfree")
+        )
+        QUALITY.refuse_libgcc(known)
+        for name in ("__udivdi3", "__divdi3", "__umoddi3", "__udivmoddi4", "__popcountdi2"):
+            with self.subTest(name), self.assertRaisesRegex(ValueError, name):
+                QUALITY.refuse_libgcc(known + f"                 U {name}\n")
+
 
 class TextGates(Tree):
     def test_planted_long_function_and_file(self):

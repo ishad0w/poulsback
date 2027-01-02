@@ -847,11 +847,13 @@ Each run:
 4. checks the stack bound;
 5. refuses every compiler warning, in our files and in the kernel's, except `-Wshadow`, which the
    kernel's own headers have and the `warning` gate judges in our files, and the frame size, which
-   the stack bound covers.
+   the stack bound covers;
+6. refuses a module that calls libgcc, such as `__udivdi3` for a 64-bit division: the kernel does
+   not have it.
 
 Without a vmlinux link, modpost warns that `Module.symvers` is missing; the gates judge the compiled
-objects and the build log's diagnostics, which the full build produces the same way. A symbol the
-kernel does not export therefore passes here: only the full build finds it.
+objects and the build log's diagnostics, which the full build produces the same way. Any other symbol
+the kernel does not export therefore passes here: only the full build finds it.
 
 This builds the full kernel (bzImage and every module) through `tools/build-kernel.py` with the same
 flags:
@@ -872,7 +874,9 @@ make check-series
 
 `SERIES="6.6 7.3"` names some of them. On each series it:
 
-1. builds the module as the module gate does, with its stack bound and its refusal of warnings;
+1. builds the module as the module gate does, with its stack bound and its refusal of warnings and
+   of calls into libgcc; on i686 a second time with `-Os`, which a kernel with
+   `CONFIG_CC_OPTIMIZE_FOR_SIZE` has and where GCC calls libgcc for more 64-bit divisions;
 2. runs both [display fixtures](#display-fixtures) as that series compiles the sources.
 
 `ARCH=x86_64` builds the x86_64 module instead, in a native x86_64 environment: from the same sources,
@@ -888,7 +892,8 @@ Each series keeps a prepared Linux tree of about 2 GB in the build directory.
 
 The [kernel series workflow](../../.github/workflows/kernel-series.yml) runs the same for a pull
 request that touches what the module or its checks are built from, one job for each series and
-architecture but the packaged series on i686, which the check workflow builds.
+architecture. The packaged series on i686 is among them, as the check workflow does not build it with
+`-Os`.
 
 ### Pre-commit hook
 

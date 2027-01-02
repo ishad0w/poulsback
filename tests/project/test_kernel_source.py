@@ -61,16 +61,12 @@ class KernelSource(unittest.TestCase):
                     with self.subTest(series=name, arch=arch, file=file):
                         self.assertTrue((directory / file).is_file())
 
-    def test_the_workflow_checks_every_series_and_architecture_but_the_packaged_one(self):
+    def test_the_workflow_checks_every_series_and_architecture(self):
         workflow = (ROOT / ".github/workflows/kernel-series.yml").read_text()
         for key, names in (("series", kernel_source.all_series()), ("arch", ARCHITECTURES)):
             matrix = json.loads(re.search(rf"^ +{key}: (\[.*\])$", workflow, re.M).group(1))
             self.assertEqual(matrix, list(names))
-        excluded = re.findall(r"^ +exclude:\n((?: +- .*\n)+)", workflow, re.M)
-        self.assertEqual(
-            [entry.strip() for entry in excluded],
-            [f'- {{arch: "i686", series: "{kernel_source.SERIES}"}}'],
-        )
+        self.assertNotIn("exclude:", workflow)
 
     def test_locked_digest_rejects_same_size_replacement(self):
         with tempfile.TemporaryDirectory() as scratch:
