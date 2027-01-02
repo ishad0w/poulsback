@@ -740,6 +740,12 @@ struct psb_gem_object {
     struct drm_gem_object base;
     bool stolen;
 };
+struct drm_framebuffer {
+    struct drm_gem_object *obj[4];
+    bool typed;
+    struct drm_device *dev;
+};
+#define to_psb_gem_object(o) container_of(o, struct psb_gem_object, base)
 static bool console_allocate; /* the console's backing comes from the GTT */
 static struct psb_gem_object gem_objects[5];
 static size_t gem_objects_used;
@@ -875,6 +881,7 @@ static int psbfb_probe(struct drm_fb_helper *helper, struct drm_fb_helper_surfac
  * area past the console's buffer would name the stolen memory and the GTT's table behind it. */
 struct vm_area_struct {
     unsigned long vm_start, vm_end, vm_pgoff, vm_flags;
+    int vm_page_prot;
     const void *vm_ops;
     void *vm_private_data;
 };
@@ -893,7 +900,39 @@ static void vm_flags_set(struct vm_area_struct *vma, unsigned long flags)
 {
     vma->vm_flags |= flags;
 }
-static const int psb_fbdev_vm_ops;
+static int pgprot_noncached(int prot)
+{
+    return prot | 0x10;
+}
+#define unlikely(x) (x)
+#define VM_FAULT_SIGBUS 2
+#define VM_FAULT_NOPAGE 0x100
+#define VM_FAULT_ERROR (1 | VM_FAULT_SIGBUS)
+#define vma_pages(vma) (((vma)->vm_end - (vma)->vm_start) / PAGE_SIZE)
+typedef int vm_fault_t;
+struct vm_fault {
+    struct vm_area_struct *vma;
+    unsigned long address, pgoff;
+};
+struct vm_operations_struct {
+    vm_fault_t (*fault)(struct vm_fault *);
+};
+/* The pages the fault maps, each once and inside its area; one of them may be refused. */
+static unsigned long mapped_pfn[4];
+static int mapped_pages, page_calls, map_refusal;
+static vm_fault_t vmf_insert_mixed(struct vm_area_struct *vma, unsigned long address,
+                                   unsigned long pfn)
+{
+    const unsigned long page = (address - vma->vm_start) / PAGE_SIZE;
+
+    CHECK(address >= vma->vm_start && address < vma->vm_end && vma->vm_page_prot == 0x17);
+    if (page_calls++ == map_refusal)
+        return VM_FAULT_SIGBUS;
+    CHECK(!mapped_pfn[page]);
+    mapped_pfn[page] = pfn;
+    mapped_pages++;
+    return VM_FAULT_NOPAGE;
+}
 #include "console-mmap.current.inc"
 static void console_mapping(void)
 {
@@ -910,6 +949,30 @@ static void console_mapping(void)
         vma.vm_end = vma.vm_start + rows[i].pages * PAGE_SIZE;
         CHECK(psb_fbdev_mmap(&info, &vma) == rows[i].ret && !vma.vm_ops == !!rows[i].ret);
     }
+
+    /* A touch of any page maps them all, page by page the console's memory, uncached; a page that
+     * cannot be mapped ends it with its error. */
+    for (unsigned long touched = 0; touched < 3; touched++)
+        for (map_refusal = 3; map_refusal >= 0; map_refusal--) {
+            struct drm_psb_private chip = {.stolen_base = 0x3f800000};
+            struct psb_gem_object front = {.offset = 0x12000};
+            struct drm_framebuffer fb = {.obj = {&front.base}, .dev = &chip.dev};
+            struct vm_area_struct vma = {.vm_start = 0x10000000UL,
+                                         .vm_end = 0x10000000UL + 3 * PAGE_SIZE,
+                                         .vm_page_prot = 7};
+            struct vm_fault fault = {&vma, vma.vm_start + touched * PAGE_SIZE, touched};
+            const struct vm_operations_struct *ops;
+
+            helper.fb = &fb;
+            CHECK(!psb_fbdev_mmap(&info, &vma));
+            ops = vma.vm_ops;
+            mapped_pages = page_calls = 0;
+            memset(mapped_pfn, 0, sizeof(mapped_pfn));
+            CHECK(ops->fault(&fault) == (map_refusal == 3 ? VM_FAULT_NOPAGE : VM_FAULT_SIGBUS));
+            CHECK(mapped_pages == map_refusal);
+            for (int page = 0; page < mapped_pages; page++)
+                CHECK(mapped_pfn[page] == 0x3f812UL + (unsigned long)page);
+        }
 }
 
 static void display_geometry(void)
@@ -2240,11 +2303,6 @@ static void psb_pci_shutdown(void)
 
 /* Actual bounded caller, two persistent BUSY owners, no real sleep/release. */
 /* A framebuffer: typed (poulsback's) or gma500's legacy one over a GEM object. */
-struct drm_framebuffer {
-    struct drm_gem_object *obj[4];
-    bool typed;
-};
-#define to_psb_gem_object(o) container_of(o, struct psb_gem_object, base)
 static bool poulsback_framebuffer_is_object(const struct drm_framebuffer *fb)
 {
     return fb->typed;

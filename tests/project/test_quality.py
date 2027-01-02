@@ -1383,7 +1383,6 @@ class Coverage(Tree):
             "kernel/gma500/framebuffer.c": "psb_fbdev_clear",
             "kernel/gma500/psb_device.c": "psb_chip_sgx_power",
             "kernel/gma500/psb_drv.c": "psb_master_drop psb_master_set psb_postclose",
-            "kernel/gma500/psb_intel_sdvo.c": "psb_intel_sdvo_get_modes_body",
             "kernel/integration/poulsback_engine_power.c": """
                 psb_msvdx_power psb_sgx_has_island psb_sgx_island""",
             "kernel/integration/poulsback_sleep.c": """

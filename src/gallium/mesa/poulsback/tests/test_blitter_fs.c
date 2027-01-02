@@ -1880,7 +1880,8 @@ static void byte_attribute_draws(void)
 
 /* poulsback_vertex_shader_passed: VAR0 is input 1 whole, and so is VAR1 of input 2; a component
  * out of place, negated, a constant or another input's (VAR2 to VAR5) is no copy, and an input not
- * asked for gives none. */
+ * asked for gives none. And the name the truncated-loop report gives the program: its first 16
+ * characters and its source's first four bytes. */
 static void vertex_passed_inputs(void)
 {
     static const nir_shader_compiler_options options = {0};
@@ -1908,6 +1909,9 @@ static void vertex_passed_inputs(void)
         nir_store_var(&b, v, out[k], 0xf);
     }
     nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+    b.shader->info.name = "sixteen of these and not these";
+    static const uint8_t source[] = {0x0a, 0xb1, 0xc2, 0xd3, 0xe4};
+    memcpy(b.shader->info.source_blake3, source, sizeof(source));
     const char *refusal = NULL;
     struct poulsback_vertex_shader *vs =
         poulsback_vertex_shader_create(SGX_USE_SGX535, b.shader, &refusal);
@@ -1915,6 +1919,8 @@ static void vertex_passed_inputs(void)
     CHECK(vs && !refusal);
     if (!vs)
         return;
+    CHECK(!strcmp(poulsback_vertex_shader_name(vs),
+                  "vertex program sixteen of these (source 0ab1c2d3)"));
     static const uint64_t var0 = UINT64_C(1) << VARYING_SLOT_VAR0;
     CHECK(poulsback_vertex_shader_passed(vs, 7u) == var0 * 3u);
     CHECK(poulsback_vertex_shader_passed(vs, 2u) == var0);

@@ -269,6 +269,13 @@ PROJECT_DEFINES = {
     ),
 }
 PROJECT = tuple(ROOT / name for name in dict.fromkeys((*PROJECT_ITEMS, *PROJECT_DEFINES)))
+# The functions that the fixture includes from a file of their own: where they come from, and the
+# driver's name of one that stands beside a model of the same name.
+APART = {
+    "mrst-sdvo-pll.current.inc": "kernel/gma500/oaktrail_crtc.c",
+    "tnc-crtc.current.inc": "kernel/integration/poulsback_tunnel_creek.c",
+}
+RENAMED = {"driver_mrst_sdvo_find_best_pll": "mrst_sdvo_find_best_pll"}
 
 
 # The chips' plane data; the fixture's psb_ops take them from the drivers' own.
@@ -340,11 +347,10 @@ def extract(stage, output, series):
     )
     # The driver's SDVO divisor search under a name of its own, beside the fixture's fixed one.
     search = r"static bool mrst_sdvo_find_best_pll\([^;{]*\)\n\{"
-    (output / "mrst-sdvo-pll.current.inc").write_text(
-        item(texts["oaktrail_crtc.c"], search, "oaktrail_crtc.c").replace(
-            "mrst_sdvo_find_best_pll", "driver_mrst_sdvo_find_best_pll", 1
-        )
-    )
+    body = item(texts["oaktrail_crtc.c"], search, "oaktrail_crtc.c")
+    for alias, name in RENAMED.items():
+        body = body.replace(name, alias, 1)
+    (output / "mrst-sdvo-pll.current.inc").write_text(body)
     tunnel_creek = TUNNEL_CREEK.read_text()
     (output / "tnc-crtc.current.inc").write_text(
         "".join(

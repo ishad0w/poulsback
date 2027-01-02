@@ -1,14 +1,17 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-/* Exact compiled GEM bodies of kernel/gma500/gem.c; explicit CPU policy mocks, no MMIO/PAT/page table.
- * Caller/module, full-owner retention and cleanup order are separate witnesses. */
+/* Exact GEM bodies of kernel/gma500/gem.c, from the sources (tools/check-display-gtt.py) or as a
+ * kernel build compiled them (tools/check-gem-policy.py): an object's making, its pins and its end.
+ * Explicit CPU policy mocks, no MMIO/PAT/page table. Caller/module, full-owner retention and cleanup
+ * order are separate witnesses. */
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <errno.h>
 #include <limits.h>
 
@@ -37,11 +40,29 @@ struct drm_device {
     unsigned int refs;
     int event_lock;
 };
+struct drm_gem_object_funcs;
+struct address_space {
+    unsigned int gfp;
+};
+struct file {
+    struct address_space *f_mapping;
+};
 struct drm_gem_object {
     struct drm_device *dev;
     void *resv;
+    struct file *filp;
+    const struct drm_gem_object_funcs *funcs;
     struct kref refcount;
     size_t size;
+};
+struct vm_operations_struct {
+    int unused;
+};
+struct drm_gem_object_funcs {
+    void (*free)(struct drm_gem_object *);
+    void (*export)(void);
+    void (*mmap)(void);
+    const struct vm_operations_struct *vm_ops;
 };
 struct list_head {
     struct list_head *next, *prev;
@@ -49,7 +70,7 @@ struct list_head {
 struct psb_gem_object {
     struct drm_gem_object base;
     struct resource resource;
-    unsigned long offset;
+    u32 offset;
     int in_gart;
     bool stolen, mmapping;
     struct page **pages;
@@ -92,6 +113,8 @@ static struct {
     struct psb_gem_object *owner;
 } model;
 static unsigned int checks, scenarios;
+static struct drm_psb_private private;
+static struct drm_device device;
 #define CHECK(x)                                                                                   \
     do {                                                                                           \
         checks++;                                                                                  \
@@ -297,12 +320,64 @@ static void mock_kfree(struct psb_gem_object *p)
     free(p);
 }
 #define kfree(p) mock_kfree(p)
+/* What psb_gem_create takes, each step refused in turn: the object's memory, its range of the GTT and
+ * its pages' file. */
+static struct {
+    bool no_memory;
+    int range_error, file_error;
+    unsigned int align;
+    u64 range_size;
+    bool stolen;
+} making;
+static struct address_space pages_of;
+static struct file pages_file = {&pages_of};
+#define ERR_PTR(error) ((void *)(intptr_t)(error))
+#define kzalloc_obj(obj) (making.no_memory ? NULL : calloc(1, sizeof(obj)))
+#define roundup(x, to) (((x) + (to) - 1) / (to) * (to))
+#define INIT_LIST_HEAD(head) ((head)->next = (head)->prev = (head))
+#define GFP_KERNEL 1U
+#define __GFP_DMA32 2U
+static int psb_gtt_allocate_resource(struct drm_psb_private *p, struct resource *r,
+                                     const char *name, u64 size, u32 align, bool stolen,
+                                     u32 *offset)
+{
+    assert(p == device.private && !strcmp(name, "object") && !r->live);
+    if (making.range_error)
+        return making.range_error;
+    making.range_size = size;
+    making.align = align;
+    making.stolen = stolen;
+    r->live = true;
+    *offset = 0x123000;
+    return 0;
+}
+static void drm_gem_private_object_init(struct drm_device *d, struct drm_gem_object *o, size_t size)
+{
+    *o = (struct drm_gem_object){.dev = d, .funcs = o->funcs, .refcount = {1}, .size = size};
+}
+static int drm_gem_object_init(struct drm_device *d, struct drm_gem_object *o, size_t size)
+{
+    if (making.file_error)
+        return making.file_error;
+    drm_gem_private_object_init(d, o, size);
+    o->filp = &pages_file;
+    return 0;
+}
+static void mapping_set_gfp_mask(struct address_space *mapping, unsigned int gfp)
+{
+    mapping->gfp = gfp;
+}
+static void psb_gem_export(void)
+{
+}
+static void psb_gem_mmap(void)
+{
+}
+static const struct vm_operations_struct psb_gem_vm_ops;
 /* kernel/gem/poulsback_gem_hold.c without its includes. */
 #include "poulsback_gem_hold.current.inc"
-#include "gem-entrypoints.inc"
+#include "gem-entrypoints.current.inc"
 
-static struct drm_psb_private private;
-static struct drm_device device;
 static struct psb_gem_object *new_owner(bool stolen)
 {
     struct psb_gem_object *p;
@@ -345,6 +420,52 @@ static void check_held(struct psb_gem_object *p)
     CHECK(p->resource.live && psb_gem_retained(&device) && device.refs == 2);
     CHECK(model.refs == 2 && model.losses && !model.pages_put && !model.resource_release &&
           !model.frees);
+}
+/* An object from its making to its end. Stolen memory is in the GTT from the start and has no file of
+ * pages, and the other's pages lie where the GTT's 32-bit words reach them. */
+static void life(bool stolen)
+{
+    struct psb_gem_object *p;
+
+    free(new_owner(stolen));
+    making = (__typeof__(making)){0};
+    pages_of.gfp = 0;
+    p = psb_gem_create(&device, 2 * PAGE_SIZE + 1, "object", stolen, 1 << 16);
+    CHECK(!IS_ERR(p) && p->base.dev == &device && p->base.size == 3 * PAGE_SIZE);
+    CHECK(making.range_size == 3 * PAGE_SIZE && making.align == 1 << 16);
+    CHECK(making.stolen == stolen && p->stolen == stolen && p->offset == 0x123000);
+    CHECK(p->in_gart == stolen && !p->pages && !p->mmapping && !p->poulsback_held);
+    CHECK(pages_of.gfp == (stolen ? 0 : GFP_KERNEL | __GFP_DMA32));
+    CHECK(p->poulsback_hold_link.next == &p->poulsback_hold_link);
+    model.owner = p;
+    CHECK(!psb_gem_pin(p) && p->in_gart == (stolen ? 2 : 1));
+    psb_gem_unpin(p);
+    p->base.refcount.refs = 0;
+    p->base.funcs->free(&p->base); /* as the last reference does */
+    CHECK(model.frees == 1 && model.resource_release == 1 && model.gem_release == 1);
+    CHECK(model.refs == 1 && !model.losses && !model.warnings);
+}
+static void life_refused(void)
+{
+    static const struct {
+        bool no_memory;
+        int range_error, file_error, ret;
+        unsigned int frees, releases;
+    } rows[] = {{true, 0, 0, -ENOMEM, 0, 0},
+                {false, -EBUSY, 0, -EBUSY, 1, 0},
+                {false, 0, -ENFILE, -ENFILE, 1, 1}};
+
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        free(new_owner(false));
+        making = (__typeof__(making)){.no_memory = rows[i].no_memory,
+                                      .range_error = rows[i].range_error,
+                                      .file_error = rows[i].file_error};
+        CHECK(PTR_ERR(psb_gem_create(&device, PAGE_SIZE, "object", false, PAGE_SIZE)) ==
+              rows[i].ret);
+        CHECK(model.frees == rows[i].frees && model.resource_release == rows[i].releases);
+        CHECK(!model.gem_release);
+    }
+    making = (__typeof__(making)){0};
 }
 int main(void)
 {
@@ -472,6 +593,8 @@ int main(void)
     psb_gem_unpin(p);
     check_held(p);
     CHECK(model.gets == 1 && !model.wc && !model.gtt_remove);
+    final_free(p); /* stolen memory too stays the held object's */
+    CHECK(!model.frees && !model.gem_release && p->resource.live);
     discard_cpu_hold(p);
 
     p = new_owner(false);
@@ -494,6 +617,9 @@ int main(void)
     final_free(p);
     CHECK(!model.frees && !model.pages_put && p->resource.live);
     discard_cpu_hold(p);
+    life(false);
+    life(true);
+    life_refused();
     printf(
         "PASS exact production GEM: %u checks / %u CPU scenarios; no hardware or module-manager proof\n",
         checks, scenarios);

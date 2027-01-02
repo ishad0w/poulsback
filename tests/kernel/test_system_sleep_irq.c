@@ -321,9 +321,14 @@ static void poulsback_sgx_events(struct drm_device *dev, bool on)
     assert(dev == &owner.dev && owner.irqmask_lock);
     sgx_write(on ? EV_TWOD_COMPLETE : 0, REG_HOST_ENABLE);
 }
-static void gma_vdc_interrupt(struct drm_device *dev, u32 status)
+/* gma_pipe_event_handler (the mode fixture runs it) takes the mask's lock itself, and clears the pipe's
+ * status before the handler acknowledges the pipe's bit. */
+static unsigned int pipe_events[2];
+static void gma_pipe_event_handler(struct drm_device *dev, int pipe)
 {
-    assert(dev == &owner.dev && !owner.poulsback_sleeping && status);
+    assert(dev == &owner.dev && !owner.poulsback_sleeping && !owner.irqmask_lock);
+    assert(identity & owner.ops->vblank_irq[pipe]);
+    pipe_events[pipe]++;
 }
 /* The SGX output: an event the host enables and has not acknowledged. */
 static bool sgx_asserted(void)
@@ -450,6 +455,7 @@ static void poulsback_video_route_opened(struct drm_device *dev)
     poulsback_video_irq(dev);
 }
 void psb_lid_resume(struct drm_psb_private *p);
+void psb_intel_opregion_asle_intr(struct drm_device *dev);
 void gma_irq_route(struct drm_psb_private *dev_priv);
 #include "sleep-irq.current.inc"
 
@@ -872,12 +878,52 @@ static void test_lid_level_and_dpms(void)
     psb_lid_fini(&owner);
 }
 
+/* Each display bit of the identity register reaches its own pipe or the firmware's request, one of
+ * the chip's other bits neither, and one that the driver masked nobody. */
+static void test_display_events(void)
+{
+    static const struct psb_ops chips[] = {{.vblank_irq = {1U << 7, 1U << 5}},
+                                           {.vblank_irq = {1U << 7, 1U << 4}}};
+    struct work_struct *asle_work = &owner.opregion.asle_work;
+    const bool sleeping = owner.poulsback_sleeping;
+    const u32 enabled = owner.vdc_irq_mask;
+
+    owner.poulsback_sleeping = false;
+    owner.opregion.asle = &model_asle;
+    asle_work->func = psb_intel_opregion_asle_work;
+    for (unsigned int chip = 0; chip < 2; chip++)
+        for (u32 raised = 1; raised < 256; raised++)
+            for (int open = 0; open < 2; open++) {
+                const u32 pipe_a = chips[chip].vblank_irq[0], pipe_b = chips[chip].vblank_irq[1];
+                const u32 display = _PSB_IRQ_ASLE | pipe_a | pipe_b;
+
+                owner.ops = &chips[chip];
+                owner.vdc_irq_mask = open ? display : 0;
+                identity = raised;
+                pipe_events[0] = pipe_events[1] = 0;
+                asle_work->pending = false;
+                assert(gma_irq_handler(device.irq, &owner.dev) ==
+                       (raised & display ? IRQ_HANDLED : IRQ_NONE));
+                assert(pipe_events[0] == (open && raised & pipe_a));
+                assert(pipe_events[1] == (open && raised & pipe_b));
+                assert(asle_work->pending == (open && raised & _PSB_IRQ_ASLE));
+                assert(identity == (open ? raised & ~display : raised) && !owner.irqmask_lock);
+            }
+    asle_work->pending = false;
+    owner.opregion.asle = NULL;
+    owner.ops = &ops;
+    owner.vdc_irq_mask = enabled;
+    owner.poulsback_sleeping = sleeping;
+    identity = 0;
+}
+
 int main(void)
 {
     device.irq = 16;
     owner.dev = (struct drm_device){.dev = &device, .driver = &driver, .num_crtcs = 2};
     owner.ops = &ops;
     test_irq_routes();
+    test_display_events();
     test_masked_resume_event(false);
     test_masked_resume_event(true);
     test_msvdx_masked_resume_event();

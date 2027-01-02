@@ -12,7 +12,8 @@
  * the DDC transfer: the bus switch and the
  * monitor's messages on one hold of the bus, behind the gate. And a commit on each of the device's
  * outputs, whatever was detected before or nothing at all: its check, mode set and DPMS name that
- * output alone. */
+ * output alone. And the modes of a monitor and of a panel: whose they are and which one a panel
+ * keeps. */
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
@@ -96,8 +97,11 @@ struct drm_display_mode {
     int clock, hdisplay, hsync_start, hsync_end, htotal, vdisplay, vsync_start, vsync_end, vtotal;
     int crtc_hdisplay, crtc_hblank_start, crtc_hblank_end, crtc_hsync_start, crtc_hsync_end;
     int crtc_vdisplay, crtc_vblank_start, crtc_vblank_end, crtc_vsync_start, crtc_vsync_end;
-    u32 flags;
+    u32 flags, type;
+    struct list_head head;
 };
+#define DRM_MODE_TYPE_PREFERRED (1 << 3)
+#define DRM_MODE_TYPE_DRIVER (1 << 6)
 typedef const struct drm_display_mode poulsback_checked_mode; /* the compat header's */
 struct edid {
     u8 input;
@@ -131,6 +135,7 @@ struct drm_connector {
     struct drm_device *dev;
     struct drm_encoder *encoder;
     struct list_head head;
+    struct list_head probed_modes;
     enum drm_connector_status status;
     int connector_type, polled;
     bool interlace_allowed, doublescan_allowed;
@@ -173,6 +178,7 @@ struct drm_psb_private {
     struct drm_device dev;
     struct sdvo_device_mapping sdvo_mappings[2];
     struct intel_gmbus *gmbus;
+    struct drm_display_mode *sdvo_lvds_vbt_mode;
 };
 #define to_gma_crtc(c) container_of(c, struct gma_crtc, base)
 #define to_gma_encoder(e) container_of(e, struct gma_encoder, base)
@@ -772,6 +778,121 @@ static void tv_modes(void)
     }
 }
 
+/* The modes of a monitor and a panel. The EDID's are two, the preferred one second; each copy lies in
+ * a place of its own. */
+static struct drm_display_mode copies[8], edid_modes[2];
+static int copied, listed, edid_modes_taken, edid_properties;
+static void list_add_tail(struct list_head *entry, struct list_head *list)
+{
+    entry->next = list;
+    entry->prev = list->prev;
+    list->prev->next = entry;
+    list->prev = entry;
+}
+static bool list_empty(const struct list_head *list)
+{
+    return list->next == list;
+}
+static struct drm_display_mode *copy_mode(struct drm_device *dev,
+                                          const struct drm_display_mode *mode)
+{
+    assert(dev == &drm && copied < (int)ARRAY_SIZE(copies));
+    copies[copied] = *mode;
+    return &copies[copied++];
+}
+static void list_mode(struct drm_connector *connector, struct drm_display_mode *mode)
+{
+    list_add_tail(&mode->head, &connector->probed_modes);
+    listed++;
+}
+static void add_edid_modes(struct drm_connector *connector)
+{
+    for (int i = 0; i < 2; i++)
+        list_mode(connector, copy_mode(&drm, &edid_modes[i]));
+    edid_modes_taken++;
+}
+static void drm_connector_update_edid_property(struct drm_connector *connector,
+                                               const struct edid *edid)
+{
+    assert(connector->dev == &drm && edid->input == monitor.input);
+    edid_properties++;
+}
+static void drm_add_edid_modes(struct drm_connector *connector, const struct edid *edid)
+{
+    assert(edid->input == monitor.input);
+    add_edid_modes(connector);
+}
+/* The panel's EDID is on the encoder's own bus, not behind its DDC switch. */
+static void psb_intel_ddc_get_modes(struct drm_connector *connector, struct i2c_adapter *adapter)
+{
+    assert(adapter == &ports[5].adapter);
+    if (!no_edid)
+        add_edid_modes(connector);
+}
+#define drm_mode_duplicate copy_mode
+#define drm_mode_probed_add list_mode
+#include "sdvo-modes.current.inc"
+#undef drm_mode_duplicate
+#undef drm_mode_probed_add
+
+static int modes_of(struct psb_intel_sdvo *sdvo, u16 output)
+{
+    struct psb_intel_sdvo_connector connector = {.base = {.base.dev = &drm, .encoder = &sdvo->base},
+                                                 .output_flag = output};
+    struct list_head *const list = &connector.base.base.probed_modes;
+
+    list->next = list->prev = list;
+    copied = listed = edid_modes_taken = edid_properties = edid_reads = 0;
+    assert(psb_intel_sdvo_get_modes_body(&connector.base.base) == !!listed && !allocations);
+    return listed;
+}
+static void mode_lists(void)
+{
+    struct psb_intel_sdvo sdvo = {.base.base.dev = &drm, .i2c = &ports[5].adapter};
+    struct drm_display_mode firmware = {.clock = 50000, .hdisplay = 1024, .vdisplay = 600};
+    const struct drm_display_mode *panel_mode;
+
+    edid_modes[0] = (struct drm_display_mode){.clock = 40000, .hdisplay = 800};
+    edid_modes[1] = (struct drm_display_mode){
+        .clock = 65000, .hdisplay = 1024, .type = DRM_MODE_TYPE_PREFERRED};
+    /* A monitor's EDID counts on an output of its own kind: the two kinds can share a DDC bus. */
+    for (int digital = 0; digital < 2; digital++)
+        for (int input = 0; input < 2; input++) {
+            const bool fits = digital == input;
+
+            monitor.input = input ? DRM_EDID_INPUT_DIGITAL : 0;
+            assert(modes_of(&sdvo, digital ? SDVO_OUTPUT_TMDS0 : SDVO_OUTPUT_RGB0) == 2 * fits);
+            assert(edid_reads == 1 && edid_modes_taken == fits && edid_properties == fits);
+        }
+    no_edid = true;
+    assert(!modes_of(&sdvo, SDVO_OUTPUT_TMDS0) && edid_reads == 1 && !edid_properties);
+    assert(!sdvo.sdvo_lvds_fixed_mode);
+
+    /* A panel keeps a copy of the mode it prefers: its EDID's, or without one the video BIOS's. */
+    for (int have = 0; have < 4; have++) { /* bit 0: an EDID, bit 1: the video BIOS's mode */
+        no_edid = !(have & 1);
+        psb.sdvo_lvds_vbt_mode = have & 2 ? &firmware : NULL;
+        sdvo.sdvo_lvds_fixed_mode = NULL;
+        assert(modes_of(&sdvo, SDVO_OUTPUT_LVDS0) == (have & 1 ? 2 : have == 2));
+        panel_mode = sdvo.sdvo_lvds_fixed_mode;
+        assert(!panel_mode == !have);
+        if (!have)
+            continue;
+        /* a copy of its own, as the list goes */
+        assert(copied == listed + 1 && panel_mode == &copies[listed]);
+        assert(panel_mode->clock == (have & 1 ? 65000 : 50000));
+        assert(panel_mode->type & DRM_MODE_TYPE_PREFERRED);
+        assert(panel_mode->crtc_hdisplay == 1024);
+    }
+    assert(!firmware.type);
+    psb.sdvo_lvds_vbt_mode = &firmware;
+    edid_modes[1].type = 0; /* an EDID that prefers none */
+    sdvo.sdvo_lvds_fixed_mode = NULL;
+    assert(modes_of(&sdvo, SDVO_OUTPUT_LVDS0) == 2 && !sdvo.sdvo_lvds_fixed_mode);
+    psb.sdvo_lvds_vbt_mode = NULL;
+    no_edid = false;
+}
+
 static int monitor_reads;
 static int port_xfer(struct i2c_adapter *adapter, struct i2c_msg *msgs, int count)
 {
@@ -1122,6 +1243,7 @@ int main(void)
     ddc();
     exchanges();
     tv_modes();
+    mode_lists();
     /* No known output: a device that answers, and no connector to make. */
     device_outputs = SDVO_OUTPUT_YPRPB0;
     assert(!init(-1));

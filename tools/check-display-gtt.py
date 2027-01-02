@@ -29,8 +29,18 @@ OAKTRAIL_PM_FIXTURE = ROOT / "tests/kernel/test_oaktrail_system_sleep.c"
 PSB_BLANK_FIXTURE = ROOT / "tests/kernel/test_psb_sleep_blank.c"
 PROBE_TAKEOVER_FIXTURE = ROOT / "tests/kernel/test_probe_takeover.c"
 GMBUS_FIXTURE = ROOT / "tests/kernel/test_gmbus.c"
+I2C_LINES_FIXTURE = ROOT / "tests/kernel/test_i2c_lines.c"
+# The files that drive an I2C bus by its two lines: one build of the fixture for each.
+I2C_LINES = {
+    "gmbus": "intel_gmbus.c",
+    "gpio": "intel_i2c.c",
+    "lpc": "oaktrail_lvds_i2c.c",
+}
 ACPI_BACKLIGHT_FIXTURE = ROOT / "tests/kernel/test_acpi_backlight.c"
 VBT_BACKLIGHT_FIXTURE = ROOT / "tests/kernel/test_vbt_backlight.c"
+MID_BIOS_FIXTURE = ROOT / "tests/kernel/test_mid_bios.c"
+GEM_FIXTURE = ROOT / "tests/kernel/test_legacy_gem.c"
+MODESET_INIT_FIXTURE = ROOT / "tests/kernel/test_modeset_init.c"
 TUNNEL_CREEK_FIXTURE = ROOT / "tests/kernel/test_tunnel_creek.c"
 DISPLAY_SOURCE = ROOT / "kernel/display/poulsback_display_psb_source.c"
 GATE_SOURCE = ROOT / "kernel/display/poulsback_display_gate.c"
@@ -43,6 +53,8 @@ IRQ_SOURCE = ROOT / "kernel/integration/poulsback_irq.c"
 IRQ_HEADER = ROOT / "kernel/integration/poulsback_irq.h"
 ENGINE_POWER_SOURCE = ROOT / "kernel/integration/poulsback_engine_power.c"
 CHIP_POWER_SOURCE = ROOT / "kernel/integration/poulsback_chip_power.c"
+GEM_HOLD_SOURCE = ROOT / "kernel/gem/poulsback_gem_hold.c"
+GEM_OBJECT_SOURCE = ROOT / "kernel/gem/poulsback_gem_object.c"
 TUNNEL_CREEK_SOURCE = ROOT / "kernel/integration/poulsback_tunnel_creek.c"
 # The project files whose functions the fixtures extract; every other function is kernel/gma500's.
 PROJECT_SOURCES = (
@@ -57,6 +69,8 @@ PROJECT_SOURCES = (
     IRQ_HEADER,
     ENGINE_POWER_SOURCE,
     CHIP_POWER_SOURCE,
+    GEM_HOLD_SOURCE,
+    GEM_OBJECT_SOURCE,
     TUNNEL_CREEK_SOURCE,
     TUNNEL_CREEK_SOURCE.with_suffix(".h"),
 )
@@ -67,6 +81,11 @@ SLEEP_FIELDS = (
     *("sleep_supported", "sleep_window", "sleep_ports", "sleep_blank", "sleep_gtt_wake"),
     *("sleep_no_gtt_bars", "sleep_pipes_off"),
 )
+# What a fixture compiles under another name, beside a model of the driver's.
+RENAMED = {
+    f"sdvo_{name}": f"psb_intel_sdvo_{name}"
+    for name in ("read_byte", "write_cmd", "read_response", "exchange")
+}
 # Each fixture is built and run once with each flavor's flags.
 FLAVORS = {"strict": [], "ubsan": ["-fsanitize=undefined", "-fno-sanitize-recover=all"]}
 sys.path.insert(0, str(ROOT / "tools"))
@@ -163,6 +182,7 @@ def write_sleep_irq_fixture(stage, output, sleep):
         (
             (stage / "psb_irq.c").read_text(),
             (
+                "gma_vdc_interrupt",
                 "gma_irq_handler",
                 "gma_irq_preinstall",
                 "gma_irq_postinstall",
@@ -281,7 +301,12 @@ def write_oaktrail_pm_fixture(stage, output):
             unlock
             + [
                 function(tunnel_creek, name)
-                for name in ("tnc_aux_function", "tnc_chip_setup", "tnc_lvds_port")
+                for name in (
+                    "tnc_aux_function",
+                    "tnc_chip_setup",
+                    "tnc_chip_teardown",
+                    "tnc_lvds_port",
+                )
             ]
         )
     )
@@ -458,6 +483,12 @@ def write_sdvo_init_fixture(stage, output):
             )
         )
     )
+    (output / "sdvo-modes.current.inc").write_text(
+        "".join(
+            function(sdvo, f"psb_intel_sdvo_get_{name}")
+            for name in ("ddc_modes", "lvds_modes", "modes_body")
+        )
+    )
     shutil.copyfile(stage / "psb_intel_sdvo_regs.h", output / "psb_intel_sdvo_regs.h")
     shutil.copyfile(SDVO_INIT_FIXTURE, output / "test-sdvo-init.c")
 
@@ -580,18 +611,16 @@ def write_probe_takeover_fixture(stage, output, own_console):
         )
     (output / "probe-takeover.current.inc").write_text(
         client
+        + "".join(
+            function(backlight, f"gma_backlight_{name}")
+            for name in ("enable", "disable", "set", "get_brightness", "update_status")
+        )
+        + item(backlight, r"static const struct backlight_ops gma_backlight_ops ", "backlight.c")
+        + function(backlight, "gma_backlight_init")
+        + function(backlight, "gma_backlight_exit")
         + "\n".join(
             function(source, name)
             for source, names in (
-                (
-                    backlight,
-                    (
-                        "gma_backlight_enable",
-                        "gma_backlight_disable",
-                        "gma_backlight_set",
-                        "gma_backlight_init",
-                    ),
-                ),
                 (
                     console,
                     ("psb_modeset_cleanup",),
@@ -661,8 +690,12 @@ def run(output, series, i386=False, flavors=FLAVORS):
         PSB_BLANK_FIXTURE,
         PROBE_TAKEOVER_FIXTURE,
         GMBUS_FIXTURE,
+        I2C_LINES_FIXTURE,
         ACPI_BACKLIGHT_FIXTURE,
         VBT_BACKLIGHT_FIXTURE,
+        MID_BIOS_FIXTURE,
+        GEM_FIXTURE,
+        MODESET_INIT_FIXTURE,
         TUNNEL_CREEK_FIXTURE,
         *PROJECT_SOURCES,
         display_header,
@@ -718,6 +751,30 @@ def run(output, series, i386=False, flavors=FLAVORS):
     (output / "gem-stolen.current.inc").write_text(function(gem, "psb_gem_mm_populate_stolen"))
     (output / "gem-dumb.current.inc").write_text(function(gem, "psb_gem_dumb_create"))
     (output / "gem-init.current.inc").write_text(function(gem, "psb_gem_mm_init"))
+    # An object's making, its pins and its end.
+    pins = GEM_OBJECT_SOURCE.read_text()
+    (output / "gem-entrypoints.current.inc").write_text(
+        "".join(
+            function(gate, name)
+            for name in (
+                "gma_display_get",
+                "gma_display_put",
+                "gma_display_bind",
+                "gma_display_unbind",
+            )
+        )
+        + "".join(
+            function(pins, name)
+            for name in ("psb_gem_pin_for", "psb_gem_pin", "psb_gem_unpin_for", "psb_gem_unpin")
+        )
+        + function(gem, "psb_gem_free_object")
+        + item(gem, r"static const struct drm_gem_object_funcs psb_gem_object_funcs =", "gem.c")
+        + item(gem, r"struct psb_gem_object \*\npsb_gem_create\(", "gem.c")
+    )
+    (output / "poulsback_gem_hold.current.inc").write_text(
+        without_includes(GEM_HOLD_SOURCE.read_text())
+    )
+    (output / "test-gem.c").write_bytes(GEM_FIXTURE.read_bytes())
     (output / "sleep-pci-defines.current.inc").write_text(
         "\n".join(re.findall(r"(?m)^#define SCH_(?:MSAC|GC_GMS)[^\n]+", chip_power)) + "\n"
     )
@@ -924,8 +981,15 @@ def run(output, series, i386=False, flavors=FLAVORS):
         + "    struct {\n        bool skip_vt_switch;\n    } console, *info = &console;\n"
         + f"    {vt_switch[0]}\n    return info->skip_vt_switch;\n}}\n"
     )
+    console_source = (stage / "framebuffer.c").read_text()
     (output / "console-mmap.current.inc").write_text(
-        function((stage / "framebuffer.c").read_text(), "psb_fbdev_mmap")
+        item(console_source, r"static vm_fault_t psb_fbdev_vm_fault\(", "framebuffer.c")
+        + item(
+            console_source,
+            r"static const struct vm_operations_struct psb_fbdev_vm_ops =",
+            "framebuffer.c",
+        )
+        + function(console_source, "psb_fbdev_mmap")
     )
     # What stolen memory holds when fbdev sizes its console. psb_modeset_init gives each
     # CRTC's cursor its stolen pages before the console's setup; the console's backing comes after.
@@ -1079,13 +1143,21 @@ def run(output, series, i386=False, flavors=FLAVORS):
             for n in (
                 "asle_set_backlight",
                 "psb_intel_opregion_video_event",
+                "psb_intel_opregion_init",
                 "psb_intel_opregion_asle_announce",
                 "psb_intel_opregion_enable_asle",
                 "psb_intel_opregion_disable_asle",
                 "psb_intel_opregion_restore",
                 "psb_intel_opregion_fini",
+                "psb_intel_opregion_setup",
             )
         )
+    )
+    (output / "opregion-layout.current.inc").write_text(
+        re.search(
+            r"(?ms)^#define OPREGION_HEADER_OFFSET.*?^struct opregion_asle \{.*?^\} __packed;\n",
+            opregion_source,
+        )[0]
     )
     (output / "test-opregion.c").write_bytes(OPREGION_FIXTURE.read_bytes())
     # The LVDS init's error path and the unload's bus delete.
@@ -1146,6 +1218,67 @@ def run(output, series, i386=False, flavors=FLAVORS):
         + function(gmbus_source, "gma_intel_teardown_gmbus")
     )
     (output / "test-gmbus.c").write_bytes(GMBUS_FIXTURE.read_bytes())
+    registers = (stage / "psb_intel_reg.h").read_text()
+    (output / "i2c-registers.current.inc").write_text(
+        "\n".join(re.findall(r"(?m)^#\s*define\s+GPIO(?:[A-F]|_\w+)\s[^\n]*", registers))
+        + '\n#include "gmbus-registers.current.inc"\n'
+    )
+    for name, source in I2C_LINES.items():
+        (output / f"i2c-{name}-lines.current.inc").write_text(
+            without_includes((stage / source).read_text())
+        )
+        (output / f"test-i2c-{name}.c").write_text(
+            f"#define I2C_{name.upper()}\n"
+            + I2C_LINES_FIXTURE.read_text().replace(
+                '"i2c-lines.current.inc"', f'"i2c-{name}-lines.current.inc"'
+            )
+        )
+    (output / "gct.current.inc").write_text(
+        re.search(
+            r"(?ms)^struct oaktrail_timing_info \{.*?^struct oaktrail_gct_data \{.*?^\} __packed;\n",
+            (stage / "oaktrail.h").read_text(),
+        )[0]
+    )
+    (output / "mid-bios.current.inc").write_text(
+        without_includes((stage / "mid_bios.c").read_text())
+        + function((stage / "oaktrail_lvds.c").read_text(), "oaktrail_lvds_get_configuration_mode")
+    )
+    (output / "test-mid-bios.c").write_bytes(MID_BIOS_FIXTURE.read_bytes())
+    # The CRTCs and the outputs as a load makes them, on each chip's pipes and masks.
+    outputs = (stage / "psb_intel_drv.h").read_text()
+    (output / "modeset-init.current.inc").write_text(
+        "\n".join(re.findall(r"(?m)^#define INTEL_OUTPUT_\w+ \d+", outputs))
+        + "\n"
+        + "".join(
+            f"#define {name}_CHIP_DATA "
+            f"{' '.join(chip_data(text, 'pipes', 'hdmi_mask', 'lvds_mask', 'sdvo_mask').split())}\n"
+            for name, text in (
+                *((name.upper(), text) for name, text in chips.items()),
+                ("TNC", tunnel_creek),
+            )
+        )
+        + item(
+            outputs,
+            r"static inline struct gma_encoder \*gma_attached_encoder\(",
+            "psb_intel_drv.h",
+        )
+        + "".join(
+            item(crtcs, pattern, "psb_intel_display.c")
+            for pattern in (
+                r"int psb_intel_crtc_init\(",
+                r"struct drm_crtc \*psb_intel_get_crtc_from_pipe\(",
+                r"int gma_connector_clones\(",
+            )
+        )
+        + "".join(
+            function(console_source, name) for name in ("psb_setup_outputs", "psb_modeset_init")
+        )
+        + "".join(
+            function(chips["oaktrail"], name)
+            for name in ("oaktrail_output_init", "oaktrail_chip_setup")
+        )
+    )
+    (output / "test-modeset-init.c").write_bytes(MODESET_INIT_FIXTURE.read_bytes())
     # Without the stubs of a kernel that has no ACPI.
     backlight_source = re.sub(
         r"(?s)\n#else\n.*?\n#endif", "\n#endif", ACPI_BACKLIGHT_SOURCE.read_text()
@@ -1184,9 +1317,23 @@ def run(output, series, i386=False, flavors=FLAVORS):
         + "\n"
         + item(bios_source, r"static void \*find_section\(", "find_section")
         + item(bios_source, r"static u16\nget_blocksize\(", "get_blocksize")
-        + function(bios_source, "parse_backlight_data")
-        + function(bios_source, "find_child_devices")
-        + function(bios_source, "parse_device_mapping")
+        + "".join(
+            re.findall(r"(?m)^#define\tTARGET_ADDR[^\n]*\n", bios_source)
+            + [
+                function(bios_source, name)
+                for name in (
+                    "fill_detail_timing_data",
+                    "parse_backlight_data",
+                    "parse_lfp_panel_data",
+                    "parse_sdvo_panel_data",
+                    "parse_general_features",
+                    "find_child_devices",
+                    "parse_sdvo_device_mapping",
+                    "parse_driver_features",
+                    "parse_device_mapping",
+                )
+            ]
+        )
         + function(psb_device_source, "psb_backlight_setup")
     )
     (output / "test-vbt-backlight.c").write_bytes(VBT_BACKLIGHT_FIXTURE.read_bytes())
@@ -1370,8 +1517,12 @@ def run(output, series, i386=False, flavors=FLAVORS):
             "probe-takeover",
             "psb-blank",
             "gmbus",
+            *(f"i2c-{name}" for name in I2C_LINES),
             "acpi-backlight",
             "vbt-backlight",
+            "mid-bios",
+            "gem",
+            "modeset-init",
             "tunnel-creek",
         ):
             fixture_binary = output / f"sleep-{fixture}-{flavor}"

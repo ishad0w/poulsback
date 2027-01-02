@@ -14,8 +14,9 @@ usage: coverage.py check [--inputs DIR] [--report FILE] [--hits]
 A live function is one that a product link keeps or the VA driver uses, and that the LTO link does
 not drop (the `dead` and `never-runs` gates of docs/development/tests.md#quality-gates).
 
-The Gallium fixtures (tools/quality.py gallium) are built once more, with gcov and without inlining,
-in a Mesa tree of their own. Their executed functions count, their lines are not reported.
+The Gallium fixtures (tools/quality.py gallium) and the one of the fs-pins gate (tools/fs_pins.py)
+are built once more, with gcov and without inlining, in a Mesa tree of their own. Their executed
+functions count, their lines are not reported.
 
 The display fixtures (tools/check-display-modeset.py, whose logs must match the golden files,
 and tools/check-display-gtt.py) also run under gcov, as the packaged kernel series compiles them.
@@ -69,7 +70,6 @@ EXCLUDED = {
     },
     "an order and a branch, held by review: a test would repeat the text": {
         "kernel/gma500/psb_drv.c": "psb_postclose",
-        "kernel/gma500/psb_intel_sdvo.c": "psb_intel_sdvo_get_modes_body",
     },
 }
 COVERAGE_EXCLUSIONS = {
@@ -203,7 +203,12 @@ def modeset_run(root, directory):
     paths = {check.include_name(name): path for name, path in paths.items()}
     if len(paths) != len(items) + len(check.PROJECT_ITEMS):
         raise ValueError("display modeset fixture: two extracted items share a file name")
-    return {(paths[name], function) for name, function in extracted(directory) if name in paths}
+    paths |= check.APART
+    return {
+        (paths[name], check.RENAMED.get(function, function))
+        for name, function in extracted(directory)
+        if name in paths
+    }
 
 
 def gtt_run(root, directory):
@@ -216,7 +221,8 @@ def gtt_run(root, directory):
         for source in check.PROJECT_SOURCES
         for name in re.findall(r"(?m)^\w[^\n(;=]*?(\w+)\([^;{}]*\)\n\{", source.read_text())
     }
-    return {(paths.get(function, GMA500), function) for _, function in extracted(directory)}
+    executed = {check.RENAMED.get(function, function) for _, function in extracted(directory)}
+    return {(paths.get(function, GMA500), function) for function in executed}
 
 
 OVERLAY = "src/gallium/drivers/poulsback/"
@@ -239,14 +245,20 @@ def overlaid(path):
 
 
 def gallium_run(root, tools, directory, build_dir, jobs):
-    """{(path, function)} the Gallium fixtures execute. Without inlining: gcov does not list a
-    function that the compiler inlined away. (-O0 does not link: Mesa's headers name functions that
-    only an optimised build drops.)"""
+    """{(path, function)} the Gallium fixtures execute, and the one of the fs-pins gate
+    (tools/fs_pins.py), which the same build makes. Without inlining: gcov does not list a function
+    that the compiler inlined away. (-O0 does not link: Mesa's headers name functions that only an
+    optimised build drops.)"""
     build, _, tests = tools.gallium_fixtures(
         root, directory, build_dir, jobs, ("--coverage", "-fno-inline"), counted_exit(build_dir)
     )
     if tests.returncode:
         raise RuntimeError(f"Gallium fixtures failed under gcov:\n{tests.stdout[-4000:]}")
+    fs_pins = tool(root, "poulsback_fs_pins", "tools/fs_pins.py")
+    fixture = build / OVERLAY / "tests" / fs_pins.TARGET
+    failed = fs_pins.run(fixture, root, build.parent / "fs-pins", jobs)
+    if failed:
+        raise RuntimeError(f"the fs-pins fixture failed under gcov: {failed}")
     return {
         (overlaid(entry["file"]), function["name"])
         for data in (build / OVERLAY).rglob("*.gcda")
