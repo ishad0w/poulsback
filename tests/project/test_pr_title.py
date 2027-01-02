@@ -32,7 +32,7 @@ class Areas(unittest.TestCase):
         self.assertEqual(missing, [], "add it to .github/areas.json, or remove a stray file")
 
     def test_every_entry_names_an_existing_path(self):
-        for area, entry in PR.AREAS.items():
+        for area, entry in [*PR.AREAS.items(), *PR.SGX.items()]:
             for name in entry["paths"]:
                 found = list(ROOT.glob(name))
                 kind = Path.is_dir if name.endswith("/") else Path.is_file
@@ -52,6 +52,35 @@ class Areas(unittest.TestCase):
             "LICENSE.new": set(),
         }.items():
             self.assertEqual(PR.path_areas(path), areas, path)
+
+    def test_gpu_code_has_one_core_or_both(self):
+        for _, name in PROJECT.project_files(ROOT):
+            cores = {core for core in ("535", "545") if "sgx" + core in name}
+            if cores:
+                self.assertEqual(PR.path_areas(name, PR.SGX), cores, name)
+        for path, cores in {
+            "src/raster/poulsback_frame.c": {"core"},
+            "src/compiler/sgx_fs.h": {"core"},
+            "src/gallium/mesa/poulsback/poulsback_texture.c": {"core"},
+            "kernel/engine/poulsback_engine.c": {"core"},
+            "kernel/integration/poulsback_engine_irq.c": {"core"},
+            "kernel/memory/poulsback_code_check.c": {"core"},
+            "kernel/memory/poulsback_vm_layout.c": {"core"},
+            "src/va/va_bob_ir.c": {"core"},
+            "src/va/va_draw.c": {"core"},
+            "src/xorg/poulsback_render_trap.c": {"core"},
+            "kernel/engine/poulsback_twod.c": {"535"},
+            "src/raster/sgx535/sgx535_zls.h": {"535"},
+            "src/compiler/sgx535_pds_use_link.c": {"535"},
+            "src/raster/sgx545/sgx545_spm.c": {"545"},
+            "docs/re/register-sgx545.md": {"545"},
+            "kernel/memory/poulsback_wcpool.c": set(),
+            "kernel/gma500/cdv_device.c": set(),
+            "src/gallium/mesa/poulsback/tests/test_frame_gpu.c": set(),
+            "tests/unit/test_sgx_fs.c": set(),
+            "docs/hardware/3d.md": set(),
+        }.items():
+            self.assertEqual(PR.path_areas(path, PR.SGX), cores, path)
 
 
 class Titles(unittest.TestCase):
@@ -121,6 +150,23 @@ class Titles(unittest.TestCase):
         self.assertEqual(PR.labels("no form", ["src/xorg/a.c"]), {"area:xorg"})
         self.assertEqual(PR.labels("feat(kernel): x", self.VIDEO), {"type:feat", "area:video"})
 
+    def test_core_labels_come_from_the_paths_and_the_title(self):
+        shared, own = "src/raster/poulsback_frame.c", "src/raster/sgx545/sgx545_spm.c"
+        for title, paths, cores in (
+            ("fix(raster): x", [shared], {"sgx:core"}),
+            ("fix(raster): x", [own], {"sgx:545"}),
+            ("fix(raster): x", [shared, own], {"sgx:core", "sgx:545"}),
+            ("fix(raster): keep the depth on the SGX545", [shared], {"sgx:core", "sgx:545"}),
+            ("perf(raster): SGX535 and SGX545", [shared], {"sgx:core", "sgx:535", "sgx:545"}),
+            ("fix(raster): rename sgx545_spm_build", [shared], {"sgx:core"}),
+        ):
+            kind = "type:" + title[: title.index("(")]
+            self.assertEqual(PR.labels(title, paths), cores | {"area:raster", kind}, title)
+        self.assertEqual(
+            PR.labels("fix(display): x", ["kernel/display/poulsback_hdmi.c"]),
+            {"area:display", "type:fix"},
+        )
+
 
 class Event(unittest.TestCase):
     def run_event(self, title, head="own/repo", present=(), refuse=False):
@@ -149,13 +195,17 @@ class Event(unittest.TestCase):
 
     def test_labels_are_corrected_and_others_left_alone(self):
         code, output, writes = self.run_event(
-            "fix(video): x", present=("area:mesa", "bug", "area:video")
+            "fix(video): x", present=("area:mesa", "bug", "sgx", "sgx:545", "area:video")
         )
         issue = "repos/own/repo/issues/7/labels"
         self.assertEqual((code, output), (0, ""))
         self.assertEqual(
             writes,
-            [("DELETE", f"{issue}/area%3Amesa"), ("POST", issue, "-f", "labels[]=type:fix")],
+            [
+                ("DELETE", f"{issue}/area%3Amesa"),
+                ("DELETE", f"{issue}/sgx%3A545"),
+                ("POST", issue, "-f", "labels[]=type:fix"),
+            ],
         )
 
     def test_a_bad_title_fails_ours_and_advises_a_contributor(self):

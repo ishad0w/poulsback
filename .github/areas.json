@@ -75,6 +75,35 @@
    ]
   }
  },
+ "sgx": {
+  "core": {
+   "description": "GPU code that serves both cores",
+   "color": "2f6fd0",
+   "paths": [
+    "kernel/engine/", "kernel/integration/poulsback_engine_irq.*",
+    "kernel/memory/poulsback_code_check.*", "kernel/memory/poulsback_vm*", "src/compiler/",
+    "src/gallium/mesa/poulsback/poulsback_*", "src/raster/", "src/va/va_bob*", "src/va/va_draw.c",
+    "src/xorg/poulsback_render*"
+   ]
+  },
+  "535": {
+   "description": "SGX535, the core of GMA 500, GMA 600 and Tunnel Creek",
+   "color": "0b3d91",
+   "paths": [
+    "kernel/engine/poulsback_twod.*", "src/compiler/sgx535_*", "src/raster/sgx535/",
+    "tests/kernel/*sgx535*", "tests/kernel/test_poulsback_twod.c", "tests/unit/*sgx535*",
+    "tests/unit/test_2d_encoder_vectors.c"
+   ]
+  },
+  "545": {
+   "description": "SGX545, the core of GMA 3600 and GMA 3650",
+   "color": "5b8def",
+   "paths": [
+    "docs/re/register-sgx545.md", "src/raster/sgx545/", "tests/kernel/*sgx545*",
+    "tests/unit/*sgx545*"
+   ]
+  }
+ },
  "types": {
   "feat": {"description": "New behaviour or support", "color": "a2eeef"},
   "fix": {"description": "Corrects wrong behaviour", "color": "d73a4a"},
