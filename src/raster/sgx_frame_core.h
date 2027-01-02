@@ -56,9 +56,8 @@ struct sgx535_frame_state {
     /* what a pixel state without constants names for them */
     uint32_t no_constants;
     uint32_t idle[SGX535_FRAME_ENTRY_WORDS]; /* the STATE entry of a draw without constants */
-    /* the SGX545's: the emit of the opening's record, the program of a tile that stores nothing, and
-     * the clip rectangle, in tiles less one */
-    uint32_t open_emit, empty_tile, clip[2];
+    /* the SGX545's: the emit of the opening's record and the clip rectangle, in tiles less one */
+    uint32_t open_emit, clip[2];
     /* A TA stream's first words, a fullscreen object's: the one that sets the ISP's draw mask, or
      * the one that clears depth to 1. */
     uint32_t mask[SGX_FRAME_HEADER_WORDS], clear[SGX_FRAME_HEADER_WORDS];
