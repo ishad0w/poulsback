@@ -95,6 +95,42 @@
         "disk.img": "08c34a76b9f18710efae8ffb3abc6503496f2ff38ad5646bc37951dced21fdda",
         "guest.qcow2": "f1e05c47ea8b803b1889d5cc86d4a448c5feee6bda12f83787cba60010d13138"
       }
+    },
+    "debian-13-amd64": {
+      "arch": "x86_64",
+      "apps_image": null,
+      "apps": {"mpv": "0.40.0", "xfwm4": "4.20.0"},
+      "format": "deb",
+      "suite": "trixie",
+      "kernel_series": [
+        "6.1"
+      ],
+      "image": null,
+      "graphics_image": null,
+      "xlibre_image": null,
+      "version_suffix": "~deb13"
+    },
+    "void-x86_64": {
+      "arch": "x86_64",
+      "apps_image": null,
+      "apps": {"labwc": "0.20.3", "mpv": "0.42.0", "xfwm4": "4.20.0"},
+      "apps_images": {"labwc": null},
+      "format": "xbps",
+      "kernel_series": [
+        "6.1"
+      ],
+      "image": null
+    },
+    "alpine-x86_64": {
+      "arch": "x86_64",
+      "apps_image": null,
+      "apps": {"mpv": "0.42.0", "xfwm4": "4.20.0"},
+      "format": "apk",
+      "kernel_series": [
+        "6.1"
+      ],
+      "image": null,
+      "mesa_layout": "system"
     }
   },
   "mesa": {

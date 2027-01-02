@@ -1,0 +1,7 @@
+{
+  "stages": {
+    "image": "common",
+    "apps_image": "apps"
+  },
+  "test": "docker.io/amd64/alpine:3.25.0@sha256:71a2cdcb6b0fab6ebfe85d9f0e8dbc46f4d0dbb16142790680942b0d81fac574"
+}

@@ -182,7 +182,7 @@ engine's start does not check it. The host's idle events keep the 2D core's bit,
 The Cedar Trail processors run x86_64 as well as i686, and some firmware offers only i686. The
 module builds for both. Ioctl structures have the same size and layout in both, and
 `drm_compat_ioctl` lets a 32-bit client run on a 64-bit kernel. The packages for
-[Debian 12 amd64](../development/building.md#debian-12-amd64) have run on a Cedar Trail board, with Xorg.
+[Debian 12 amd64](../development/building.md#64-bit-systems) have run on a Cedar Trail board, with Xorg.
 
 A page the SGX reads carries `__GFP_DMA32`, because page-table entries hold 32-bit addresses. On
 i686 the kernel's direct mapping ends below 4 GiB and would hide a missing flag.

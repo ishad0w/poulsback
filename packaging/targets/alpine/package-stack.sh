@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 # SPDX-License-Identifier: MIT
 
-# Run in the pinned x86 Alpine SDK. Inputs are staged by the build.
+# Run in the target's pinned Alpine SDK. Inputs are staged by the build.
 set -eu
 test "$#" -eq 3
 release=$1
@@ -82,7 +82,7 @@ pkgver=$version
 pkgrel=0
 pkgdesc="$app built for GMA 500/600 (opt-in)"
 url="https://poulsback.in/"
-arch="x86"
+arch="\$CARCH"
 license="$license"
 depends="$(cat "$built/depends")"
 provides="$app=$(cat "$built/system-version")"

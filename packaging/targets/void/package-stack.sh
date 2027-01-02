@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 # SPDX-License-Identifier: MIT
 
-# Run in the pinned i686 XBPS SDK against a staged kernel and graphics build.
+# Run in the pinned XBPS SDK of $XBPS_ARCH against a staged kernel and graphics build.
 set -eu
 test "$#" -eq 6
 release=$1
@@ -89,7 +89,7 @@ create_package() {
     if test -n "$requires"; then
         deps="$(sh "$recipe/shlibs.sh" depends "$stage/$dir")$deps"
     fi
-    set -- xbps-create -A i686 -n "${name}-${version}" -s "$desc" -D "$deps" \
+    set -- xbps-create -A "$XBPS_ARCH" -n "${name}-${version}" -s "$desc" -D "$deps" \
         -l "$licence" -m 'Poulsback <repo@poulsback.in>' -H https://poulsback.in/
     test -z "$requires" || set -- "$@" --shlib-requires "$requires"
     test -z "$conflicts" || set -- "$@" -C "$conflicts"
@@ -138,7 +138,7 @@ for built in "$payload"/apps/*; do
     license=$(python3 -I -B -c 'import json, sys; print(json.load(open(sys.argv[1]))["packages"][sys.argv[2]]["license"])' \
         "$recipe/../../packages.json" "poulsback-$app")
     conf=$(conf_files "app-$app")
-    set -- xbps-create -A i686 -n "poulsback-$app-$version" -s "$app built for GMA 500/600 (opt-in)" \
+    set -- xbps-create -A "$XBPS_ARCH" -n "poulsback-$app-$version" -s "$app built for GMA 500/600 (opt-in)" \
         -D "$(cat "$built/depends")" --shlib-requires "$(cat "$built/requires")" \
         -R "$app>=0" -P "$app-$(cat "$built/system-version")" -l "$license" \
         -m 'Poulsback <repo@poulsback.in>' -H https://poulsback.in/

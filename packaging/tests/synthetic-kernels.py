@@ -61,12 +61,15 @@ def main():
     parser.add_argument("--payload", type=Path, required=True, help="The cell's kernel payload")
     parser.add_argument("--inputs", type=Path, required=True, help="Checked build inputs")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--images", type=Path, help="Registry image references (images.py refs)")
     parser.add_argument("--count", type=int, default=6)
     parser.add_argument("--jobs", type=int, default=8)
     options = parser.parse_args()
     build = load(ROOT / "packaging/build.py", "pb_build")
     renderer = build.renderer
     lock = json.loads((ROOT / "packaging/release.lock.json").read_text())
+    if options.images:
+        build.apply_images(lock, options.images)
     cell = options.cell.resolve()
     manifest = json.loads((cell / "manifest.json").read_text())
     target = lock["targets"][manifest["target"]]

@@ -11,6 +11,9 @@ first boot, and how to remove them.
   ([Cedar Trail](limits.md#cedar-trail)) and also fit the Atom E640 of
   [Tunnel Creek](../hardware/platforms.md), where nobody has tried them. Such a computer can run
   the i386 packages instead, on Debian i386.
+- Debian 13 amd64, Void x86_64 and Alpine x86_64 are experimental, too, for the same processors. Their
+  packages were installed, started, upgraded and removed in virtual machines only, which have no GMA;
+  nobody has tried them on a computer.
 - Debian 13 i386 is experimental. It has no i386 kernel of its own: the Poulsback kernel is the only
   one, and the advice on a recovery kernel below does not apply.
 
@@ -235,13 +238,22 @@ If one differs, see [troubleshooting](troubleshooting.md); otherwise go on to
    [repository page](https://repo.poulsback.in/) created and, on Alpine, its line in
    `/etc/apk/repositories`. Void keeps the key in `/var/db/xbps/keys/`, in the `.plist` file named
    after the fingerprint on that page.
+6. On Alpine, bring back Alpine's Mesa. `apk` keeps `poulsback-mesa` while its version is newer than
+   Alpine's. The second command refuses it, which installs Alpine's; the third takes the refusal out
+   of `/etc/apk/world` again:
+
+    ```sh
+    apk update
+    apk add '!poulsback-mesa'
+    apk del poulsback-mesa
+    ```
 
 Settings you made yourself stay: delete `/etc/poulsback`, and undo the
 [CPU power settings](../hardware/cpu-power.md#switching-the-controls-off) if you set any.
 
 The clean-up commands also remove packages orphaned earlier.
 
-- **Debian.** On Debian 13 this removes the only kernel, and the machine no longer boots on its own.
+- **Debian.** On Debian 13 i386 this removes the only kernel, and the machine no longer boots on its own.
 
     ```sh
     apt-get purge 'poulsback*' 'xserver-*-video-poulsback' 'linux-image-*poulsback*' 'linux-headers-*poulsback*'

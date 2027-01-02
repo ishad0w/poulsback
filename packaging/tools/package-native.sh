@@ -58,7 +58,7 @@ case "$format" in
         sh "$recipe/../targets/alpine/package-stack.sh" "$release" "$version" "$stage/alpine/package"
         ;;
     xbps)
-        export XBPS_ARCH=i686
+        export XBPS_ARCH="$POULSBACK_ARCH"
         openssl genrsa -out /out/local-signing/void.pem 3072
         sh "$recipe/../targets/void/package-stack.sh" "$release" "$version" "$kernel_version" \
             "$payload" /out/candidate /out/local-signing/void.pem

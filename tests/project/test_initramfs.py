@@ -295,7 +295,7 @@ class TestFamilies(unittest.TestCase):
         self.assertIn('cat "$files/initramfs/refresh.sh"', lines)
         void = (ROOT / "packaging/targets/void/package-kernel.sh").read_text()
         void_lines = commands(void)
-        kernel = 'xbps-create -A i686 -n "linux-poulsback-$version" '
+        kernel = 'xbps-create -A "$XBPS_ARCH" -n "linux-poulsback-$version" '
         (create,) = (line for line in void_lines if line.startswith(kernel))
         self.assertIn(' -D "poulsback-initramfs>=0" ', create)
         self.assertIn(

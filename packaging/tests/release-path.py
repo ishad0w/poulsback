@@ -34,6 +34,9 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from guest import Guest  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+from build_targets import ARCHITECTURES  # noqa: E402
+
 
 # Files the base system rewrites by itself (caches its triggers regenerate, such as
 # Void's udev hardware database), and this test's own feed files.
@@ -127,13 +130,17 @@ class Apt(Distro):
     run_apt = f"DEBIAN_FRONTEND=noninteractive apt-get {apt_options}"
     kernel_glob = "'linux-image-*poulsback*'"
     xorg_core, xlibre_core = "xserver-xorg-core", "xserver-xlibre-core"
-    libdir, system_mesa = "/usr/lib/i386-linux-gnu", "libegl-mesa0"
+    system_mesa = "libegl-mesa0"
     desktop_mesa = ("libgl1-mesa-dri", "libegl-mesa0", "libglx-mesa0", "libgbm1")
     stock_mesa = r"libgl1-mesa-dri|libegl-mesa0|libglx-mesa0|libgbm1|libglapi-mesa|mesa-libgallium"
     # Distro packages that any Debian Xorg install pulls in (Recommends) and whose own
     # maintainer scripts edit /etc: dbus adds the messagebus user, libpam-systemd runs
     # pam-auth-update. They join the baseline, so /etc is compared against Debian's state.
     baseline_packages = ("dbus-user-session",)
+
+    @property
+    def libdir(self):
+        return f"/usr/{ARCHITECTURES[self.options.arch].libdir}"
 
     def add_feed(self, name, tree, keyring, suite):
         self.guest.put_tree(tree, f"/var/tmp/pb-{name}")
@@ -611,6 +618,11 @@ class Apk(Distro):
         if names:
             self.guest.run(f"apk del -q {' '.join(names)}", timeout=1800)
         self.drop_feeds()
+        # apk keeps a poulsback-mesa that is newer than Alpine's Mesa until the world refuses it.
+        self.guest.run(
+            "apk update -q && apk add -q '!poulsback-mesa' && apk del -q poulsback-mesa",
+            timeout=1800,
+        )
 
 
 def probe(guest, options):
@@ -1460,21 +1472,23 @@ ALPINE_SCENARIOS = {"fresh": alpine_fresh, "upgrade": alpine_upgrade}
 TARGET_SCENARIOS = {"gentoo": GENTOO_SCENARIOS, "alpine": ALPINE_SCENARIOS}
 
 
-def check_guest_base(base, target):
-    """The guest disk's raw base must be the image pinned in the release lock."""
+def check_guest_base(base, target, inputs):
+    """The guest disk's raw base must be the image pinned in the release lock, if it pins one."""
     chain = json.loads(
         subprocess.check_output(
             ["qemu-img", "info", "--backing-chain", "--output=json", base], text=True
         )
     )
     raw = Path(chain[-1]["filename"])
-    lock = json.loads((Path(__file__).resolve().parents[1] / "release.lock.json").read_text())
     disk = "disk.img"
-    pinned = lock["targets"][target]["qemu_inputs"][disk]
+    if not inputs:
+        print(f"INFO the release lock pins no guest disk of {target}", flush=True)
+        return
+    pinned = inputs[disk]
     with raw.open("rb") as stream:
         actual = hashlib.file_digest(stream, "sha256").hexdigest()
     check(actual == pinned, f"guest disk {raw} is the pinned {target} {disk}")
-    layer = lock["targets"][target]["qemu_inputs"].get("guest.qcow2")
+    layer = inputs.get("guest.qcow2")
     if layer:  # a prepared user layer on the raw disk (Gentoo: the desktop runtime)
         with open(base, "rb") as stream:
             actual = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -1484,12 +1498,20 @@ def check_guest_base(base, target):
 def run(options):
     manifest = json.loads((options.cell / "manifest.json").read_text())
     release = manifest["kernel_release"]
-    check_guest_base(options.guest_base, manifest["target"])
+    lock = json.loads((Path(__file__).resolve().parents[1] / "release.lock.json").read_text())
+    target = lock["targets"][manifest["target"]]
+    options.arch = target["arch"]
+    check_guest_base(options.guest_base, manifest["target"], target.get("qemu_inputs"))
     work = Path(tempfile.mkdtemp(prefix=f"{options.target}-{options.scenario}-", dir=options.work))
     print(f"guest work directory {work}", flush=True)
     scratch = 16 if options.scenario == "piuparts" else 0
     with Guest(
-        work, options.guest_base, options.key, kvm=options.kvm, scratch_gib=scratch
+        work,
+        options.guest_base,
+        options.key,
+        arch=options.arch,
+        kvm=options.kvm,
+        scratch_gib=scratch,
     ) as guest:
         guest.wait_boot(options.stock)
         # Guest images made from container root filesystems: a resolver for QEMU's user

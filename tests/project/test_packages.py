@@ -536,11 +536,15 @@ class TestAptCandidate(unittest.TestCase):
                 (cell / "manifest.json").write_text(
                     json.dumps({"target": f"debian-12-{arch}", "kernel_release": "6.1-x"})
                 )
-                done = subprocess.CompletedProcess([], 0, "found", "")
                 output = str(Path(work, "out"))
+
+                def docker(command, **_):  # every file is there, no module is unsigned
+                    found = "" if "Module signature" in command[-1] else "found"
+                    return subprocess.CompletedProcess(command, 0, found, "")
+
                 arguments = ["", str(cell), output, "--test-image", "t", "--relations"]
                 with (
-                    unittest.mock.patch.object(check.subprocess, "run", return_value=done) as run,
+                    unittest.mock.patch.object(check.subprocess, "run", side_effect=docker) as run,
                     unittest.mock.patch.object(check.sys, "argv", arguments),
                     unittest.mock.patch("builtins.print"),
                     self.assertRaises(SystemExit) as ended,
@@ -692,7 +696,7 @@ class TestApkCandidate(unittest.TestCase):
         (self.repo / "APKINDEX.tar.gz").write_bytes(self.sign(control, **signature) + control)
 
     def packages(self):
-        return self.check.apk_packages(self.work, self.key)
+        return self.check.apk_packages(self.work, "x86", self.key)
 
     def test_signed_repository_passes(self):
         self.index([self.package("a"), self.package("b")])
@@ -1112,13 +1116,23 @@ class TestDebianKernelCpuCheck(unittest.TestCase):
 class TestGuestCpu(unittest.TestCase):
     def test_package_guests_run_the_baseline_cpu(self):
         """QEMU's n270 (Bonnell: MOVBE, SSSE3) runs the packages; never qemu32, host or a default."""
+        path = ROOT / "packaging/tests/guest.py"
+        spec = importlib.util.spec_from_file_location("poulsback_guest", path)
+        guest = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(guest)
+        self.assertEqual(set(guest.MACHINES), {"i686", "x86_64"})
+        for model in guest.MACHINES["i686"][1:]:
+            self.assertRegex(model, r"^n270(,|$)")
+        # QEMU has no 64-bit Atom: a generic model with the two instructions by name.
+        for model in guest.MACHINES["x86_64"][1:]:
+            self.assertEqual(model, "qemu64,+ssse3,+movbe")
         for path in sorted((ROOT / "packaging/tests").rglob("*")):
             if not path.is_file():
                 continue
             text = path.read_text()
             if "qemu-system-i386" not in text:
                 continue
-            models = re.findall(r'"-cpu",\s*"([^"]+)"', text)
+            models = re.findall(r'(?:"-cpu"|"qemu-system-i386"),\s*"([^-"][^"]*)"', text)
             with self.subTest(path=path.name):
                 self.assertGreaterEqual(len(models), text.count("qemu-system-i386"))
                 for model in models:
@@ -1186,7 +1200,9 @@ class TestReleasePath(unittest.TestCase):
                 commands.append(script)
                 return next((reply for key, reply in answers.items() if key in script), "")
 
-        options = type("Options", (), {"cell": Path("/nonexistent"), "synthetic": None})()
+        options = type(
+            "Options", (), {"cell": Path("/nonexistent"), "synthetic": None, "arch": "i686"}
+        )()
         return getattr(self.tool, distro)(Guest(), options), commands
 
     def test_purge_names_poulsback_mesa(self):
@@ -1203,6 +1219,11 @@ class TestReleasePath(unittest.TestCase):
         apk, commands = self.scripted({"cat /etc/apk/world": "poulsback-wayland\n"})
         apk.purge()
         self.assertIn("apk del -q poulsback-wayland", commands)
+        # Alpine's Mesa comes back although it is the older one.
+        self.assertEqual(
+            commands[-1],
+            "apk update -q && apk add -q '!poulsback-mesa' && apk del -q poulsback-mesa",
+        )
 
     def test_system_mesa_is_packages_and_file_owners(self):
         apk, _ = self.scripted(
@@ -1361,7 +1382,7 @@ class TestReplacementApps(unittest.TestCase):
         for name, target in self.lock["targets"].items():
             for app, version in target.get("apps", {}).items():
                 with self.subTest(target=name, app=app):
-                    self.assertTrue(target["apps_image"].startswith("sha256:"))
+                    self.assertRegex(target["apps_image"] or "sha256:", r"^sha256:")
                     archive = self.lock["apps"][app]["archives"][version]
                     self.assertEqual(archive["name"].split("-")[1].split(".tar")[0], version)
                     self.assertRegex(archive["sha256"], r"^[0-9a-f]{64}$")
@@ -1662,7 +1683,7 @@ class TestReplacementApps(unittest.TestCase):
         for target in self.lock["targets"].values():
             for app, image in target.get("apps_images", {}).items():
                 self.assertIn(app, target["apps"])
-                self.assertTrue(image.startswith("sha256:"))
+                self.assertRegex(image or "sha256:", r"^sha256:")
         patch = ROOT / "packaging" / self.lock["apps"]["labwc"]["patches"]["0.20.3"][0]
         for text in ("desktop_update_top_layer_visibility", "server.unmanaged_surfaces", "commit"):
             self.assertIn(text, patch.read_text())

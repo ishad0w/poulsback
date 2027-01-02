@@ -15,7 +15,8 @@ S="${WORKDIR}"
 LICENSE="GPL-2 MIT"
 SLOT="${PV}"
 KEYWORDS="~x86"
-RESTRICT="test"
+# Portage would strip the signatures off the modules.
+RESTRICT="strip test"
 QA_PREBUILT="*"
 # Userspace from before `kernel_uapi_since` (packages.json) cannot stay.
 RDEPEND="@KERNEL_CONFLICTS@"

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 # SPDX-License-Identifier: MIT
 
-# Package an already qualified i686 kernel payload as Void packages its own kernels:
+# Package an already qualified kernel payload of $XBPS_ARCH as Void packages its own kernels:
 # one stable package name kept with --preserve, the stock /boot/vmlinuz-<release>
 # layout, and the kernel-hooks trigger (dracut, grub, DKMS hooks in /etc/kernel.d).
 # vkpurge removes old releases; the package runs no boot loader tool itself. Every release
@@ -105,14 +105,14 @@ header_requires=$(sh "$recipe/shlibs.sh" requires "$source")
 header_depends=$(sh "$recipe/shlibs.sh" depends "$source")
 cd "$output"
 maintainer='Poulsback <repo@poulsback.in>'
-xbps-create -A i686 -n "linux-poulsback-$version" -s "Poulsback Linux kernel for GMA500 netbooks" \
+xbps-create -A "$XBPS_ARCH" -n "linux-poulsback-$version" -s "Poulsback Linux kernel for GMA500 netbooks" \
     --preserve -P "$provides" -C "$conflicts" -D "poulsback-initramfs>=0" -l GPL-2.0-only -m "$maintainer" \
     -H https://poulsback.in/ "$image"
-xbps-create -A i686 -n "poulsback-initramfs-$version" \
+xbps-create -A "$XBPS_ARCH" -n "poulsback-initramfs-$version" \
     -s "Poulsback KMS driver in the initramfs, and its notices" \
     -F /etc/xdg/autostart/poulsback-notice.desktop \
     -D "kmod>=0" -l MIT -m "$maintainer" -H https://poulsback.in/ "$early"
-xbps-create -A i686 -n "linux-poulsback-headers-$version" \
+xbps-create -A "$XBPS_ARCH" -n "linux-poulsback-headers-$version" \
     -s "Poulsback Linux kernel headers" --preserve \
     --shlib-requires "$header_requires" \
     -D "$header_depends" \
