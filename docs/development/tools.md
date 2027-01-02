@@ -57,7 +57,7 @@ no detached QEMU fixture module or product GPU runner in `tools/`.
 
 | Tool | Inputs and behavior | Procedure |
 | --- | --- | --- |
-| [check-display-gtt.py](../../tools/check-display-gtt.py) | The display GTT and resume bodies on RAM/PCI models, optional `--series`, `--i386` | [Display fixtures](tests.md#display-fixtures) |
+| [check-display-gtt.py](../../tools/check-display-gtt.py) | The display fixtures: bodies of `kernel/gma500/` on RAM, PCI and I/O models, optional `--series`, `--i386` | [Display fixtures](tests.md#display-fixtures) |
 | [check-display-modeset.py](../../tools/check-display-modeset.py) | The display bodies and atomic commit on an MMIO model, log equal to the golden sequence, optional `--series`, `--i386`, `--update-golden` | [Kernel host tests](../../tests/kernel/README.md) |
 
 ## Repository tools

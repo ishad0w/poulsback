@@ -66,18 +66,16 @@ struct drm_psb_private {
 #define to_pci_dev(d) container_of(d, struct pci_dev, dev)
 #define pci_domain_nr(bus) ((bus)->domain)
 
-/* Memory: a fresh allocation is not zero unless it says so. */
 static int allocated;
-static void *allocate(size_t bytes, int fill)
+static void *allocate(size_t bytes)
 {
-    void *p = malloc(bytes);
+    void *p = calloc(1, bytes);
 
     assert(p);
     allocated++;
-    return memset(p, fill, bytes);
+    return p;
 }
-#define kzalloc_obj(obj) allocate(sizeof(obj), 0)
-#define kmalloc_objs(obj, n) allocate((n) * sizeof(obj), 0xa5)
+#define kzalloc_obj(obj) allocate(sizeof(obj))
 static void kfree(void *p)
 {
     allocated -= p != NULL;
@@ -122,15 +120,17 @@ static void pci_read_config_dword(struct pci_dev *dev, int at, u32 *value)
     *value = fuse_index == 0xd0810600 ? panel_fuse : clock_fuse;
 }
 
-/* The firmware's memory, and one mapping of it at a time. */
+/* The firmware's memory, of which the table has the first TABLE_BYTES, and one mapping of it at a
+ * time. */
 #define TABLE 0x7f6e5000U
 static u8 memory[1024];
+static size_t table_bytes;
 static const u8 *mapped;
 static size_t mapped_bytes;
 static int maps, map_fails;
 static void *ioremap(u32 at, size_t bytes)
 {
-    assert(!mapped && at >= TABLE && at - TABLE + bytes <= sizeof(memory));
+    assert(!mapped && at >= TABLE && at - TABLE + bytes <= table_bytes);
     if (++maps == map_fails)
         return NULL;
     mapped_bytes = bytes;
@@ -150,7 +150,7 @@ static void memcpy_fromio(void *to, const void *from, size_t bytes)
 static struct drm_display_mode *drm_mode_duplicate(struct drm_device *dev,
                                                    const struct drm_display_mode *mode)
 {
-    struct drm_display_mode *copy = allocate(sizeof(*copy), 0);
+    struct drm_display_mode *copy = allocate(sizeof(*copy));
 
     (void)dev;
     *copy = *mode;
@@ -294,6 +294,8 @@ static void write_table(u8 revision, u8 boot, u8 panels)
     const int time = revision == 0x10 ? 0 : revision ? 13 : 16;
     const int mipi = revision == 0x10 ? 13 : revision ? 34 : 36;
 
+    /* the receivers of the panels lie behind them in the older revisions */
+    table_bytes = (size_t)(head + panels * size + (revision == 0x10 ? 0 : 4 * 2));
     memset(memory, 0xee, sizeof(memory));
     memcpy(memory, "$GCT", 4);
     memory[4] = revision;
@@ -302,7 +304,7 @@ static void write_table(u8 revision, u8 boot, u8 panels)
         memory[9] = boot;
     } else {
         /* the header, the kinds, the panels and their receivers */
-        memory[5] = (u8)(7 + 1 + 4 * size + 4 * 2);
+        memory[5] = (u8)table_bytes;
         memory[7] = (u8)(2 | boot << 4 | 1 << 6);
     }
     for (u8 n = 0; n < panels; n++) {

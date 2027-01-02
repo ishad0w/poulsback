@@ -749,6 +749,6 @@ int main(void)
     round_trips();
     padded_cubes();
     u8_last_level_alignment();
-    printf("PASS: sgx535 texture layout (%lu checks)\n", checks);
+    printf("PASS: texture layout (%lu checks)\n", checks);
     return 0;
 }

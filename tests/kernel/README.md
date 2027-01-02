@@ -138,11 +138,12 @@ These extract bodies of `kernel/gma500/`:
   monitor on the GMBUS pins, on a GPIO pair and on the LPC's pins, and the setup of their adapters
   with each of its failures, and the GMBUS ports' end, each before its pins' adapter), ACPI backlight
   ([test_acpi_backlight.c](test_acpi_backlight.c): the panel's choice, its range and first level,
-  the device's end, its level read and set, the firmware's power switch), Poulsbo backlight
-  ([test_vbt_backlight.c](test_vbt_backlight.c): tables with and without the panel's data, the list of
-  child devices, and the panels' modes, the feature bits and the SDVO ports from tables written byte
-  for byte; none from behind a block), Oak Trail's fuses and panel table ([test_mid_bios.c](test_mid_bios.c): the panel's kind
-  and the core's clock, and the firmware's panel in each revision of the table) and the display's
+  the device's end, its level read and set, the firmware's power switch), the VBT
+  ([test_vbt.c](test_vbt.c): tables with and without the backlight's data, the list of child
+  devices, and the panels' modes, the feature bits and the SDVO ports from tables written byte for
+  byte; none from behind a block), Oak Trail's fuses and panel table
+  ([test_mid_bios.c](test_mid_bios.c): the panel's kind and the core's clock, and the firmware's
+  panel in each revision of the table, none of it from behind the table) and the display's
   making ([test_modeset_init.c](test_modeset_init.c): the CRTCs and the pipes of every output on each
   chip, each failed step, Oak Trail's outputs, and its setup and Poulsbo's without a GMBUS)
   fixtures. It runs in `make check` through the project tests.

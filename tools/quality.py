@@ -3,9 +3,10 @@
 # SPDX-License-Identifier: MIT
 
 """Standing quality gates: build lists, dead, test-only and unused code, globals
-that should be static, warnings, clones, names of one GPU core in shared code and size. Current hits live in the debt
-list (quality-debts.txt); a hit outside it, a count above it, or an entry that no
-longer hits fails. Size is only reported. docs/development/tests.md#quality-gates owns the rules.
+that should be static, warnings, clones, names of one GPU core in shared code and size.
+Current hits live in the debt list (quality-debts.txt); a hit outside it, a count above it, or
+an entry that no longer hits fails. Size is only reported.
+docs/development/tests.md#quality-gates owns the rules.
 The clones gate skips const data initialisers (hardware word and register tables) whose
 elements are only literals and named constants; code, table-shaped code included, counts.
 Known limit: it does not run the preprocessor, so a non-static block-scope const array after an

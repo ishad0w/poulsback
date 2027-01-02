@@ -104,7 +104,7 @@ int main(void)
     }
     CHECK(!sgx_mte_parse(records[2].words, 15, &s));
     CHECK(!sgx_mte_parse((const uint32_t[]){0x10000}, 1, &s));
-    printf("PASS: sgx535 MTE state (%lu checks, %zu EMGD records)\n", checks,
+    printf("PASS: MTE state (%lu checks, %zu EMGD records)\n", checks,
            sizeof(records) / sizeof(records[0]));
     return 0;
 }

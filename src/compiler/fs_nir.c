@@ -1726,7 +1726,7 @@ static bool varyings(struct adapter *a, nir_function_impl *impl)
     uint16_t host[VARYING_SLOT_MAX];
     bool hosts[VARYING_SLOT_MAX] = {false};
     unsigned slots = 0, needed = 0;
-    const bool colours_first = sgx_use_target[a->out->key.core].flat_colours;
+    const bool flat_colours = sgx_use_target[a->out->key.core].flat_colours;
     nir_foreach_block(block, impl) nir_foreach_instr(instr, block)
     {
         nir_intrinsic_instr *in;
@@ -1775,7 +1775,7 @@ static bool varyings(struct adapter *a, nir_function_impl *impl)
             return refuse(a, "flat and smooth reads of one varying");
         /* Without a flat iteration for it, smooth: a flat input is alike on every vertex, or a
          * colour, which the draw's shade model makes flat. */
-        if (colours_first)
+        if (flat_colours)
             flat[l] = 0;
         needed++;
     }
@@ -1798,7 +1798,7 @@ static bool varyings(struct adapter *a, nir_function_impl *impl)
     for (unsigned i = 0; i < VARYING_SLOT_MAX; i++) {
         unsigned l = i == 0 ? VARYING_SLOT_PNTC : i <= VARYING_SLOT_PNTC ? i - 1 : i;
         /* the back colours right behind the front ones, before the fog and the coordinates */
-        if (colours_first && l >= VARYING_SLOT_FOGC && l <= VARYING_SLOT_BFC1)
+        if (flat_colours && l >= VARYING_SLOT_FOGC && l <= VARYING_SLOT_BFC1)
             l = l < VARYING_SLOT_FOGC + 2 ? VARYING_SLOT_BFC0 + (l - VARYING_SLOT_FOGC) : l - 2;
         a->location_slot[l] = NO_VALUE;
         if (!used[l] || host[l] != NO_VALUE)
@@ -1811,9 +1811,9 @@ static bool varyings(struct adapter *a, nir_function_impl *impl)
          * (UV), so those after it keep their place (HW-TEX-003) */
         const bool colour = l == VARYING_SLOT_COL0 || l == VARYING_SLOT_COL1 ||
                             l == VARYING_SLOT_BFC0 || l == VARYING_SLOT_BFC1;
-        const unsigned size = used[l] == 3 || (colours_first && colour) ? 4
-                              : used[l] == 1                            ? 2
-                                                                        : used[l];
+        const unsigned size = used[l] == 3 || (flat_colours && colour) ? 4
+                              : used[l] == 1                           ? 2
+                                                                       : used[l];
         a->out->key.varying[slots] =
             (struct sgx_fs_varying){flat[l] ? SGX_FS_FLAT : SGX_FS_SMOOTH, (uint8_t)size, 0};
         slots++;

@@ -79,6 +79,6 @@ int main(void)
     to = (struct sgx_draw_mask){{110, 110, 120, 120}, {90, 90, 140, 140}};
     CHECK(sgx_draw_mask_objects(&small, &to, 256, 256, o) == 2 &&
           rect_is(&to.box, 68, 68, 196, 196));
-    printf("PASS: sgx535 draw mask (%lu checks)\n", checks);
+    printf("PASS: draw mask (%lu checks)\n", checks);
     return 0;
 }

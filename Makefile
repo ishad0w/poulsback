@@ -136,7 +136,7 @@ check-reach: check-format-tools
 check-display-modeset:
 	$(PYTHON) -I -B tools/check-display-modeset.py --output $(OUTPUT) $(FIXTURE_SERIES:%=--series %)
 
-# The display GTT and resume bodies on RAM edges (tests/kernel/test_display_gtt.c); OUTPUT and
+# The display fixtures: bodies of kernel/gma500 on models of RAM, PCI and I/O; OUTPUT and
 # FIXTURE_SERIES as above; I386=--i386 for the 32-bit build.
 check-display-gtt:
 	$(PYTHON) -I -B tools/check-display-gtt.py --output $(OUTPUT) $(FIXTURE_SERIES:%=--series %) $(I386)
@@ -177,5 +177,5 @@ help:
 	@echo 'make check-reach: product-link reachability and LTO gates; make coverage: those plus per-function coverage'
 	@echo 'make fetch-series / check-series [SERIES="6.6 6.12"] [ARCH=x86_64]: the kernel series (all by default) downloaded; the module and the display checks on each'
 	@echo 'make check-display-modeset OUTPUT=<new dir> [FIXTURE_SERIES=6.1]: the display register log against its golden file'
-	@echo 'make check-display-gtt OUTPUT=<new dir> [FIXTURE_SERIES=6.1] [I386=--i386]: the display GTT on RAM edges'
+	@echo 'make check-display-gtt OUTPUT=<new dir> [FIXTURE_SERIES=6.1] [I386=--i386]: the display fixtures on RAM, PCI and I/O models'
 	@echo 'Kernel, Mesa and DDX build routes are described in docs/development/building.md'

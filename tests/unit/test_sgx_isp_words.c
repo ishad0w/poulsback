@@ -738,7 +738,7 @@ int main(void)
     refusals();
     zs_use();
     zs_write();
-    printf("PASS: sgx535 ISP words (%lu checks, %zu EMGD draws)\n", checks,
+    printf("PASS: ISP words (%lu checks, %zu EMGD draws)\n", checks,
            sizeof(cases) / sizeof(cases[0]));
     return 0;
 }
