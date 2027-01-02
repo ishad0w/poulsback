@@ -144,7 +144,7 @@ come after it. The table has the common cases; the guide lists every refusal of
 | Different polygon modes for front and back faces, neither culled | As above for each face's mode, and with polygon stipple where one of them is `GL_FILL`. |
 | A stencil write under a viewport or scissor smaller than the target | With a fragment program so long, or with so many constants or temporaries, that the driver's stencil workaround finds no room beside it. |
 | Point sprites under a stencil write into a part of the target, or under an alpha test, with a texture coordinate that the sprite replaces | With a fragment program that has an `if` around its loops, taken for some of the pixels only. |
-| A stencil write together with a blend or logic op that reads the target | Over the whole target, with a fragment program whose loops run a different number of times for each pixel and which neither discards nor writes depth, and without an alpha test. |
+| A stencil write together with a blend or logic op that reads the target | Over the whole target, on SGX545 also under a smaller viewport or scissor, with a fragment program whose loops run a different number of times for each pixel and which neither discards nor writes depth, and without an alpha test. |
 | User clip planes, or a point size written by the program, on GMA 600 | When a vertex then takes more than 44 words: 4 for its position, 4 for each varying of three or four components, 1 for each plane and 1 for the point size. Ten such varyings alone take 44. |
 | User clip planes on SGX545 | With ten varyings, or with nine and more than four planes. Two texture coordinates that share a varying can count as two. |
 | `GL_FLAT` on SGX545 | With two-sided colours and a secondary colour together: lighting under `GL_LIGHT_MODEL_TWO_SIDE` with `GL_SEPARATE_SPECULAR_COLOR` or `GL_COLOR_SUM`, or a shader that reads `gl_Color` and `gl_SecondaryColor` under `GL_VERTEX_PROGRAM_TWO_SIDE`. The GPU has two flat colours. Also triangles and lines whose fragment shader reads `gl_PointCoord`, which has a value in points only, beside such a colour. |
@@ -154,6 +154,12 @@ With flat shading, a primitive that is cut at the edge of the view has interpola
 of flat ones when the colours depend on an input that the position uses too, as under a positional
 light, and the vertex program does not fit twice. So does a `GL_POLYGON` of more than 21,847 corners
 whose front and back faces have different polygon modes, neither of them culled
+([details](../internals/mesa/draw-state.md#constants-flat-shading-and-ownership)).
+
+On SGX545 a varying that has one value on the whole triangle, as one that only hands a uniform on, can
+be a tiny bit off in the fragment shader. A shader that compares it with `==`, or compares
+`floor(v + 0.5)` with a whole number, then takes the wrong branch in some pixels. `int(v + 0.5)` is
+right, and so is the uniform itself
 ([details](../internals/mesa/draw-state.md#constants-flat-shading-and-ownership)).
 
 Some stippled lines are drawn, but the pattern is not where OpenGL has it

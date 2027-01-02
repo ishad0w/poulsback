@@ -685,9 +685,13 @@ OpenGL ES 2.0 have no `flat` qualifier and no integer varyings.
 
 The SGX545 has flat colours only and routes nothing. Mesa's linker makes every varying flat, of any
 size, whose value depends on uniforms and constants alone, and the compiler gives it back its smooth
-iteration there. Its value is then GL's to the interpolator's rounding, which is not measured on
-that GPU: a shader that compares such a varying for equality, or takes the `floor` of a whole
-number in it, may see the next value.
+iteration there. Its value is then the interpolator's: with one number on all three vertices it was
+up to 3 units of the last place off where w was 1 everywhere, up to 11 with w from 0.3 to 97, and up
+to 15 in a net of small triangles (measured on the
+[Q552](../../devices/tablets/fujitsu-stylistic-q552.md#graphics)). So `==` between such a varying and
+the uniform it came from fails in many pixels, as OpenGL allows. `int(v + 0.5)` is right in each of
+them: Mesa leaves it in the fragment program. `floor(v + 0.5) == n` is not: Mesa's linker moves the
+`floor` into the vertex program, and the whole number is what is iterated.
 
 Exposing GLSL 1.30 or OpenGL ES 3.0 first needs the provoking vertex of a user
 `flat` varying under the INDEXLIST's smooth flat field and its integer bit
