@@ -271,6 +271,38 @@ static void sdvo_panel_modes(void)
     }
 }
 
+/* A block of PANELS entries to the byte, or one byte less: an entry that the block does not hold whole
+ * is no panel's, whatever mode the bytes behind it give. */
+static void panels_behind_the_block(void)
+{
+    for (int i = 0; i < 2 * 2 * 3 * 5; i++) {
+        const bool sdvo = i & 1, whole = i & 2;
+        const u8 panels = (u8)(1 + i / 4 % 3), panel = (u8)(i / 12);
+        const size_t size = sdvo ? sizeof(timing) : sizeof(struct bdb_lvds_lfp_data_entry);
+        const size_t at = sdvo ? 0 : offsetof(struct bdb_lvds_lfp_data_entry, dvo_timing);
+        struct drm_psb_private priv = {0};
+        struct drm_display_mode *mode;
+        u8 *data;
+
+        new_table();
+        if (sdvo)
+            block(BDB_SDVO_LVDS_OPTIONS, sizeof(struct bdb_sdvo_lvds_options) | 1)[2] = panel;
+        else
+            block(BDB_LVDS_OPTIONS, sizeof(struct bdb_lvds_options) | 1)[0] = panel;
+        data = block(sdvo ? BDB_SDVO_PANEL_DTDS : BDB_LVDS_LFP_DATA, (u16)(panels * size - !whole));
+        memcpy(data + panel * size + at, timing, sizeof(timing));
+        if (sdvo)
+            parse_sdvo_panel_data(&priv, header);
+        else
+            parse_lfp_panel_data(&priv, header);
+        mode = sdvo ? priv.sdvo_lvds_vbt_mode : priv.lfp_lvds_vbt_mode;
+        assert(!mode == (panel >= panels - !whole));
+        if (mode)
+            check_mode(mode, 2000, 1034, DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_NVSYNC);
+        free(mode);
+    }
+}
+
 /* The single bits: a reference with spread spectrum at 100 or 96 MHz, an LVDS panel of any kind, and
  * 96 MHz for the first PLL. A table without their blocks changes nothing. */
 static void features(void)
@@ -383,6 +415,7 @@ int main(void)
 
     panel_modes();
     sdvo_panel_modes();
+    panels_behind_the_block();
     features();
     sdvo_ports();
     puts("PASS: VBT backlight data, child devices, panel modes and features");

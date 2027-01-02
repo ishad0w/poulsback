@@ -103,7 +103,6 @@ coverage kernel/gma500/power.c:gma_power_begin display-fixtures no host suite ex
 coverage kernel/gma500/power.c:gma_power_end display-fixtures no host suite executes it
 coverage kernel/gma500/power.c:gma_power_init display-fixtures no host suite executes it
 coverage kernel/gma500/power.c:gma_power_uninit display-fixtures no host suite executes it
-coverage kernel/gma500/psb_device.c:psb_chip_setup display-fixtures no host suite executes it
 coverage kernel/gma500/psb_device.c:psb_chip_teardown display-fixtures no host suite executes it
 coverage kernel/gma500/psb_device.c:psb_init_pm display-fixtures no host suite executes it
 coverage kernel/gma500/psb_device.c:psb_output_init display-fixtures no host suite executes it

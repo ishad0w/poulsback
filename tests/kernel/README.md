@@ -88,7 +88,7 @@ These extract bodies of `kernel/gma500/`; the first needs a staged kernel build:
   or panel mode is an error in the log on every other chip and information there.
   [test_sdvo_init.c](test_sdvo_init.c) fails each step of the SDVO encoder's init in turn on a
   device with every output: no connector of the freed encoder, allocation or DDC adapter stays,
-  and another encoder's connector does. Its HDMI detection, polled on Tunnel Creek alone,
+  and another encoder's connector does. Without the chip's GMBUS it makes nothing. Its HDMI detection, polled on Tunnel Creek alone,
   reads no EDID in a poll that finds a monitor connected already; nor, on 6.1, does its VGA detection.
   On Tunnel Creek the DDC adapter has its fixed bus number (HW-TNC-008).
   Tunnel Creek's receiver gets each argument of a command alone, on one hold of the bus (HW-TNC-015).
@@ -146,10 +146,10 @@ These extract bodies of `kernel/gma500/`; the first needs a staged kernel build:
   the device's end, its level read and set, the firmware's power switch), Poulsbo backlight
   ([test_vbt_backlight.c](test_vbt_backlight.c): tables with and without the panel's data, the list of
   child devices, and the panels' modes, the feature bits and the SDVO ports from tables written byte
-  for byte), Oak Trail's fuses and panel table ([test_mid_bios.c](test_mid_bios.c): the panel's kind
+  for byte; none from behind a block), Oak Trail's fuses and panel table ([test_mid_bios.c](test_mid_bios.c): the panel's kind
   and the core's clock, and the firmware's panel in each revision of the table) and the display's
   making ([test_modeset_init.c](test_modeset_init.c): the CRTCs and the pipes of every output on each
-  chip, each failed step, and Oak Trail's outputs and setup)
+  chip, each failed step, Oak Trail's outputs, and its setup and Poulsbo's without a GMBUS)
   fixtures. It runs in `make check` through the project tests.
   `--series` names any [kernel series](../../docs/development/building.md#kernel-series),
   here and for the display modeset fixture; the bodies a series has or lacks are compiled by

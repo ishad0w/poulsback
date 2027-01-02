@@ -5,8 +5,9 @@
  * a data register of the host bridge: the kind of panel and the core's clock. The table is the
  * firmware's memory, whose address the graphics function has, written here byte for byte in each of
  * its three revisions: the panel the firmware booted with gives the mode, its port word and its MIPI word.
- * A missing device, a table that is not one or a mapping that fails leaves no table, no mapping and no
- * device reference, and the panel's mode comes from the VBT. No read leaves its mapping. */
+ * A missing device, a table that is not one or lacks that panel, or a mapping that fails leaves no
+ * table, no mapping and no device reference, and the panel's mode comes from the VBT. No read leaves
+ * its mapping. */
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
@@ -327,7 +328,7 @@ static void tables(void)
     for (int r = 0; r < 3; r++) {
         const u8 revision = revisions[r];
 
-        for (u8 boot = 0; boot < (revision == 0x10 ? 1 : 4); boot++) {
+        for (u8 boot = 0; boot < 4; boot++) {
             const struct timing t = timing_of(boot);
 
             write_table(revision, boot, 4);
@@ -345,6 +346,15 @@ static void tables(void)
         }
         map_fails = 0;
     }
+    /* revision 0x10 says how many panels it has: none, or a boot panel behind them, is no table */
+    for (u8 panels = 0; panels < 4; panels++)
+        for (int far = 0; far < 2; far++) {
+            write_table(0x10, far ? 0xff : panels, panels);
+            p = load(TABLE);
+            assert(!p.has_gct && errors == 1);
+            check_mode(&p, NULL);
+        }
+    write_table(0x10, 0, 4);
     memory[4] = 2; /* a revision nobody knows */
     p = load(TABLE);
     assert(!p.has_gct && errors == 2);

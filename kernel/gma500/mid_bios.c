@@ -191,7 +191,7 @@ static int mid_get_vbt_data_r10(struct drm_psb_private *dev_priv, u32 addr)
 	struct gct_r10_timing_info *ti;
 	int ret = -1;
 
-	if (read_vbt_r10(addr, &vbt))
+	if (read_vbt_r10(addr, &vbt) || vbt.primary_panel_idx >= vbt.panel_count)
 		return -1;
 
 	gct = kmalloc_objs(*gct, vbt.panel_count);
@@ -202,7 +202,7 @@ static int mid_get_vbt_data_r10(struct drm_psb_private *dev_priv, u32 addr)
 			sizeof(*gct) * vbt.panel_count);
 	if (!gct_virtual)
 		goto out;
-	memcpy_fromio(gct, gct_virtual, sizeof(*gct));
+	memcpy_fromio(gct, gct_virtual, sizeof(*gct) * vbt.panel_count);
 	iounmap(gct_virtual);
 
 	dev_priv->gct_data.bpi = vbt.primary_panel_idx;

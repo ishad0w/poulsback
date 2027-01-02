@@ -1277,6 +1277,7 @@ def run(output, series, i386=False, flavors=FLAVORS):
             function(chips["oaktrail"], name)
             for name in ("oaktrail_output_init", "oaktrail_chip_setup")
         )
+        + function(chips["psb"], "psb_chip_setup")
     )
     (output / "test-modeset-init.c").write_bytes(MODESET_INIT_FIXTURE.read_bytes())
     # Without the stubs of a kernel that has no ACPI.

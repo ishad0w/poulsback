@@ -785,7 +785,8 @@ timeouts per read on a sinkless output forced on, and never an EDID.
 
 An SDVO device whose init fails after some of its outputs were set up (a command it refuses) is
 left out whole: `psb_intel_sdvo_init` removes the connectors it made before the encoder they name,
-and the load goes on with the other outputs.
+and the load goes on with the other outputs. It makes none when the chip's setup got no GMBUS
+(`no GMBUS, so no SDVO output` in the log); a panel on the chip's own port needs none.
 
 ## Atomic uAPI
 
@@ -1742,6 +1743,9 @@ Physical display setup uses gma500's OpRegion/VBT parsing and KMS mode selection
 - Firmware can modify panel selection, detailed timings and checksums during POST.
 - Keep the raw update data, runtime VBT and cached connector EDID as separate inputs.
 - Do not replace the selected mode with a timing from an offline ROM template.
+- The panel that the VBT or the GCT names needs an entry of its own there, whole in the VBT's block of
+  panels or among as many as a GCT of revision 0x10 says it has. Otherwise that table has no mode for
+  it: what lies behind is another table's.
 
 A panel with no EDID, VBT or GCT mode (as a Tunnel Creek board can have) gets one only when the kernel
 command line names an EDID file; there is no driver option for it: `video=LVDS-1:e` forces the connector on, so `drm_get_edid` skips the DDC presence

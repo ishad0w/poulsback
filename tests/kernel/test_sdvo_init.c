@@ -3,8 +3,9 @@
 /* Executes psb_intel_sdvo_init with its output setup from kernel/gma500: each of its
  * steps fails in turn, on a device with every output. A failed init leaves no connector that
  * names the freed encoder (psb_setup_outputs reads every connector's encoder), no allocation
- * and no DDC adapter, and keeps another encoder's connector. And its VGA detection: 6.1's poll
- * reads no EDID of a monitor that is connected already; from 6.6 on nothing polls VGA. And its HDMI
+ * and no DDC adapter, and keeps another encoder's connector; without the chip's GMBUS it makes
+ * nothing. And its VGA detection: 6.1's poll reads no EDID of a monitor that is connected already;
+ * from 6.6 on nothing polls VGA. And its HDMI
  * detection, polled on Tunnel Creek alone, and which GMBUS port the device is on. And how a
  * command's messages go out: on Tunnel Creek each argument alone. And that a command and its answer
  * have one hold of the bus, with the wait between them; a device with a TV output gets that wait
@@ -13,7 +14,7 @@
  * monitor's messages on one hold of the bus, behind the gate. And a commit on each of the device's
  * outputs, whatever was detected before or nothing at all: its check, mode set and DPMS name that
  * output alone. And the modes of a monitor and of a panel: whose they are and which one a panel
- * keeps. */
+ * keeps, one copy at a time. */
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
@@ -505,7 +506,10 @@ static struct edid *psb_intel_sdvo_get_edid(struct drm_connector *connector)
     *edid = monitor;
     return edid;
 }
+static int warned;
+#define drm_warn(dev, ...) ((void)(dev), warned++)
 #include "sdvo-init.current.inc"
+#undef drm_warn
 
 /* The device as a check and a commit see it, from its commands. It works on one output at a time and
  * refuses to target none, or two. Each output timing makes it prefer an input timing of its own, a
@@ -781,7 +785,8 @@ static void tv_modes(void)
 /* The modes of a monitor and a panel. The EDID's are two, the preferred one second; each copy lies in
  * a place of its own. */
 static struct drm_display_mode copies[8], edid_modes[2];
-static int copied, listed, edid_modes_taken, edid_properties;
+static int copied, copies_most, listed, edid_modes_taken, edid_properties;
+static const struct drm_display_mode *ended;
 static void list_add_tail(struct list_head *entry, struct list_head *list)
 {
     entry->next = list;
@@ -797,8 +802,15 @@ static struct drm_display_mode *copy_mode(struct drm_device *dev,
                                           const struct drm_display_mode *mode)
 {
     assert(dev == &drm && copied < (int)ARRAY_SIZE(copies));
+    if (copied == copies_most)
+        return NULL;
     copies[copied] = *mode;
     return &copies[copied++];
+}
+static void end_mode(struct drm_device *dev, struct drm_display_mode *mode)
+{
+    assert(dev == &drm && !ended);
+    ended = mode;
 }
 static void list_mode(struct drm_connector *connector, struct drm_display_mode *mode)
 {
@@ -830,9 +842,11 @@ static void psb_intel_ddc_get_modes(struct drm_connector *connector, struct i2c_
         add_edid_modes(connector);
 }
 #define drm_mode_duplicate copy_mode
+#define drm_mode_destroy end_mode
 #define drm_mode_probed_add list_mode
 #include "sdvo-modes.current.inc"
 #undef drm_mode_duplicate
+#undef drm_mode_destroy
 #undef drm_mode_probed_add
 
 static int modes_of(struct psb_intel_sdvo *sdvo, u16 output)
@@ -843,6 +857,7 @@ static int modes_of(struct psb_intel_sdvo *sdvo, u16 output)
 
     list->next = list->prev = list;
     copied = listed = edid_modes_taken = edid_properties = edid_reads = 0;
+    ended = NULL;
     assert(psb_intel_sdvo_get_modes_body(&connector.base.base) == !!listed && !allocations);
     return listed;
 }
@@ -850,11 +865,13 @@ static void mode_lists(void)
 {
     struct psb_intel_sdvo sdvo = {.base.base.dev = &drm, .i2c = &ports[5].adapter};
     struct drm_display_mode firmware = {.clock = 50000, .hdisplay = 1024, .vdisplay = 600};
+    struct drm_display_mode former = {.clock = 1000};
     const struct drm_display_mode *panel_mode;
 
     edid_modes[0] = (struct drm_display_mode){.clock = 40000, .hdisplay = 800};
     edid_modes[1] = (struct drm_display_mode){
         .clock = 65000, .hdisplay = 1024, .type = DRM_MODE_TYPE_PREFERRED};
+    copies_most = ARRAY_SIZE(copies);
     /* A monitor's EDID counts on an output of its own kind: the two kinds can share a DDC bus. */
     for (int digital = 0; digital < 2; digital++)
         for (int input = 0; input < 2; input++) {
@@ -883,6 +900,14 @@ static void mode_lists(void)
         assert(panel_mode->clock == (have & 1 ? 65000 : 50000));
         assert(panel_mode->type & DRM_MODE_TYPE_PREFERRED);
         assert(panel_mode->crtc_hdisplay == 1024);
+    }
+    /* Each probe makes the copy anew, and the one before ends then. It stays when there is no memory. */
+    no_edid = false;
+    for (copies_most = 2; copies_most <= 3; copies_most++) {
+        sdvo.sdvo_lvds_fixed_mode = &former;
+        assert(modes_of(&sdvo, SDVO_OUTPUT_LVDS0) == 2 && copied == copies_most);
+        assert(sdvo.sdvo_lvds_fixed_mode == (copied == 3 ? &copies[2] : &former));
+        assert(ended == (copied == 3 ? &former : NULL));
     }
     assert(!firmware.type);
     psb.sdvo_lvds_vbt_mode = &firmware;
@@ -1244,6 +1269,15 @@ int main(void)
     exchanges();
     tv_modes();
     mode_lists();
+    /* Without the buses of the chip's setup there is no device to ask. */
+    psb.gmbus = NULL;
+    for (int creek = 0; creek < 2; creek++) {
+        tunnel_creek = creek;
+        assert(!init(-1) && warned == creek + 1);
+        assert_nothing_left();
+    }
+    tunnel_creek = false;
+    psb.gmbus = ports;
     /* No known output: a device that answers, and no connector to make. */
     device_outputs = SDVO_OUTPUT_YPRPB0;
     assert(!init(-1));

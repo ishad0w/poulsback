@@ -5,7 +5,8 @@
  * number of pipes and masks. An output gets the pipes its chip has wired to it, and a compositor that
  * reads them never lights another. Each step that can fail fails once on each pipe: the load gets its
  * error, what the step took goes back, and the display never counts as made. Then which outputs
- * oaktrail_device.c makes, and where its setup takes the panel's data from. */
+ * oaktrail_device.c makes, and where its setup takes the panel's data from. Neither that setup nor
+ * psb_device.c's ends the load when it gets no GMBUS. */
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
@@ -308,7 +309,7 @@ static bool psb_intel_sdvo_init(struct drm_device *dev, int port)
 }
 static struct pci_bus bus = {2};
 static struct pci_dev graphics = {.bus = &bus}, display;
-static const struct psb_offset oaktrail_regmap[2];
+static const struct psb_offset oaktrail_regmap[2], psb_regmap[2];
 static bool firmware_table;
 static struct pci_dev *pci_get_domain_bus_and_slot(int domain, unsigned int number,
                                                    unsigned int devfn)
@@ -342,7 +343,12 @@ static int gma_intel_setup_gmbus(struct drm_device *dev)
 {
     (void)dev;
     mark('g');
-    return 0;
+    return step_fails() ? -ENOMEM : 0;
+}
+static void gma_get_core_freq(struct drm_device *dev)
+{
+    assert(to_drm_psb_private(dev)->regmap == psb_regmap);
+    mark('f');
 }
 static int poulsback_hdmi_setup(struct drm_device *dev)
 {
@@ -515,8 +521,21 @@ static void oak_trail(void)
         assert(oaktrail_chip_setup(&p.dev) == -ENOMEM && !strcmp(trail, "a"));
         p = start(2);
         assert(oaktrail_chip_setup(&p.dev) == -EIO && !strcmp(trail, "at"));
-        p = start(3); /* no HDMI function: the panel goes on without */
-        assert(!oaktrail_chip_setup(&p.dev) && warned == 1);
+        /* no GMBUS, which psb_intel_sdvo_init answers for, or no HDMI function: the panel goes on
+         * without */
+        for (int fail = 3; fail <= 4; fail++) {
+            p = start(fail);
+            assert(!oaktrail_chip_setup(&p.dev) && warned == fail - 3);
+            assert(!strcmp(trail, table ? "atgh" : "atobgh"));
+        }
+    }
+}
+static void poulsbo(void)
+{
+    for (int fail = 0; fail < 2; fail++) {
+        struct drm_psb_private p = start(fail);
+
+        assert(!psb_chip_setup(&p.dev) && !strcmp(trail, "fgob") && steps == 1);
     }
 }
 int main(void)
@@ -527,6 +546,7 @@ int main(void)
     }
     chip = 1;
     oak_trail();
+    poulsbo();
     printf("PASS: the CRTCs and outputs of %zu chips, and each failed step of their making\n",
            ARRAY_SIZE(chips));
     return 0;
