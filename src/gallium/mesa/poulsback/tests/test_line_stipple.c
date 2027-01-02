@@ -617,25 +617,10 @@ static void refusals(void)
     GL(DeleteBuffers)(2, buffer);
 }
 
-static void attach(GLuint program, GLenum stage, const char *source)
-{
-    const GLuint shader = GL(CreateShader)(stage);
-    GL(ShaderSource)(shader, 1, &source, NULL);
-    GL(CompileShader)(shader);
-    GL(AttachShader)(program, shader);
-    GL(DeleteShader)(shader);
-}
 /* PIXELS: NULL for the fixed function's. */
 static GLuint use_both(const char *source, const char *pixels)
 {
-    const GLuint program = GL(CreateProgram)();
-    GLint linked = 0;
-    attach(program, GL_VERTEX_SHADER, source);
-    if (pixels)
-        attach(program, GL_FRAGMENT_SHADER, pixels);
-    GL(LinkProgram)(program);
-    GL(GetProgramiv)(program, GL_LINK_STATUS, &linked);
-    CHECK(linked);
+    const GLuint program = gl_program(source, pixels);
     GL(UseProgram)(program);
     return program;
 }

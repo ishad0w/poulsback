@@ -186,30 +186,25 @@ static int mid_get_vbt_data_r10(struct drm_psb_private *dev_priv, u32 addr)
 {
 	struct vbt_r10 vbt;
 	void __iomem *gct_virtual;
-	struct gct_r10 *gct;
+	struct gct_r10 gct;
 	struct oaktrail_timing_info *dp_ti = &dev_priv->gct_data.DTD;
-	struct gct_r10_timing_info *ti;
-	int ret = -1;
+	struct gct_r10_timing_info *ti = &gct.DTD;
 
 	if (read_vbt_r10(addr, &vbt) || vbt.primary_panel_idx >= vbt.panel_count)
 		return -1;
 
-	gct = kmalloc_objs(*gct, vbt.panel_count);
-	if (!gct)
-		return -ENOMEM;
-
-	gct_virtual = ioremap(addr + sizeof(vbt),
-			sizeof(*gct) * vbt.panel_count);
+	/* The boot panel's entry alone, behind the header and the entries before it */
+	gct_virtual = ioremap(addr + sizeof(vbt) +
+			      vbt.primary_panel_idx * sizeof(gct), sizeof(gct));
 	if (!gct_virtual)
-		goto out;
-	memcpy_fromio(gct, gct_virtual, sizeof(*gct) * vbt.panel_count);
+		return -1;
+	memcpy_fromio(&gct, gct_virtual, sizeof(gct));
 	iounmap(gct_virtual);
 
 	dev_priv->gct_data.bpi = vbt.primary_panel_idx;
 	dev_priv->gct_data.Panel_MIPI_Display_Descriptor =
-		gct[vbt.primary_panel_idx].Panel_MIPI_Display_Descriptor;
+		gct.Panel_MIPI_Display_Descriptor;
 
-	ti = &gct[vbt.primary_panel_idx].DTD;
 	dp_ti->pixel_clock = ti->pixel_clock;
 	dp_ti->hactive_hi = ti->hactive_hi;
 	dp_ti->hactive_lo = ti->hactive_lo;
@@ -228,10 +223,7 @@ static int mid_get_vbt_data_r10(struct drm_psb_private *dev_priv, u32 addr)
 	dp_ti->vsync_pulse_width_hi = ti->vsync_pulse_width_hi;
 	dp_ti->vsync_pulse_width_lo = ti->vsync_pulse_width_lo;
 
-	ret = 0;
-out:
-	kfree(gct);
-	return ret;
+	return 0;
 }
 
 static void mid_get_vbt_data(struct drm_psb_private *dev_priv)

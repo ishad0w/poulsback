@@ -1019,7 +1019,7 @@ int main(void)
     u8_last_level_srgb_refused();
     texaddr_aligned_sweep();
     explicit_pitch_words();
-    printf("PASS: sgx535 texture words (%lu checks, %zu EMGD words)\n", checks,
+    printf("PASS: texture words (%lu checks, %zu EMGD words)\n", checks,
            sizeof(cases) / sizeof(cases[0]));
     return 0;
 }

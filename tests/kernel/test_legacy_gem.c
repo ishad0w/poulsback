@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-/* Exact GEM bodies of kernel/gma500/gem.c, from the sources (tools/check-display-gtt.py) or as a
- * kernel build compiled them (tools/check-gem-policy.py): an object's making, its pins and its end.
+/* Exact GEM bodies of kernel/gma500/gem.c, kernel/gem and the display gate, which
+ * tools/check-display-gtt.py takes from the sources: an object's making, its pins and its end.
  * Explicit CPU policy mocks, no MMIO/PAT/page table. Caller/module, full-owner retention and cleanup
  * order are separate witnesses. */
 #include <assert.h>

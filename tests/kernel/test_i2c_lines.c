@@ -124,8 +124,11 @@ static void *allocate(size_t bytes)
 }
 #define kzalloc_obj(obj) allocate(sizeof(obj))
 #define kzalloc_objs(obj, n) allocate((n) * sizeof(obj))
+/* The ports while an unload takes them away: what it frees then begins with an adapter. */
+static const struct intel_gmbus *unloading;
 static void kfree(void *p)
 {
+    assert(!unloading || !((const struct i2c_adapter *)p)->added);
     allocated -= p != NULL;
     free(p);
 }
@@ -370,6 +373,9 @@ static __maybe_unused int i2c_bit_add_numbered_bus(struct i2c_adapter *adapter)
 static void i2c_del_adapter(struct i2c_adapter *adapter)
 {
     assert(adapter->added);
+    /* A port's open /dev/i2c-N may call its pins' adapter until the port is gone. */
+    for (int i = 0; unloading && i < GMBUS_NUM_PORTS; i++)
+        assert(unloading[i].force_bit != adapter || !unloading[i].adapter.added);
     adapter->added = false;
     adapters--;
 }
@@ -523,6 +529,22 @@ static void gone(const struct drm_psb_private *p)
 {
     assert(!p->gmbus && !allocated && !adapters && !held);
 }
+/* The unload, which takes nothing away after a PCI shutdown, and nothing twice. */
+static void teardown(struct drm_psb_private *p)
+{
+    const int there = adapters;
+
+    p->poulsback_shut_down = true;
+    gma_intel_teardown_gmbus(&p->dev);
+    assert(p->gmbus && p->gmbus_reg && adapters == there);
+    p->poulsback_shut_down = false;
+    unloading = p->gmbus;
+    for (int times = 0; times < 2; times++)
+        gma_intel_teardown_gmbus(&p->dev);
+    unloading = NULL;
+    assert(!p->gmbus_reg);
+    gone(p);
+}
 /* A monitor at each pair in turn answers on the port that the pair belongs to and on no other. */
 static void monitors(struct drm_psb_private *p)
 {
@@ -599,9 +621,7 @@ static void ports(void)
     writes = 0;
     assert(vga->algo->master_xfer(vga, NULL, 0) == -EIO && !writes && !held);
     asleep = false;
-    gma_intel_teardown_gmbus(&p.dev);
-    assert(!p.gmbus_reg);
-    gone(&p);
+    teardown(&p);
 }
 /* A setup that fails at any step leaves nothing. */
 static void refusals(void)
@@ -625,8 +645,7 @@ static void refusals(void)
         addition_fails = step + 1;
         assert(!gma_intel_setup_gmbus(&p.dev) && !p.gmbus[i].force_bit);
         assert(adapters == GMBUS_NUM_PORTS + PAIRS - 1 && allocated == PAIRS);
-        gma_intel_teardown_gmbus(&p.dev);
-        gone(&p);
+        teardown(&p);
         p.gmbus_reg = window;
     }
 }
@@ -649,8 +668,7 @@ static void tunnel_creek(void)
     }
     functionality_asked = 0;
     assert(p.gmbus[3].adapter.algo->functionality(&p.gmbus[3].adapter) && !functionality_asked);
-    gma_intel_teardown_gmbus(&p.dev);
-    gone(&p);
+    teardown(&p);
     model_tnc = false;
 }
 int main(void)

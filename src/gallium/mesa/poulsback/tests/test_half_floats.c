@@ -177,14 +177,8 @@ static void draw_sixteen(const void *data)
                 fprintf(out, " + a%u * a%u", i, i);
             fprintf(out, "; }");
             CHECK(!fclose(out) && text);
-            const char *source = text;
-            const GLuint shader = GL(CreateShader)(GL_VERTEX_SHADER), program = GL(CreateProgram)();
-            GL(ShaderSource)(shader, 1, &source, NULL);
+            GL(UseProgram)(gl_program(text, NULL));
             free(text);
-            GL(CompileShader)(shader);
-            GL(AttachShader)(program, shader);
-            GL(LinkProgram)(program);
-            GL(UseProgram)(program);
             GL(DisableClientState)(GL_VERTEX_ARRAY);
             GL(DisableClientState)(GL_TEXTURE_COORD_ARRAY);
             GL(BindBuffer)(GL_ARRAY_BUFFER, 0);
@@ -287,14 +281,8 @@ int main(void)
     real_draw = st->pipe->draw_vbo;
     st->pipe->draw_vbo = spy_draw;
     gl_target(64);
-    static const char *const text =
-        "void main() { gl_Position = gl_Vertex; gl_FrontColor = gl_MultiTexCoord0; }";
-    const GLuint shader = GL(CreateShader)(GL_VERTEX_SHADER), program = GL(CreateProgram)();
-    GL(ShaderSource)(shader, 1, &text, NULL);
-    GL(CompileShader)(shader);
-    GL(AttachShader)(program, shader);
-    GL(LinkProgram)(program);
-    GL(UseProgram)(program);
+    GL(UseProgram)(gl_program(
+        "void main() { gl_Position = gl_Vertex; gl_FrontColor = gl_MultiTexCoord0; }", NULL));
     GL(EnableClientState)(GL_VERTEX_ARRAY);
     GL(EnableClientState)(GL_TEXTURE_COORD_ARRAY);
     GLuint buffers[2];

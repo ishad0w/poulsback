@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: MIT
 
 """What the host fixtures of the display bodies share (check-display-gtt.py,
-check-display-modeset.py, check-gem-policy.py): file pins, their JSON records, a bounded
-child command, kernel/gma500 as one kernel series compiles it and one C item extractor."""
+check-display-modeset.py): file pins, their JSON records, a bounded child command,
+kernel/gma500 as one kernel series compiles it and one C item extractor."""
 
 import hashlib
 import json
@@ -33,13 +33,9 @@ def chip_data(text, *fields):
     return "\n".join(lines) + "\n"
 
 
-def pin(path):
-    raw = path.read_bytes()
-    return {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
-
-
 def identity(path):
-    return {"path": str(path), **pin(path)}
+    raw = path.read_bytes()
+    return {"path": str(path), "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
 
 
 def write_json(path, value):

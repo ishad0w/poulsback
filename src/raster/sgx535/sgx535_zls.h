@@ -4,8 +4,8 @@
 #ifndef SGX535_ZLS_H
 #define SGX535_ZLS_H
 
-/* The one owner of the ZLS bits in ISP_ZLSCTL (0x480), for the raster library and the kernel's
- * partial renders. uint32_t and UINT32_C come through sgx_spm.h, which the kernel module
+/* The one owner of the SGX535's ZLS bits in ISP_ZLSCTL (0x480), for the raster library and the
+ * kernel's partial renders. uint32_t and UINT32_C come through sgx_spm.h, which the kernel module
  * compiles too. */
 #include "sgx_spm.h"
 

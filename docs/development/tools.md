@@ -57,9 +57,8 @@ no detached QEMU fixture module or product GPU runner in `tools/`.
 
 | Tool | Inputs and behavior | Procedure |
 | --- | --- | --- |
-| [check-display-gtt.py](../../tools/check-display-gtt.py) | The display GTT and resume bodies on RAM/PCI models, optional `--series`, `--i386` | [Display fixtures](tests.md#display-fixtures) |
+| [check-display-gtt.py](../../tools/check-display-gtt.py) | The display fixtures: bodies of `kernel/gma500/` on RAM, PCI and I/O models, optional `--series`, `--i386` | [Display fixtures](tests.md#display-fixtures) |
 | [check-display-modeset.py](../../tools/check-display-modeset.py) | The display bodies and atomic commit on an MMIO model, log equal to the golden sequence, optional `--series`, `--i386`, `--update-golden` | [Kernel host tests](../../tests/kernel/README.md) |
-| [check-gem-policy.py](../../tools/check-gem-policy.py) | Staged `--kernel-build`; actual GEM entrypoint bodies with CPU policy models | [Kernel fixtures](../../tests/kernel/README.md#separate-checks-on-the-display-sources) |
 
 ## Repository tools
 
@@ -158,7 +157,7 @@ Entry points import these files. Some also have a command line of their own.
 | [kernel_paths.py](../../tools/kernel_paths.py) | The one list of kernel paths (`kernel/`, `include/uapi/`, the `src/` files the module compiles and the kernel builder, `kernel_source.py`, `build_targets.py` and `kernel_config.py`); `staged` decides the pre-commit hook's module gate and `changed` that of `make check` (`KERNEL=auto`) from the changes against the merge base with main; both print `yes` also when the paths are unknown |
 | [kernel_config.py](../../tools/kernel_config.py) | Resolves a kernel series' configuration for an architecture in its Linux tree (Debian base and the project's fragments through `merge_config.sh -m` and `olddefconfig`) and stops on a fragment value that did not take, a missing kept hardening option or a result other than the checked-in one (where the series has one); run by `build-kernel.sh`, imported by the module gate ([Building](building.md#kernel-configuration)) |
 | [kernel_source.py](../../tools/kernel_source.py) | Locked upstream archive retrieval and verification, the patch that only x86_64 needs, the kernel builds' `make` prefix and environment and the HTTPS download `check-inputs.py` uses, shared by the project kernel and its packaging recipes |
-| [kernel_fixture.py](../../tools/kernel_fixture.py) | What the host fixtures on the display sources share (`check-display-gtt.py`, `check-display-modeset.py`, `check-gem-policy.py`): file pins and records, the bounded child command, `kernel/gma500/` as one kernel series compiles it and the one C item extractor |
+| [kernel_fixture.py](../../tools/kernel_fixture.py) | What the host fixtures on the display sources share (`check-display-gtt.py`, `check-display-modeset.py`): file pins and records, the bounded child command, `kernel/gma500/` as one kernel series compiles it and the one C item extractor |
 | [fs_pins.py](../../tools/fs_pins.py) | The `fs-pins` quality gate's half imported by `quality.py check`: runs the `poulsback-fs-nir` fixture (declared in `src/gallium/mesa/poulsback/tests/meson.build`, built in the gate's Mesa tree) on the `tests/compiler` shaders and on random integer arithmetic ([gate](tests.md#quality-gates)) |
 | [draw_price.py](../../tools/draw_price.py) | The last step of `quality.py gallium`, imported by it: runs the `poulsback-draw-price` fixture under callgrind and compares the instructions of a draw with [draw-price.txt](../../src/gallium/mesa/poulsback/tests/draw-price.txt) ([how](tests.md#price-of-a-plain-draw)) |
 | [compiler_inputs.py](../../tools/compiler_inputs.py) | Reads compiler-produced dependency files and records stable lexical/resolved file identities for CPU object reuse; it executes no compiler or device operation itself |

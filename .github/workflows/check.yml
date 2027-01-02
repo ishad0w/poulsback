@@ -8,9 +8,10 @@ name: Code (Lint & Test)
 # Every push to a pull request is checked. A repository whose Actions minutes are limited sets the
 # variable CHECK_ON_DEMAND to true: a pull request is then checked when it becomes ready for review,
 # and on each push while it has the `check` label.
+# A label starts no run: one that skipped the job would stand in front of the real result.
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, labeled]
+    types: [opened, synchronize, reopened, ready_for_review]
   # Main fills the caches that pull requests read, when an image or input pin changes.
   push:
     branches: [main]
@@ -33,10 +34,9 @@ concurrency:
 jobs:
   check:
     if: >-
-      github.event_name == 'push' ||
-      ((github.event.action != 'labeled' || github.event.label.name == 'check') &&
-       (vars.CHECK_ON_DEMAND != 'true' || github.event.action == 'ready_for_review' ||
-        contains(github.event.pull_request.labels.*.name, 'check')))
+      github.event_name == 'push' || vars.CHECK_ON_DEMAND != 'true' ||
+      github.event.action == 'ready_for_review' ||
+      contains(github.event.pull_request.labels.*.name, 'check')
     runs-on: ${{ vars.RUNS_ON && fromJSON(vars.RUNS_ON) || 'ubuntu-latest' }}
     timeout-minutes: 60
     steps:

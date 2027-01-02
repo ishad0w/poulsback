@@ -207,15 +207,7 @@ static void cases(void)
 
 static void use(const char *source)
 {
-    const GLuint shader = GL(CreateShader)(GL_VERTEX_SHADER), program = GL(CreateProgram)();
-    GLint linked = 0;
-    GL(ShaderSource)(shader, 1, &source, NULL);
-    GL(CompileShader)(shader);
-    GL(AttachShader)(program, shader);
-    GL(LinkProgram)(program);
-    GL(GetProgramiv)(program, GL_LINK_STATUS, &linked);
-    CHECK(linked);
-    GL(UseProgram)(program);
+    GL(UseProgram)(gl_program(source, NULL));
 }
 /* a colour array and a current normal, which the colour shares with another output */
 static void unshared(void)

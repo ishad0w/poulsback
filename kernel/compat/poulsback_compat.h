@@ -32,8 +32,6 @@
 #endif
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
-#define kmalloc_obj(object) kmalloc(sizeof(object), GFP_KERNEL)
-#define kmalloc_objs(object, count) kmalloc_array(count, sizeof(object), GFP_KERNEL)
 #define kzalloc_obj(object) kzalloc(sizeof(object), GFP_KERNEL)
 #define kzalloc_objs(object, count) kcalloc(count, sizeof(object), GFP_KERNEL)
 #endif

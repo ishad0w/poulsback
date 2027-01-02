@@ -483,7 +483,7 @@ class TextGates(Tree):
 
     def test_names_of_one_core_count_in_shared_code_only(self):
         text = (
-            '/* SGX535 */\n#include "sgx545_spm.h"\n#include "sgx_spm.h"\n'
+            '// SGX535 /*\n#include "sgx545_spm.h"\n#include "sgx_spm.h"\n'
             'int a(void) { return sgx535_spm() + SGX_USE_SGX545; } /* sgx545 */ char b[] = "SGX535";\n'
             "int c(void) { return sgx535_2d_raster_fill(); }\n"
         )
@@ -495,8 +495,10 @@ class TextGates(Tree):
         )
         hits = QUALITY.gate_core_names(dict.fromkeys(names, text))
         self.assertEqual({name: count for name, (count, _) in hits.items()}, {"src/raster/x.c": 3})
-        for name in QUALITY.CORE_TABLES:
-            self.assertTrue((ROOT / name).is_file(), name)
+        # a table without a name of a core needs no entry, which would hide the name that comes next
+        tables = {name: (ROOT / name).read_text("utf-8") for name in QUALITY.CORE_TABLES}
+        with patch.object(QUALITY, "CORE_TABLES", frozenset()):
+            self.assertEqual(QUALITY.gate_core_names(tables).keys(), tables.keys())
 
     def test_clone_windows_compare_equal_after_a_hash_collision(self):
         class Operator(str):
@@ -1140,12 +1142,13 @@ class DebtList(Tree):
         self.assertEqual(code, 1)
         self.assertIn("rose from 2 to 3", errors)
 
-    def test_ratchet_clone_file_moves_require_the_tokens_of_a_removed_source(self):
+    def test_ratchet_file_moves_require_the_tokens_of_a_removed_source(self):
         import argparse
 
         subprocess.run(["git", "init", "-q", str(self.root)], check=True)
         original = self.write("src/old.c", "int original_source;\n")
-        self.write(QUALITY.DEBTS, "clones src/old.c=3 shared-clones original finding\n")
+        finding = "src/old.c=3 shared-clones original finding\n"
+        self.write(QUALITY.DEBTS, f"clones {finding}core-names {finding}")
         subprocess.run(["git", "-C", str(self.root), "add", "."], check=True)
         subprocess.run(
             [
@@ -1166,16 +1169,18 @@ class DebtList(Tree):
         moved.parent.mkdir()
         original.rename(moved)
 
-        def ratchet(count=3, label="shared-clones", reason="original finding"):
+        def ratchet(count=3, label="shared-clones", reason="original finding", gate="clones"):
             self.write(
                 QUALITY.DEBTS,
-                f"open: shared-clones static-names\nclones src/shared/renamed.c={count} {label} {reason}\n",
+                f"open: shared-clones static-names\n{gate} src/shared/renamed.c={count} {label} {reason}\n",
             )
             with contextlib.redirect_stderr(io.StringIO()):
                 return QUALITY.ratchet(argparse.Namespace(root=self.root, base="HEAD", repo=None))
 
         self.assertEqual(ratchet(), 0)
         self.assertEqual(ratchet(count=4), 1)
+        self.assertEqual(ratchet(gate="core-names"), 0)
+        self.assertEqual(ratchet(count=4, gate="core-names"), 1)
         self.assertEqual(ratchet(label="static-names"), 1)
         self.assertEqual(ratchet(reason="different finding"), 1)
         original.write_bytes(moved.read_bytes())
@@ -1314,7 +1319,7 @@ class Stale(Tree):
         self.write(
             "src/raster/a.c",
             """\
-            /* poulsback_real() calls poulsback_gone() after old_helper(). */
+            /* poulsback_real() calls poulsback_gone() after old_helper(), SGX545_GONE and sgx_gone. */
             int poulsback_real(void) { return 0; }
             const char *poulsback_named = "POULSBACK_TRACE";
             """,
@@ -1329,6 +1334,8 @@ class Stale(Tree):
             {
                 "src/raster/a.c:poulsback_gone",
                 "src/raster/a.c:old_helper",
+                "src/raster/a.c:SGX545_GONE",
+                "src/raster/a.c:sgx_gone",
                 "docs/x.md:src/raster/missing.c",
             },
         )

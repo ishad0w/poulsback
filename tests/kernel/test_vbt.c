@@ -114,7 +114,7 @@ static void psb_lid_init(struct drm_psb_private *dev_priv)
     (void)dev_priv;
     lids++;
 }
-#include "vbt-backlight.current.inc"
+#include "vbt.current.inc"
 
 static void new_table(void)
 {

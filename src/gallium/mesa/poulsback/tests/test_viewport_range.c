@@ -228,17 +228,7 @@ static void cases(bool full)
 /* FRAGMENT NULL: fixed-function fragments */
 static GLuint use_both(const char *source, const char *fragment)
 {
-    const GLuint program = GL(CreateProgram)();
-    GLint linked = 0;
-    for (unsigned k = 0; k < (fragment ? 2u : 1u); k++) {
-        const GLuint shader = GL(CreateShader)(k ? GL_FRAGMENT_SHADER : GL_VERTEX_SHADER);
-        GL(ShaderSource)(shader, 1, k ? &fragment : &source, NULL);
-        GL(CompileShader)(shader);
-        GL(AttachShader)(program, shader);
-    }
-    GL(LinkProgram)(program);
-    GL(GetProgramiv)(program, GL_LINK_STATUS, &linked);
-    CHECK(linked);
+    const GLuint program = gl_program(source, fragment);
     GL(UseProgram)(program);
     return program;
 }
@@ -677,24 +667,16 @@ static void shapes_in_window(struct pipe_frontend_screen *frontend, const float 
 /* OpenGL ES 2.0 clips points and lines in depth alone, and the viewport cuts their pixels. */
 static void shapes_es2(struct pipe_frontend_screen *frontend, const float (*vertex)[3])
 {
-    static const char *const source[2] = {
-        "attribute vec4 p; void main() { gl_Position = p; gl_PointSize = 16.0; }",
-        "void main() { gl_FragColor = vec4(1.0); }"};
-    static const GLenum stage[2] = {GL_VERTEX_SHADER, GL_FRAGMENT_SHADER};
     const float low[2] = {100, 200}, side[2] = {64, 80};
     struct st_context *st = gl_context_current(frontend, API_OPENGLES2, NULL);
-    const GLuint program = GL(CreateProgram)();
+    const GLuint program =
+        gl_program("attribute vec4 p; void main() { gl_Position = p; gl_PointSize = 16.0; }",
+                   "void main() { gl_FragColor = vec4(1.0); }");
     title = "OpenGL ES 2.0";
     driver = (const struct poulsback_context *)st->pipe;
     gl_target(512);
-    for (unsigned k = 0; k < 2; k++) {
-        const GLuint shader = GL(CreateShader)(stage[k]);
-        GL(ShaderSource)(shader, 1, &source[k], NULL);
-        GL(CompileShader)(shader);
-        GL(AttachShader)(program, shader);
-    }
     GL(BindAttribLocation)(program, 0, "p");
-    GL(LinkProgram)(program);
+    gl_link(program);
     GL(UseProgram)(program);
     GL(EnableVertexAttribArray)(0);
     GL(VertexAttribPointer)(0, 3, GL_FLOAT, GL_FALSE, 0, vertex);

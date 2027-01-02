@@ -746,23 +746,12 @@ static void pause_(void)
 
 static GLuint link_program(const char *fragment_text)
 {
-    static const char *const vertex_text = "uniform vec4 place;\n"
-                                           "void main() {\n"
-                                           "    gl_Position = gl_Vertex + place;\n"
-                                           "    gl_TexCoord[0] = gl_MultiTexCoord0;\n"
-                                           "}\n";
-    const GLuint p = GL(CreateProgram)();
-    GLint linked = 0;
-    for (unsigned i = 0; i < 2; i++) {
-        const GLuint s = GL(CreateShader)(i ? GL_FRAGMENT_SHADER : GL_VERTEX_SHADER);
-        GL(ShaderSource)(s, 1, i ? &fragment_text : &vertex_text, NULL);
-        GL(CompileShader)(s);
-        GL(AttachShader)(p, s);
-    }
-    GL(LinkProgram)(p);
-    GL(GetProgramiv)(p, GL_LINK_STATUS, &linked);
-    CHECK(linked);
-    return p;
+    return gl_program("uniform vec4 place;\n"
+                      "void main() {\n"
+                      "    gl_Position = gl_Vertex + place;\n"
+                      "    gl_TexCoord[0] = gl_MultiTexCoord0;\n"
+                      "}\n",
+                      fragment_text);
 }
 static void setup(void)
 {

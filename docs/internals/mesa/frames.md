@@ -419,9 +419,9 @@ and how clears and depth readback work.
 ### What the writer builds
 
 `src/raster/sgx535/sgx535_frame_emit.c` writes the SGX535's words of the TA stream, the target, the
-registers and the background, `src/raster/sgx545/sgx545_frame_emit.c` the SGX545's. What the writer needs of its core for a GPU draw is in the record of
-`src/raster/sgx_frame_core.h`. `poulsback_frame_end`
-writes the TA stream first. Then it describes the render in the terms of
+registers and the background, `src/raster/sgx545/sgx545_frame_emit.c` the SGX545's. What the writer
+needs of its core for a GPU draw is in the record of `src/raster/sgx_frame_core.h`.
+`poulsback_frame_end` writes the TA stream first. Then it describes the render in the terms of
 `src/raster/poulsback_frame_desc.h`: the target and what is loaded and stored, from which the
 target and register words come, and what the pixels are before the first object, from which the
 background comes. One part of that description is in hardware words already: the texture of a

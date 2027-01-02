@@ -111,24 +111,10 @@ static void smooth(const char *what)
           driver->bound[FS]->u.fs.sprite &&
           driver->bound[FS]->u.fs.sprite_mask == POULSBACK_SMOOTH_POINT);
 }
-static void attach(GLuint program, GLenum stage, const char *source)
-{
-    const GLuint shader = GL(CreateShader)(stage);
-    GL(ShaderSource)(shader, 1, &source, NULL);
-    GL(CompileShader)(shader);
-    GL(AttachShader)(program, shader);
-}
 /* The program of the fragment shader SOURCE and of VERTEX, or without one the fixed function. */
 static GLuint use_both(const char *vertex, const char *source)
 {
-    const GLuint program = GL(CreateProgram)();
-    GLint linked = 0;
-    if (vertex)
-        attach(program, GL_VERTEX_SHADER, vertex);
-    attach(program, GL_FRAGMENT_SHADER, source);
-    GL(LinkProgram)(program);
-    GL(GetProgramiv)(program, GL_LINK_STATUS, &linked);
-    CHECK(linked);
+    const GLuint program = gl_program(vertex, source);
     GL(UseProgram)(program);
     return program;
 }

@@ -109,10 +109,7 @@ def counted_exit(directory):
 def suite_run(root, lists, name, directory, link=()):
     """Build one host suite with gcov and the LINK options in its own directory and run it."""
     relatives, options = lists.components[name]
-    include = [
-        f"-I{root}/src/{d}"
-        for d in ("compiler", "raster", "raster/sgx535", "raster/sgx545", "video")
-    ]
+    include = [f"-I{root}/src/{d}" for d in lists.userspace.SRC_INCLUDES]
     include += [
         f"-I{root}/kernel/{d}" for d in ("source", "integration", "debug", "memory", "engine")
     ]

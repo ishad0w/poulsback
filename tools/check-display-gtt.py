@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 # SPDX-License-Identifier: MIT
 
-"""Check the display GTT and resume bodies on RAM edges."""
+"""Run the display fixtures: the bodies of kernel/gma500 on models of RAM, PCI and I/O."""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ I2C_LINES = {
     "lpc": "oaktrail_lvds_i2c.c",
 }
 ACPI_BACKLIGHT_FIXTURE = ROOT / "tests/kernel/test_acpi_backlight.c"
-VBT_BACKLIGHT_FIXTURE = ROOT / "tests/kernel/test_vbt_backlight.c"
+VBT_FIXTURE = ROOT / "tests/kernel/test_vbt.c"
 MID_BIOS_FIXTURE = ROOT / "tests/kernel/test_mid_bios.c"
 GEM_FIXTURE = ROOT / "tests/kernel/test_legacy_gem.c"
 MODESET_INIT_FIXTURE = ROOT / "tests/kernel/test_modeset_init.c"
@@ -692,7 +692,7 @@ def run(output, series, i386=False, flavors=FLAVORS):
         GMBUS_FIXTURE,
         I2C_LINES_FIXTURE,
         ACPI_BACKLIGHT_FIXTURE,
-        VBT_BACKLIGHT_FIXTURE,
+        VBT_FIXTURE,
         MID_BIOS_FIXTURE,
         GEM_FIXTURE,
         MODESET_INIT_FIXTURE,
@@ -1209,13 +1209,7 @@ def run(output, series, i386=False, flavors=FLAVORS):
         re.search(r"(?ms)^#define _wait_for\(.*?^#define wait_for\([^\n]*\n", gmbus_source)[0]
     )
     (output / "gmbus.current.inc").write_text(
-        function(gmbus_source, "gmbus_wait_idle")
-        + "\n"
-        + function(gmbus_source, "gmbus_xfer_body")
-        + "\n"
-        + function(gmbus_source, "gma_intel_del_gmbus")
-        + "\n"
-        + function(gmbus_source, "gma_intel_teardown_gmbus")
+        function(gmbus_source, "gmbus_wait_idle") + "\n" + function(gmbus_source, "gmbus_xfer_body")
     )
     (output / "test-gmbus.c").write_bytes(GMBUS_FIXTURE.read_bytes())
     registers = (stage / "psb_intel_reg.h").read_text()
@@ -1309,7 +1303,7 @@ def run(output, series, i386=False, flavors=FLAVORS):
     shutil.copyfile(stage / "intel_bios.h", output / "intel_bios.h")
     bios_source = (stage / "intel_bios.c").read_text()
     psb_device_source = (stage / "psb_device.c").read_text()
-    (output / "vbt-backlight.current.inc").write_text(
+    (output / "vbt.current.inc").write_text(
         "\n".join(
             re.findall(
                 r"(?m)^#define (?:BLC_PWM|MHz|PSB_BLC|PSB_BACKLIGHT)[^\n]*", psb_device_source
@@ -1337,7 +1331,7 @@ def run(output, series, i386=False, flavors=FLAVORS):
         )
         + function(psb_device_source, "psb_backlight_setup")
     )
-    (output / "test-vbt-backlight.c").write_bytes(VBT_BACKLIGHT_FIXTURE.read_bytes())
+    (output / "test-vbt.c").write_bytes(VBT_FIXTURE.read_bytes())
     # The extracted entry bodies matter only when each registered adapter uses them.
     for filename, assignments in (
         (
@@ -1522,7 +1516,7 @@ def run(output, series, i386=False, flavors=FLAVORS):
             "gmbus",
             *(f"i2c-{name}" for name in I2C_LINES),
             "acpi-backlight",
-            "vbt-backlight",
+            "vbt",
             "mid-bios",
             "gem",
             "modeset-init",
@@ -1608,27 +1602,7 @@ def run(output, series, i386=False, flavors=FLAVORS):
         "scope": "I386_RAM_CPU" if i386 else "HOST_RAM_CPU",
         "project_inputs": project,
         "series": series,
-        "staged_sources": [
-            identity(stage / name)
-            for name in (
-                "backlight.c",
-                "gtt.c",
-                "gtt.h",
-                "gem.c",
-                "psb_drv.c",
-                "psb_drv.h",
-                "psb_reg.h",
-                "psb_device.c",
-                "psb_intel_drv.h",
-                "psb_intel_lvds.c",
-                "psb_intel_reg.h",
-                "psb_irq.c",
-                "intel_bios.c",
-                "intel_bios.h",
-                "opregion.c",
-                "oaktrail_device.c",
-            )
-        ],
+        "staged_sources": [identity(path) for path in sorted(stage.iterdir())],
         "binaries": binaries,
         "children": children,
         "inputs_unchanged": True,
