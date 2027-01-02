@@ -103,10 +103,6 @@ struct poulsback_mk_quad {
 #define POULSBACK_MK_PDS_ENABLE_BASE (EV_DONE | EV_TWOD_COMPLETE)
 #define POULSBACK_MK_PDS_ENABLE_TA3D (POULSBACK_MK_PDS_ENABLE_BASE | EV_TA_FINISHED)
 
-/* r3d_events: the 3D events of the running raster the MK has seen, as its
- * IR1 bits (pixel end 0x10, 3D memory free 0x400000); both make a completion. */
-#define POULSBACK_MK_R3D_FREE 0x00400000U
-
 /* A core's image and what the host tells the hardware of it. */
 struct poulsback_mk_image {
 	const unsigned char *use, *pds;
@@ -114,6 +110,10 @@ struct poulsback_mk_image {
 	poulsback_mk_u32 pds_chunks, pds_info; /* EVENT_OTHER_PDS_DATA and _INFO */
 	poulsback_mk_u32 events; /* EVENT_PDS_ENABLE between jobs; TA finished joins it for a job */
 	poulsback_mk_u32 host;	 /* HOST_ENABLE beside them */
+	/* 3D memory free in r3d_events, the events of the running raster the MK has seen; with pixel
+	 * end they make a completion. The SGX535's image holds them as IR1 bits (0x10 and 0x400000),
+	 * the SGX545's as EVENT_STATUS bits (EV_DONE). */
+	poulsback_mk_u32 r3d_free;
 };
 
 struct poulsback_mk_slot {

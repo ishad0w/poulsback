@@ -683,6 +683,16 @@ takes it too, in programs with derivatives as well.
 That holds while every flat input is convergent or a colour: GLSL 1.20 and
 OpenGL ES 2.0 have no `flat` qualifier and no integer varyings.
 
+The SGX545 has flat colours only and routes nothing. Mesa's linker makes every varying flat, of any
+size, whose value depends on uniforms and constants alone, and the compiler gives it back its smooth
+iteration there. Its value is then the interpolator's: with one number on all three vertices it was
+up to 3 units of the last place off where w was 1 everywhere, up to 11 with w from 0.3 to 97, and up
+to 15 in a net of small triangles (measured on the
+[Q552](../../devices/tablets/fujitsu-stylistic-q552.md#graphics)). So `==` between such a varying and
+the uniform it came from fails in many pixels, as OpenGL allows. `int(v + 0.5)` is right in each of
+them: Mesa leaves it in the fragment program. `floor(v + 0.5) == n` is not: Mesa's linker moves the
+`floor` into the vertex program, and the whole number is what is iterated.
+
 Exposing GLSL 1.30 or OpenGL ES 3.0 first needs the provoking vertex of a user
 `flat` varying under the INDEXLIST's smooth flat field and its integer bit
 patterns proven on this word. util_blitter then copies through TXF, in texels, and the
@@ -768,8 +778,9 @@ the vertices and vertex program.
 
 [Polygon outlines](../../re/register.md#hw-raster-005--polygon-mode-outlines).
 
-Under a bottom-up viewport (Sy > 0, an FBO's) the hardware reads each flag bit
+Under a bottom-up viewport (Sy > 0, an FBO's) an SGX535 reads each flag bit
 one edge back, so every flag moves up one bit (bit 10 to 8; `0x0700` unchanged).
+An SGX545 reads the bits there as they are, and the list keeps them.
 
 ISPA's object is LINETRI with the line width or POINTTRI with the point size
 (rounded, 1 to 16 pixels, ISPA 31:28).

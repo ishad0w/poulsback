@@ -43,6 +43,7 @@ static const struct poulsback_mk_image sgx535_microkernel = {
 	.pds_info = 0x3d01U,
 	.events = POULSBACK_MK_PDS_ENABLE_BASE,
 	.host = ENGINE_HOST_ENABLE_MK,
+	.r3d_free = 0x00400000U,
 };
 
 static const struct poulsback_gpu_programs sgx545_programs = {
@@ -111,6 +112,7 @@ static const struct poulsback_mk_image sgx545_microkernel = {
 	.pds_info = 6,
 	.events = EV_DONE,
 	.host = 0x0200700eU, /* the engine's, without EV_DONE and with EV_SW_EVENT */
+	.r3d_free = EV_DPM_3D_MEM_FREE,
 };
 
 /* GMA 3600 and GMA 3650, revision 1.0.13. Every unit is gated automatically but the DPM, which stays

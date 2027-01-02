@@ -79,6 +79,7 @@ These are the main facts, not all: what a page says beyond them has no ID yet.
 | <a id="hw-545-056"></a>HW-545-056 | The program at a tile's end names the first pixel to store, which leaves out the columns before it; copies from each of the first 16 columns were right | T | [Frames](../hardware/3d.md#frames-of-the-sgx545) |
 | <a id="hw-545-053"></a>HW-545-053 | After a visible point the core loses triangles that it has to cut, in the scenes of other clients too, until it draws a triangle or a line without a cut | T | [Draws](../hardware/3d.md#draws-of-the-sgx545) |
 | <a id="hw-545-054"></a>HW-545-054 | A user clip plane keeps the side where the distance is not negative; it cuts a line, and a point is drawn whole or not at all | T | [User clip planes](../internals/mesa/draw-state.md#user-clip-planes) |
+| <a id="hw-545-075"></a>HW-545-075 | In a bottom-up target the edge flags of an outline's index list name the edges in order, where those of an SGX535 are turned by one | T | [Points and outlines](../hardware/3d.md#points-and-outlines) |
 | <a id="hw-545-057"></a>HW-545-057 | The width of a line or a point is in `ISPB` 15:8, in sixteenths of a pixel | B | [Raster state words](../hardware/3d.md#raster-state-words) |
 
 ### Shader and PDS programs
@@ -133,6 +134,7 @@ These are the main facts, not all: what a page says beyond them has no ID yet.
 | --- | --- | --- | --- |
 | <a id="hw-545-073"></a>HW-545-073 | The two events of a raster's end can start a task each | T | [One event task at a time](../hardware/microkernel.md#one-event-task-at-a-time) |
 | <a id="hw-545-074"></a>HW-545-074 | An event program takes three task words, and its last attribute is sent three times | B, T | [The SGX545's image](../hardware/microkernel.md#the-sgx545s-image) |
+| <a id="hw-545-077"></a>HW-545-077 | IR1 of an event task can name no event: seen once, in the second task of a raster whose 3D memory free stood in `EVENT_STATUS` 0.6 s later | T | [Which event started a task](../hardware/microkernel.md#which-event-started-a-task) |
 
 ## Cedarview
 

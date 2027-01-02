@@ -357,7 +357,7 @@ void poulsback_mk_r3d_no_free(struct poulsback_mk *state)
 	if (!state->ready || !state->pages[6])
 		return;
 	scratch = page_address(state->pages[6]);
-	WRITE_ONCE(scratch->r3d_events, POULSBACK_MK_R3D_FREE);
+	WRITE_ONCE(scratch->r3d_events, state->image->r3d_free);
 	clflush_cache_range(&scratch->r3d_events, sizeof(scratch->r3d_events));
 	mb();
 }

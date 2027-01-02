@@ -2390,7 +2390,7 @@ have bounded per-program caches.
 
 Inputs may be smooth or flat. Flat ones take the triangle's last vertex,
 which GL's first-vertex convention (`flatshade_first`) makes the first
-one by rotating each triangle's indices.
+one by rotating each triangle's indices. On SGX545 [only colours](index.md) are flat.
 
 The draw supplies uniforms, literals, orientation/facing, texture and
 feedback constants. COL0 uses the current vertex/PBE channel convention.

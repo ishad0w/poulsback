@@ -5059,6 +5059,9 @@ static void mk_mock_r3d_event(struct poulsback_engine *e, u32 ir1_bits)
 {
     struct poulsback_mk_scratch_page *scratch = page_address(e->mk.pages[6]);
     u32 started = scratch->chain_started;
+    /* r3d_events holds IR1's bits, in the SGX545's image those of EVENT_STATUS */
+    const u32 free = e->mk.image->r3d_free;
+    const u32 pixel = free == EV_DPM_3D_MEM_FREE ? EV_PIXELBE_END : 0x10U;
 
     CHECK((REG(POULSBACK_MK_REG_EVENT_PDS_ENABLE) & EV_DONE) == EV_DONE);
     CHECK((REG(REG_HOST_ENABLE) & EV_DONE) == 0U);
@@ -5071,8 +5074,8 @@ static void mk_mock_r3d_event(struct poulsback_engine *e, u32 ir1_bits)
     if (ir1_bits & 0x400000U)
         engine_model_write(REG_HOST_CLEAR, EV_DPM_3D_MEM_FREE);
     scratch->r3d_irqs++;
-    scratch->r3d_events |= ir1_bits & 0x400010U;
-    if (scratch->r3d_events == 0x400010U) {
+    scratch->r3d_events |= (ir1_bits & 0x10U ? pixel : 0U) | (ir1_bits & 0x400000U ? free : 0U);
+    if (scratch->r3d_events == (pixel | free)) {
         scratch->r3d_events = 0U;
         if (!mk_mock_chain_at_r3d(e, scratch->r3d_done_seq + 1U)) {
             scratch->r3d_done_seq++;
@@ -7692,7 +7695,7 @@ static void test_raster_only(void)
           rgn[45] == 0x88060006u && scene_holds(f.scene, 4u | 4u << 16));
     if (mk)
         CHECK(((struct poulsback_mk_scratch_page *)page_address(e->mk.pages[6]))->r3d_events ==
-              POULSBACK_MK_R3D_FREE);
+              e->mk.image->r3d_free);
 
     /* A TA job joins the raster-only raster (the same directory) in a free
      * context; a raster-only job behind it waits for its TA's end. */
@@ -8560,7 +8563,7 @@ static void test_raster_now(void)
           writes_to(from, 0x428) == 1 && e->rasters_now == 1U + !mk);
 
     ro_after(e, &f, 0, &now);
-    CHECK(now && (!scratch || scratch->r3d_events == POULSBACK_MK_R3D_FREE));
+    CHECK(now && (!scratch || scratch->r3d_events == e->mk.image->r3d_free));
     usse_busy_reads = 1; /* gone at the second look */
     ro_after(e, &f, 0, &now);
     CHECK(now && usse_busy_reads == !mk);
@@ -8571,7 +8574,7 @@ static void test_raster_now(void)
           e->rasters_later[ENGINE_RASTER_MK] == mk);
     CHECK(now || (e->start_raster == r && !scratch->r3d_events));
     CHECK(engine_run_work(NULL) == mk && e->raster_job == r && writes_to(from, 0x428) == 1 &&
-          (!scratch || scratch->r3d_events == POULSBACK_MK_R3D_FREE));
+          (!scratch || scratch->r3d_events == e->mk.image->r3d_free));
     usse_busy_reads = 0;
     /* a core whose slot registers nobody named */
     unknown_slots = *gpu;
@@ -8899,7 +8902,7 @@ static void test_raster_only_after_hold(void)
         CHECK((rgn1[0] == 0xdeadbeefU) == (pass < 3) &&
               scene_holds(f.scene, 32u | 32u << 16) == (pass == 3));
         CHECK(pass == 1 ? rgn0[0] == 0xdeadbeefU : rgn0[0] == 0x08000000u);
-        CHECK(!scratch || scratch->r3d_events == POULSBACK_MK_R3D_FREE);
+        CHECK(!scratch || scratch->r3d_events == e->mk.image->r3d_free);
         mock_irq_lock_hook = NULL;
         done_both(e);
         close_file(&f);

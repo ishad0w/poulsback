@@ -282,7 +282,8 @@ power-down loses them and re-arm loads them again.
 
 ### Inputs
 
-The event PDS gives each task IR0 and IR1, not `EVENT_STATUS`.
+The event PDS gives each task IR0 and IR1, not `EVENT_STATUS`. The SGX545's task
+[reads that register itself](microkernel.md#which-event-started-a-task).
 
 IR1 bit *k* is the event of `EVENT_PDS_ENABLE` bit 22 − *k*:
 
@@ -397,8 +398,11 @@ The instruction words are the SGX535's. The assembler takes only what programs f
 [output ports](#output-ports) differ, so the task words of the
 [event data master contract](#event-data-master-contract) do not hold for the SGX545. Its inputs do as
 far as they were seen: `IR1` is `0x100` for a host kick and `0x10` for a raster's pixel end. A TA's end
-started a task, too, and so did 3D memory free, with `IR1` = `0x02400000`: bit 22 as on the SGX535
-and bit 25, whose meaning is not known and which the MK does not read.
+started a task, too, and so did 3D memory free, with `IR1` = `0x02400000`: bit 22 as on the SGX535.
+Bits 24 to 31 differ from task to task, also with pixel end (`0x3a000010`); their meaning is not known and
+the MK does not read them. IR1 can name no event there: the second task of a
+raster's end once got `0x67000000`, so the MK takes
+[its events from `EVENT_STATUS`](microkernel.md#which-event-started-a-task).
 
 ### SGX545 forms without a known program
 

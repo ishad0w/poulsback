@@ -20,6 +20,8 @@
  *   only the draw behind that object, the context stops.
  * - A program with a colour, a coordinate or both draws smooth and flat on either core, counted and
  *   with a draw for each face, too: neither half of a pair is refused (shaded).
+ * - A varying that every vertex gives the same value, which Mesa's linker makes flat, draws on either
+ *   core, through a GL context (alike): on the SGX545 with the words of one that differs.
  * - A level or a face is drawn into on either core, in place or through a copy (level_draw), and a
  *   copy between two images skips nothing (copied). A blit of depth alone between buffers that hold
  *   stencil, whose draw the SGX545 refuses, is the CPU's, and no skip. Where the CPU has none, as for
@@ -46,6 +48,8 @@ static unsigned checks;
         checks++;                                                                                  \
     } while (0)
 
+#include "test_gl_context.h"
+
 enum poulsback_drm_identity __wrap_poulsback_drm_identify(int fd);
 enum poulsback_drm_identity __wrap_poulsback_drm_identify(int fd)
 {
@@ -59,6 +63,7 @@ static unsigned takes;
 static unsigned refused_half; /* of the next pair, from 1: the writer has no words for it */
 static struct {
     uint32_t ispa, ispb, instructions;
+    uint32_t iterations, iteration;   /* how many, and the first's word */
     struct sgx_texture_words texture; /* the first */
 } taken[TURNS];                       /* the scene's first draws */
 static void take(const struct poulsback_frame_gpu_draw *draw)
@@ -69,6 +74,8 @@ static void take(const struct poulsback_frame_gpu_draw *draw)
         taken[takes].ispa = draw->fragment->isp[0];
         taken[takes].ispb = draw->fragment->isp[1];
         taken[takes].instructions = draw->fragment->instruction_count;
+        taken[takes].iterations = draw->fragment->iteration_count;
+        taken[takes].iteration = draw->fragment->iteration[0];
         taken[takes].texture = draw->fragment->texture[0];
     }
     takes++;
@@ -249,6 +256,7 @@ struct read {
     bool rendered; /* it has been a target, so it has no copy */
     bool base;     /* a MAX_LOD of 0, so that GL only magnifies */
     float least;   /* the MIN_LOD */
+    float most;    /* the MAX_LOD, 0 for none */
     struct {
         uint8_t kind;            /* 31:29 of the second word */
         bool copy;               /* the words are of a copy */
@@ -413,7 +421,9 @@ static void draw(struct pipe_context *p, const struct scene *s)
         .compare_mode = t->compare ? PIPE_TEX_COMPARE_R_TO_TEXTURE : PIPE_TEX_COMPARE_NONE,
         .compare_func = PIPE_FUNC_LEQUAL,
         .min_lod = t->least,
-        .max_lod = t->base ? 0.0f : 15.0f};
+        .max_lod = t->base          ? 0.0f
+                   : t->most > 0.0f ? t->most
+                                    : 15.0f};
     const struct pipe_sampler_view view = {
         .target = t->target,
         .format = t->view ? t->view : t->format,
@@ -855,9 +865,10 @@ static void shaded(struct pipe_context *p)
         CHECK(!skipped[0] && captable_kernel.submits == 1 && drawn == 1);
         counts_once(0, 4);
     }
-    lacking(p, "a flat varying", &(struct scene){.vs = COLOUR_VS, .fs = FLAT_FS, .flat = true});
-    lacking(p, "a flat varying",
-            &(struct scene){.vs = COLOUR_VS, .fs = FLAT_DISCARD_FS, .flat = true, .query = true});
+    whole(p, &(struct scene){.vs = COLOUR_VS, .fs = FLAT_FS, .flat = true});
+    draw(p, &(struct scene){.vs = COLOUR_VS, .fs = FLAT_DISCARD_FS, .flat = true, .query = true});
+    CHECK(!skipped[0] && captable_kernel.submits == 1 && drawn == 1);
+    counts_once(0, 4);
 }
 /* What counts is in the frame when the draw behind it is refused: the context stops. */
 static void counted_alone(struct pipe_screen *screen)
@@ -1069,6 +1080,89 @@ static void repeats_in_the_box(struct pipe_context *p)
     poulsback_resource_shadow_disqualify(r);
     CHECK(poulsback_context_box_texture(&b, &w, &h) && w == 48 && h == 20);
     pipe_resource_reference(&r, NULL);
+}
+
+/* A LINEAR read of level 0 takes the coordinate bias of an axis that is not a power of two, of one
+ * level as of a chain, however the core stores such a size: in rows on the SGX535, in tiles on the
+ * SGX545. Under a mip filter, or a wrap that is the unit's own, it takes none. */
+static void centres(struct pipe_context *p)
+{
+    static const enum pipe_format formats[] = {
+        PIPE_FORMAT_L8_UNORM,       PIPE_FORMAT_I8_UNORM,      PIPE_FORMAT_L8A8_UNORM,
+        PIPE_FORMAT_A8_UNORM,       PIPE_FORMAT_R8_UNORM,      PIPE_FORMAT_R8G8_UNORM,
+        PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_B8G8R8X8_UNORM};
+    for (unsigned i = 0; i < 4 * ARRAY_SIZE(formats); i++) {
+        const bool square = i & 1, chain = i & 2;
+        const enum pipe_format format = formats[i / 4];
+        const struct pipe_resource t = {.target = PIPE_TEXTURE_2D,
+                                        .format = format,
+                                        .width0 = square ? 128 : 160,
+                                        .height0 = square ? 128 : 120,
+                                        .depth0 = 1,
+                                        .array_size = 1,
+                                        .last_level = chain ? 7 : 0,
+                                        .bind = PIPE_BIND_SAMPLER_VIEW};
+        struct pipe_resource *r = p->screen->resource_create(p->screen, &t);
+        struct poulsback_sampler_binding b = {
+            .sampler = {.wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+                        .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+                        .min_img_filter = PIPE_TEX_FILTER_LINEAR,
+                        .mag_img_filter = PIPE_TEX_FILTER_LINEAR,
+                        .min_mip_filter = PIPE_TEX_MIPFILTER_NONE},
+            .target = t.target,
+            .format = format,
+            .last_level = t.last_level,
+            .resource = r};
+        struct sgx535_texture_layout layout;
+        uint32_t w = 0, h = 0;
+        CHECK(r);
+        /* one level of BGRA8 or BGRX8 is an image in rows on either core */
+        const bool rows = poulsback_resource_texture(r, &layout) != 0;
+        CHECK(rows == (!chain && (format == PIPE_FORMAT_B8G8R8A8_UNORM ||
+                                  format == PIPE_FORMAT_B8G8R8X8_UNORM)));
+        CHECK(rows ||
+              (layout.type == SGX535_TEXTYPE_STRIDE) == (core == SGX_USE_SGX535 && !square));
+        CHECK(poulsback_context_bias_texture(&b, &w, &h) == !square);
+        CHECK(square || (w == 160 && h == 120));
+        b.sampler.wrap_t = PIPE_TEX_WRAP_REPEAT;
+        CHECK(!poulsback_context_bias_texture(&b, &w, &h));
+        b.sampler.wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE;
+        b.sampler.min_mip_filter = PIPE_TEX_MIPFILTER_NEAREST;
+        CHECK(rows || !poulsback_context_bias_texture(&b, &w, &h));
+        pipe_resource_reference(&r, NULL);
+    }
+}
+
+/* Of two filters a LOD range of 0.6 to 0.75 leaves the one that minifies, and a fraction of level 1,
+ * which rows have no words for. The SGX545 has no rows here and draws with the fraction, under every
+ * wrap but the border, which is refused on either core. */
+static void ranges(struct pipe_context *p)
+{
+    static const enum pipe_tex_wrap wraps[] = {PIPE_TEX_WRAP_REPEAT, PIPE_TEX_WRAP_MIRROR_REPEAT,
+                                               PIPE_TEX_WRAP_CLAMP, PIPE_TEX_WRAP_CLAMP_TO_BORDER};
+    for (unsigned i = 0; i < 2 * ARRAY_SIZE(wraps); i++) {
+        const bool line = i & 1;
+        const struct read r = {.target = line ? PIPE_TEXTURE_1D : PIPE_TEXTURE_2D,
+                               .format = PIPE_FORMAT_L8_UNORM,
+                               .width = 48,
+                               .height = line ? 1 : 20,
+                               .depth = 1,
+                               .last_level = 5,
+                               .wrap = wraps[i / 2],
+                               .min = PIPE_TEX_FILTER_LINEAR,
+                               .mag = PIPE_TEX_FILTER_NEAREST,
+                               .mip = PIPE_TEX_MIPFILTER_LINEAR,
+                               .least = 0.6f,
+                               .most = 0.75f};
+        const bool drawn_here = core == SGX_USE_SGX545 && r.wrap != PIPE_TEX_WRAP_CLAMP_TO_BORDER;
+        draw(p, &(struct scene){.read = &r, .fs = line ? READING_FS("1D") : TEXTURED_FS});
+        if (!takes == drawn_here)
+            fprintf(stderr, "core %d, wrap %d, 1D %d: %u draws, skipped: %s\n", core, r.wrap, line,
+                    takes, skipped);
+        CHECK(drawn_here ? !skipped[0] && takes && captured.form.fractional_lod_clamp
+                         : !takes && skipped[0]);
+        plain(p);
+    }
 }
 
 /* A draw like an earlier one takes what that one had, but for its texture's words: from its fragment
@@ -1285,6 +1379,8 @@ static void draws(void)
     either(p, "a vertex's texture", &(struct scene){.vs = TEXTURED_VS});
     reads(p);
     repeats_in_the_box(p);
+    centres(p);
+    ranges(p);
     block_uploads(p);
     depth_reads(p);
     level_targets(p);
@@ -1327,7 +1423,7 @@ static void draws(void)
     whole(p, &(struct scene){.offset = true});
     CHECK(core == SGX_USE_SGX535 ||
           (captable_raster(0x41c) == 64 && captable_raster(0x420) == fui(1.0f)));
-    lacking(p, "a flat varying", &(struct scene){.fs = FLAT_FS});
+    whole(p, &(struct scene){.fs = FLAT_FS});
     whole(p, &(struct scene){.fs = SPRITE_FS, .points = true});
     /* a point has one vertex, so its colour is as well smooth, behind the coordinate */
     whole(p,
@@ -1344,7 +1440,7 @@ static void draws(void)
     CHECK(screen->caps.occlusion_query);
     whole(p, &(struct scene){.pair = true});
     whole(p, &(struct scene){.vs = COLOUR_VS, .fs = FLAT_ALPHA_FS, .flat = true, .pair = true});
-    lacking(p, "a flat varying", &(struct scene){.fs = FLAT_FS, .pair = true});
+    whole(p, &(struct scene){.fs = FLAT_FS, .pair = true});
     shaded(p);
     counted(p);
     plain(p);
@@ -1360,6 +1456,92 @@ static void draws(void)
     CHECK(!captable_held());
 }
 
+static GLuint linked(const char *const text[2])
+{
+    const GLuint program = GL(CreateProgram)();
+    GLint status;
+    for (unsigned k = 0; k < 2; k++) {
+        const GLuint shader = GL(CreateShader)(k ? GL_FRAGMENT_SHADER : GL_VERTEX_SHADER);
+        GL(ShaderSource)(shader, 1, &text[k], NULL);
+        GL(CompileShader)(shader);
+        GL(AttachShader)(program, shader);
+        GL(DeleteShader)(shader);
+    }
+    GL(BindAttribLocation)(program, 0, "at");
+    GL(LinkProgram)(program);
+    GL(GetProgramiv)(program, GL_LINK_STATUS, &status);
+    CHECK(status);
+    return program;
+}
+struct varying {
+    const char *declared, *written, *value, *read; /* VALUE of a vec4 in the vertex shader */
+    bool colour;                                   /* flat by the shade model alone */
+};
+/* The first iteration of a triangle that hands V on, computed from SOURCE. */
+static uint32_t iterated(const struct varying *v, const char *precision, const char *source)
+{
+    static const float at[3][4] = {{-1, -1, 0, 1}, {1, -1, 0, 1}, {0, 1, 0, 1}};
+    char vs[384], fs[256];
+    snprintf(vs, sizeof(vs),
+             "attribute vec4 at; uniform vec4 same; uniform int rounds; %s\n"
+             "void main() { vec4 sum = same; for (int i = 0; i < rounds; i++) sum += 0.2;\n"
+             "vec4 from = %s; gl_Position = at; %s = %s; }\n",
+             v->declared, source, v->written, v->value);
+    snprintf(fs, sizeof(fs), "%s %s\nvoid main() { gl_FragColor = vec4(%s); }\n", precision,
+             v->declared, v->read);
+    const GLuint program = linked((const char *const[]){vs, fs});
+    GL(UseProgram)(program);
+    GL(Uniform4f)(GL(GetUniformLocation)(program, "same"), 0.1f, 0.2f, 0.3f, 0.4f);
+    GL(Uniform1i)(GL(GetUniformLocation)(program, "rounds"), 3);
+    GL(EnableVertexAttribArray)(0);
+    GL(VertexAttribPointer)(0, 4, GL_FLOAT, GL_FALSE, 0, at);
+    takes = 0, skipped[0] = 0;
+    GL(DrawArrays)(GL_TRIANGLES, 0, 3);
+    GL(Finish)();
+    if (skipped[0])
+        fprintf(stderr, "core %d, %s of %s, skipped: %s\n", core, v->written, source, skipped);
+    CHECK(!skipped[0] && takes == 1 && taken[0].iterations == 1);
+    GL(UseProgram)(0);
+    GL(DeleteProgram)(program);
+    CHECK(GL(GetError)() == GL_NO_ERROR);
+    return taken[0].iteration;
+}
+/* A varying that is alike on every vertex reaches the driver flat: Mesa's linker makes it so. The
+ * SGX545 iterates it as it does one that differs, the SGX535 by its flat form. */
+static void alike(gl_api api)
+{
+    static const struct varying rows[] = {
+        {"varying float v;", "v", "from.x", "v", false},
+        {"varying vec2 v;", "v", "from.xy", "v, v", false},
+        {"varying vec3 v;", "v", "from.xyz", "v, 1", false},
+        {"varying vec4 v;", "v", "from", "v", false},
+        {"", "gl_TexCoord[0]", "from", "gl_TexCoord[0]", false},
+        {"", "gl_FogFragCoord", "from.x", "gl_FogFragCoord", false},
+        {"", "gl_FrontColor", "from", "gl_Color", true},
+        {"", "gl_FrontSecondaryColor", "from", "gl_SecondaryColor", true}};
+    const bool es = api == API_OPENGLES2;
+    const char *const precision = es ? "precision mediump float;" : "";
+    struct pipe_frontend_screen frontend = {
+        .screen = poulsback_drm_screen_create(captable_device(), NULL)};
+    CHECK(frontend.screen);
+    struct st_context *st = gl_context_current(&frontend, api, NULL);
+    gl_target(64);
+    for (unsigned r = 0; r < (es ? 4u : ARRAY_SIZE(rows)); r++)
+        for (unsigned flat = 0; flat < (es ? 1u : 2u); flat++) {
+            if (!es)
+                GL(ShadeModel)(flat ? GL_FLAT : GL_SMOOTH);
+            const uint32_t differs = iterated(&rows[r], precision, "at");
+            const uint32_t uniform = iterated(&rows[r], precision, "same * 2.0");
+            const uint32_t loop = iterated(&rows[r], precision, "sum");
+            CHECK(uniform == loop);
+            CHECK((uniform == differs) == (core == SGX_USE_SGX545 || rows[r].colour));
+        }
+    st_destroy_context(st);
+    st_screen_destroy(&frontend);
+    frontend.screen->destroy(frontend.screen);
+    CHECK(!captable_held());
+}
+
 int main(void)
 {
     static const struct {
@@ -1370,6 +1552,8 @@ int main(void)
         [SGX_USE_SGX545] = {POULSBACK_GPU_CORE_SGX545, POULSBACK_GPU_CAP_ENGINE}};
     for (core = SGX_USE_SGX535; core < SGX_USE_CORES; core++) {
         captable_core(cores[core].id, cores[core].caps);
+        alike(API_OPENGLES2);
+        alike(API_OPENGL_COMPAT);
         draws();
         /* without an engine for it */
         captable_core(cores[core].id, 0);

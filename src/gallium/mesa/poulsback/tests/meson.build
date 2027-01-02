@@ -674,8 +674,8 @@ if with_tests
   # The GPU's core through screen, context, programs and frame, on the capability table's kernel.
   poulsback_gpu_core_test = executable(
     'poulsback-gpu-core', ['test_gpu_core.c', 'test_captable_kernel.c'],
-    include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_poulsback],
-    link_with : [libpoulsback, libgallium],
+    include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_poulsback],
+    link_with : [libpoulsback, libmesa, libglapi, libgallium],
     dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
     link_args : ['-Wl,--wrap=poulsback_drm_identify,--wrap=poulsback_frame_draw_gpu,--wrap=poulsback_frame_draw_gpu_pair',
                  '-Wl,--wrap=poulsback_metrics_skipped,--wrap=poulsback_metrics_draws',

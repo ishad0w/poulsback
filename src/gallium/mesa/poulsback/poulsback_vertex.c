@@ -1957,11 +1957,14 @@ static void indices_convert(const struct poulsback_index_plan *p, const void *in
  * [i0 i1 i2 flags] per triangle, flags bit 8 + k the edge from vertex k to the next visible: 0x0700
  * every edge (EMGD's word for a triangle of polygon mode LINE or POINT); a quad's pair (v0 v1
  * v3)(v1 v2 v3) hides its diagonal 1-3, 0x0500 and 0x0300 (EMGD's, all edge flags true; a slice
- * starts at a pair). BOTTOM_UP (the MTE's Sy > 0, a bottom-up FBO's viewport): the hardware reads
- * bit 8 as the edge i2->i0, 9 as i0->i1 and 10 as i1->i2, so each flag moves up one bit, 10 to 8.
- * 16-bit triangles widen from the last, 32-bit ones narrow from the first. */
-static void edge_list(const struct poulsback_index_plan *p, bool bottom_up, void *out)
+ * starts at a pair). Where the MTE's Sy > 0, a bottom-up FBO's viewport, an SGX535 reads bit 8 as the
+ * edge i2->i0, 9 as i0->i1 and 10 as i1->i2, so each flag moves up one bit, 10 to 8.
+ * 16-bit triangles widen from the last, 32-bit ones narrow from the first. Out of line: no other draw
+ * asks for the core. */
+static ATTRIBUTE_NOINLINE void edge_list(const struct poulsback_context *c,
+                                         const struct poulsback_index_plan *p, void *out)
 {
+    const bool turned = c->viewport.scale[1] > 0 && !sgx_frame_core_of(c->core)->edges_stay;
     uint16_t *list = out;
     const uint32_t triangles = p->output_count / 3u;
     for (uint32_t n = 0; n < triangles; ++n) {
@@ -2002,7 +2005,7 @@ static void edge_list(const struct poulsback_index_plan *p, bool bottom_up, void
                                   (tri + 1u == p->polygon_triangles ? 0x0200u : 0);
             flags &= mask; /* HW-RASTER-005: polygon boundary, no fan diagonals */
         }
-        if (bottom_up)
+        if (turned)
             flags = (uint16_t)((flags << 1 | flags >> 2) & 0x0700u); /* HW-RASTER-005 */
         list[(size_t)t * 4u + 3u] = flags;
     }
@@ -3413,7 +3416,7 @@ int poulsback_vertex_indices_emit(struct poulsback_context *c, const struct poul
             }
         }
         if (!e && p->edges)
-            edge_list(p, c->viewport.scale[1] > 0, out);
+            edge_list(c, p, out);
         if (!e && out != stream)
             memcpy(stream, out, p->stream_bytes);
     }

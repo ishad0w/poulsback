@@ -51,8 +51,9 @@ them; `tools/check-mk.py` builds an image for each core. The event task is the s
 | Data of a PDS program (`0x0A6C`) | 3 × 16 bytes | 16 bytes |
 | 2D jobs, `HWR_SAMPLE`, the [job chain](#job-chain) | Yes | No: their registers are not there or elsewhere. The commands count as unknown |
 | `CORE_ID` | `0x010`, `0x014` | `0x01C`, `0x020` |
+| The task's events | IR0 and IR1 | [`EVENT_STATUS`](#which-event-started-a-task); IR1 for a kick alone |
 | Event tasks that come together | One after the other, by `0x0A70` | One after the other, by a [mutex](#one-event-task-at-a-time) |
-| Resident USE and PDS bytes | 5624 and 440 | 2712 and 408 |
+| Resident USE and PDS bytes | 5624 and 440 | 2696 and 408 |
 
 Values below that name no core are the SGX535's. The SGX545's image takes `EVENT_PDS_ENABLE` =
 `0x00040001` between jobs and `0x00042001` for a TA pass, beside `HOST_ENABLE` = `0x0200700e`. Its
@@ -64,9 +65,10 @@ All event tasks change the same words: the ring's `read_idx`, the pending Phase 
 the counts. Two at once could lose one of a raster's two end events, and its job would time out.
 
 On the SGX545 those two events can come apart: a raster then takes a task for its pixel end and one
-for its 3D memory free, and `r3d_irqs` grows by two for one completion in `r3d_done`. The first of
-the two raises no interrupt. Tasks that the host kicks run one after the other there; whether the two
-tasks of a raster's end do has not been watched, and the image does not rely on it. A task takes
+for its 3D memory free, and `r3d_irqs` grows by two for one completion in `r3d_done`, or by one if
+the first of them found both ends. The task that completes the raster raises the interrupt, one that
+found only the first end does not. Tasks that the host kicks run one after the other there; whether
+the two tasks of a raster's end do has not been watched, and the image does not rely on it. A task takes
 mutex 0 before its first look at memory or a register and gives it back behind its last fence; a
 second one waits at its start. Only `SW_EVENT` is raised after that.
 
@@ -77,6 +79,30 @@ second one waits at its start. Only `SW_EVENT` is raised after that.
   another loss of the job is handled in just that moment: a task's waits end long before the job's
   time-out. What a reset does to a taken mutex has not been measured, so the init task takes it once and gives it back before it writes `init_done`: if it stayed
   taken, the re-arm would fail after its 200 ms and the engine would go to HOLD, with no job sent.
+
+### Which event started a task
+
+On the SGX545 a task can get an IR1 that names no event. It was seen once: a scene of one rectangle
+timed out with pixel end counted and 3D memory free not. All four tasks of the job had run, the last
+one, the raster's second, with IR1 = `0x67000000`, and 0.6 s later 3D memory free stood in
+`EVENT_STATUS`. So that event probably started the task. Whether IR1 was read too early or never had
+the bit, and whether `EVENT_STATUS` had it by then, is not known.
+
+So the SGX545's task reads `EVENT_STATUS` (`0x12c`) and `EVENT_PDS_ENABLE` (`0xa58`) once, right after
+its look at `act_abort`. The bits that stand in both are its events: TA finished, pixel end and 3D memory
+free. What the host owns, as in a split scene, is not in the second register and stays.
+
+- It acknowledges only what it read. An event that comes later keeps its bit and has a task of its own.
+- If both ends stand, the first task takes both. The second finds nothing: it writes `kicks` and `ir`
+  and may look at the ring, but it counts no end and cannot end the next raster by mistake. For that
+  reason IR1 is not believed for a raster's end even when it has the bit.
+- A kick has no bit in `EVENT_STATUS`. A task whose IR1 has no kick and that found no event looks at the
+  ring, too, in case the kick's bit is what IR1 lacks.
+
+This costs two register reads a task, eight in a job with a TA. An event that reached `EVENT_STATUS`
+only after its task's look would still be lost.
+
+The SGX535's task takes its events from IR0 and IR1. No job is known to have been lost there in this way.
 
 ## Memory map
 
@@ -152,7 +178,8 @@ The host waits for `init_done` (a 1 ms spin, then up to 200 ms in one-jiffy slee
 marks the MK ready.
 
 From then on every routed event and every kick runs `event.pds` → `resident-main.use` with IR0 and
-IR1 in `pa0` and `pa1`.
+IR1 in `pa0` and `pa1`. The SGX545's task then reads
+[`EVENT_STATUS`](#which-event-started-a-task) itself.
 
 At cold bring-up and wake the revision-121 sequence pauses the BIF
 with control bit 1 before soft reset. If fault status is pending,
@@ -201,7 +228,7 @@ A raster with `DPM_3D_DEALLOCATE` = 0 (a raster-only job) frees no pages, so it 
 end alone.
 
 The host kicks that raster only with no raster on the GPU. Before the kick it sets `r3d_events` to
-the 3D memory free bit (`POULSBACK_MK_R3D_FREE`, `poulsback_mk_r3d_no_free`), so the MK counts the
+the 3D memory free bit (`r3d_free` of the core's image, `poulsback_mk_r3d_no_free`), so the MK counts the
 completion at pixel end. The MK clears that word just before it counts a completion. The SGX545's
 image fences the clear before the count. The SGX535's has no fence between, and the host may see the
 count first. So the host starts such a raster at once, under the lock of the event that lets it
@@ -325,6 +352,8 @@ the MK raises `SW_EVENT` when its count reaches it.
 the MK's part (`poulsback_mk_cancel_ta3d_locked`: `EVENT_PDS_ENABLE` back to its
 base, which clears bit 13; a kicked job's action slot counts as done), returns TA finished
 to `HOST_ENABLE` and handles the job as without the MK. The MK then drops Phase 2.
+The SGX545's does so only if the cancel comes behind its look at the events; before it, the task does
+not see the event, and the next job overwrites what is left of Phase 2.
 A refused `EXEC_TA3D` or `ARM_NEXT_3D` takes the same cancel and the host path.
 
 **2D** (MK ready, at most 1024 words and a count advance of 1–1024).
@@ -605,7 +634,7 @@ scratch page, without MMIO:
 | `sw_irqs` | `SW_EVENT` interrupts the host took |
 | `twod_jobs`, `twod_done`, `twod_irqs`, `twod_busy` | 2D jobs fed in full; completed; 2D complete tasks; completions that waited out `TWOD_BUSY` |
 | `ta3d_jobs`, `ta_irqs` | Action lists run to the end (each Phase 2 and each `EXEC_ACTIONS`); TA finished tasks |
-| `r3d_done`, `r3d_irqs` | 3D passes completed (both events); 3D event tasks |
+| `r3d_done`, `r3d_irqs` | 3D passes completed (both events); tasks that took an end of a raster |
 | `ir` | IR0 and IR1 of the last event task |
 | `spm_runs` | `EXEC_ACTIONS` segments the host saw complete without abort |
 | `act_abort` | 0, or `0xdead0001` after an abort |

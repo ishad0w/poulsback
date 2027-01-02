@@ -774,6 +774,7 @@ const struct sgx_frame_core sgx545_frame_core = {
     .stencil_apart = true,
     .offset_apart = true,
     .counts_apart = true,
+    .edges_stay = true,
     .orders_tiles = true,
     .sends_colour = true,
     .output_groups = 1u << SGX535_MTE_OUTSELECTS | 1u << SGX535_MTE_MTECTRL |

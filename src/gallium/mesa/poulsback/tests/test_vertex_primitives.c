@@ -858,6 +858,14 @@ static const struct source sources[] = {
  * top-down viewport (the window, whole or a part) and a bottom-up one (Sy > 0, an FBO's). */
 static const uint16_t edge_bit[2][3] = {{0x100, 0x200, 0x400}, {0x200, 0x400, 0x100}};
 
+/* P's list on an SGX535 under BOTTOM_UP. */
+static void edges_listed(const struct poulsback_index_plan *p, bool bottom_up, void *out)
+{
+    static struct poulsback_context c = {.core = SGX_USE_SGX535};
+    c.viewport.scale[1] = bottom_up ? 1.0f : -1.0f;
+    edge_list(&c, p, out);
+}
+
 /* The flag short that draws the edges k set in EDGES (bit k) under BOTTOM_UP. */
 static uint16_t edge_word(unsigned edges, bool bottom_up)
 {
@@ -901,10 +909,10 @@ static void test_edge_sources(void)
     p.size = 2;
     p.output_count = 3;
     uint16_t tuple[4] = {0, 1, 2, 0};
-    edge_list(&p, false, tuple);
+    edges_listed(&p, false, tuple);
     CHECK(tuple[0] == 0 && tuple[1] == 1 && tuple[2] == 2 && tuple[3] == 0x0500);
     tuple[3] = 0;
-    edge_list(&p, true, tuple); /* a bottom-up FBO: v0's and v2's edges as 0x0200 and 0x0100 */
+    edges_listed(&p, true, tuple); /* a bottom-up FBO: v0's and v2's edges as 0x0200 and 0x0100 */
     CHECK(tuple[0] == 0 && tuple[1] == 1 && tuple[2] == 2 && tuple[3] == 0x0300);
     vs.ir.output[0].source[0].negate = 1;
     CHECK(poulsback_vertex_shader_edge_input(&vs) == -1);
@@ -944,7 +952,7 @@ static void test_edge_sources(void)
     tuple[0] = 0;
     tuple[1] = 1;
     tuple[2] = 2;
-    edge_list(&p, false, tuple);
+    edges_listed(&p, false, tuple);
     CHECK(tuple[3] == 0x0600);
 }
 
@@ -1046,7 +1054,7 @@ static void test_quad_edge_masks(void)
                                                        .edge_data = encoding ? floats + 1 : flags,
                                                        .edge_stride = encoding ? 4u : 1u,
                                                        .edge_float = encoding != 0};
-                edge_list(&p, bottom_up, words);
+                edges_listed(&p, bottom_up, words);
                 const uint16_t *out = (const uint16_t *)words;
                 /* (v0 v1 v3): v0's edge is edge 0, v3's edge 2; (v1 v2 v3): v1's 0, v2's 1 */
                 const uint16_t a =
@@ -1177,7 +1185,7 @@ static void test_polygon_default_masks(void)
                                                .polygon_triangles = triangles,
                                                .output_count = triangles * 3u,
                                                .size = size};
-        edge_list(&p, bottom_up, words);
+        edges_listed(&p, bottom_up, words);
         const uint16_t *out = (const uint16_t *)words;
         for (unsigned t = 0; t < triangles; ++t) {
             const uint16_t want =
@@ -1318,7 +1326,7 @@ static void test_polygon_edge_pipeline(void)
 /* The emitted flags follow the draw's viewport: the window and a part of it (top-down, Sy < 0)
  * keep the identity map, a bottom-up FBO and a part of it (Sy > 0) the measured rotation, for a
  * glEdgeFlag triangle (v1's flag false), a quad and a 5-vertex polygon of true flags, whole and
- * as one-primitive slices of a split plan. */
+ * as one-primitive slices of a split plan. An SGX545 has the identity map in both. */
 static void test_edge_viewports(void)
 {
     struct poulsback_context c = {0};
@@ -1355,8 +1363,11 @@ static void test_edge_viewports(void)
     } draws[] = {{MESA_PRIM_TRIANGLES, 3, 1, {5}},
                  {MESA_PRIM_QUADS, 4, 2, {5, 3}},
                  {MESA_PRIM_POLYGON, 5, 3, {5, 1, 3}}};
-    for (unsigned v = 0; v < ARRAY_SIZE(views); ++v)
+    for (unsigned at_view = 0; at_view < 2 * ARRAY_SIZE(views); ++at_view)
         for (unsigned d = 0; d < ARRAY_SIZE(draws); ++d) {
+            const unsigned v = at_view % ARRAY_SIZE(views);
+            c.core = at_view < ARRAY_SIZE(views) ? SGX_USE_SGX535 : SGX_USE_SGX545;
+            const bool turned = views[v].bottom_up && c.core == SGX_USE_SGX535;
             c.viewport.scale[1] = views[v].scale, c.viewport.translate[1] = views[v].translate;
             flags[1] = draws[d].mode != MESA_PRIM_TRIANGLES;
             const struct pipe_draw_info info = {.mode = draws[d].mode};
@@ -1371,7 +1382,7 @@ static void test_edge_viewports(void)
                                                            (size_t)n * 8u, "viewport-edges");
             CHECK(o && g.edges && g.count == n * 4u);
             for (unsigned t = 0; t < n; ++t)
-                CHECK(o[4u * t + 3u] == edge_word(draws[d].edges[t], views[v].bottom_up));
+                CHECK(o[4u * t + 3u] == edge_word(draws[d].edges[t], turned));
             free_streams();
             /* the split plan's slices: each emitted on its own, each under the same viewport */
             const uint32_t per = draws[d].mode == MESA_PRIM_QUADS ? 6u : 3u;
@@ -1387,8 +1398,7 @@ static void test_edge_viewports(void)
                     h.index_handle, h.index_address, per / 3u * 8u, "viewport-slice-edges");
                 CHECK(q && h.count == per / 3u * 4u);
                 for (uint32_t t = 0; t < per / 3u; ++t)
-                    CHECK(q[4u * t + 3u] ==
-                          edge_word(draws[d].edges[at / 3u + t], views[v].bottom_up));
+                    CHECK(q[4u * t + 3u] == edge_word(draws[d].edges[at / 3u + t], turned));
                 free_streams();
             }
             poulsback_vertex_indices_release(&p);

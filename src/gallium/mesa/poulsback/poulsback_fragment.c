@@ -2031,16 +2031,6 @@ draw_work_given_up(struct poulsback_fragment *f, const struct poulsback_fragment
     return fragment_draw_uncached(f, in, reduced, true, refusal);
 }
 
-/* What V asks of its core that it cannot draw, or NULL. */
-static const char *core_refusal(const struct sgx535_fs_variant *v)
-{
-    for (uint32_t i = 0; sgx_use_target[v->core].flat_colours && i < v->iteration_count; i++)
-        if (v->iteration[i].interp == SGX535_FS_FLAT &&
-            v->iteration[i].source > SGX535_FS_FROM_PACKED_V1)
-            return "a flat varying on this GPU";
-    return NULL;
-}
-
 /* WHOLE_WORK: with the body that does its work on uniforms itself. */
 static const struct poulsback_frame_fragment *
 fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_fragment_state *in,
@@ -2161,8 +2151,6 @@ fragment_draw_uncached(struct poulsback_fragment *f, const struct poulsback_frag
         return NULL;
     }
     const struct sgx_frame_core *const core = sgx_frame_core_of(v->core);
-    if ((*refusal = core_refusal(v)))
-        return NULL;
     /* Only a variant with no colour or visibility effect omits its pixel task. */
     poulsback_frame_fragment_init(v, x->id, f->sa, out);
     out->base = !out->iteration_count ? 0u : b->packed ? 1u : b->flat_colours;

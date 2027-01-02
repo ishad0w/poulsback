@@ -37,16 +37,16 @@
       "sha256": "ee4ca27fe7b4752136552774a19ec1f25051fe61ece7adc45d7cc47d51290d03"
     },
     "sgx545/resident-main.use": {
-      "bytes": 2456,
-      "sha256": "e43c99ad3bf4bb6222bd5a2f4ca0fe14fcfb79485eed22c786d8c8fce5898a0c"
+      "bytes": 2440,
+      "sha256": "4a9cf64dcafa73a26a157cc85a4be2f92dbcdfbf15e7e0438d048d1101050e63"
     },
     "sgx545/resident.pds": {
       "bytes": 408,
       "sha256": "7a979461f3b73013fc4356fc81fc820ecee7199d568e767cd641647392555813"
     },
     "sgx545/resident.use": {
-      "bytes": 2712,
-      "sha256": "0b5a4e27451cdb151c745802797f4eac5492982c47d80ac1792409e94d0fa39e"
+      "bytes": 2696,
+      "sha256": "33efe72253bbea13567acf00bd9fdda900aa411bfa5d9f526a063e2434b5d297"
     }
   },
   "schema": "poulsback-mk-manifest-v1"
