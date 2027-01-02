@@ -100,8 +100,10 @@ measurements on the author's own lab machines
 ([Devices](docs/devices/index.md)): [Sony VAIO P](docs/devices/umpc/sony-vaio-p-gen-2.md)
 netbooks, a [Dell Inspiron 1210](docs/devices/netbooks/dell-inspiron-1210.md) and a
 [Fujitsu LOOX U/C50N](docs/devices/umpc/fujitsu-loox-u-c50n.md) with GMA 500
-(Poulsbo), a [Fujitsu STYLISTIC Q550](docs/devices/tablets/fujitsu-stylistic-q550.md) tablet with
-GMA 600 (Oak Trail), and two Fujitsu STYLISTIC Q552 tablets with GMA 3600 (Cedar Trail).
+(Poulsbo), and a [Fujitsu STYLISTIC Q550](docs/devices/tablets/fujitsu-stylistic-q550.md) tablet with
+GMA 600 (Oak Trail). The measurements on GMA 3600 (Cedar Trail) come from two
+[Fujitsu STYLISTIC Q552](docs/devices/tablets/fujitsu-stylistic-q552.md) tablets that were made
+available for tests, in the [remote lab](docs/devices/index.md#remote-lab).
 Most of the hardware behaviour the driver relies on was
 checked on these devices — PCI and MMIO activity, register changes, rendered
 images, decoded frames and timing — and tested again, often many times and on

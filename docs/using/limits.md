@@ -386,8 +386,10 @@ does the Quake III engine. The conditions are in
 ## Cedar Trail
 
 Support for the GMA 3600/3650 (Atom N2000/D2000, PowerVR SGX545) is experimental. It has run on two
-Fujitsu STYLISTIC Q552 tablets alone, with Linux 6.1, one i386 and one amd64, so keep another kernel
-in the boot menu. Both have revision 1.0.13 of the GPU; the driver does not load on another one.
+[Fujitsu STYLISTIC Q552](../devices/tablets/fujitsu-stylistic-q552.md) tablets alone, with Linux 6.1,
+one i386 and one amd64, so keep another kernel in the boot menu. The results below are tested by
+[poulsback-remote-lab](../devices/index.md#remote-lab). Both tablets have revision 1.0.13 of the GPU;
+the driver does not load on another one.
 Install the kernel and Mesa packages of one release: an older Mesa does not know this GPU.
 
 - Works there: the panel at 1280x800, its brightness, which the firmware sets, page flips, the cursor,

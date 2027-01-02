@@ -12,8 +12,9 @@ measurement of ours shows what the row claims. Without a **T** nothing of ours p
 row tells of a trial, that is how far we went. An ID never changes. The rows stand by subject, so the
 numbers do not run in order.
 
-Every **T** here was measured on Fujitsu STYLISTIC Q552 tablets (GMA 3600, `8086:0be1`), many on one of
-them alone. Their SGX545 is revision 1.0.13. No other model and no other revision was tried.
+Every **T** here was measured on Fujitsu STYLISTIC Q552 tablets (GMA 3600, `8086:0be1`) by
+[poulsback-remote-lab](../devices/index.md#remote-lab), many on one of them alone. Their SGX545 is
+revision 1.0.13. No other model and no other revision was tried.
 
 The sources of the **S** marks are Intel's kernel driver for Cedar Trail and Linux's gma500
 ([open sources](sources.md#open-reference-sources)) and Intel's datasheet for the Atom D2000 and N2000,

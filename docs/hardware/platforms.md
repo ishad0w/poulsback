@@ -22,7 +22,8 @@ its own setup ([Tunnel Creek](#tunnel-creek)); the CE4100 has no PCI match in it
 
 Cedar Trail (Atom N2000/D2000, GMA 3600/3650, `8086:0be0`–`0bef`) has a PowerVR SGX545, not an
 SGX535, and a display controller of its own, Cedarview. The driver has
-[device results](../using/limits.md#cedar-trail) on two tablets of one model, with Linux 6.1.
+[device results](../using/limits.md#cedar-trail) on two tablets of one model, with Linux 6.1, tested by
+[poulsback-remote-lab](../devices/index.md#remote-lab).
 [Cedarview](../internals/kernel/display.md#cedarview) describes the outputs, and
 [GPU cores](../architecture/gpu-cores.md) how the SGX545 differs. The SGX is at BAR 0
 offset `0x80000`, as on Oak Trail. The rest of this page is about the SGX535 platforms.

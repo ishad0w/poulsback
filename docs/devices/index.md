@@ -3,23 +3,34 @@
 Each page in this section describes one hardware model or chassis generation: its hardware identity,
 boot configuration, subsystem support status, known quirks and latest measured numbers. Chipset-wide
 contracts for Poulsbo (GMA 500), Oak Trail and Tunnel Creek (GMA 600) live in
-[Platforms](../hardware/platforms.md).
+[Platforms](../hardware/platforms.md), those of Cedar Trail (GMA 3600) in
+[Cedar Trail](../using/limits.md#cedar-trail).
 
 ## Device catalog
 
 Each tested machine has its own row below; variants that share a chassis generation link to the
 same model page. The one Tunnel Creek board that ran the driver has no page yet; its results are in
-[Tunnel Creek](../hardware/platforms.md#tunnel-creek). The Fujitsu STYLISTIC Q552 (GMA 3600) has none
-yet either; its results are in [Cedar Trail](../using/limits.md#cedar-trail).
+[Tunnel Creek](../hardware/platforms.md#tunnel-creek).
 
 | Device | Form factor | Also sold as | Platform | CPU | GPU | Tested by | Page |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Dell Inspiron 1210 | Netbook | Dell Inspiron Mini 12 | Poulsbo | Atom Z520 | GMA 500 (`8086:8108`) | [ishad0w](https://github.com/ishad0w) | [Dell Inspiron 1210](netbooks/dell-inspiron-1210.md) |
 | Fujitsu STYLISTIC Q550/C | Tablet | Fujitsu STYLISTIC Q550 | Oak Trail | Atom Z670 | GMA 600 (`8086:4102`) | [ishad0w](https://github.com/ishad0w) | [Fujitsu STYLISTIC Q550](tablets/fujitsu-stylistic-q550.md) |
+| Fujitsu STYLISTIC Q552 | Tablet | — | Cedar Trail | Atom N2600 | GMA 3600 (`8086:0be1`) | [poulsback-remote-lab](#remote-lab) | [Fujitsu STYLISTIC Q552](tablets/fujitsu-stylistic-q552.md) |
 | Fujitsu LOOX U/C50N | UMPC | Fujitsu LifeBook U2010, Fujitsu LifeBook U820 | Poulsbo | Atom Z550 | GMA 500 (`8086:8108`) | [ishad0w](https://github.com/ishad0w) | [Fujitsu LOOX U/C50N](umpc/fujitsu-loox-u-c50n.md) |
 | Sony VAIO P VGN-P698E | UMPC | Sony VAIO P (Gen 1) | Poulsbo | Atom Z530 | GMA 500 (`8086:8108`) | [lbotinelly](https://github.com/lbotinelly) | [Sony VAIO P (Gen 1)](umpc/sony-vaio-p-gen-1.md) |
 | Sony VAIO P VPCP115JC | UMPC | Sony VAIO P (Gen 2) | Poulsbo | Atom Z530 | GMA 500 (`8086:8108`) | [ishad0w](https://github.com/ishad0w) | [Sony VAIO P (Gen 2)](umpc/sony-vaio-p-gen-2.md) |
 | Sony VAIO P VPCP118KX | UMPC | Sony VAIO P (Gen 2) | Poulsbo | Atom Z550 | GMA 500 (`8086:8108`) | [DoubleDensity](https://github.com/DoubleDensity) | [Sony VAIO P (Gen 2)](umpc/sony-vaio-p-gen-2.md) |
+
+## Remote lab
+
+In the `Tested by` column, `poulsback-remote-lab` stands for hardware that was made available to the
+project for tests. The other names in the table are people who test on machines of their own; here the
+project runs the tests itself, over SSH.
+
+The first machines are two [Fujitsu STYLISTIC Q552](tablets/fujitsu-stylistic-q552.md) tablets, one with
+Debian 12 i386 and one with Debian 12 amd64. Every result for the GMA 3600 in this documentation comes
+from them. Machines from the community can join later.
 
 ## Naming and URL stability
 
