@@ -51,8 +51,8 @@ static const char *title = "setup";
 
 /* the last draw's viewport words and vertex constants */
 static unsigned skipped, draws, constant_count;
-static float viewport[6], constants[SGX535_VERTEX_CONSTANTS];
-static struct sgx535_rect cover;
+static float viewport[6], constants[SGX_VERTEX_CONSTANTS];
+static struct sgx_rect cover;
 static const char *skip_reason;
 static const struct poulsback_context *driver;
 /* what the last draw's last element holds, where the driver wrote it into the frame's stream */
@@ -88,19 +88,17 @@ __wrap_poulsback_vertex_shader_narrowed(struct poulsback_vertex_shader *vs, cons
     return room ? made = __real_poulsback_vertex_shader_narrowed(vs, words) : NULL;
 }
 const struct poulsback_frame_gpu_program *__real_poulsback_vertex_shader_program_biased(
-    struct poulsback_vertex_shader *, const uint8_t[SGX535_VERTEX_INPUTS],
-    const struct sgx535_vertex_tc *, uint32_t, uint8_t,
-    const struct sgx535_vertex_sampler[SGX535_VERTEX_SAMPLERS],
-    const struct poulsback_vertex_bias *);
+    struct poulsback_vertex_shader *, const uint8_t[SGX_VERTEX_INPUTS],
+    const struct sgx_vertex_tc *, uint32_t, uint8_t,
+    const struct sgx_vertex_sampler[SGX_VERTEX_SAMPLERS], const struct poulsback_vertex_bias *);
 const struct poulsback_frame_gpu_program *__wrap_poulsback_vertex_shader_program_biased(
-    struct poulsback_vertex_shader *, const uint8_t[SGX535_VERTEX_INPUTS],
-    const struct sgx535_vertex_tc *, uint32_t, uint8_t,
-    const struct sgx535_vertex_sampler[SGX535_VERTEX_SAMPLERS],
-    const struct poulsback_vertex_bias *);
+    struct poulsback_vertex_shader *, const uint8_t[SGX_VERTEX_INPUTS],
+    const struct sgx_vertex_tc *, uint32_t, uint8_t,
+    const struct sgx_vertex_sampler[SGX_VERTEX_SAMPLERS], const struct poulsback_vertex_bias *);
 const struct poulsback_frame_gpu_program *__wrap_poulsback_vertex_shader_program_biased(
-    struct poulsback_vertex_shader *vs, const uint8_t components[SGX535_VERTEX_INPUTS],
-    const struct sgx535_vertex_tc *tc, uint32_t tc_count, uint8_t clip_planes,
-    const struct sgx535_vertex_sampler forms[SGX535_VERTEX_SAMPLERS],
+    struct poulsback_vertex_shader *vs, const uint8_t components[SGX_VERTEX_INPUTS],
+    const struct sgx_vertex_tc *tc, uint32_t tc_count, uint8_t clip_planes,
+    const struct sgx_vertex_sampler forms[SGX_VERTEX_SAMPLERS],
     const struct poulsback_vertex_bias *bias)
 {
     if (!made_links && vs == made)
@@ -109,18 +107,18 @@ const struct poulsback_frame_gpu_program *__wrap_poulsback_vertex_shader_program
                                                          forms, bias);
 }
 static unsigned biased; /* outputs given the draw's bias, the first step of a biased link */
-bool __real_sgx535_vertex_nir_bias(struct sgx535_vertex_nir_program *,
-                                   const struct sgx535_vertex_nir_program *, uint16_t, uint32_t,
-                                   uint32_t, bool);
-bool __wrap_sgx535_vertex_nir_bias(struct sgx535_vertex_nir_program *,
-                                   const struct sgx535_vertex_nir_program *, uint16_t, uint32_t,
-                                   uint32_t, bool);
-bool __wrap_sgx535_vertex_nir_bias(struct sgx535_vertex_nir_program *p,
-                                   const struct sgx535_vertex_nir_program *ir, uint16_t location,
-                                   uint32_t t, uint32_t words, bool scaled)
+bool __real_sgx_vertex_nir_bias(struct sgx_vertex_nir_program *,
+                                const struct sgx_vertex_nir_program *, uint16_t, uint32_t, uint32_t,
+                                bool);
+bool __wrap_sgx_vertex_nir_bias(struct sgx_vertex_nir_program *,
+                                const struct sgx_vertex_nir_program *, uint16_t, uint32_t, uint32_t,
+                                bool);
+bool __wrap_sgx_vertex_nir_bias(struct sgx_vertex_nir_program *p,
+                                const struct sgx_vertex_nir_program *ir, uint16_t location,
+                                uint32_t t, uint32_t words, bool scaled)
 {
     biased++;
-    return __real_sgx535_vertex_nir_bias(p, ir, location, t, words, scaled);
+    return __real_sgx_vertex_nir_bias(p, ir, location, t, words, scaled);
 }
 void __real_poulsback_metrics_skipped(enum poulsback_metrics_skip, const char *);
 void __wrap_poulsback_metrics_skipped(enum poulsback_metrics_skip, const char *);
@@ -354,7 +352,7 @@ static void wide_window(struct pipe_frontend_screen *frontend, const float (*ver
  * it has: the clip band, and half of a point or line of 17 pixels, the largest, past that. */
 static void box_held(void)
 {
-    const struct sgx535_rect *b = &driver->mask_box;
+    const struct sgx_rect *b = &driver->mask_box;
     const int32_t from[2] = {b->x0, b->y0}, to[2] = {b->x1, b->y1},
                   end[2] = {(int32_t)driver->fb.width, (int32_t)driver->fb.height};
     for (unsigned a = 0; a < 2; a++) {
@@ -368,7 +366,7 @@ static void masked(int x0, int y0, int x1, int y1)
 {
     if (driver->mask_cut)
         box_held();
-    const struct sgx535_rect want = {x0, y0, x1, y1};
+    const struct sgx_rect want = {x0, y0, x1, y1};
     if (memcmp(&cover, &want, sizeof(want)))
         fprintf(stderr, "%s: mask %d,%d,%d,%d\n", title, cover.x0, cover.y0, cover.x1, cover.y1);
     CHECK(!memcmp(&cover, &want, sizeof(want)));

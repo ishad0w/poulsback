@@ -2,13 +2,13 @@
 // SPDX-License-Identifier: MIT
 
 /* The PDS data layout and the instructions the project's PDS programs share. */
-#ifndef SGX535_PDS_WORDS_H
-#define SGX535_PDS_WORDS_H
+#ifndef SGX_PDS_WORDS_H
+#define SGX_PDS_WORDS_H
 #include "sgx_use_encode.h"
 #include <stdbool.h>
 #include <stdint.h>
 
-#define SGX535_PDS_HALT UINT32_C(0xaf000000)
+#define SGX_PDS_HALT UINT32_C(0xaf000000)
 /* A data store bank's first temporary; the constants are below it. */
 #define SGX535_PDS_TEMPORARIES 48u
 /* DOUTU0: the USE task waits for the program's DMA */
@@ -46,31 +46,31 @@ static inline uint32_t sgx535_pds_data(uint32_t bank, uint32_t i)
     return sgx_pds_data(SGX_USE_SGX535, bank, i);
 }
 /* mul ds1[TEMP], ir0.l, ds1[STRIDE].l: the vertex's offset at the stride in dword STRIDE */
-static inline uint32_t sgx535_pds_vertex_offset(uint32_t temp, uint32_t stride)
+static inline uint32_t sgx_pds_vertex_offset(uint32_t temp, uint32_t stride)
 {
     return UINT32_C(0x67800040) | (2u * stride) << 9 | temp;
 }
 /* movs doutd, ds0[2 PAIR], ds0[2 PAIR + 1]: a DMA from the address by the descriptor after it */
-static inline uint32_t sgx535_pds_dma(uint32_t pair)
+static inline uint32_t sgx_pds_dma(uint32_t pair)
 {
     return UINT32_C(0x07030223) | pair << 18;
 }
 /* movsa doutd, ds0[2 PAIR], ds0[2 PAIR + 1], ds1[TEMP]: that DMA from the address plus ds1[TEMP], an
  * even dword */
-static inline uint32_t sgx535_pds_dma_at_offset(uint32_t pair, uint32_t temp)
+static inline uint32_t sgx_pds_dma_at_offset(uint32_t pair, uint32_t temp)
 {
     return UINT32_C(0x2f000343) | pair << 18 | (temp / 2u) << 13;
 }
 /* movs doutu, ds0[2 PAIR], ds0[2 PAIR + 1], ds1[LAST]: the USE task's three words */
-static inline uint32_t sgx535_pds_task(uint32_t pair, uint32_t last)
+static inline uint32_t sgx_pds_task(uint32_t pair, uint32_t last)
 {
     const uint32_t x = 2u + (last & 1u);
     return UINT32_C(0x07000005) | pair << 18 | (last >> 1) << 13 |
            (UINT32_C(0x10) | x << 2 | x) << 5;
 }
 /* (if0) of that: a vertex program's */
-static inline uint32_t sgx535_pds_vertex_task(uint32_t pair, uint32_t last)
+static inline uint32_t sgx_pds_vertex_task(uint32_t pair, uint32_t last)
 {
-    return sgx535_pds_task(pair, last) & ~(UINT32_C(4) << 24);
+    return sgx_pds_task(pair, last) & ~(UINT32_C(4) << 24);
 }
 #endif

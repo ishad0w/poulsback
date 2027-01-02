@@ -31,7 +31,7 @@ LICENSE_PATHS = (
 # The files of kernel/ besides the sources that the module's directory takes.
 BUILD_FILES = ("Kbuild", "Kconfig")
 # Indirect calls the aggregate follows: the IRQ route's executor handler.
-STACK_CALLBACKS = {"sgx535_engine_irq_route_locked": ("engine_irq",)}
+STACK_CALLBACKS = {"poulsback_engine_irq_route_locked": ("engine_irq",)}
 # Functions that call themselves, with how often at most: hdmi_cycle's refused begin ends the cycle.
 STACK_RECURSION = {"poulsback_hdmi_cycle": 1}
 # Retpoline thunks and static-call trampolines (tracepoints) jump through a pointer: indirect calls.

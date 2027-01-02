@@ -28,31 +28,30 @@ static unsigned long checks;
 struct family {
     enum poulsback_route_class cls;
     enum poulsback_route_op op;
-    struct sgx535_render_key key;
+    struct sgx_render_key key;
     /* Quad pixels at which composites queued back to back break even (measured
      * on the Dell and the LOOX), and the sides of square quads measured on
      * either side of it with the winning route: fb below, the GPU above. */
     unsigned dell, loox, fb_side, gpu_side;
 };
 
-#define KEY(source, mask, source_repeat) {0, source, mask, source_repeat, SGX535_RENDER_NONE, 1, 0}
+#define KEY(source, mask, source_repeat) {0, source, mask, source_repeat, SGX_RENDER_NONE, 1, 0}
 static const struct family sized[] = {
     {POULSBACK_ROUTE_OVER_ARGB, POULSBACK_ROUTE_OVER,
-     KEY(SGX535_RENDER_ARGB, SGX535_RENDER_MASK_NONE, SGX535_RENDER_NONE), 93700, 96900, 288, 320},
+     KEY(SGX_RENDER_ARGB, SGX_RENDER_MASK_NONE, SGX_RENDER_NONE), 93700, 96900, 288, 320},
     {POULSBACK_ROUTE_OVER_SOLID_A8, POULSBACK_ROUTE_OVER,
-     KEY(SGX535_RENDER_SOLID, SGX535_RENDER_MASK_A8, SGX535_RENDER_NONE), 85000, 98700, 288, 320},
+     KEY(SGX_RENDER_SOLID, SGX_RENDER_MASK_A8, SGX_RENDER_NONE), 85000, 98700, 288, 320},
     /* The solid's and the tile's programs (3 and 13 instructions): the cost model's
      * crossovers from their full-screen rates (Dell, LOOX), not swept. */
     {POULSBACK_ROUTE_OVER_SOLID, POULSBACK_ROUTE_OVER,
-     KEY(SGX535_RENDER_SOLID, SGX535_RENDER_MASK_NONE, SGX535_RENDER_NONE), 31300, 31300, 160, 192},
+     KEY(SGX_RENDER_SOLID, SGX_RENDER_MASK_NONE, SGX_RENDER_NONE), 31300, 31300, 160, 192},
     {POULSBACK_ROUTE_OVER_TILE, POULSBACK_ROUTE_OVER,
-     KEY(SGX535_RENDER_ARGB, SGX535_RENDER_MASK_NONE, SGX535_RENDER_NORMAL), 34600, 34600, 170,
-     202},
+     KEY(SGX_RENDER_ARGB, SGX_RENDER_MASK_NONE, SGX_RENDER_NORMAL), 34600, 34600, 170, 202},
     /* A8 Over: GPU 1.11 x / 1.09 x fb at 256 x 256, 0.80 x / 0.79 x at 512 x 512 (Dell) */
     {POULSBACK_ROUTE_BLEND, POULSBACK_ROUTE_OVER,
-     KEY(SGX535_RENDER_A8, SGX535_RENDER_MASK_NONE, SGX535_RENDER_NONE), 107000, 117000, 256, 512},
+     KEY(SGX_RENDER_A8, SGX_RENDER_MASK_NONE, SGX_RENDER_NONE), 107000, 117000, 256, 512},
     {POULSBACK_ROUTE_BLEND, POULSBACK_ROUTE_ATOP,
-     KEY(SGX535_RENDER_ARGB, SGX535_RENDER_MASK_NONE, SGX535_RENDER_NONE), 99000, 104000, 256, 512},
+     KEY(SGX_RENDER_ARGB, SGX_RENDER_MASK_NONE, SGX_RENDER_NONE), 99000, 104000, 256, 512},
 };
 #define SIZED (sizeof(sized) / sizeof(sized[0]))
 
@@ -70,23 +69,23 @@ static const struct {
 /* Measured slower on the GPU at every size up to 512 x 512 on both devices. */
 static const struct family measured_fb[] = {
     {POULSBACK_ROUTE_FB, POULSBACK_ROUTE_SRC,
-     KEY(SGX535_RENDER_ARGB, SGX535_RENDER_MASK_A8, SGX535_RENDER_NONE), 0, 0, 0, 0},
+     KEY(SGX_RENDER_ARGB, SGX_RENDER_MASK_A8, SGX_RENDER_NONE), 0, 0, 0, 0},
     {POULSBACK_ROUTE_FB, POULSBACK_ROUTE_OVER,
-     KEY(SGX535_RENDER_ARGB, SGX535_RENDER_MASK_A8, SGX535_RENDER_NONE), 0, 0, 0, 0},
+     KEY(SGX_RENDER_ARGB, SGX_RENDER_MASK_A8, SGX_RENDER_NONE), 0, 0, 0, 0},
     {POULSBACK_ROUTE_FB, POULSBACK_ROUTE_ADD,
-     KEY(SGX535_RENDER_ARGB, SGX535_RENDER_MASK_NONE, SGX535_RENDER_NONE), 0, 0, 0, 0},
+     KEY(SGX_RENDER_ARGB, SGX_RENDER_MASK_NONE, SGX_RENDER_NONE), 0, 0, 0, 0},
     {POULSBACK_ROUTE_FB, POULSBACK_ROUTE_OVER,
-     KEY(SGX535_RENDER_XRGB, SGX535_RENDER_MASK_A8, SGX535_RENDER_NONE), 0, 0, 0, 0},
+     KEY(SGX_RENDER_XRGB, SGX_RENDER_MASK_A8, SGX_RENDER_NONE), 0, 0, 0, 0},
     {POULSBACK_ROUTE_FB, POULSBACK_ROUTE_SRC,
-     KEY(SGX535_RENDER_ARGB, SGX535_RENDER_MASK_NONE, SGX535_RENDER_NORMAL), 0, 0, 0, 0},
+     KEY(SGX_RENDER_ARGB, SGX_RENDER_MASK_NONE, SGX_RENDER_NORMAL), 0, 0, 0, 0},
     {POULSBACK_ROUTE_FB, POULSBACK_ROUTE_SRC,
-     KEY(SGX535_RENDER_SOLID, SGX535_RENDER_MASK_NONE, SGX535_RENDER_NONE), 0, 0, 0, 0},
+     KEY(SGX_RENDER_SOLID, SGX_RENDER_MASK_NONE, SGX_RENDER_NONE), 0, 0, 0, 0},
     {POULSBACK_ROUTE_FB, POULSBACK_ROUTE_SRC,
-     KEY(SGX535_RENDER_A8, SGX535_RENDER_MASK_NONE, SGX535_RENDER_NONE), 0, 0, 0, 0},
+     KEY(SGX_RENDER_A8, SGX_RENDER_MASK_NONE, SGX_RENDER_NONE), 0, 0, 0, 0},
     {POULSBACK_ROUTE_FB, POULSBACK_ROUTE_SRC,
-     KEY(SGX535_RENDER_XBGR, SGX535_RENDER_MASK_NONE, SGX535_RENDER_NONE), 0, 0, 0, 0},
+     KEY(SGX_RENDER_XBGR, SGX_RENDER_MASK_NONE, SGX_RENDER_NONE), 0, 0, 0, 0},
     {POULSBACK_ROUTE_FB, POULSBACK_ROUTE_OVER,
-     KEY(SGX535_RENDER_ARGB, SGX535_RENDER_MASK_ARGB, SGX535_RENDER_NONE), 0, 0, 0, 0},
+     KEY(SGX_RENDER_ARGB, SGX_RENDER_MASK_ARGB, SGX_RENDER_NONE), 0, 0, 0, 0},
 };
 #define MEASURED_FB (sizeof(measured_fb) / sizeof(measured_fb[0]))
 
@@ -123,13 +122,13 @@ static unsigned flip(enum poulsback_route_class cls)
 
 /* The class a key must have: from the two lists above, else unmeasured. */
 static enum poulsback_route_class expected(enum poulsback_route_op op,
-                                           const struct sgx535_render_key *key)
+                                           const struct sgx_render_key *key)
 {
     for (unsigned f = 0; f < SIZED + MEASURED_FB; f++) {
         const struct family *fam = f < SIZED ? &sized[f] : &measured_fb[f - SIZED];
         if (fam->op == op && fam->key.source == key->source && fam->key.mask == key->mask &&
-            fam->key.source_repeat == key->source_repeat &&
-            key->mask_repeat == SGX535_RENDER_NONE && key->target_opaque)
+            fam->key.source_repeat == key->source_repeat && key->mask_repeat == SGX_RENDER_NONE &&
+            key->target_opaque)
             return fam->cls;
     }
     return POULSBACK_ROUTE_UNMEASURED;
@@ -139,7 +138,7 @@ static void classes(void)
 {
     for (unsigned f = 0; f < SIZED + MEASURED_FB; f++) {
         const struct family *fam = f < SIZED ? &sized[f] : &measured_fb[f - SIZED];
-        struct sgx535_render_key key = fam->key;
+        struct sgx_render_key key = fam->key;
         CHECK(poulsback_route_class_of(fam->op, false, &key) == fam->cls);
         /* The same key under another operator is another family. */
         CHECK(poulsback_route_class_of(POULSBACK_ROUTE_OTHER, false, &key) ==
@@ -149,7 +148,7 @@ static void classes(void)
         CHECK(poulsback_route_class_of(fam->op, false, &key) == POULSBACK_ROUTE_UNMEASURED);
         /* A repeating mask was not measured. */
         key = fam->key;
-        key.mask_repeat = SGX535_RENDER_NORMAL;
+        key.mask_repeat = SGX_RENDER_NORMAL;
         CHECK(poulsback_route_class_of(fam->op, false, &key) == POULSBACK_ROUTE_UNMEASURED);
         /* An opaque solid without a mask is pixman's fill, which no GPU job beats; under a
          * mask it still reads the target, and an opaque ARGB source cannot be told. */
@@ -159,18 +158,18 @@ static void classes(void)
     /* Every key of every operator: a sized class, a measured-fb family or unmeasured, as listed. */
     unsigned found[POULSBACK_ROUTE_CLASSES] = {0};
     for (unsigned op = POULSBACK_ROUTE_OTHER; op <= POULSBACK_ROUTE_ADD; op++)
-        for (unsigned source = SGX535_RENDER_ARGB; source <= SGX535_RENDER_XBGR; source++)
-            for (unsigned mask = SGX535_RENDER_MASK_NONE; mask <= SGX535_RENDER_MASK_XRGB; mask++)
-                for (unsigned sr = SGX535_RENDER_NONE; sr <= SGX535_RENDER_PAD; sr++)
-                    for (unsigned mr = SGX535_RENDER_NONE; mr <= SGX535_RENDER_PAD; mr++)
+        for (unsigned source = SGX_RENDER_ARGB; source <= SGX_RENDER_XBGR; source++)
+            for (unsigned mask = SGX_RENDER_MASK_NONE; mask <= SGX_RENDER_MASK_XRGB; mask++)
+                for (unsigned sr = SGX_RENDER_NONE; sr <= SGX_RENDER_PAD; sr++)
+                    for (unsigned mr = SGX_RENDER_NONE; mr <= SGX_RENDER_PAD; mr++)
                         for (unsigned opaque = 0; opaque < 2; opaque++) {
-                            const struct sgx535_render_key key = {SGX535_RENDER_SRC,
-                                                                  (uint8_t)source,
-                                                                  (uint8_t)mask,
-                                                                  (uint8_t)sr,
-                                                                  (uint8_t)mr,
-                                                                  (uint8_t)opaque,
-                                                                  0};
+                            const struct sgx_render_key key = {SGX_RENDER_SRC,
+                                                               (uint8_t)source,
+                                                               (uint8_t)mask,
+                                                               (uint8_t)sr,
+                                                               (uint8_t)mr,
+                                                               (uint8_t)opaque,
+                                                               0};
                             const enum poulsback_route_class cls =
                                 poulsback_route_class_of((enum poulsback_route_op)op, false, &key);
                             CHECK(cls == expected((enum poulsback_route_op)op, &key));

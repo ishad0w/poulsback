@@ -540,8 +540,8 @@ static void view(struct poulsback_context *c, bool known)
     vs.position_input = known ? 0 : -1;
     for (uint32_t k = 0; k < 20; k++)
         vs.position_matrix[k / 5][k % 5] =
-            k % 5 < 4 ? (struct sgx535_vertex_constant){SGX535_VERTEX_WORD, k / 5 * 4 + k % 5}
-                      : (struct sgx535_vertex_constant){SGX535_VERTEX_LITERAL, 0};
+            k % 5 < 4 ? (struct sgx_vertex_constant){SGX_VERTEX_WORD, k / 5 * 4 + k % 5}
+                      : (struct sgx_vertex_constant){SGX_VERTEX_LITERAL, 0};
     vertex.u.vs.gpu = &vs;
     c->bound[VS] = &vertex;
     c->constant[0].data = (void *)matrix;

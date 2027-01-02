@@ -105,7 +105,7 @@ static void spy_draw(struct pipe_context *p, const struct pipe_draw_info *info, 
         CHECK(e->vertex_buffer_index < c->vb_count);
         /* the vertex program unpacks the halves; Mesa converts nothing */
         CHECK(ve->u.ve.components[i] ==
-              (expected[i].components | (expected[i].type == GL_FLOAT ? 0u : SGX535_VERTEX_HALF)));
+              (expected[i].components | (expected[i].type == GL_FLOAT ? 0u : SGX_VERTEX_HALF)));
         CHECK(vb->is_user_buffer ||
               !poulsback_resource_buffer_borrow(vb->buffer.resource, &data, &bytes));
         for (unsigned corner = 0; corner < corners; corner++) {

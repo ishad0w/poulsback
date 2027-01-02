@@ -20,7 +20,7 @@ static unsigned checks, failures;
 /* Whether SGX535 takes the word and whether SGX545 does. */
 static const struct {
     const char *name;
-    sgx535_u32 low, high, allowed[2];
+    poulsback_u32 low, high, allowed[2];
 } words[] = {
     {"zero word", 0, 0, {1, 1}},
     {"nop.end", 0, 0xf8040140, {1, 1}},
@@ -156,7 +156,7 @@ static const struct {
 
 /* A relative branch of SGX545: from instruction FIRST of an object of TOTAL. */
 static const struct {
-    sgx535_u32 first, total, low, allowed;
+    poulsback_u32 first, total, low, allowed;
 } branches[] = {
     {0, 0x10000, 0, 1},            /* to itself */
     {8, 0x10000, 0x3fff8, 1},      /* back to the first */
@@ -178,14 +178,14 @@ static const struct poulsback_code_rules *const cores[2] = {&poulsback_code_sgx5
 
 int main(void)
 {
-    sgx535_u32 program[64] = {0}, i, core, at;
+    poulsback_u32 program[64] = {0}, i, core, at;
 
     for (core = 0; core < 2; core++) {
         const struct poulsback_code_rules *const rules = cores[core];
 
         for (i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
-            const sgx535_u32 one[2] = {words[i].low, words[i].high};
-            const sgx535_u32 swapped[2] = {~words[i].low, words[i].high};
+            const poulsback_u32 one[2] = {words[i].low, words[i].high};
+            const poulsback_u32 swapped[2] = {~words[i].low, words[i].high};
 
             if (poulsback_code_check(rules, one, 1, 0, 512) != words[i].allowed[core])
                 fprintf(stderr, "%s, core %u\n", words[i].name, core);
@@ -207,7 +207,7 @@ int main(void)
             program[at] = 0;
     }
     for (i = 0; i < sizeof(branches) / sizeof(branches[0]); i++) {
-        const sgx535_u32 br[4] = {0, 0, branches[i].low, 0xf8000040};
+        const poulsback_u32 br[4] = {0, 0, branches[i].low, 0xf8000040};
 
         CHECK(poulsback_code_check(&poulsback_code_sgx545, br + 2, 1, branches[i].first,
                                    branches[i].total) == branches[i].allowed);

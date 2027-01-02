@@ -24,7 +24,7 @@ struct poulsback_fragment;
 struct poulsback_fragment *poulsback_fragment_create(enum sgx_use_core core,
                                                      const struct nir_shader *nir,
                                                      const char **refusal);
-/* The same with RESERVED constant words left free (sgx535_fs_from_nir_reserved). */
+/* The same with RESERVED constant words left free (sgx_fs_from_nir_reserved). */
 struct poulsback_fragment *poulsback_fragment_create_reserved(enum sgx_use_core core,
                                                               const struct nir_shader *nir,
                                                               uint32_t reserved,
@@ -57,9 +57,9 @@ bool poulsback_fragment_reads_point_coord(const struct poulsback_fragment *f);
 /* Of the last poulsback_fragment_draw's program; 0 without a loop. */
 uint32_t poulsback_fragment_loop_instructions(const struct poulsback_fragment *f);
 /* Of the last poulsback_fragment_draw; NULL without a loop. */
-const struct sgx535_loop_draw *poulsback_fragment_loops(const struct poulsback_fragment *f);
+const struct sgx_loop_draw *poulsback_fragment_loops(const struct poulsback_fragment *f);
 /* Whether the last poulsback_fragment_draw's program takes a read's gradients inside an if or a
- * loop, for a level or a filter that USE makes. sgx535_fs_program.level_in_flow names the reads that
+ * loop, for a level or a filter that USE makes. sgx_fs_program.level_in_flow names the reads that
  * this leaves out. */
 bool poulsback_fragment_level_in_flow(const struct poulsback_fragment *f);
 /* Whether the program has a loop, whatever variant draws it. */
@@ -70,13 +70,13 @@ const char *poulsback_fragment_name(const struct poulsback_fragment *f);
 bool poulsback_fragment_unrolled(const struct poulsback_fragment *f);
 /* In the order the vertex program outputs them; their count. */
 uint32_t poulsback_fragment_tcs(const struct poulsback_fragment *f,
-                                struct sgx535_vertex_tc tc[SGX535_VERTEX_TCS]);
+                                struct sgx_vertex_tc tc[SGX_VERTEX_TCS]);
 /* The dwords that key the variants of F, made of NIR. */
 uint32_t poulsback_fragment_folds(const struct poulsback_fragment *f, const struct nir_shader *nir,
-                                  struct sgx535_fs_fold out[SGX535_FS_FOLDS]);
+                                  struct sgx_fs_fold out[SGX_FS_FOLDS]);
 uint32_t poulsback_fragment_samplers(const struct poulsback_fragment *f);
 /* The object that counts for the last draw, before it, where the core's counters leave its program
- * out (sgx535_isp_counting). false: there is none. */
+ * out (sgx545_isp_counting). false: there is none. */
 bool poulsback_fragment_count(const struct poulsback_fragment *f,
                               struct poulsback_frame_fragment *out);
 /* Whether the last draw's body packs COL0 under a chained colour word
@@ -117,53 +117,53 @@ bool poulsback_fragment_unit_coordinate(const struct poulsback_fragment *f, unsi
  * reads unscaled. */
 uint32_t poulsback_fragment_twin_candidates(const struct poulsback_fragment *f);
 /* F's variant whose units of each nonzero GROUP, which share one coordinate, read a TC slot of
- * their own that the vertex program fills (SGX535_VERTEX_TWIN) and scales. NULL: a unit without
+ * their own that the vertex program fills (SGX_VERTEX_TWIN) and scales. NULL: a unit without
  * such a coordinate, a program with derivatives, no slot or iteration left, or no memory. */
 struct poulsback_fragment *
 poulsback_fragment_create_twins(const struct poulsback_fragment *f,
-                                const uint8_t group[SGX535_FS_MAX_SAMPLERS]);
+                                const uint8_t group[SGX_FS_MAX_SAMPLERS]);
 /* Whether the vertex program scales TC slot SLOT's s and t by uniform dwords SCALE. */
 bool poulsback_fragment_slot_scale(const struct poulsback_fragment *f, uint32_t slot,
                                    uint16_t scale[2]);
 /* A unit a draw samples. */
 struct poulsback_fragment_texture {
-    struct sgx535_fs_sampler form;
+    struct sgx_fs_sampler form;
     struct sgx_texture_words words;
     uint32_t lod[4]; /* F32: LOD bias, MIN_LOD, MAX_LOD, bias limit */
     struct sgx_texture_words lod_words;
-    /* the whole levels by which MIN_LOD moved the words (sgx535_texture_rebase) */
+    /* the whole levels by which MIN_LOD moved the words (sgx_texture_rebase) */
     uint8_t lod_rebase;
     /* the eighths by which the words' bias is less than the sampler's, as a resampled copy's levels
      * are larger than the texture's: right for gradients, not for a read at a LOD */
     uint8_t lod_copy;
-    uint8_t rows_bias;    /* the eighths that sgx535_texture_rows_bias took off their LOD bias */
+    uint8_t rows_bias;    /* the eighths that sgx_texture_rows_bias took off their LOD bias */
     uint32_t plane_bytes; /* a float texture's step from plane to plane, else 0 */
     uint32_t border[4];   /* the border colour per GL component, F32 */
     uint32_t width, height, depth;
     uint32_t stored_size[3];
     uint32_t handle;
-    /* a vertex unit's: min NEAREST_MIPMAP_*, mag LINEAR (sgx535_vertex_sampler.lod_cutoff) */
+    /* a vertex unit's: min NEAREST_MIPMAP_*, mag LINEAR (sgx_vertex_sampler.lod_cutoff) */
     uint8_t lod_cutoff;
-    /* a vertex unit's target (enum sgx535_vertex_target), and whether USE takes GL's lambda
-     * (sgx535_vertex_sampler.lod): the words then carry no bias or minimum LOD */
+    /* a vertex unit's target (enum sgx_vertex_target), and whether USE takes GL's lambda
+     * (sgx_vertex_sampler.lod): the words then carry no bias or minimum LOD */
     uint8_t vertex_target, lod_use;
-    /* a vertex unit whose levels USE decodes and filters (sgx535_vertex_sampler.levels), each
+    /* a vertex unit whose levels USE decodes and filters (sgx_vertex_sampler.levels), each
      * through its own nearest words; the mip filter: 1 NEAREST, 2 LINEAR, 0 none */
     uint8_t vertex_levels, vertex_mip, vertex_min_linear, vertex_mag_linear;
-    /* whatever a read's LOD, its texel is level 0's through one filter (sgx535_fs_key.level0) */
+    /* whatever a read's LOD, its texel is level 0's through one filter (sgx_fs_key.level0) */
     bool level0;
     /* From here on a form with levels of its own alone has contents
      * (poulsback_fragment_texture_bytes): each level's words, a stride one's by plane, and size */
-    struct sgx_texture_words level_words[SGX535_FS_MAX_STRIDE_LEVELS][4];
-    uint32_t level_size[SGX535_FS_MAX_STRIDE_LEVELS][2];
+    struct sgx_texture_words level_words[SGX_FS_MAX_STRIDE_LEVELS][4];
+    uint32_t level_size[SGX_FS_MAX_STRIDE_LEVELS][2];
     /* a padded cube's levels, and a vertex POT_BASE read's: F32 logical size, F32 2 / stored size
      */
-    uint32_t cube_scale[SGX535_FS_MAX_CUBE_LEVELS][2];
+    uint32_t cube_scale[SGX_FS_MAX_CUBE_LEVELS][2];
 };
 /* The bytes of T that have contents: what a copy takes and a compare may look at. */
 static inline size_t poulsback_fragment_texture_bytes(const struct poulsback_fragment_texture *t)
 {
-    const struct sgx535_fs_sampler *f = &t->form;
+    const struct sgx_fs_sampler *f = &t->form;
     return f->stride_levels | f->volume_levels | f->depth_levels | f->padded_levels
                ? sizeof(*t)
                : offsetof(struct poulsback_fragment_texture, level_words);
@@ -186,12 +186,12 @@ struct poulsback_fragment_state {
     uint64_t pixels, band_pixels;
     uint64_t vertex_loops; /* the whole draw's charge for the vertex program's loops */
     bool second_face;      /* of a pair: its loops keep the first one's cap */
-    struct sgx535_isp_state isp;
-    struct sgx535_fs_epilogue_key key;
+    struct sgx_isp_state isp;
+    struct sgx_fs_epilogue_key key;
     bool swap_rb; /* the target's tile holds R and B exchanged (poulsback_scene_color_swap_rb) */
     uint32_t blend_color; /* B8G8R8A8, R and B exchanged with swap_rb */
-    struct sgx535_fs_feedback feedback;
-    const struct poulsback_fragment_texture *texture[SGX535_FS_MAX_SAMPLERS];
+    struct sgx_fs_feedback feedback;
+    const struct poulsback_fragment_texture *texture[SGX_FS_MAX_SAMPLERS];
     /* the draw's viewport as the MTE's words (Tx, Sx, Ty, Sy, Tz, Sz), NULL:
      * the window's */
     const uint32_t *viewport;
@@ -221,10 +221,10 @@ bool poulsback_fragment_state(const struct pipe_rasterizer_state *rs,
                               const struct pipe_framebuffer_state *fb, bool flat,
                               struct poulsback_fragment_state *s);
 bool poulsback_fragment_offset_supported(const struct pipe_rasterizer_state *r);
-bool poulsback_fragment_writes_stencil(const struct sgx535_isp_state *s);
+bool poulsback_fragment_writes_stencil(const struct sgx_isp_state *s);
 /* Whether both faces take one stencil reference, value mask and write mask: the single set
  * a visibility test feeds back. */
-bool poulsback_fragment_one_reference(const struct sgx535_isp_state *s);
+bool poulsback_fragment_one_reference(const struct sgx_isp_state *s);
 /* The refusal of a draw that needs two such sets and has a program that decides on its pixel. */
 extern const char poulsback_two_references[];
 /* Gives both faces the stencil state of one: the draw then is that of a state without two-sided
@@ -257,7 +257,7 @@ poulsback_fragment_draw(struct poulsback_fragment *f, const struct poulsback_fra
 /* A copy of a draw's pixel state, whose texture words alone may change. */
 struct poulsback_fragment_kept {
     struct poulsback_frame_fragment frame; /* its CONSTANTS are SA */
-    uint32_t sa[SGX535_FS_MAX_CONSTANTS];
+    uint32_t sa[SGX_FS_MAX_CONSTANTS];
     uint32_t units, level0_units;
     uint8_t unit[POULSBACK_FRAME_FRAGMENT_ITERATIONS]; /* of the iterations in TEXTURE_MASK */
     bool chained;

@@ -156,7 +156,7 @@ void *poulsback_scene_empty_page(struct poulsback_scene *scene, u32 box, u32 off
 struct poulsback_scene *poulsback_scene_create(struct poulsback_vm *vm,
 					       const struct poulsback_gpu_programs *programs)
 {
-	struct sgx535_engine121_scene sizes;
+	struct sgx_engine_scene sizes;
 	struct poulsback_scene *scene;
 	u32 i, count, empty = programs->raster_only_regions ? SCENE_EMPTY_BYTES : 0;
 	int ret;
@@ -169,7 +169,7 @@ struct poulsback_scene *poulsback_scene_create(struct poulsback_vm *vm,
 	scene->vm = poulsback_vm_get(vm);
 	/* the scene, the raster-only region area where one is read, then the DPM state table's page */
 	scene->empty_offset =
-		(u32)DIV_ROUND_UP(sgx535_engine121_scene_bytes(&sizes, 2), PAGE_SIZE) * PAGE_SIZE;
+		(u32)DIV_ROUND_UP(sgx_engine_scene_bytes(&sizes, 2), PAGE_SIZE) * PAGE_SIZE;
 	scene->empty_end = scene->empty_offset;
 	count = (u32)DIV_ROUND_UP(scene->empty_offset + empty, PAGE_SIZE) + 1;
 	ret = poulsback_bo_charge((u64)count * PAGE_SIZE);

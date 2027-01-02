@@ -157,7 +157,7 @@ struct bound {
 static struct bound bind_draw(struct poulsback_context *c)
 {
     struct pipe_draw_info info = {.mode = MESA_PRIM_TRIANGLES};
-    struct poulsback_fragment_texture textures[SGX535_FS_MAX_SAMPLERS];
+    struct poulsback_fragment_texture textures[SGX_FS_MAX_SAMPLERS];
     const struct poulsback_frame_fragment *f;
     const char *refusal = NULL;
     uint8_t wants = 0;

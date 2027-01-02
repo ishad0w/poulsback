@@ -276,7 +276,7 @@ static inline int poulsback_mk_packer_ext(struct poulsback_mk_packer *p, poulsba
 }
 
 static inline int poulsback_mk_packer_append(struct poulsback_mk_packer *p,
-					     const struct sgx535_engine121_action *src,
+					     const struct sgx_engine_action *src,
 					     unsigned int count)
 {
 	unsigned int i;
@@ -285,36 +285,35 @@ static inline int poulsback_mk_packer_append(struct poulsback_mk_packer *p,
 		int ret;
 
 		switch (src[i].kind) {
-		case SGX535_ENGINE121_WRITE:
+		case SGX_ENGINE_WRITE:
 			/* never a bare write: the task that makes it runs from that cache, and USE_INV reads
 			 * the register back itself */
 			if (src[i].offset == REG_USE_CACHE && src[i].value == 1U) {
 				ret = poulsback_mk_packer_ext(p, POULSBACK_MK_PKT_OP_USE_INV,
 							      REG_USE_CACHE, 1U, 0U);
-				i += i + 1U < count &&
-				     src[i + 1U].kind == SGX535_ENGINE121_READBACK &&
+				i += i + 1U < count && src[i + 1U].kind == SGX_ENGINE_READBACK &&
 				     src[i + 1U].offset == REG_USE_CACHE;
 			} else {
 				ret = poulsback_mk_packer_write(p, src[i].offset, src[i].value, 0);
 			}
 			break;
-		case SGX535_ENGINE121_READBACK:
+		case SGX_ENGINE_READBACK:
 			ret = poulsback_mk_packer_ext(p, POULSBACK_MK_PKT_OP_READ, src[i].offset,
 						      0U, 0U);
 			break;
-		case SGX535_ENGINE121_WAIT_SET:
+		case SGX_ENGINE_WAIT_SET:
 			ret = poulsback_mk_packer_ext(p, POULSBACK_MK_PKT_OP_WAIT_EQ, src[i].offset,
 						      src[i].mask, src[i].mask);
 			break;
-		case SGX535_ENGINE121_WAIT_CLEAR:
+		case SGX_ENGINE_WAIT_CLEAR:
 			ret = poulsback_mk_packer_ext(p, POULSBACK_MK_PKT_OP_WAIT_EQ, src[i].offset,
 						      src[i].mask, 0U);
 			break;
-		case SGX535_SPM_SET_BITS:
+		case SGX_SPM_SET_BITS:
 			ret = poulsback_mk_packer_ext(p, POULSBACK_MK_PKT_OP_SET_BITS,
 						      src[i].offset, src[i].value, 0U);
 			break;
-		case SGX535_SPM_CLEAR_BITS:
+		case SGX_SPM_CLEAR_BITS:
 			ret = poulsback_mk_packer_ext(p, POULSBACK_MK_PKT_OP_CLEAR_BITS,
 						      src[i].offset, ~src[i].value, 0U);
 			break;
@@ -334,7 +333,7 @@ static inline int poulsback_mk_packer_append(struct poulsback_mk_packer *p,
  * with no TA running (engine_raster_begin_locked) and a split scene's render whose steps it runs. */
 static inline int poulsback_mk_packer_ta_finish(struct poulsback_mk_packer *p,
 						const struct poulsback_mk_image *image,
-						const struct sgx535_engine121_action *ta_tail,
+						const struct sgx_engine_action *ta_tail,
 						unsigned int tail_count)
 {
 	if (!tail_count)
@@ -351,7 +350,7 @@ static inline int poulsback_mk_packer_ta_finish(struct poulsback_mk_packer *p,
 
 /* BEGIN: what the core needs before a raster with no TA beside it. */
 static inline int poulsback_mk_packer_r3d_begin(struct poulsback_mk_packer *p,
-						const struct sgx535_engine121_action *begin,
+						const struct sgx_engine_action *begin,
 						unsigned int begin_count,
 						poulsback_mk_u32 query_mask,
 						poulsback_mk_u32 *out_dpm_word_idx)
@@ -371,7 +370,7 @@ static inline int poulsback_mk_packer_r3d_begin(struct poulsback_mk_packer *p,
 
 static inline int poulsback_mk_packer_r3d_finish(struct poulsback_mk_packer *p,
 						 const struct poulsback_mk_image *image,
-						 const struct sgx535_engine121_action *raster_tail,
+						 const struct sgx_engine_action *raster_tail,
 						 unsigned int tail_count)
 {
 	return (poulsback_mk_packer_append(p, raster_tail, tail_count) ||

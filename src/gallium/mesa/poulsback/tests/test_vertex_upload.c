@@ -943,7 +943,7 @@ static void shadow_kind_race(struct pipe_screen *screen, struct poulsback_resour
 {
     struct poulsback_ws_image image = {.ws = d->ws, .refs = 1, .gpu_refs = 1}, other = image;
     struct poulsback_ws_image *out = NULL;
-    struct sgx535_texture_layout layout;
+    struct sgx_texture_layout layout;
     struct poulsback_resource *r = resource_alloc();
     uint64_t gen = 0;
     CHECK(r);

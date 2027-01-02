@@ -335,7 +335,7 @@ int main(void)
     /* An operation of every advertised unit and a target load in each attempt: its capture holds
      * them all, a frame one hold short of them has no room, and the ended frame has. */
     struct poulsback_texture_capture whole = {0};
-    const unsigned units = POULSBACK_FRAME_FRAGMENT_TEXTURES + SGX535_VERTEX_SAMPLERS + 2u;
+    const unsigned units = POULSBACK_FRAME_FRAGMENT_TEXTURES + SGX_VERTEX_SAMPLERS + 2u;
     frame(&c, POULSBACK_CONTEXT_FRAME_TEXTURES - units + 1u, 0);
     for (unsigned i = TEXTURES - units; i < TEXTURES; i++)
         CHECK(capture_hold(&whole, &resource[i], image(i), NULL, false, 0));

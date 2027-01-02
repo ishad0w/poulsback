@@ -21,7 +21,7 @@ struct poulsback_slice {
     struct poulsback_texture_capture capture;
     struct poulsback_fragment_texture texture[2]; /* the canonical mip, the staging slice */
     struct poulsback_fragment *load, *preserve, *replace;
-    struct sgx535_vertex_code vertex;
+    struct sgx_vertex_code vertex;
     struct poulsback_frame_gpu_program program;
     struct poulsback_ws_copy_view destination, source; /* the mip's bytes, the scratch's */
     unsigned level, layer;
@@ -74,7 +74,7 @@ static int band_draws(struct poulsback_context *c, struct poulsback_slice *s, un
     for (unsigned i = 0; i < 2; i++) {
         const struct poulsback_fragment_state state = {
             .height = s->source.height - b * s->band_rows,
-            .key = {.target = SGX535_FS_TARGET_B8G8R8A8, .colormask = 15},
+            .key = {.target = SGX_FS_TARGET_B8G8R8A8, .colormask = 15},
             .isp = {.front_ccw = 1, .colormask = 15},
             .feedback = {.depth_func = 7, .stencil_func = 7, .back_func = 7, .alpha_func = 7},
             .texture = {&s->texture[i]}};
@@ -156,7 +156,7 @@ static int raw_programs(struct poulsback_context *c, struct poulsback_slice *s, 
                                                  s->layer, false);
     if (!e && (!s->load || !s->preserve || !s->replace))
         e = -ENOMEM;
-    if (!e && sgx535_vertex_passthrough(c->core, 4, &s->vertex) != SGX535_VERTEX_OK)
+    if (!e && sgx_vertex_passthrough(c->core, 4, &s->vertex) != SGX_VERTEX_OK)
         e = -EINVAL;
     s->program =
         (struct poulsback_frame_gpu_program){.id = (UINT64_C(3) << 62) | (uintptr_t)s,
@@ -170,7 +170,7 @@ static int raw_programs(struct poulsback_context *c, struct poulsback_slice *s, 
 int poulsback_context_slice_prepare(struct poulsback_context *c)
 {
     struct pipe_resource *r = c->fb.cbufs[0].texture;
-    struct sgx535_texture_layout layout;
+    struct sgx_texture_layout layout;
     int e;
     if (c->slice) {
         if (c->slice->canonical != r)

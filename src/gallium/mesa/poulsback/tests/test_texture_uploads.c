@@ -157,7 +157,7 @@ static void upload(const struct chain *k, unsigned step, bool buffer)
 static uint32_t *copy_words(struct pipe_resource *r, bool container, uint32_t colour,
                             uint32_t *bytes)
 {
-    struct sgx535_texture_layout l;
+    struct sgx_texture_layout l;
     struct poulsback_ws_image *image = NULL;
     void *map = NULL;
     uint64_t size = 0;

@@ -196,16 +196,16 @@ void poulsback_sgx_events(struct drm_device *dev, bool on)
 void poulsback_sgx_service(struct drm_device *dev)
 {
 	void __iomem *regs = sgx_regs(dev);
-	unsigned long flags = sgx535_engine_irq_lock();
+	unsigned long flags = poulsback_engine_irq_lock();
 	u32 status1 = readl(regs + REG_EVENT_STATUS), status2 = readl(regs + REG_EVENT_STATUS2);
 
-	if (!sgx535_engine_irq_route_locked(dev, status1, status2)) {
-		sgx535_engine_irq_capture_locked(dev, status1, status2);
+	if (!poulsback_engine_irq_route_locked(dev, status1, status2)) {
+		poulsback_engine_irq_capture_locked(dev, status1, status2);
 		if (status2 & poulsback_sgx_gpu(dev)->events2)
 			drm_err(dev, "SGX MMU fault without an engine: status %08x at %08x\n",
 				readl(regs + REG_BIF_INT_STAT), readl(regs + REG_BIF_FAULT));
 		writel(status1, regs + REG_HOST_CLEAR);
 		sgx_post(regs, status2, REG_HOST_CLEAR2);
 	}
-	sgx535_engine_irq_unlock(flags);
+	poulsback_engine_irq_unlock(flags);
 }

@@ -207,7 +207,7 @@ static struct poulsback_vertex_shader *edge_flag_program(unsigned edge)
 static void check_objects(struct pipe_rasterizer_state *r, unsigned front, unsigned back,
                           uint8_t object, uint8_t width, uint8_t back_object, uint8_t back_width)
 {
-    struct sgx535_isp_state isp;
+    struct sgx_isp_state isp;
     memset(&isp, 0xa5, sizeof(isp));
     r->fill_front = front, r->fill_back = back;
     polygon_mode_isp(r, &isp);
@@ -273,12 +273,12 @@ int main(void)
         CHECK(draw_supported(c, MESA_PRIM_LINES) && !c->refusal);
         CHECK(draw_supported(c, MESA_PRIM_TRIANGLES) && !c->refusal);
         CHECK(polygon_pair(c, MESA_PRIM_TRIANGLES));
-        struct sgx535_isp_state front = {0}, back = {0};
+        struct sgx_isp_state front = {0}, back = {0};
         polygon_pair_isp(r, PIPE_FACE_FRONT, &front);
         polygon_pair_isp(r, PIPE_FACE_BACK, &back);
         CHECK(front.offset && !back.offset && !front.back_own && !back.back_own);
-        CHECK(front.object == (kind ? SGX535_ISP_POINTTRI : SGX535_ISP_LINETRI));
-        CHECK(back.object == SGX535_ISP_TRIANGLES);
+        CHECK(front.object == (kind ? SGX_ISP_POINTTRI : SGX_ISP_LINETRI));
+        CHECK(back.object == SGX_ISP_TRIANGLES);
         r->fill_front = FILL;
         r->fill_back = face_mode;
         c->refusal = NULL;
@@ -296,9 +296,9 @@ int main(void)
             polygon_pair_isp(r, PIPE_FACE_FRONT, &front);
             polygon_pair_isp(r, PIPE_FACE_BACK, &back);
             CHECK(front.offset && back.offset && !front.back_own && !back.back_own);
-            const uint8_t outline = kind ? SGX535_ISP_POINTTRI : SGX535_ISP_LINETRI;
-            CHECK(front.object == (filled ? SGX535_ISP_TRIANGLES : outline) &&
-                  back.object == (filled ? outline : SGX535_ISP_TRIANGLES));
+            const uint8_t outline = kind ? SGX_ISP_POINTTRI : SGX_ISP_LINETRI;
+            CHECK(front.object == (filled ? SGX_ISP_TRIANGLES : outline) &&
+                  back.object == (filled ? outline : SGX_ISP_TRIANGLES));
         }
         r->offset_clamp = 1;
         c->refusal = NULL;
@@ -333,13 +333,13 @@ int main(void)
         r->offset_line = !kind;
         r->offset_point = kind;
         r->offset_units = -1.0f;
-        struct sgx535_isp_state isp = {.offset = 0, .offset_units = 0};
+        struct sgx_isp_state isp = {.offset = 0, .offset_units = 0};
         polygon_mode_isp(r, &isp);
-        CHECK(isp.object == (kind ? SGX535_ISP_POINTTRI : SGX535_ISP_LINETRI));
+        CHECK(isp.object == (kind ? SGX_ISP_POINTTRI : SGX_ISP_LINETRI));
         polygon_offset_isp(r, MESA_PRIM_TRIANGLES, &isp);
         CHECK(isp.offset && isp.offset_units == -1.0f);
-        struct sgx535_isp_words words;
-        CHECK(sgx535_isp_words(SGX_USE_SGX535, &isp, &words));
+        struct sgx_isp_words words;
+        CHECK(sgx_isp_words(SGX_USE_SGX535, &isp, &words));
         CHECK(((words.ispa >> 15) & 15u) == isp.object);
         CHECK((words.ispb & (31u << 15)) == (31u << 15));
         r->offset_clamp = 1.0f;
@@ -463,10 +463,10 @@ int main(void)
                     const enum mesa_prim mode = cull_modes[m];
                     c->refusal = NULL;
                     CHECK(draw_supported(c, mode) && !c->refusal);
-                    struct sgx535_isp_state isp = {.front_ccw = !cw, .colormask = 15};
-                    struct sgx535_isp_words words;
+                    struct sgx_isp_state isp = {.front_ccw = !cw, .colormask = 15};
+                    struct sgx_isp_words words;
                     polygon_mode_isp(r, &isp);
-                    CHECK(sgx535_isp_words(SGX_USE_SGX535, &isp, &words));
+                    CHECK(sgx_isp_words(SGX_USE_SGX535, &isp, &words));
                     CHECK(words.ispa == (point ? 0x31d30200u : 0x01d28200u));
                     CHECK(!words.two_sided);
                     CHECK(mte_cull(r->cull_face, r->front_ccw) ==
@@ -499,10 +499,10 @@ int main(void)
                             const struct poulsback_fragment_state *packed =
                                 poulsback_context_fragment_state(c, false);
                             CHECK(packed);
-                            struct sgx535_isp_state zs = packed->isp;
-                            struct sgx535_isp_words zw;
+                            struct sgx_isp_state zs = packed->isp;
+                            struct sgx_isp_words zw;
                             polygon_mode_isp(r, &zs);
-                            CHECK(sgx535_isp_words(SGX_USE_SGX535, &zs, &zw));
+                            CHECK(sgx_isp_words(SGX_USE_SGX535, &zs, &zw));
                             CHECK(zw.has_ispc == (sides > 0) && zw.two_sided == (sides == 2));
                             CHECK((zw.ispa & 0xf0078000u) == (words.ispa & 0xf0078000u));
                             if (sides == 2) {
@@ -610,10 +610,10 @@ int main(void)
                 enum mesa_prim prim = quad ? MESA_PRIM_QUADS : MESA_PRIM_TRIANGLES;
                 c->refusal = NULL;
                 CHECK(draw_supported(c, prim) && !c->refusal);
-                struct sgx535_isp_state isp = {.front_ccw = true, .colormask = 15};
-                struct sgx535_isp_words words;
+                struct sgx_isp_state isp = {.front_ccw = true, .colormask = 15};
+                struct sgx_isp_words words;
                 polygon_mode_isp(r, &isp);
-                CHECK(sgx535_isp_words(SGX_USE_SGX535, &isp, &words) && words.two_sided);
+                CHECK(sgx_isp_words(SGX_USE_SGX535, &isp, &words) && words.two_sided);
                 CHECK(words.ispa == mixes[i].ispa && words.bf_ispa == mixes[i].bf_ispa &&
                       words.ispb == 0xf0u && words.bf_ispb == 0xf0u &&
                       words.bf_ispc == 0x0e000000u);
@@ -716,27 +716,27 @@ int main(void)
      * the faces differ */
     *r = plain;
     r->line_width = 3, r->point_size = 4;
-    check_objects(r, LINE, LINE, SGX535_ISP_LINETRI, 2, 0, 0);
-    check_objects(r, POINT, POINT, SGX535_ISP_POINTTRI, 3, 0, 0);
-    check_objects(r, LINE, FILL, SGX535_ISP_LINETRI, 2, SGX535_ISP_TRIANGLES, 0);
-    check_objects(r, FILL, LINE, SGX535_ISP_TRIANGLES, 0, SGX535_ISP_LINETRI, 2);
+    check_objects(r, LINE, LINE, SGX_ISP_LINETRI, 2, 0, 0);
+    check_objects(r, POINT, POINT, SGX_ISP_POINTTRI, 3, 0, 0);
+    check_objects(r, LINE, FILL, SGX_ISP_LINETRI, 2, SGX_ISP_TRIANGLES, 0);
+    check_objects(r, FILL, LINE, SGX_ISP_TRIANGLES, 0, SGX_ISP_LINETRI, 2);
     {
-        struct sgx535_isp_state isp = {.front_ccw = true, .colormask = 15};
-        struct sgx535_isp_words words;
+        struct sgx_isp_state isp = {.front_ccw = true, .colormask = 15};
+        struct sgx_isp_words words;
         r->line_width = 1;
         polygon_mode_isp(r, &isp);
-        CHECK(sgx535_isp_words(SGX_USE_SGX535, &isp, &words));
+        CHECK(sgx_isp_words(SGX_USE_SGX535, &isp, &words));
         CHECK(words.ispa == 0x01d28a00u && words.bf_ispa == 0x01d00b00u);
         CHECK(words.ispb == 0xf0u && words.bf_ispb == 0xf0u && words.bf_ispc == 0x0e000000u &&
               words.two_sided);
         r->line_width = 3;
     }
-    check_objects(r, FILL, FILL, SGX535_ISP_TRIANGLES, 0, 0, 0);
+    check_objects(r, FILL, FILL, SGX_ISP_TRIANGLES, 0, 0, 0);
     r->line_width = 1, r->point_size = 1;
-    check_objects(r, LINE, LINE, SGX535_ISP_LINETRI, 0, 0, 0);
-    check_objects(r, POINT, POINT, SGX535_ISP_POINTTRI, 0, 0, 0);
+    check_objects(r, LINE, LINE, SGX_ISP_LINETRI, 0, 0, 0);
+    check_objects(r, POINT, POINT, SGX_ISP_POINTTRI, 0, 0, 0);
     r->line_width = 40, r->point_size = 2.4f;
-    check_objects(r, LINE, POINT, SGX535_ISP_LINETRI, 15, SGX535_ISP_POINTTRI, 1);
+    check_objects(r, LINE, POINT, SGX_ISP_LINETRI, 15, SGX_ISP_POINTTRI, 1);
     /* A single culled non-fill face may use the already supported fill path.
      * Enumerate all modes and culls, including both GL winding conventions. */
     const unsigned fills[] = {FILL, LINE, POINT};
@@ -753,9 +753,9 @@ int main(void)
                         (a == 0 && b == 0) || (d == 1 && b == 0) || (d == 2 && a == 0);
                     CHECK(poulsback_polygon_fill_only(r) == fill_only);
                     if (fill_only) {
-                        struct sgx535_isp_state isp = {0};
+                        struct sgx_isp_state isp = {0};
                         polygon_mode_isp(r, &isp);
-                        CHECK(isp.object == SGX535_ISP_TRIANGLES && !isp.width && !isp.back_own &&
+                        CHECK(isp.object == SGX_ISP_TRIANGLES && !isp.width && !isp.back_own &&
                               !isp.back_object && !isp.back_width);
                         c->refusal = NULL;
                         CHECK(draw_supported(c, MESA_PRIM_TRIANGLES) && !c->refusal);

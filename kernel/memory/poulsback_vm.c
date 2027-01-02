@@ -228,7 +228,7 @@ static void vm_release(struct kref *ref)
 	drm_mm_takedown(&vm->mm);
 	__free_page(vm->directory);
 	mutex_destroy(&vm->lock);
-	if (sgx535_debug_on(SGX535_DEBUG_MMU))
+	if (poulsback_debug_on(POULSBACK_DEBUG_MMU))
 		pr_debug("poulsback: %s vm=%px\n", __func__, vm);
 	kfree(vm);
 }

@@ -462,8 +462,8 @@ static int cancel_depth_mip(struct poulsback_context *c)
 static void frame_region(const struct poulsback_context *c, const struct poulsback_frame_use *use,
                          struct poulsback_ws_target *place)
 {
-    struct sgx535_rect box = use->box;
-    const struct sgx535_rect *b = &box;
+    struct sgx_rect box = use->box;
+    const struct sgx_rect *b = &box;
     bool whole = use->whole;
     struct pipe_scissor_state d;
     /* EGL_KHR_partial_update leaves the pixels outside the damage undefined and the buffer keeps
@@ -471,7 +471,7 @@ static void frame_region(const struct poulsback_context *c, const struct poulsba
     if (!whole && poulsback_context_damage(c, &d))
         /* Unsigned as the scissor's fields; the damage lies inside the target, so every result fits
          * int32_t. */
-        box = (struct sgx535_rect){
+        box = (struct sgx_rect){
             (int32_t)MAX2((uint32_t)box.x0, d.minx), (int32_t)MAX2((uint32_t)box.y0, d.miny),
             (int32_t)MIN2((uint32_t)box.x1, d.maxx), (int32_t)MIN2((uint32_t)box.y1, d.maxy)};
     const bool no_zs_load = ((!c->scene_depth_target || place->zfree) && window_colour(c)) ||
@@ -945,7 +945,7 @@ static int operation_prepare(struct poulsback_context *c, const struct poulsback
                              uint32_t foreground_count, uint32_t stream_bytes,
                              uint32_t anonymous_bos)
 {
-    struct poulsback_frame_prepare items[SGX535_MASK_OBJECTS + 4u]; /* load, offset, a pair */
+    struct poulsback_frame_prepare items[SGX_MASK_OBJECTS + 4u]; /* load, offset, a pair */
     uint32_t count = 0;
     const bool first_cut = objects && objects->mask_cut && !c->job_mask_cut;
     if (!first_cut)

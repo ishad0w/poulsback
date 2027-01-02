@@ -13,9 +13,9 @@
 #include "poulsback_debug.h"
 static void diag_after(u32 kind, int error, u32 reason)
 {
-	struct sgx535_epoch_snapshot s;
-	sgx535_epoch_snapshot(&s);
-	sgx535_diag_record(kind, 0, s.epoch, 0, s.claimed, error, reason, 0);
+	struct poulsback_epoch_snapshot s;
+	poulsback_epoch_snapshot(&s);
+	poulsback_diag_record(kind, 0, s.epoch, 0, s.claimed, error, reason, 0);
 }
 /* One SGX per system. */
 static DEFINE_MUTEX(admission);
@@ -27,7 +27,7 @@ static u32 lost;
 static bool closed, claimed;
 static struct drm_device *external_device;
 static struct task_struct *external_task;
-int sgx535_epoch_external_begin(struct drm_device *dev)
+int poulsback_epoch_external_begin(struct drm_device *dev)
 {
 	unsigned long flags;
 	int ret = 0;
@@ -53,7 +53,7 @@ int sgx535_epoch_external_begin(struct drm_device *dev)
 		mutex_unlock(&admission);
 	return ret;
 }
-int sgx535_epoch_external_end(struct drm_device *dev)
+int poulsback_epoch_external_end(struct drm_device *dev)
 {
 	unsigned long flags;
 	int ret = 0;
@@ -69,7 +69,7 @@ int sgx535_epoch_external_end(struct drm_device *dev)
 		mutex_unlock(&admission);
 	return ret;
 }
-int sgx535_epoch_bind(struct drm_device *dev)
+int poulsback_epoch_bind(struct drm_device *dev)
 {
 	unsigned long flags;
 	int ret = 0;
@@ -87,10 +87,10 @@ int sgx535_epoch_bind(struct drm_device *dev)
 		spin_unlock_irqrestore(&source_lock, flags);
 	}
 	mutex_unlock(&admission);
-	diag_after(SGX535_DIAG_EPOCH, ret, 0);
+	diag_after(POULSBACK_DIAG_EPOCH, ret, 0);
 	return ret;
 }
-bool sgx535_epoch_pci_bound(struct pci_dev *pci)
+bool poulsback_epoch_pci_bound(struct pci_dev *pci)
 {
 	struct pci_dev *owner;
 	unsigned long flags;
@@ -124,7 +124,7 @@ static int epoch_unbind(struct drm_device *dev)
 	else {
 		bound = NULL;
 		closed = true;
-		lost |= SGX535_EPOCH_REMOVE;
+		lost |= POULSBACK_EPOCH_REMOVE;
 		if (epoch != U64_MAX)
 			epoch++;
 		put = true;
@@ -133,10 +133,10 @@ static int epoch_unbind(struct drm_device *dev)
 	mutex_unlock(&admission);
 	if (put)
 		drm_dev_put(dev);
-	diag_after(SGX535_DIAG_EPOCH, ret, SGX535_EPOCH_REMOVE);
+	diag_after(POULSBACK_DIAG_EPOCH, ret, POULSBACK_EPOCH_REMOVE);
 	return ret;
 }
-static bool sgx535_epoch_busy(struct drm_device *dev)
+static bool poulsback_epoch_busy(struct drm_device *dev)
 {
 	unsigned long flags;
 	bool busy;
@@ -145,7 +145,7 @@ static bool sgx535_epoch_busy(struct drm_device *dev)
 	spin_unlock_irqrestore(&source_lock, flags);
 	return busy;
 }
-int sgx535_epoch_close(struct drm_device *dev)
+int poulsback_epoch_close(struct drm_device *dev)
 {
 	unsigned long flags;
 	bool was_bound;
@@ -155,13 +155,13 @@ int sgx535_epoch_close(struct drm_device *dev)
 	spin_unlock_irqrestore(&source_lock, flags);
 	if (!was_bound)
 		return 0;
-	sgx535_epoch_lost(dev, SGX535_EPOCH_REMOVE);
-	if (sgx535_epoch_busy(dev))
+	poulsback_epoch_lost(dev, POULSBACK_EPOCH_REMOVE);
+	if (poulsback_epoch_busy(dev))
 		return -EBUSY;
 	WARN_ON(epoch_unbind(dev));
 	return 0;
 }
-int sgx535_epoch_executor_claim(struct drm_device *dev)
+int poulsback_epoch_executor_claim(struct drm_device *dev)
 {
 	unsigned long flags;
 	int ret = 0;
@@ -177,7 +177,7 @@ int sgx535_epoch_executor_claim(struct drm_device *dev)
 		claimed = true;
 	spin_unlock_irqrestore(&source_lock, flags);
 	mutex_unlock(&admission);
-	diag_after(SGX535_DIAG_LEASE, ret, 0);
+	diag_after(POULSBACK_DIAG_LEASE, ret, 0);
 	return ret;
 }
 static void lost_locked(struct drm_device *dev, u32 reason)
@@ -186,12 +186,12 @@ static void lost_locked(struct drm_device *dev, u32 reason)
 	if (bound != dev)
 		return;
 	lost |= reason;
-	if (reason & (SGX535_EPOCH_PM | SGX535_EPOCH_REMOVE))
+	if (reason & (POULSBACK_EPOCH_PM | POULSBACK_EPOCH_REMOVE))
 		closed = true;
 	if (epoch != U64_MAX)
 		epoch++;
 }
-void sgx535_epoch_lost(struct drm_device *dev, u32 reason)
+void poulsback_epoch_lost(struct drm_device *dev, u32 reason)
 {
 	unsigned long flags;
 	if (!dev || !reason)
@@ -199,9 +199,9 @@ void sgx535_epoch_lost(struct drm_device *dev, u32 reason)
 	spin_lock_irqsave(&source_lock, flags);
 	lost_locked(dev, reason);
 	spin_unlock_irqrestore(&source_lock, flags);
-	diag_after(SGX535_DIAG_EPOCH, -ESTALE, reason);
+	diag_after(POULSBACK_DIAG_EPOCH, -ESTALE, reason);
 }
-void sgx535_epoch_executor_release(struct drm_device *dev)
+void poulsback_epoch_executor_release(struct drm_device *dev)
 {
 	unsigned long flags;
 	mutex_lock(&admission);
@@ -210,9 +210,9 @@ void sgx535_epoch_executor_release(struct drm_device *dev)
 		claimed = false;
 	spin_unlock_irqrestore(&source_lock, flags);
 	mutex_unlock(&admission);
-	diag_after(SGX535_DIAG_LEASE, 0, 0);
+	diag_after(POULSBACK_DIAG_LEASE, 0, 0);
 }
-int sgx535_epoch_quiesce(struct drm_device *dev, u32 reason)
+int poulsback_epoch_quiesce(struct drm_device *dev, u32 reason)
 {
 	unsigned long flags;
 	int ret = 0;
@@ -225,10 +225,10 @@ int sgx535_epoch_quiesce(struct drm_device *dev, u32 reason)
 		ret = -EBUSY;
 	spin_unlock_irqrestore(&source_lock, flags);
 	mutex_unlock(&admission);
-	diag_after(SGX535_DIAG_EPOCH, ret, reason);
+	diag_after(POULSBACK_DIAG_EPOCH, ret, reason);
 	return ret;
 }
-void sgx535_epoch_snapshot(struct sgx535_epoch_snapshot *s)
+void poulsback_epoch_snapshot(struct poulsback_epoch_snapshot *s)
 {
 	unsigned long flags;
 	if (!s)
@@ -240,7 +240,8 @@ void sgx535_epoch_snapshot(struct sgx535_epoch_snapshot *s)
 	s->claimed = claimed;
 	spin_unlock_irqrestore(&source_lock, flags);
 }
-bool sgx535_epoch_store_begin(struct drm_device *dev, u64 want, u32 tolerated, unsigned long *flags)
+bool poulsback_epoch_store_begin(struct drm_device *dev, u64 want, u32 tolerated,
+				 unsigned long *flags)
 {
 	bool live;
 	spin_lock_irqsave(&source_lock, *flags);
@@ -250,7 +251,7 @@ bool sgx535_epoch_store_begin(struct drm_device *dev, u64 want, u32 tolerated, u
 		spin_unlock_irqrestore(&source_lock, *flags);
 	return live;
 }
-void sgx535_epoch_store_end(unsigned long flags)
+void poulsback_epoch_store_end(unsigned long flags)
 {
 	spin_unlock_irqrestore(&source_lock, flags);
 }

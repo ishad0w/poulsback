@@ -210,7 +210,7 @@ COMPONENTS = {
         ["raster/sgx535/sgx535_2d_encoder.c"],
         "test_2d_encoder_vectors.c",
     ),
-    "engine121": (["raster/sgx_engine.c"], "test_sgx_engine.c"),
+    "sgx-engine": (["raster/sgx_engine.c"], "test_sgx_engine.c"),
     "sgx545-engine": (
         ["raster/sgx_engine.c", "raster/sgx545/sgx545_engine.c"],
         "test_sgx545_engine.c",
@@ -801,7 +801,7 @@ def component_options(name, libva_include=None):
 def component_link_options(name):
     return [
         # The encoder refusals of tests/unit/test_sgx535_window_programs.c.
-        *(["-Wl,--wrap=sgx535_use_append"] if name == "window-programs" else []),
+        *(["-Wl,--wrap=sgx_use_append"] if name == "window-programs" else []),
         *(
             ["-lm"]
             if name

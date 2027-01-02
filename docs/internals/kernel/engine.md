@@ -22,7 +22,7 @@ the engine's life from claim to unload, then the job types and how they run.
 
 ### Claim and unload
 
-The first `CONTEXT_CREATE` claims the SGX through `sgx535_epoch_executor_claim`.
+The first `CONTEXT_CREATE` claims the SGX through `poulsback_epoch_executor_claim`.
 The engine keeps that claim until successful unload. Its own idle power-down
 (below) and system sleep keep it; the device has no runtime PM.
 
@@ -207,7 +207,7 @@ The idle power-down stays off as long as a CPU is offline
    the zeros, the first time too;
 2. program the USE code windows (bank 3 + 2*w* vertex, 4 + 2*w* pixel, *w* = 0–5,
    from `0x40000000`), the unused banks 0 to 2 (address 0, unmapped) and `PDS_EXEC_BASE`;
-3. run the profile's start-up words, on SGX535 the 17 actions of `sgx535_engine121_bootstrap`;
+3. run the profile's start-up words, on SGX535 the 17 actions of `sgx535_engine_bootstrap`;
 4. put the kernel directory in `DIR_LIST_BASE15`, route every requester there
    (`BANK0` `0x000FFFFF`), set `TA_REQ_BASE`, pulse `INVALDC` with readback;
 5. write the pool sharing compare bits `0x664` = 5 (as EMGD's pool loads do before
@@ -573,7 +573,7 @@ no TA pass. It has no TA registers, no occlusion query and no continuation, and 
 needs `ZLSCTL` = 0 and `ISP_IPFMISC` PROCESSEMPTY (bit 8). The job takes no DPM context
 and no parameter pages.
 
-Its raster program is the TA → 3D job's (`sgx535_engine121_raster_build`) with two differences:
+Its raster program is the TA → 3D job's (`sgx535_engine_raster_build`) with two differences:
 
 - `DPM_3D_DEALLOCATE` = 0;
 - `ISP_RGN_BASE` at a region table in the scene's raster-only area.

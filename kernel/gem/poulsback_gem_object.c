@@ -46,7 +46,7 @@ static int psb_gem_pin_for(struct psb_gem_object *pobj, bool display)
 	ret = gma_display_get(dev);
 	if (ret)
 		return ret;
-	ret = sgx535_epoch_external_begin(dev);
+	ret = poulsback_epoch_external_begin(dev);
 	if (ret)
 		goto put_display;
 	ret = dma_resv_lock(obj->resv, NULL);
@@ -116,7 +116,7 @@ out:
 unlock:
 	dma_resv_unlock(obj->resv);
 end_epoch:
-	WARN_ON(sgx535_epoch_external_end(dev));
+	WARN_ON(poulsback_epoch_external_end(dev));
 put_display:
 	if (!published)
 		gma_display_put(dev);
@@ -147,7 +147,7 @@ static void psb_gem_unpin_for(struct psb_gem_object *pobj, bool display)
 
 	if (READ_ONCE(pobj->poulsback_held))
 		return;
-	ret = sgx535_epoch_external_begin(dev);
+	ret = poulsback_epoch_external_begin(dev);
 	if (ret) {
 		poulsback_gem_hold(pobj, ret);
 		return;
@@ -155,7 +155,7 @@ static void psb_gem_unpin_for(struct psb_gem_object *pobj, bool display)
 	ret = dma_resv_lock(obj->resv, NULL);
 	if (drm_WARN_ONCE(dev, ret, "dma_resv_lock() failed, ret=%d\n", ret)) {
 		poulsback_gem_hold(pobj, ret);
-		WARN_ON(sgx535_epoch_external_end(dev));
+		WARN_ON(poulsback_epoch_external_end(dev));
 		return;
 	}
 	if (READ_ONCE(pobj->poulsback_held))
@@ -185,7 +185,8 @@ static void psb_gem_unpin_for(struct psb_gem_object *pobj, bool display)
 	npages = obj->size / PAGE_SIZE;
 
 	/* A drained removal's teardown still unmaps; any other loss holds. */
-	ret = poulsback_display_gtt_store(dev, 0, SGX535_EPOCH_REMOVE, &pobj->resource, NULL, NULL);
+	ret = poulsback_display_gtt_store(dev, 0, POULSBACK_EPOCH_REMOVE, &pobj->resource, NULL,
+					  NULL);
 	if (ret) {
 		poulsback_gem_hold_locked(pobj, ret);
 		goto out;
@@ -209,7 +210,7 @@ static void psb_gem_unpin_for(struct psb_gem_object *pobj, bool display)
 
 out:
 	dma_resv_unlock(obj->resv);
-	WARN_ON(sgx535_epoch_external_end(dev));
+	WARN_ON(poulsback_epoch_external_end(dev));
 	if (removed)
 		gma_display_unbind(dev);
 	if (put_pages_ref)

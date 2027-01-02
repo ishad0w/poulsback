@@ -312,7 +312,7 @@ static void *create_fs(struct pipe_context *p, const struct pipe_shader_state *v
             snprintf(s->u.fs.refusal, sizeof(s->u.fs.refusal), "%s", refusal);
             /* with its uniforms' values it may draw (docs/internals/mesa/draw-state.md
              * #programs-refused-at-their-creation) */
-            s->u.fs.folds = (uint8_t)sgx535_fs_nir_fold_candidates(s->u.fs.nir, s->u.fs.fold);
+            s->u.fs.folds = (uint8_t)sgx_fs_nir_fold_candidates(s->u.fs.nir, s->u.fs.fold);
             if (s->u.fs.folds)
                 POULSBACK_TRACE("fs: refused before its uniforms are known: %s\n", refusal);
             else {
@@ -661,7 +661,7 @@ static void framebuffer(struct pipe_context *p, const struct pipe_framebuffer_st
      * target). */
     if (!fanout && fb->zsbuf.texture && fb->zsbuf.texture->last_level) {
         struct pipe_resource *r = fb->zsbuf.texture;
-        struct sgx535_texture_layout layout;
+        struct sgx_texture_layout layout;
         const unsigned level = fb->zsbuf.level;
         if (r->screen == p->screen &&
             (r->target == PIPE_TEXTURE_2D ||
@@ -897,7 +897,7 @@ static void set_sampler_views(struct pipe_context *p, mesa_shader_stage stage, u
         fail(ctx(p), e);
     /* A unit without a view keeps no texture alive for its words, those of an earlier binding. */
     for (unsigned i = 0; !e && stage == MESA_SHADER_FRAGMENT && i < count + trailing; i++)
-        if ((!views || i >= count || !views[i]) && start + i < SGX535_FS_MAX_SAMPLERS)
+        if ((!views || i >= count || !views[i]) && start + i < SGX_FS_MAX_SAMPLERS)
             pipe_resource_reference(&ctx(p)->texture_unit[start + i].resource, NULL);
     /* a view of a target with a held clear samples the clear (pending clears) */
     for (unsigned i = 0; !e && views && i < count; i++)
@@ -964,7 +964,7 @@ bool poulsback_context_damage(const struct poulsback_context *c, struct pipe_sci
             (!c->fb.zsbuf.texture && (out->minx >= 16u || out->miny >= 16u)));
 }
 /* The move of window depth for the UNITS of glPolygonOffset, one step of the depth buffer each,
- * beside what ISPB's field adds for those it reaches (sgx535_isp_words): the field's unit shrinks
+ * beside what ISPB's field adds for those it reaches (sgx_isp_words): the field's unit shrinks
  * with the depth to less than a step, which a stored depth does not keep, and this one's does not.
  * The field stays: the viewport's move is lost at the corners that the near plane makes, as the
  * hardware cuts their depth to 0. */
@@ -1762,17 +1762,17 @@ static bool blit_covers(const struct pipe_blit_info *b)
            b->dst.box.height == (int)MAX2(d->height0 >> b->dst.level, 1u);
 }
 /* ALPHA_FREE: the target stores no alpha, so a forced 1.0 makes no difference. */
-static bool plain_read(const struct sgx535_fs_sampler *form, bool alpha_free)
+static bool plain_read(const struct sgx_fs_sampler *form, bool alpha_free)
 {
-    static const uint8_t place[4] = {SGX535_FS_SWIZZLE_R, SGX535_FS_SWIZZLE_G, SGX535_FS_SWIZZLE_B,
-                                     SGX535_FS_SWIZZLE_A};
-    struct sgx535_fs_sampler rest = *form;
+    static const uint8_t place[4] = {SGX_FS_SWIZZLE_R, SGX_FS_SWIZZLE_G, SGX_FS_SWIZZLE_B,
+                                     SGX_FS_SWIZZLE_A};
+    struct sgx_fs_sampler rest = *form;
     for (unsigned i = 0; i < 4; i++)
-        if (form->swizzle[i] != place[i] && form->swizzle[i] != SGX535_FS_SWIZZLE_SAME &&
-            !(i == 3 && alpha_free && form->swizzle[i] == SGX535_FS_SWIZZLE_ONE))
+        if (form->swizzle[i] != place[i] && form->swizzle[i] != SGX_FS_SWIZZLE_SAME &&
+            !(i == 3 && alpha_free && form->swizzle[i] == SGX_FS_SWIZZLE_ONE))
             return false;
     memset(rest.swizzle, 0, sizeof(rest.swizzle));
-    static const struct sgx535_fs_sampler none;
+    static const struct sgx_fs_sampler none;
     return !memcmp(&rest, &none, sizeof(none));
 }
 /* NULL: the background object can sample unit 0 in place of util_blitter's rectangle; else why not.
@@ -1931,13 +1931,13 @@ static bool blitter_blit(struct poulsback_context *c, const struct pipe_blit_inf
 }
 
 /* Every level is checked before the first job. */
-static bool mipmap_spans(const struct sgx535_texture_layout *layout, unsigned width,
-                         unsigned height, unsigned last)
+static bool mipmap_spans(const struct sgx_texture_layout *layout, unsigned width, unsigned height,
+                         unsigned last)
 {
     uint64_t offset = 0;
-    const bool stride = layout->type == SGX535_TEXTYPE_STRIDE;
+    const bool stride = layout->type == SGX_TEXTYPE_STRIDE;
     /* (the passes know the order of a chain that is twiddled as a whole, not in tiles) */
-    if ((!stride && (layout->type != SGX535_TEXTYPE_2D || layout->tile || width != height)) ||
+    if ((!stride && (layout->type != SGX_TEXTYPE_2D || layout->tile || width != height)) ||
         layout->planes != 1 || layout->levels <= last || layout->width != width ||
         layout->height != height || layout->element_bytes != 4)
         return false;
@@ -1954,13 +1954,13 @@ static bool mipmap_spans(const struct sgx535_texture_layout *layout, unsigned wi
 }
 
 static int mipmap_stride_forms(struct poulsback_context *c, struct pipe_resource *r,
-                               const struct sgx535_texture_layout *layout, unsigned base,
+                               const struct sgx_texture_layout *layout, unsigned base,
                                unsigned last)
 {
-    const struct sgx535_texture_sampler sampler = {
-        .wrap = {SGX535_WRAP_CLAMP_TO_EDGE, SGX535_WRAP_CLAMP_TO_EDGE, SGX535_WRAP_CLAMP_TO_EDGE},
-        .min_filter = SGX535_FILTER_LINEAR,
-        .mag_filter = SGX535_FILTER_LINEAR};
+    const struct sgx_texture_sampler sampler = {
+        .wrap = {SGX_WRAP_CLAMP_TO_EDGE, SGX_WRAP_CLAMP_TO_EDGE, SGX_WRAP_CLAMP_TO_EDGE},
+        .min_filter = SGX_FILTER_LINEAR,
+        .mag_filter = SGX_FILTER_LINEAR};
     struct poulsback_ws_image *image = NULL;
     uint32_t handle;
     uint64_t va = 0;
@@ -1970,10 +1970,10 @@ static int mipmap_stride_forms(struct poulsback_context *c, struct pipe_resource
     if (!e && (va > UINT32_MAX || (uint64_t)layout->size > (uint64_t)UINT32_MAX + 1u - va))
         e = -EOPNOTSUPP;
     for (unsigned level = base; !e && level <= last; level++) {
-        const struct sgx535_texture_view view = {level, level, 0};
+        const struct sgx_texture_view view = {level, level, 0};
         struct sgx_texture_words words;
         if (sgx_frame_core_of(c->core)->texture_words(layout, &sampler, &view, (uint32_t)va,
-                                                      &words) != SGX535_TEXTURE_OK ||
+                                                      &words) != SGX_TEXTURE_OK ||
             (level > base && poulsback_context_level_target(c, r, level, 0)))
             e = -EOPNOTSUPP;
     }
@@ -2034,7 +2034,7 @@ static void mipmap_tail_axis_end(nir_builder *b, nir_loop *loop, nir_variable *i
 }
 
 /* Level 16/K as the average of K x K bilinear taps of the 32 x 32 level. K = 16 loops to fit the
- * instruction limit: the tail job holds one capped loop draw, within SGX535_LOOP_JOB: mipmap
+ * instruction limit: the tail job holds one capped loop draw, within SGX_LOOP_JOB: mipmap
  * passes skip the loop split. */
 static void *mipmap_tail_fs_create(struct poulsback_context *c, unsigned k)
 {
@@ -2110,7 +2110,7 @@ static bool mipmap_tail_shaders(struct poulsback_context *c)
 /* Levels 16 x 16 to 1 x 1 of a square twiddled chain in one 32 x 32 job: in Morton order the
  * squares at y 0, 16, 24, 28 and 30 land on the packed mip tail's own bytes. */
 static unsigned mipmap_tail_pass(struct poulsback_context *c, struct pipe_resource *r,
-                                 const struct sgx535_texture_layout *layout, unsigned tail_base,
+                                 const struct sgx_texture_layout *layout, unsigned tail_base,
                                  struct pipe_sampler_view *src_view)
 {
     static const unsigned sizes[5] = {16u, 8u, 4u, 2u, 1u};
@@ -2172,8 +2172,8 @@ static bool generate_mipmap(struct pipe_context *p, struct pipe_resource *r,
 {
     const unsigned binds = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET;
     struct poulsback_context *c = ctx(p);
-    struct sgx535_texture_layout layout;
-    struct pipe_sampler_view *views[SGX535_TEXTURE_MAX_LEVELS - 1] = {0};
+    struct sgx_texture_layout layout;
+    struct pipe_sampler_view *views[SGX_TEXTURE_MAX_LEVELS - 1] = {0};
     unsigned submitted = 0;
     const struct pipe_blit_info info = {
         .src = {.resource = r, .format = format},
@@ -2196,7 +2196,7 @@ static bool generate_mipmap(struct pipe_context *p, struct pipe_resource *r,
         (r->bind & binds) != binds || poulsback_resource_texture(r, &layout) ||
         !mipmap_spans(&layout, r->width0, r->height0, last))
         goto cpu;
-    if (layout.type == SGX535_TEXTYPE_STRIDE) {
+    if (layout.type == SGX_TEXTYPE_STRIDE) {
         const int e = mipmap_stride_forms(c, r, &layout, base, last);
         if (e && e != -EOPNOTSUPP) {
             fail(c, e);
@@ -2215,7 +2215,7 @@ static bool generate_mipmap(struct pipe_context *p, struct pipe_resource *r,
         goto cpu;
     const unsigned tail_base = last >= 5u ? last - 4u : 0u;
     /* a 2D layout that mipmap_spans admitted is square and power-of-two (NPOT 2D is strided) */
-    const bool tail = layout.type == SGX535_TEXTYPE_2D && r->width0 >= 32u &&
+    const bool tail = layout.type == SGX_TEXTYPE_2D && r->width0 >= 32u &&
                       last + 1u == layout.levels && base < tail_base &&
                       !(layout.level_offset[tail_base] & 4095u) &&
                       mipmap_storage_fits(r, (uint64_t)layout.level_offset[tail_base] + 4096u) &&
@@ -2329,9 +2329,9 @@ static void blit_other(struct poulsback_context *c, const struct pipe_blit_info 
 /* Whether R is a square that the 3D core draws into in place. */
 static bool drawn_square(const struct poulsback_context *c, struct pipe_resource *r)
 {
-    struct sgx535_texture_layout layout;
+    struct sgx_texture_layout layout;
     return poulsback_texture_drawn_square(c->core, r) && !poulsback_resource_texture(r, &layout) &&
-           layout.type == SGX535_TEXTYPE_2D;
+           layout.type == SGX_TEXTYPE_2D;
 }
 /* Whether the plain copy B, which involves a texture in EMGD's layouts, is the 3D core's: one from or
  * into a square that it draws into in place, where the CPU would wait for the job that drew it. But
@@ -2483,7 +2483,7 @@ const struct poulsback_fragment_state *poulsback_context_fragment_state(struct p
             poulsback_fragment_state(&c->bound[RASTER]->u.raster, &c->bound[DEPTH]->u.depth, blend,
                                      &c->blend_color, &c->stencil_ref, &c->fb, flat, &k->state);
         if (depth_only)
-            k->state.key.target = SGX535_FS_TARGET_B8G8R8A8;
+            k->state.key.target = SGX_FS_TARGET_B8G8R8A8;
         poulsback_context_wide_fragment(c, &k->state);
     }
     return k->ok ? &k->state : NULL;

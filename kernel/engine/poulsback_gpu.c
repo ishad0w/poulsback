@@ -17,18 +17,18 @@
 #include "sgx545_engine.h"
 #include "sgx545_spm.h"
 
-#define STEP(offset, value) {SGX535_ENGINE121_WRITE, offset, value, 0}
+#define STEP(offset, value) {SGX_ENGINE_WRITE, offset, value, 0}
 #define STEPS(steps) {steps, sizeof(steps) / sizeof((steps)[0])}
 
-static const struct sgx535_engine121_action sgx535_raster_begin[] = {
+static const struct sgx_engine_action sgx535_raster_begin[] = {
 	STEP(REG_SOFT_RESET, SOFT_RESET_ISP_TSP),
 	STEP(REG_SOFT_RESET, 0),
 };
 
 static const struct poulsback_gpu_programs sgx535_programs = {
-	.scene = sgx535_engine121_scene_build,
-	.ta = sgx535_engine121_ta_build,
-	.raster = sgx535_engine121_raster_build,
+	.scene = sgx535_engine_scene_build,
+	.ta = sgx535_engine_ta_build,
+	.raster = sgx535_engine_raster_build,
 	.raster_only_regions = true,
 	.split_handoff = sgx535_spm_handoff_build,
 	.split_render = sgx535_spm_render_build,
@@ -62,7 +62,7 @@ static const struct poulsback_gpu_programs sgx545_programs = {
 const struct poulsback_gpu poulsback_sgx535 = {
 	.name = "SGX535",
 	.core_id = POULSBACK_GPU_CORE_SGX535,
-	.core_revision = SGX535_ENGINE121_REVISION,
+	.core_revision = SGX535_ENGINE_REVISION,
 	.reg_core_id = 0x0010U,
 	.reg_core_revision = 0x0014U,
 	.clocks = {{REG_CLKGATECTL, 0x00111111U}},
@@ -77,12 +77,12 @@ const struct poulsback_gpu poulsback_sgx535 = {
 	.layout = &poulsback_vm_sgx535,
 	.registers = poulsback_registers_sgx535,
 	.programs = &sgx535_programs,
-	.start_up = STEPS(sgx535_engine121_bootstrap),
+	.start_up = STEPS(sgx535_engine_bootstrap),
 	.code_banks = {.vertex = 3, .pixel = 4, .step = 2, .windows = 6, .unused = 0x0007U},
 	.use_slots = {REG_USE0_DM_SLOT, REG_USE1_DM_SLOT},
 	.use_pixel = {REG_USE0_SERV_PIXEL, REG_USE1_SERV_PIXEL},
 	.raster_begin = STEPS(sgx535_raster_begin),
-	.dpm = {.thresholds = SGX535_ENGINE121_THRESHOLDS_ENGINE, .reserve = 477},
+	.dpm = {.thresholds = SGX_ENGINE_THRESHOLDS_ENGINE, .reserve = 477},
 	.jobs_3d = POULSBACK_OVERLAP_JOBS_3D,
 	.reset_pauses_bif = true,
 	.twod = true,
@@ -143,7 +143,7 @@ const struct poulsback_gpu poulsback_sgx545 = {
 	.code_banks = {.vertex = 10, .pixel = 0, .step = 1, .windows = 4, .unused = 0xc3f0U},
 	.dpm = {.load_waits = true,
 		.links = true,
-		.thresholds = SGX535_ENGINE121_THRESHOLDS_SGX545,
+		.thresholds = SGX_ENGINE_THRESHOLDS_SGX545,
 		.reserve = 4},
 	.registers = poulsback_registers_sgx545,
 	.programs = &sgx545_programs,

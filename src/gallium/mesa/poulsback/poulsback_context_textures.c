@@ -29,8 +29,7 @@ static void format_channels(enum pipe_format format, uint8_t out[4])
     {                                                                                              \
         PIPE_FORMAT_##f,                                                                           \
         {                                                                                          \
-            SGX535_FS_SWIZZLE_##r, SGX535_FS_SWIZZLE_##g, SGX535_FS_SWIZZLE_##b,                   \
-                SGX535_FS_SWIZZLE_##a                                                              \
+            SGX_FS_SWIZZLE_##r, SGX_FS_SWIZZLE_##g, SGX_FS_SWIZZLE_##b, SGX_FS_SWIZZLE_##a         \
         }                                                                                          \
     }
         C(B8G8R8X8_UNORM, R, G, B, ONE),
@@ -42,11 +41,11 @@ static void format_channels(enum pipe_format format, uint8_t out[4])
         C(Z24_UNORM_S8_UINT, R, ZERO, ZERO, ONE),
 #undef C
     };
-    static const uint8_t rgba[4] = {SGX535_FS_SWIZZLE_R, SGX535_FS_SWIZZLE_G, SGX535_FS_SWIZZLE_B,
-                                    SGX535_FS_SWIZZLE_A};
+    static const uint8_t rgba[4] = {SGX_FS_SWIZZLE_R, SGX_FS_SWIZZLE_G, SGX_FS_SWIZZLE_B,
+                                    SGX_FS_SWIZZLE_A};
     /* an imported chroma plane's (r, g, 0, 1) */
-    static const uint8_t rg[4] = {SGX535_FS_SWIZZLE_R, SGX535_FS_SWIZZLE_G, SGX535_FS_SWIZZLE_ZERO,
-                                  SGX535_FS_SWIZZLE_ONE};
+    static const uint8_t rg[4] = {SGX_FS_SWIZZLE_R, SGX_FS_SWIZZLE_G, SGX_FS_SWIZZLE_ZERO,
+                                  SGX_FS_SWIZZLE_ONE};
     format = util_format_linear(format); /* an sRGB format's are its UNORM twin's */
     if (format == PIPE_FORMAT_DXT1_RGB || format == PIPE_FORMAT_B5G5R5X1_UNORM)
         format = PIPE_FORMAT_B8G8R8X8_UNORM; /* RGBX8's: alpha one */
@@ -66,9 +65,9 @@ static uint8_t swizzle(unsigned s, const uint8_t channels[4])
     case PIPE_SWIZZLE_W:
         return channels[s - PIPE_SWIZZLE_X];
     case PIPE_SWIZZLE_0:
-        return SGX535_FS_SWIZZLE_ZERO;
+        return SGX_FS_SWIZZLE_ZERO;
     default:
-        return SGX535_FS_SWIZZLE_ONE;
+        return SGX_FS_SWIZZLE_ONE;
     }
 }
 
@@ -77,24 +76,24 @@ static uint8_t swizzle(unsigned s, const uint8_t channels[4])
  * [0, 1], per tap when bilinear. */
 static bool wrap(unsigned mode, bool nearest, bool bilinear, uint8_t *words, uint8_t *form)
 {
-    *words = SGX535_WRAP_CLAMP_TO_EDGE;
-    *form = SGX535_FS_WRAP_HW;
+    *words = SGX_WRAP_CLAMP_TO_EDGE;
+    *form = SGX_FS_WRAP_HW;
     switch (mode) {
     case PIPE_TEX_WRAP_CLAMP_TO_EDGE:
         return true;
     case PIPE_TEX_WRAP_CLAMP:
         if (nearest)
             return true;
-        *form = SGX535_FS_WRAP_CLAMP;
+        *form = SGX_FS_WRAP_CLAMP;
         return bilinear;
     case PIPE_TEX_WRAP_REPEAT:
-        *form = SGX535_FS_WRAP_REPEAT;
+        *form = SGX_FS_WRAP_REPEAT;
         return nearest || bilinear;
     case PIPE_TEX_WRAP_MIRROR_REPEAT:
-        *form = SGX535_FS_WRAP_MIRRORED;
+        *form = SGX_FS_WRAP_MIRRORED;
         return nearest || bilinear;
     case PIPE_TEX_WRAP_CLAMP_TO_BORDER:
-        *form = SGX535_FS_WRAP_BORDER;
+        *form = SGX_FS_WRAP_BORDER;
         return nearest || bilinear;
     default:
         return false;
@@ -103,13 +102,13 @@ static bool wrap(unsigned mode, bool nearest, bool bilinear, uint8_t *words, uin
 
 /* USE filters over nearest hardware reads: where USE wraps, or (FORCE) the unit does not filter the
  * texture. */
-static void bilinear_form(struct sgx535_texture_sampler *sampler,
-                          struct poulsback_fragment_texture *t, bool force)
+static void bilinear_form(struct sgx_texture_sampler *sampler, struct poulsback_fragment_texture *t,
+                          bool force)
 {
     if (!force && !t->form.wrap[0] && !t->form.wrap[1] && !t->form.wrap[2])
         return;
     t->form.linear = 1;
-    sampler->min_filter = sampler->mag_filter = SGX535_FILTER_NEAREST;
+    sampler->min_filter = sampler->mag_filter = SGX_FILTER_NEAREST;
 }
 
 /* COUNT: neither is in the lists. */
@@ -169,7 +168,7 @@ static bool capture_hold(struct poulsback_texture_capture *cap, struct pipe_reso
 }
 
 /* A unit holds one image or depth, so an operation never meets this bound of the arrays. */
-_Static_assert(POULSBACK_FRAME_FRAGMENT_TEXTURES + SGX535_VERTEX_SAMPLERS + 2u <=
+_Static_assert(POULSBACK_FRAME_FRAGMENT_TEXTURES + SGX_VERTEX_SAMPLERS + 2u <=
                    POULSBACK_OPERATION_TEXTURES,
                "an operation's advertised units and target loads fit its capture");
 
@@ -291,50 +290,47 @@ int poulsback_context_texture_capture_adopt(struct poulsback_context *c,
     return 0;
 }
 
-static bool srgb_compressed(const struct sgx535_texture_layout *layout)
+static bool srgb_compressed(const struct sgx_texture_layout *layout)
 {
     return layout->hw_format == SGX535_TEXFORMAT_DXT1 ||
            layout->hw_format == SGX535_TEXFORMAT_DXT3 || layout->hw_format == SGX535_TEXFORMAT_DXT5;
 }
-static enum sgx535_texture_mip_filter srgb_mip(const struct sgx535_texture_sampler *sampler,
-                                               const struct sgx535_texture_view *view)
+static enum sgx_texture_mip_filter srgb_mip(const struct sgx_texture_sampler *sampler,
+                                            const struct sgx_texture_view *view)
 {
-    return view->first_level == view->last_level ? SGX535_MIP_NONE : sampler->mip_filter;
+    return view->first_level == view->last_level ? SGX_MIP_NONE : sampler->mip_filter;
 }
 /* Interpolated in USE: one 2D level. */
-static bool srgb_bilinear(const struct sgx535_texture_layout *layout,
-                          const struct sgx535_texture_sampler *sampler,
-                          const struct sgx535_texture_view *view)
+static bool srgb_bilinear(const struct sgx_texture_layout *layout,
+                          const struct sgx_texture_sampler *sampler,
+                          const struct sgx_texture_view *view)
 {
-    return sampler->min_filter == SGX535_FILTER_LINEAR &&
-           sampler->mag_filter == SGX535_FILTER_LINEAR &&
-           srgb_mip(sampler, view) == SGX535_MIP_NONE && !view->first_level &&
-           layout->target == SGX535_TEXTURE_2D;
+    return sampler->min_filter == SGX_FILTER_LINEAR && sampler->mag_filter == SGX_FILTER_LINEAR &&
+           srgb_mip(sampler, view) == SGX_MIP_NONE && !view->first_level &&
+           layout->target == SGX_TEXTURE_2D;
 }
 /* Whether USE reads the view without interpolating encoded values. */
-static bool srgb_form(const struct sgx535_texture_layout *layout,
-                      const struct sgx535_texture_sampler *sampler,
-                      const struct sgx535_texture_view *view,
+static bool srgb_form(const struct sgx_texture_layout *layout,
+                      const struct sgx_texture_sampler *sampler,
+                      const struct sgx_texture_view *view,
                       const struct poulsback_fragment_texture *t)
 {
     return t->form.linear || srgb_bilinear(layout, sampler, view) ||
-           (sampler->min_filter == SGX535_FILTER_NEAREST &&
-            sampler->mag_filter == SGX535_FILTER_NEAREST &&
-            srgb_mip(sampler, view) != SGX535_MIP_LINEAR);
+           (sampler->min_filter == SGX_FILTER_NEAREST &&
+            sampler->mag_filter == SGX_FILTER_NEAREST && srgb_mip(sampler, view) != SGX_MIP_LINEAR);
 }
 
 /* Min NEAREST_MIPMAP_NEAREST, mag LINEAR on a POT 2D chain: USE reads both ways and compares rho
  * squared, which assumes level 0 at LOD 0. So a bias and a rebased first level are refused. */
-static bool srgb_lod_select(const struct sgx535_texture_layout *layout,
-                            const struct sgx535_texture_sampler *sampler,
-                            const struct sgx535_texture_view *view,
+static bool srgb_lod_select(const struct sgx_texture_layout *layout,
+                            const struct sgx_texture_sampler *sampler,
+                            const struct sgx_texture_view *view,
                             const struct poulsback_fragment_texture *t)
 {
-    return sampler->min_filter == SGX535_FILTER_NEAREST &&
-           sampler->mag_filter == SGX535_FILTER_LINEAR &&
-           sampler->mip_filter == SGX535_MIP_NEAREST && view->first_level == 0 &&
-           view->last_level > 0 && layout->target == SGX535_TEXTURE_2D &&
-           layout->type != SGX535_TEXTYPE_STRIDE && !(layout->width & (layout->width - 1u)) &&
+    return sampler->min_filter == SGX_FILTER_NEAREST && sampler->mag_filter == SGX_FILTER_LINEAR &&
+           sampler->mip_filter == SGX_MIP_NEAREST && view->first_level == 0 &&
+           view->last_level > 0 && layout->target == SGX_TEXTURE_2D &&
+           layout->type != SGX_TEXTYPE_STRIDE && !(layout->width & (layout->width - 1u)) &&
            !(layout->height & (layout->height - 1u)) && sampler->lod_bias == 0.0f &&
            sampler->min_lod <= 0.0f && !t->form.linear && !t->form.wrap[0] && !t->form.wrap[1];
 }
@@ -363,16 +359,15 @@ static bool unit_wraps(const struct pipe_resource *r)
  * at the view's first level and leave its bias and minimum LOD to USE; the nearest chain refuses
  * them. */
 static bool stride_levels(const struct sgx_frame_core *core, uint64_t va,
-                          const struct sgx535_texture_layout *layout,
-                          const struct sgx535_texture_sampler *sampler,
-                          const struct sgx535_texture_view *view,
-                          struct poulsback_fragment_texture *t)
+                          const struct sgx_texture_layout *layout,
+                          const struct sgx_texture_sampler *sampler,
+                          const struct sgx_texture_view *view, struct poulsback_fragment_texture *t)
 {
-    struct sgx535_texture_sampler level = *sampler;
-    const bool volume = t->form.padded_volume == SGX535_FS_VOLUME_MIP,
+    struct sgx_texture_sampler level = *sampler;
+    const bool volume = t->form.padded_volume == SGX_FS_VOLUME_MIP,
                relative = t->form.stride_mip_linear || volume || t->vertex_levels;
     level.srgb = 0;
-    level.mip_filter = SGX535_MIP_NONE;
+    level.mip_filter = SGX_MIP_NONE;
     const uint32_t first = relative ? view->first_level : 0;
     if (relative)
         level.lod_bias = 0.0f, level.min_lod = 0.0f;
@@ -383,9 +378,9 @@ static bool stride_levels(const struct sgx_frame_core *core, uint64_t va,
             memcpy(t->level_size[k - first], sizes, sizeof(sizes));
         }
         for (uint32_t p = 0; p < layout->planes; p++) {
-            const struct sgx535_texture_view one = {k, k, p};
+            const struct sgx_texture_view one = {k, k, p};
             if (core->texture_words(layout, &level, &one, (uint32_t)va,
-                                    &t->level_words[k - first][p]) != SGX535_TEXTURE_OK)
+                                    &t->level_words[k - first][p]) != SGX_TEXTURE_OK)
                 return false;
         }
     }
@@ -395,25 +390,24 @@ static bool stride_levels(const struct sgx_frame_core *core, uint64_t va,
         t->form.stride_levels = (uint8_t)(view->last_level - first + 1u);
     return true;
 }
-static bool stride_chain(const struct sgx535_texture_layout *layout,
-                         const struct sgx535_texture_sampler *sampler,
-                         const struct sgx535_texture_view *view)
+static bool stride_chain(const struct sgx_texture_layout *layout,
+                         const struct sgx_texture_sampler *sampler,
+                         const struct sgx_texture_view *view)
 {
-    return layout->type == SGX535_TEXTYPE_STRIDE && layout->target == SGX535_TEXTURE_2D &&
+    return layout->type == SGX_TEXTYPE_STRIDE && layout->target == SGX_TEXTURE_2D &&
            layout->levels > 1u && !view->first_level && view->last_level > 0 &&
-           view->last_level < layout->levels && view->last_level < SGX535_FS_MAX_STRIDE_LEVELS &&
-           sampler->min_filter == SGX535_FILTER_NEAREST &&
-           sampler->mag_filter == SGX535_FILTER_NEAREST &&
-           sampler->mip_filter == SGX535_MIP_NEAREST && sampler->lod_bias == 0.0f &&
+           view->last_level < layout->levels && view->last_level < SGX_FS_MAX_STRIDE_LEVELS &&
+           sampler->min_filter == SGX_FILTER_NEAREST && sampler->mag_filter == SGX_FILTER_NEAREST &&
+           sampler->mip_filter == SGX_MIP_NEAREST && sampler->lod_bias == 0.0f &&
            sampler->min_lod <= 0.0f;
 }
 
 /* R's storage from OFFSET in LAYOUT under SAMPLER and VIEW into T. CAP holds the image on
  * success. */
 static int texture_words_image(struct poulsback_texture_capture *cap, struct pipe_resource *r,
-                               uint64_t offset, const struct sgx535_texture_layout *layout,
-                               const struct sgx535_texture_sampler *sampler,
-                               const struct sgx535_texture_view *view,
+                               uint64_t offset, const struct sgx_texture_layout *layout,
+                               const struct sgx_texture_sampler *sampler,
+                               const struct sgx_texture_view *view,
                                struct poulsback_ws_image *image_override, bool shadow,
                                uint64_t shadow_gen, struct poulsback_fragment_texture *t,
                                const char **refusal)
@@ -424,7 +418,7 @@ static int texture_words_image(struct poulsback_texture_capture *cap, struct pip
     /* Without the unit's GAMMA, USE decodes what the unit filtered, in the same order. */
     const bool gamma = facts_of(r)->srgb, compressed = sampler->srgb && srgb_compressed(layout),
                lod_select = gamma && compressed && srgb_lod_select(layout, sampler, view, t);
-    struct sgx535_texture_sampler encoded = *sampler;
+    struct sgx_texture_sampler encoded = *sampler;
     encoded.srgb = sampler->srgb && gamma;
     if (gamma && compressed && !lod_select && !srgb_form(layout, sampler, view, t)) {
         *refusal = "a compressed sRGB read filtered across levels or faces";
@@ -448,20 +442,19 @@ static int texture_words_image(struct poulsback_texture_capture *cap, struct pip
         e = poulsback_ws_image_gpu(image, &t->handle, &va);
     *refusal = "a texture's image or words";
     va += offset;
-    const bool volume = t->form.padded_volume == SGX535_FS_VOLUME_MIP,
+    const bool volume = t->form.padded_volume == SGX_FS_VOLUME_MIP,
                relative = t->form.stride_mip_linear || volume || t->vertex_levels,
                chain = stride_chain(layout, sampler, view) || relative;
-    const struct sgx535_texture_view first = {relative ? view->first_level : 0,
-                                              relative ? view->first_level : 0, 0};
+    const struct sgx_texture_view first = {relative ? view->first_level : 0,
+                                           relative ? view->first_level : 0, 0};
     if (!e && (va > UINT32_MAX || (chain && !stride_levels(core, va, layout, sampler, view, t)) ||
                core->texture_words(layout, &encoded, chain ? &first : view, (uint32_t)va,
-                                   &t->words) != SGX535_TEXTURE_OK))
+                                   &t->words) != SGX_TEXTURE_OK))
         e = -EOPNOTSUPP;
-    t->lod_rebase = e || chain ? 0u : (uint8_t)sgx535_texture_rebase(layout, sampler, view);
+    t->lod_rebase = e || chain ? 0u : (uint8_t)sgx_texture_rebase(layout, sampler, view);
     /* a volume's read decodes every level as its first level's format names it */
     for (uint32_t k = 1; !e && volume && k < t->form.volume_levels; k++)
-        if (sgx535_texture_words_format(&t->level_words[k][0]) !=
-            sgx535_texture_words_format(&t->words))
+        if (sgx_texture_words_format(&t->level_words[k][0]) != sgx_texture_words_format(&t->words))
             e = -EOPNOTSUPP,
             *refusal = "a mip-filtered padded volume level whose words name another read format";
     if (!e && !capture_hold(cap, r, image, NULL, shadow, shadow_gen))
@@ -473,16 +466,16 @@ static int texture_words_image(struct poulsback_texture_capture *cap, struct pip
     }
     /* The format the words name decides: a U8 chain's last level off a word boundary is read as
      * B8G8R8A8's R. */
-    const unsigned read_format = sgx535_texture_words_format(&t->words);
-    t->form.result = read_format == SGX535_TEXFORMAT_U8      ? SGX535_FS_RESULT_U8
-                     : read_format == SGX535_TEXFORMAT_U88   ? SGX535_FS_RESULT_U88
-                     : read_format == SGX535_TEXFORMAT_F1616 ? SGX535_FS_RESULT_F16X4
-                     : layout->planes == 4                   ? SGX535_FS_RESULT_F32X4
-                                                             : SGX535_FS_RESULT_U8X4;
+    const unsigned read_format = sgx_texture_words_format(&t->words);
+    t->form.result = read_format == SGX_TEXFORMAT_U8      ? SGX_FS_RESULT_U8
+                     : read_format == SGX_TEXFORMAT_U88   ? SGX_FS_RESULT_U88
+                     : read_format == SGX_TEXFORMAT_F1616 ? SGX_FS_RESULT_F16X4
+                     : layout->planes == 4                ? SGX_FS_RESULT_F32X4
+                                                          : SGX_FS_RESULT_U8X4;
     t->plane_bytes = layout->planes > 1 ? layout->plane_bytes : 0;
     /* a chain in rows without words for its levels: the one level that the clamps leave */
     const uint32_t level =
-        layout->type == SGX535_TEXTYPE_STRIDE && !chain ? view->last_level : view->first_level;
+        layout->type == SGX_TEXTYPE_STRIDE && !chain ? view->last_level : view->first_level;
     t->width = MAX2(r->width0 >> level, 1u);
     t->height = MAX2(r->height0 >> level, 1u);
     t->depth = MAX2(r->depth0 >> view->first_level, 1u);
@@ -493,58 +486,58 @@ static int texture_words_image(struct poulsback_texture_capture *cap, struct pip
      * tap before any interpolation. */
     if (sampler->srgb) {
         const bool padded_faces =
-            t->form.padded_cube && t->form.padded_cube < SGX535_FS_PADDED_POT_CHAIN;
+            t->form.padded_cube && t->form.padded_cube < SGX_FS_PADDED_POT_CHAIN;
         t->form.storage = t->form.result;
         t->form.decode_linear =
             srgb_bilinear(layout, sampler, view) || t->form.linear || lod_select;
         t->form.lod_select = lod_select;
-        t->form.result = SGX535_FS_RESULT_U16X4;
+        t->form.result = SGX_FS_RESULT_U16X4;
         /* The unit's GAMMA serves any uncompressed layout, behind its filter, as GL 2.1 allows. A
          * padded cube's read holds one result word: the unit filters, then USE decodes that. */
-        t->form.decode = !gamma || compressed                    ? SGX535_FS_DECODE_ALWAYS
-                         : t->form.decode_linear || padded_faces ? SGX535_FS_DECODE_DEPENDENT
-                                                                 : SGX535_FS_DECODE_NONE;
+        t->form.decode = !gamma || compressed                    ? SGX_FS_DECODE_ALWAYS
+                         : t->form.decode_linear || padded_faces ? SGX_FS_DECODE_DEPENDENT
+                                                                 : SGX_FS_DECODE_NONE;
         if (chain)
-            t->form.decode = SGX535_FS_DECODE_ALWAYS;
+            t->form.decode = SGX_FS_DECODE_ALWAYS;
     }
     return 0;
 }
 
 static int texture_words(struct poulsback_texture_capture *cap, struct pipe_resource *r,
-                         uint64_t offset, const struct sgx535_texture_layout *layout,
-                         const struct sgx535_texture_sampler *sampler,
-                         const struct sgx535_texture_view *view,
-                         struct poulsback_fragment_texture *t, const char **refusal)
+                         uint64_t offset, const struct sgx_texture_layout *layout,
+                         const struct sgx_texture_sampler *sampler,
+                         const struct sgx_texture_view *view, struct poulsback_fragment_texture *t,
+                         const char **refusal)
 {
     return texture_words_image(cap, r, offset, layout, sampler, view, NULL, false, 0, t, refusal);
 }
 /* Whether the unit reads R as rows of its size (*LAYOUT, *STRIDE); where it needs the stride
  * layout's pitch, an import at another one is read through its copy (image_texture). */
-static bool stride_sampled(struct pipe_resource *r, struct sgx535_texture_layout *layout,
+static bool stride_sampled(struct pipe_resource *r, struct sgx_texture_layout *layout,
                            uint32_t *stride)
 {
     const struct sgx_frame_core *const core = core_of(r);
-    const enum sgx535_texel_format format = r->format == PIPE_FORMAT_B8G8R8X8_UNORM
-                                                ? SGX535_TEXEL_B8G8R8X8_UNORM
-                                                : SGX535_TEXEL_B8G8R8A8_UNORM;
+    const enum sgx_texel_format format = r->format == PIPE_FORMAT_B8G8R8X8_UNORM
+                                             ? SGX_TEXEL_B8G8R8X8_UNORM
+                                             : SGX_TEXEL_B8G8R8A8_UNORM;
     uint64_t size;
     return !poulsback_resource_layout(r, stride, &size) &&
            (facts_of(r)->any_pitch
                 ? core->texture_rows(layout, format, r->width0, r->height0, *stride)
-                : core->texture_layout(layout, SGX535_TEXTURE_2D, format, r->width0, r->height0, 1,
-                                       0, true)) == SGX535_TEXTURE_OK;
+                : core->texture_layout(layout, SGX_TEXTURE_2D, format, r->width0, r->height0, 1, 0,
+                                       true)) == SGX_TEXTURE_OK;
 }
-static bool stride_fits(struct pipe_resource *r, struct sgx535_texture_layout *layout)
+static bool stride_fits(struct pipe_resource *r, struct sgx_texture_layout *layout)
 {
     uint32_t stride;
     return stride_sampled(r, layout, &stride) && layout->level_pitch[0] == stride;
 }
 static int stride_texture(struct poulsback_texture_capture *cap, struct pipe_resource *r,
-                          const struct sgx535_texture_sampler *sampler,
+                          const struct sgx_texture_sampler *sampler,
                           struct poulsback_fragment_texture *t, const char **refusal)
 {
-    const struct sgx535_texture_view view = {0, 0, 0};
-    struct sgx535_texture_layout layout;
+    const struct sgx_texture_view view = {0, 0, 0};
+    struct sgx_texture_layout layout;
     *refusal = "a texture's rows apart from the stride layout's";
     if (!stride_fits(r, &layout))
         return -EOPNOTSUPP;
@@ -552,12 +545,11 @@ static int stride_texture(struct poulsback_texture_capture *cap, struct pipe_res
 }
 /* Drops the caller's reference to IMAGE. */
 static int copy_texture(struct poulsback_texture_capture *cap, struct pipe_resource *r,
-                        const struct sgx535_texture_layout *layout,
-                        struct poulsback_ws_image *image, uint64_t gen,
-                        const struct sgx535_texture_sampler *sampler,
+                        const struct sgx_texture_layout *layout, struct poulsback_ws_image *image,
+                        uint64_t gen, const struct sgx_texture_sampler *sampler,
                         struct poulsback_fragment_texture *t, const char **refusal)
 {
-    static const struct sgx535_texture_view view = {0, 0, 0};
+    static const struct sgx_texture_view view = {0, 0, 0};
     const int e =
         texture_words_image(cap, r, 0, layout, sampler, &view, image, true, gen, t, refusal);
     poulsback_ws_image_unref(image);
@@ -566,11 +558,11 @@ static int copy_texture(struct poulsback_texture_capture *cap, struct pipe_resou
 /* An import at another pitch (a padded dma-buf) is read through its copy at the layout's pitch,
  * made for the open frame. */
 static int image_texture(const struct poulsback_context *c, struct poulsback_texture_capture *cap,
-                         struct pipe_resource *r, const struct sgx535_texture_sampler *sampler,
+                         struct pipe_resource *r, const struct sgx_texture_sampler *sampler,
                          struct poulsback_fragment_texture *t, const char **refusal)
 {
-    static const struct sgx535_texture_view view = {0, 0, 0};
-    struct sgx535_texture_layout layout;
+    static const struct sgx_texture_view view = {0, 0, 0};
+    struct sgx_texture_layout layout;
     struct poulsback_ws_image *image = NULL;
     uint64_t gen = 0;
     if (stride_fits(r, &layout))
@@ -585,10 +577,10 @@ static int image_texture(const struct poulsback_context *c, struct poulsback_tex
 /* R's twiddled shadow, or its apron copy (APRON), into T; 1: R has none, or no memory for it now
  * (CAP's no_memory). */
 static int shadow_texture(struct poulsback_texture_capture *cap, struct pipe_resource *r,
-                          bool apron, const struct sgx535_texture_sampler *sampler,
+                          bool apron, const struct sgx_texture_sampler *sampler,
                           struct poulsback_fragment_texture *t, const char **refusal)
 {
-    struct sgx535_texture_layout layout;
+    struct sgx_texture_layout layout;
     struct poulsback_ws_image *image = NULL;
     uint64_t gen = 0;
     const int got = apron ? poulsback_resource_apron_acquire(r, &layout, &gen, &image)
@@ -596,29 +588,29 @@ static int shadow_texture(struct poulsback_texture_capture *cap, struct pipe_res
     cap->no_memory |= got == -EAGAIN;
     if (got)
         return got == -EOPNOTSUPP || got == -EAGAIN ? 1 : got;
-    t->form.apron = apron ? SGX535_FS_APRON_COPY : SGX535_FS_APRON_NONE;
+    t->form.apron = apron ? SGX_FS_APRON_COPY : SGX_FS_APRON_NONE;
     return copy_texture(cap, r, &layout, image, gen, sampler, t, refusal);
 }
 static bool twiddled_wrap(unsigned mode, bool nearest, uint8_t *words)
 {
     switch (mode) {
     case PIPE_TEX_WRAP_REPEAT:
-        *words = SGX535_WRAP_REPEAT;
+        *words = SGX_WRAP_REPEAT;
         return true;
     case PIPE_TEX_WRAP_MIRROR_REPEAT:
-        *words = SGX535_WRAP_MIRRORED_REPEAT;
+        *words = SGX_WRAP_MIRRORED_REPEAT;
         return true;
     case PIPE_TEX_WRAP_CLAMP_TO_EDGE:
-        *words = SGX535_WRAP_CLAMP_TO_EDGE;
+        *words = SGX_WRAP_CLAMP_TO_EDGE;
         return true;
     case PIPE_TEX_WRAP_CLAMP:
-        *words = SGX535_WRAP_CLAMP_TO_EDGE;
+        *words = SGX_WRAP_CLAMP_TO_EDGE;
         return nearest;
     default:
         return false;
     }
 }
-_Static_assert(SGX535_FS_MAX_CUBE_LEVELS + 1u >= SGX535_TEXTURE_MAX_LEVELS,
+_Static_assert(SGX_FS_MAX_CUBE_LEVELS + 1u >= SGX_TEXTURE_MAX_LEVELS,
                "a padded cube's chain fits the scale table");
 /* GL's LOD bias and clamps and the bias limit, which USE reads */
 static void lod_state(struct poulsback_fragment_texture *t, const struct pipe_sampler_state *s,
@@ -647,10 +639,10 @@ static void levels_form(struct poulsback_fragment_texture *t, const struct pipe_
  * filter. */
 static void two_filters_form(struct poulsback_fragment_texture *t, mesa_shader_stage stage,
                              const struct pipe_sampler_state *s, const struct pipe_screen *screen,
-                             struct sgx535_texture_sampler *sampler)
+                             struct sgx_texture_sampler *sampler)
 {
-    sampler->min_filter = sampler->mag_filter = SGX535_FILTER_NEAREST;
-    sampler->mip_filter = SGX535_MIP_NONE;
+    sampler->min_filter = sampler->mag_filter = SGX_FILTER_NEAREST;
+    sampler->mip_filter = SGX_MIP_NONE;
     levels_form(t, s, screen, 1);
     if (stage != MESA_SHADER_VERTEX)
         return;
@@ -661,7 +653,7 @@ static void two_filters_form(struct poulsback_fragment_texture *t, mesa_shader_s
 }
 
 /* 2 / the stored size is exact in F32 */
-static void cube_scales(const struct sgx535_texture_layout *layout,
+static void cube_scales(const struct sgx_texture_layout *layout,
                         struct poulsback_fragment_texture *t)
 {
     for (uint32_t l = 0; l < t->form.padded_levels; l++) {
@@ -677,17 +669,17 @@ static void cube_scales(const struct sgx535_texture_layout *layout,
  * replacing LOD by its sign on a one-level cube only. False: no form; REFUSAL is set only for a
  * reason the caller cannot tell. */
 static bool padded_cube(const struct pipe_sampler_state *s,
-                        const struct sgx535_texture_sampler *sampler,
-                        const struct sgx535_texture_view *view,
-                        const struct sgx535_texture_layout *layout,
+                        const struct sgx_texture_sampler *sampler,
+                        const struct sgx_texture_view *view,
+                        const struct sgx_texture_layout *layout,
                         struct poulsback_fragment_texture *t, const char **refusal)
 {
     /* from level 0: sgx535_texture_words refuses a cube from another */
     const uint32_t levels = view->last_level + 1u;
     const bool chain = levels > 1, alike = s->min_img_filter == s->mag_img_filter;
     if (chain ? s->min_img_filter != PIPE_TEX_FILTER_NEAREST || !alike ||
-                    sampler->mip_filter != SGX535_MIP_NEAREST
-              : !alike && sampler->mip_filter != SGX535_MIP_NONE)
+                    sampler->mip_filter != SGX_MIP_NEAREST
+              : !alike && sampler->mip_filter != SGX_MIP_NONE)
         return false;
     if (!chain && !alike && layout->levels > 1u) {
         *refusal = "a mipmapped padded cube (a side not a power of two) read with different "
@@ -696,9 +688,9 @@ static bool padded_cube(const struct pipe_sampler_state *s,
     }
     if ((chain || !alike) && (sampler->lod_bias != 0.0f || s->min_lod > 0.0f || s->max_lod <= 0.0f))
         return false;
-    t->form.padded_cube = chain   ? SGX535_FS_PADDED_CHAIN
-                          : alike ? SGX535_FS_PADDED_REMAP
-                                  : SGX535_FS_PADDED_FILTER;
+    t->form.padded_cube = chain   ? SGX_FS_PADDED_CHAIN
+                          : alike ? SGX_FS_PADDED_REMAP
+                                  : SGX_FS_PADDED_FILTER;
     t->form.padded_levels = (uint8_t)(chain ? levels : 1u);
     cube_scales(layout, t);
     return true;
@@ -714,14 +706,14 @@ static bool mip_chain_active(const struct pipe_sampler_state *s,
 
 /* Whether USE reads B under a LINEAR mip filter from the levels of its stride chain LAYOUT. */
 static bool reads_stride_levels(const struct poulsback_sampler_binding *b,
-                                const struct sgx535_texture_layout *layout,
-                                const struct sgx535_texture_sampler *sampler)
+                                const struct sgx_texture_layout *layout,
+                                const struct sgx_texture_sampler *sampler)
 {
-    return sampler->mip_filter == SGX535_MIP_LINEAR && b->resource->target == PIPE_TEXTURE_2D &&
+    return sampler->mip_filter == SGX_MIP_LINEAR && b->resource->target == PIPE_TEXTURE_2D &&
            b->resource->format == PIPE_FORMAT_B8G8R8A8_UNORM && !sampler->srgb &&
            b->last_level > b->first_level && b->last_level < layout->levels &&
            b->sampler.max_lod > 0.0f && mip_chain_active(&b->sampler, b) &&
-           b->last_level - b->first_level < SGX535_FS_MAX_STRIDE_LEVELS;
+           b->last_level - b->first_level < SGX_FS_MAX_STRIDE_LEVELS;
 }
 
 /* The last level a mip-filtered read reaches, from the view's first. GL 4.6 8.14.3 clamps lambda to
@@ -731,13 +723,13 @@ static uint32_t max_lod_level(float max_lod, uint8_t mip_filter)
 {
     if (!(max_lod > 0.0f))
         return 0;
-    if (mip_filter == SGX535_MIP_NEAREST)
+    if (mip_filter == SGX_MIP_NEAREST)
         return max_lod > 0.5f ? (uint32_t)ceilf(max_lod - 0.5f) : 0u;
     return (uint32_t)floorf(max_lod);
 }
 
 /* Whether words with a LOD bias of BIAS levels hold a bias for a read at a LOD of its own from the
- * level before REBASE, but not from REBASE (sgx535_texture_word0_explicit). */
+ * level before REBASE, but not from REBASE (sgx_texture_word0_explicit). */
 static bool room_ends(float bias, float rebase)
 {
     const float room = 31.0f + roundf(MIN2(bias * 8.0f, 32.0f));
@@ -751,16 +743,16 @@ static bool room_ends(float bias, float rebase)
  * gradients do not pay for such a read, which has the full view's words if it must. Nor on a cube,
  * whose words stay at level 0: USE has its fraction (padded_min). Under a LINEAR mip filter, where
  * GL blends two levels, the whole part stays. */
-static float words_min_lod(const struct sgx535_texture_layout *layout,
-                           const struct sgx535_texture_sampler *sampler, float own_bias,
-                           const struct sgx535_texture_view *view)
+static float words_min_lod(const struct sgx_texture_layout *layout,
+                           const struct sgx_texture_sampler *sampler, float own_bias,
+                           const struct sgx_texture_view *view)
 {
-    struct sgx535_texture_sampler up = *sampler;
-    if (layout->target == SGX535_TEXTURE_CUBE || sampler->mip_filter != SGX535_MIP_NEAREST ||
+    struct sgx_texture_sampler up = *sampler;
+    if (layout->target == SGX_TEXTURE_CUBE || sampler->mip_filter != SGX_MIP_NEAREST ||
         !(sampler->min_lod > 0.0f) || !isfinite(sampler->min_lod))
         return sampler->min_lod;
     up.min_lod = ceilf(sampler->min_lod - 0.5f);
-    const float rebase = (float)sgx535_texture_rebase(layout, &up, view);
+    const float rebase = (float)sgx_texture_rebase(layout, &up, view);
     if (up.min_lod > sampler->min_lod && room_ends(own_bias, rebase) &&
         room_ends(sampler->lod_bias, rebase))
         return floorf(sampler->min_lod);
@@ -781,8 +773,8 @@ static float below_half(float lod)
  * may have left one. */
 static int laid_out_texture(struct poulsback_context *c, struct poulsback_texture_capture *cap,
                             mesa_shader_stage stage, const struct poulsback_sampler_binding *b,
-                            bool mixed_filters, const struct sgx535_texture_layout *layout,
-                            struct sgx535_texture_sampler *sampler,
+                            bool mixed_filters, const struct sgx_texture_layout *layout,
+                            struct sgx_texture_sampler *sampler,
                             struct poulsback_fragment_texture *t, const char **refusal)
 {
     const struct pipe_sampler_state *s = &b->sampler;
@@ -790,79 +782,75 @@ static int laid_out_texture(struct poulsback_context *c, struct poulsback_textur
                          s->mag_img_filter == PIPE_TEX_FILTER_NEAREST,
                linear = s->min_img_filter == PIPE_TEX_FILTER_LINEAR &&
                         s->mag_img_filter == PIPE_TEX_FILTER_LINEAR &&
-                        (layout->target == SGX535_TEXTURE_2D ||
-                         (layout->target == SGX535_TEXTURE_3D && layout->planes == 1));
-    bool stride = layout->type == SGX535_TEXTYPE_STRIDE;
-    struct sgx535_texture_view view = {b->first_level, b->first_level, 0};
+                        (layout->target == SGX_TEXTURE_2D ||
+                         (layout->target == SGX_TEXTURE_3D && layout->planes == 1));
+    bool stride = layout->type == SGX_TEXTYPE_STRIDE;
+    struct sgx_texture_view view = {b->first_level, b->first_level, 0};
     const unsigned wraps[3] = {s->wrap_s, s->wrap_t, s->wrap_r},
-                   axes = layout->target == SGX535_TEXTURE_3D ? 3 : 2;
-    sampler->mip_filter = s->min_mip_filter == PIPE_TEX_MIPFILTER_LINEAR    ? SGX535_MIP_LINEAR
-                          : s->min_mip_filter == PIPE_TEX_MIPFILTER_NEAREST ? SGX535_MIP_NEAREST
-                                                                            : SGX535_MIP_NONE;
+                   axes = layout->target == SGX_TEXTURE_3D ? 3 : 2;
+    sampler->mip_filter = s->min_mip_filter == PIPE_TEX_MIPFILTER_LINEAR    ? SGX_MIP_LINEAR
+                          : s->min_mip_filter == PIPE_TEX_MIPFILTER_NEAREST ? SGX_MIP_NEAREST
+                                                                            : SGX_MIP_NONE;
     const bool padded_volume =
-        layout->target == SGX535_TEXTURE_3D &&
+        layout->target == SGX_TEXTURE_3D &&
         (layout->logical_width != layout->width || layout->logical_height != layout->height ||
          layout->logical_depth != layout->depth);
-    if (sampler->mip_filter != SGX535_MIP_NONE)
+    if (sampler->mip_filter != SGX_MIP_NONE)
         view.last_level = s->max_lod < (float)(b->last_level - b->first_level)
                               ? b->first_level + max_lod_level(s->max_lod, sampler->mip_filter)
                               : b->last_level;
     /* a LINEAR mip filter blends the next level in below a fractional MAX_LOD */
     const bool one_level = view.last_level == view.first_level &&
                            (b->last_level == b->first_level ||
-                            sampler->mip_filter != SGX535_MIP_LINEAR || s->max_lod <= 0.0f);
+                            sampler->mip_filter != SGX_MIP_LINEAR || s->max_lod <= 0.0f);
     /* The border and RGBA32F's filters are USE's, which filters one level: a view of one needs no
      * mip filter, unless its LOD chooses between two filters. */
     const bool in_use = layout->planes == 4 || wraps[0] == PIPE_TEX_WRAP_CLAMP_TO_BORDER ||
                         wraps[1] == PIPE_TEX_WRAP_CLAMP_TO_BORDER ||
                         (axes == 3 && wraps[2] == PIPE_TEX_WRAP_CLAMP_TO_BORDER);
     if (in_use && one_level && s->min_img_filter == s->mag_img_filter)
-        sampler->mip_filter = SGX535_MIP_NONE;
-    bool bilinear = linear && (stride || (sampler->mip_filter == SGX535_MIP_NONE &&
+        sampler->mip_filter = SGX_MIP_NONE;
+    bool bilinear = linear && (stride || (sampler->mip_filter == SGX_MIP_NONE &&
                                           (in_use || !b->first_level || padded_volume)));
     /* One 2D level under two filters: USE's, where it wraps or the unit does not filter. */
-    const bool two_filters =
-        layout->target == SGX535_TEXTURE_2D && !nearest && !linear && one_level;
+    const bool two_filters = layout->target == SGX_TEXTURE_2D && !nearest && !linear && one_level;
     /* rows with room for one filter: a twiddled copy, or USE */
     const bool short_rows = two_filters && stride && !facts_of(b->resource)->rows_two_filters;
     /* The unit filters F1616 planes, not RGBA32F's: USE filters one level of those, a vertex read
      * all of them (vertex_levels). */
     *refusal = "a filtered RGBA32F texture";
-    const bool float_filtered =
-        layout->planes == 4 && !two_filters &&
-        ((!nearest && !bilinear) || sampler->mip_filter == SGX535_MIP_LINEAR);
-    if (float_filtered && (stage != MESA_SHADER_VERTEX || layout->target != SGX535_TEXTURE_2D))
+    const bool float_filtered = layout->planes == 4 && !two_filters &&
+                                ((!nearest && !bilinear) || sampler->mip_filter == SGX_MIP_LINEAR);
+    if (float_filtered && (stage != MESA_SHADER_VERTEX || layout->target != SGX_TEXTURE_2D))
         return -EOPNOTSUPP;
     *refusal = "a padded cube (a side not a power of two) read mipmapped other than by nearest "
                "filters under NEAREST_MIPMAP_NEAREST, or under different filters with a mipmap "
                "filter, a LOD bias or a LOD clamp";
     const bool padded = layout->logical_width != layout->width;
     /* A POT cube viewed from a level above 0, or under a minimum LOD of 1 or more
-     * (SGX535_FS_PADDED_POT_BASE): the unit finds face f at f times the bytes of the chain its
+     * (SGX_FS_PADDED_POT_BASE): the unit finds face f at f times the bytes of the chain its
      * words name (HW-TEX-001), so they name the whole chain, without a bias or minimum LOD, and USE
      * applies those from the first level. A view of level 0 alone keeps its words. The unit
      * filters, so minification and magnification must agree; a vertex read takes one level's
      * nearest texel. */
     const bool pot_base =
-        layout->target == SGX535_TEXTURE_CUBE && !padded &&
-        s->min_img_filter == s->mag_img_filter &&
-        (stage == MESA_SHADER_FRAGMENT || (nearest && sampler->mip_filter != SGX535_MIP_LINEAR)) &&
-        b->last_level < SGX535_FS_MAX_CUBE_LEVELS && isfinite(s->min_lod) && isfinite(s->max_lod) &&
+        layout->target == SGX_TEXTURE_CUBE && !padded && s->min_img_filter == s->mag_img_filter &&
+        (stage == MESA_SHADER_FRAGMENT || (nearest && sampler->mip_filter != SGX_MIP_LINEAR)) &&
+        b->last_level < SGX_FS_MAX_CUBE_LEVELS && isfinite(s->min_lod) && isfinite(s->max_lod) &&
         isfinite(s->lod_bias) &&
-        (b->first_level ||
-         (stage == MESA_SHADER_FRAGMENT && sampler->mip_filter != SGX535_MIP_NONE &&
-          s->min_lod >= 1.0f && view.last_level));
-    if (layout->target == SGX535_TEXTURE_CUBE && padded &&
+        (b->first_level || (stage == MESA_SHADER_FRAGMENT && sampler->mip_filter != SGX_MIP_NONE &&
+                            s->min_lod >= 1.0f && view.last_level));
+    if (layout->target == SGX_TEXTURE_CUBE && padded &&
         !padded_cube(s, sampler, &view, layout, t, refusal))
         return -EOPNOTSUPP;
-    /* USE computes the LOD of a POT cube's chain (SGX535_FS_PADDED_POT_CHAIN): the unit's own is a
+    /* USE computes the LOD of a POT cube's chain (SGX_FS_PADDED_POT_CHAIN): the unit's own is a
      * level off, either way, in a 2 x 2 quad whose pixels lie on more than one face. Reads that USE
      * cannot make are the unit's, with the same words. The program is the same for every length of
      * the chain, so the form does not name it. The words hold the bias and MIN_LOD's whole part:
      * a clamp in USE is one before that bias, and a fraction above a half takes level 1. */
-    if (layout->target == SGX535_TEXTURE_CUBE && !padded && !pot_base && nearest &&
+    if (layout->target == SGX_TEXTURE_CUBE && !padded && !pot_base && nearest &&
         stage == MESA_SHADER_FRAGMENT && view.last_level > view.first_level &&
-        sampler->mip_filter == SGX535_MIP_NEAREST) {
+        sampler->mip_filter == SGX_MIP_NEAREST) {
         lod_state(t, s, b->resource->screen);
         /* The clamps are less by the bias as the words hold it, in eighths within the limit. The
          * bias itself stays the sampler's own: GL limits its sum with the shader's, not each. */
@@ -870,18 +858,18 @@ static int laid_out_texture(struct poulsback_context *c, struct poulsback_textur
                     held = roundf(CLAMP(s->lod_bias, -limit, limit) * 8.0f) / 8.0f,
                     clamps[2] = {s->min_lod - held, s->max_lod - held};
         memcpy(&t->lod[1], clamps, sizeof(clamps));
-        t->form.padded_cube = SGX535_FS_PADDED_POT_CHAIN;
+        t->form.padded_cube = SGX_FS_PADDED_POT_CHAIN;
         t->form.padded_min = s->min_lod > 0.5f && s->min_lod < 1.0f;
     }
     if (pot_base) {
         /* without a mipmap filter the levels end at the first; the LOD words go unread */
-        const bool mip = sampler->mip_filter != SGX535_MIP_NONE;
-        view = (struct sgx535_texture_view){0, b->last_level, 0};
+        const bool mip = sampler->mip_filter != SGX_MIP_NONE;
+        view = (struct sgx_texture_view){0, b->last_level, 0};
         if (!mip)
-            sampler->mip_filter = SGX535_MIP_NEAREST;
+            sampler->mip_filter = SGX_MIP_NEAREST;
         sampler->lod_bias = sampler->min_lod = 0.0f;
         lod_state(t, s, b->resource->screen);
-        t->form.padded_cube = SGX535_FS_PADDED_POT_BASE;
+        t->form.padded_cube = SGX_FS_PADDED_POT_BASE;
         t->form.padded_levels = (uint8_t)((mip ? b->last_level : b->first_level) + 1u);
         t->form.padded_first = (uint8_t)b->first_level;
         cube_scales(layout, t);
@@ -893,7 +881,7 @@ static int laid_out_texture(struct poulsback_context *c, struct poulsback_textur
         /* USE picks the filter (mixed filters), or lambda, filter and levels (a mip filter, each
          * level through its own words). GL_CLAMP and a border have no such form. */
         const bool mixed = s->min_img_filter != s->mag_img_filter,
-                   mip = sampler->mip_filter != SGX535_MIP_NONE;
+                   mip = sampler->mip_filter != SGX_MIP_NONE;
         bool borderless = true;
         for (unsigned k = 0; k < 3; k++)
             borderless &=
@@ -908,21 +896,20 @@ static int laid_out_texture(struct poulsback_context *c, struct poulsback_textur
               wraps[0] == PIPE_TEX_WRAP_CLAMP || wraps[1] == PIPE_TEX_WRAP_CLAMP ||
               wraps[2] == PIPE_TEX_WRAP_CLAMP)))
             return -EOPNOTSUPP;
-        t->form.padded_volume = mip      ? SGX535_FS_VOLUME_MIP
-                                : !mixed ? SGX535_FS_VOLUME_ALIKE
+        t->form.padded_volume = mip      ? SGX_FS_VOLUME_MIP
+                                : !mixed ? SGX_FS_VOLUME_ALIKE
                                 : s->min_img_filter == PIPE_TEX_FILTER_LINEAR
-                                    ? SGX535_FS_VOLUME_MIN_LINEAR
-                                    : SGX535_FS_VOLUME_MAG_LINEAR;
+                                    ? SGX_FS_VOLUME_MIN_LINEAR
+                                    : SGX_FS_VOLUME_MAG_LINEAR;
         if (mip) {
             t->form.volume_filter =
-                (s->min_img_filter == PIPE_TEX_FILTER_LINEAR ? SGX535_FS_VOLUME_FILTER_MIN_LINEAR
+                (s->min_img_filter == PIPE_TEX_FILTER_LINEAR ? SGX_FS_VOLUME_FILTER_MIN_LINEAR
                                                              : 0u) |
-                (s->mag_img_filter == PIPE_TEX_FILTER_LINEAR ? SGX535_FS_VOLUME_FILTER_MAG_LINEAR
+                (s->mag_img_filter == PIPE_TEX_FILTER_LINEAR ? SGX_FS_VOLUME_FILTER_MAG_LINEAR
                                                              : 0u) |
-                (sampler->mip_filter == SGX535_MIP_LINEAR ? SGX535_FS_VOLUME_FILTER_MIP_LINEAR
-                                                          : 0u);
+                (sampler->mip_filter == SGX_MIP_LINEAR ? SGX_FS_VOLUME_FILTER_MIP_LINEAR : 0u);
             lod_state(t, s, b->resource->screen);
-            sampler->mip_filter = SGX535_MIP_NONE;
+            sampler->mip_filter = SGX_MIP_NONE;
             sampler->lod_bias = sampler->min_lod = 0.0f;
             /* USE clamps lambda to MAX_LOD: a fractional one still reads the level above, so the
              * view keeps the whole chain. */
@@ -930,19 +917,19 @@ static int laid_out_texture(struct poulsback_context *c, struct poulsback_textur
         }
         bilinear |= mixed || mip;
     }
-    struct sgx535_texture_layout pot_layout;
+    struct sgx_texture_layout pot_layout;
     struct poulsback_ws_image *pot_image = NULL;
     uint64_t pot_gen = 0;
     bool container = false;
     const float own_bias = sampler->lod_bias; /* without the resampled copy's part */
-    if (stage == MESA_SHADER_FRAGMENT && stride && layout->target == SGX535_TEXTURE_2D &&
+    if (stage == MESA_SHADER_FRAGMENT && stride && layout->target == SGX_TEXTURE_2D &&
         ((layout->levels > 1u &&
-          (sampler->mip_filter == SGX535_MIP_LINEAR ||
-           (sampler->mip_filter == SGX535_MIP_NEAREST && (!nearest || mixed_filters))) &&
+          (sampler->mip_filter == SGX_MIP_LINEAR ||
+           (sampler->mip_filter == SGX_MIP_NEAREST && (!nearest || mixed_filters))) &&
           view.last_level > b->first_level && mip_chain_active(s, b) &&
           /* The clamps leave one level, whose own rows an sRGB read takes as they are, or a whole
            * one and a part of the next, where a filtered read clamped to the edges takes it. */
-          !(sampler->srgb && sampler->mip_filter == SGX535_MIP_NEAREST &&
+          !(sampler->srgb && sampler->mip_filter == SGX_MIP_NEAREST &&
             words_min_lod(layout, sampler, own_bias, &view) >=
                 (float)(view.last_level - b->first_level)) &&
           !(sampler->srgb && s->min_lod == (float)(view.last_level - b->first_level) &&
@@ -953,7 +940,7 @@ static int laid_out_texture(struct poulsback_context *c, struct poulsback_textur
            ((wraps[0] == PIPE_TEX_WRAP_REPEAT || wraps[0] == PIPE_TEX_WRAP_MIRROR_REPEAT ||
              wraps[1] == PIPE_TEX_WRAP_REPEAT || wraps[1] == PIPE_TEX_WRAP_MIRROR_REPEAT) &&
             unit_wraps(b->resource))) &&
-          layout->width <= SGX535_TEXTURE_MAX_SIZE && layout->height <= SGX535_TEXTURE_MAX_SIZE)) &&
+          layout->width <= SGX_TEXTURE_MAX_SIZE && layout->height <= SGX_TEXTURE_MAX_SIZE)) &&
         wraps[0] != PIPE_TEX_WRAP_CLAMP_TO_BORDER && wraps[1] != PIPE_TEX_WRAP_CLAMP_TO_BORDER &&
         ((nearest && !mixed_filters) ||
          (wraps[0] != PIPE_TEX_WRAP_CLAMP && wraps[1] != PIPE_TEX_WRAP_CLAMP))) {
@@ -991,16 +978,16 @@ static int laid_out_texture(struct poulsback_context *c, struct poulsback_textur
     }
     /* A vertex read wraps in USE under any filters: vertex_levels below makes those too. */
     const bool vertex_wrap =
-        stage == MESA_SHADER_VERTEX && !nearest && !bilinear && layout->target == SGX535_TEXTURE_2D;
-    t->form.wrap[0] = t->form.wrap[1] = t->form.wrap[2] = SGX535_FS_WRAP_HW;
-    sampler->wrap[2] = SGX535_WRAP_CLAMP_TO_EDGE;
+        stage == MESA_SHADER_VERTEX && !nearest && !bilinear && layout->target == SGX_TEXTURE_2D;
+    t->form.wrap[0] = t->form.wrap[1] = t->form.wrap[2] = SGX_FS_WRAP_HW;
+    sampler->wrap[2] = SGX_WRAP_CLAMP_TO_EDGE;
     for (unsigned k = 0; k < axes; k++) {
         bool wrap_ok;
         /* A POT cube's face takes the unit's wrap, a padded cube clamps. Under REPEAT the unit's
          * linear filter blends the neighbouring face in at an edge, where GL 2.1 repeats the face
          * (docs/internals/mesa/resources.md#cube-map-edges). */
-        if (layout->target == SGX535_TEXTURE_CUBE) {
-            sampler->wrap[k] = SGX535_WRAP_CLAMP_TO_EDGE;
+        if (layout->target == SGX_TEXTURE_CUBE) {
+            sampler->wrap[k] = SGX_WRAP_CLAMP_TO_EDGE;
             if (layout->logical_width == layout->width &&
                 (wraps[k] == PIPE_TEX_WRAP_REPEAT || wraps[k] == PIPE_TEX_WRAP_MIRROR_REPEAT))
                 (void)twiddled_wrap(wraps[k], nearest, &sampler->wrap[k]);
@@ -1009,22 +996,22 @@ static int laid_out_texture(struct poulsback_context *c, struct poulsback_textur
             wrap_ok = wrap(wraps[k], nearest, bilinear, &sampler->wrap[k], &t->form.wrap[k]);
         }
         /* A volume's border read has no form under a mip filter. */
-        else if (layout->target == SGX535_TEXTURE_3D && wraps[k] == PIPE_TEX_WRAP_CLAMP_TO_BORDER) {
-            if ((!nearest && !bilinear) || sampler->mip_filter != SGX535_MIP_NONE) {
+        else if (layout->target == SGX_TEXTURE_3D && wraps[k] == PIPE_TEX_WRAP_CLAMP_TO_BORDER) {
+            if ((!nearest && !bilinear) || sampler->mip_filter != SGX_MIP_NONE) {
                 if (pot_image)
                     poulsback_ws_image_unref(pot_image);
                 return -EOPNOTSUPP;
             }
-            sampler->wrap[k] = SGX535_WRAP_CLAMP_TO_EDGE;
-            t->form.wrap[k] = SGX535_FS_WRAP_BORDER;
+            sampler->wrap[k] = SGX_WRAP_CLAMP_TO_EDGE;
+            t->form.wrap[k] = SGX_FS_WRAP_BORDER;
             wrap_ok = true;
         }
         /* Filtered GL_CLAMP on levels the unit filters clamps to the edge
          * (docs/internals/mesa/resources.md#gl_clamp-on-levels). */
         else if (!stride && !container && !bilinear && !nearest &&
                  !(two_filters && layout->planes == 4) && wraps[k] == PIPE_TEX_WRAP_CLAMP &&
-                 (layout->target == SGX535_TEXTURE_2D || layout->target == SGX535_TEXTURE_3D)) {
-            sampler->wrap[k] = SGX535_WRAP_CLAMP_TO_EDGE;
+                 (layout->target == SGX_TEXTURE_2D || layout->target == SGX_TEXTURE_3D)) {
+            sampler->wrap[k] = SGX_WRAP_CLAMP_TO_EDGE;
             wrap_ok = true;
         }
         /* A container's power-of-two axis is whole at every level: the unit wraps it. */
@@ -1034,14 +1021,13 @@ static int laid_out_texture(struct poulsback_context *c, struct poulsback_textur
         /* A 2D one's border (and filtered GL_CLAMP) in USE; a container's other axis wraps there
          * too, as the unit wraps at the level's edge, past the texture's. */
         else
-            wrap_ok =
-                (stride || container ||
-                 ((layout->target == SGX535_TEXTURE_2D || layout->target == SGX535_TEXTURE_3D) &&
-                  (wraps[k] == PIPE_TEX_WRAP_CLAMP_TO_BORDER ||
-                   (wraps[k] == PIPE_TEX_WRAP_CLAMP && !nearest))))
-                    ? wrap(wraps[k], nearest, bilinear || two_filters || vertex_wrap,
-                           &sampler->wrap[k], &t->form.wrap[k])
-                    : twiddled_wrap(wraps[k], nearest, &sampler->wrap[k]);
+            wrap_ok = (stride || container ||
+                       ((layout->target == SGX_TEXTURE_2D || layout->target == SGX_TEXTURE_3D) &&
+                        (wraps[k] == PIPE_TEX_WRAP_CLAMP_TO_BORDER ||
+                         (wraps[k] == PIPE_TEX_WRAP_CLAMP && !nearest))))
+                          ? wrap(wraps[k], nearest, bilinear || two_filters || vertex_wrap,
+                                 &sampler->wrap[k], &t->form.wrap[k])
+                          : twiddled_wrap(wraps[k], nearest, &sampler->wrap[k]);
         if (!wrap_ok) {
             if (pot_image)
                 poulsback_ws_image_unref(pot_image);
@@ -1093,21 +1079,21 @@ static int laid_out_texture(struct poulsback_context *c, struct poulsback_textur
                                 mip_chain_active(s, b) && !t->form.stride_mip_linear &&
                                 (!nearest || !stride_chain(layout, sampler, &view));
     bool vertex_float = false;
-    if (stage == MESA_SHADER_VERTEX && layout->target == SGX535_TEXTURE_2D && !t->vertex_levels &&
+    if (stage == MESA_SHADER_VERTEX && layout->target == SGX_TEXTURE_2D && !t->vertex_levels &&
         (srgb_encoded || float_filtered || chain_filtered ||
          (vertex_wrap && (t->form.wrap[0] || t->form.wrap[1])))) {
         const bool chain = s->min_mip_filter != PIPE_TEX_MIPFILTER_NONE &&
                            b->last_level > b->first_level && mip_chain_active(s, b);
         view.last_level = chain ? b->last_level : b->first_level;
-        if (view.last_level - view.first_level < SGX535_FS_MAX_STRIDE_LEVELS &&
+        if (view.last_level - view.first_level < SGX_FS_MAX_STRIDE_LEVELS &&
             view.last_level < layout->levels) {
             t->vertex_levels = 1;
             t->vertex_mip = !chain ? 0u : s->min_mip_filter == PIPE_TEX_MIPFILTER_LINEAR ? 2u : 1u;
             t->vertex_min_linear = s->min_img_filter == PIPE_TEX_FILTER_LINEAR;
             t->vertex_mag_linear = s->mag_img_filter == PIPE_TEX_FILTER_LINEAR;
             t->form.linear = 0;
-            sampler->min_filter = sampler->mag_filter = SGX535_FILTER_NEAREST;
-            sampler->mip_filter = SGX535_MIP_NONE;
+            sampler->min_filter = sampler->mag_filter = SGX_FILTER_NEAREST;
+            sampler->mip_filter = SGX_MIP_NONE;
         } else
             vertex_float = float_filtered;
     } else
@@ -1127,17 +1113,17 @@ static int laid_out_texture(struct poulsback_context *c, struct poulsback_textur
         s->max_lod >= 0.0f && s->max_lod < last && floorf(s->max_lod) != s->max_lod;
     /* the words start below the level that GL's nearest rule reads at MIN_LOD */
     const bool early =
-        sampler->mip_filter == SGX535_MIP_NEAREST && sampler->min_lod < ceilf(s->min_lod - 0.5f);
+        sampler->mip_filter == SGX_MIP_NEAREST && sampler->min_lod < ceilf(s->min_lod - 0.5f);
     /* The words hold whole levels, those of a chain in rows one. Where the clamps leave one of two
      * filters, a padded cube, a border, RGBA32F, whose LOD USE has on a cube alone, and rows not
      * clamped to their edges have no other form. */
-    const bool flat = layout->target == SGX535_TEXTURE_2D,
-               wide = layout->planes == 4 && layout->target != SGX535_TEXTURE_CUBE,
+    const bool flat = layout->target == SGX_TEXTURE_2D,
+               wide = layout->planes == 4 && layout->target != SGX_TEXTURE_CUBE,
                rows = stride && (wraps[0] != PIPE_TEX_WRAP_CLAMP_TO_EDGE || wraps[1] != wraps[0]),
                border = wraps[0] == PIPE_TEX_WRAP_CLAMP_TO_BORDER ||
                         wraps[1] == PIPE_TEX_WRAP_CLAMP_TO_BORDER;
     if (stage == MESA_SHADER_FRAGMENT && mixed_filters && s->min_img_filter == s->mag_img_filter &&
-        (wide || (flat ? border || rows : t->form.padded_cube == SGX535_FS_PADDED_REMAP)) &&
+        (wide || (flat ? border || rows : t->form.padded_cube == SGX_FS_PADDED_REMAP)) &&
         !t->form.stride_mip_linear &&
         ((s->min_mip_filter == PIPE_TEX_MIPFILTER_LINEAR && (min_fractional || max_fractional)) ||
          ((wide || flat) && early) ||
@@ -1155,35 +1141,34 @@ static int laid_out_texture(struct poulsback_context *c, struct poulsback_textur
         t->form.linear = 1;
     if (!e && sampler->lod_bias < own_bias && !container)
         t->lod_copy = (uint8_t)(31 + (int)roundf(CLAMP(own_bias * 8.0f, -31.0f, 32.0f)) -
-                                (int)sgx535_texture_words_bias(&t->words));
+                                (int)sgx_texture_words_bias(&t->words));
     if (!e && container)
-        t->form.apron = SGX535_FS_APRON_CONTAINER;
+        t->form.apron = SGX_FS_APRON_CONTAINER;
     /* The full view's second words, for a read of a one-plane format whose clamps USE applies: a
      * fraction of one under a LINEAR mip filter, or a MIN_LOD that the words start below. The
      * sampler's bias is USE's then, too. Where the ordinary words only lack the bias of a read at a
      * LOD of its own, such reads alone take these. */
     uint32_t own_word = t->words.word[0];
-    const bool clamped = early || (sampler->mip_filter == SGX535_MIP_LINEAR &&
+    const bool clamped = early || (sampler->mip_filter == SGX_MIP_LINEAR &&
                                    (min_fractional || max_fractional)),
                roomless = !e && stage == MESA_SHADER_FRAGMENT &&
-                          !sgx535_texture_word0_explicit(&own_word, t->lod_rebase, t->lod_copy);
+                          !sgx_texture_word0_explicit(&own_word, t->lod_rebase, t->lod_copy);
     /* (a container's own lambda applies fractional clamps already) */
-    if (!e && !container && layout->target == SGX535_TEXTURE_2D && !stride && layout->planes == 1 &&
+    if (!e && !container && layout->target == SGX_TEXTURE_2D && !stride && layout->planes == 1 &&
         (clamped || roomless) && isfinite(s->min_lod) && isfinite(s->max_lod) &&
         isfinite(s->lod_bias) && !t->form.decode &&
-        !(sampler->min_filter == SGX535_FILTER_NEAREST &&
-          sampler->mag_filter == SGX535_FILTER_LINEAR) &&
+        !(sampler->min_filter == SGX_FILTER_NEAREST && sampler->mag_filter == SGX_FILTER_LINEAR) &&
         !t->form.linear && !t->form.wrap[0] && !t->form.wrap[1]) {
         struct poulsback_fragment_texture full = {0};
-        struct sgx535_texture_sampler unclamped = *sampler;
-        const struct sgx535_texture_view full_view = {b->first_level, b->last_level, 0};
+        struct sgx_texture_sampler unclamped = *sampler;
+        const struct sgx_texture_view full_view = {b->first_level, b->last_level, 0};
         unclamped.min_lod = unclamped.lod_bias = 0.0f;
         const int other =
             texture_words_image(cap, b->resource, 0, layout, &unclamped, &full_view, pot_image,
                                 pot_image != NULL, pot_gen, &full, refusal);
         if (!other) {
             struct pipe_sampler_state clamps = *s;
-            if (sampler->mip_filter == SGX535_MIP_NEAREST)
+            if (sampler->mip_filter == SGX_MIP_NEAREST)
                 clamps.min_lod = below_half(s->min_lod), clamps.max_lod = below_half(s->max_lod);
             t->lod_words = full.words;
             lod_state(t, &clamps, b->resource->screen);
@@ -1200,11 +1185,11 @@ static int laid_out_texture(struct poulsback_context *c, struct poulsback_textur
     if (!e && stage == MESA_SHADER_FRAGMENT && mixed_filters && nearest && !one_level &&
         layout->planes != 4 && s->min_lod > 0.5f && s->min_lod < 1.0f && sampler->min_lod < 1.0f &&
         !padded_volume &&
-        (!t->form.padded_cube || t->form.padded_cube == SGX535_FS_PADDED_POT_CHAIN) &&
+        (!t->form.padded_cube || t->form.padded_cube == SGX_FS_PADDED_POT_CHAIN) &&
         !t->form.stride_mip_linear && !t->form.linear && !t->form.wrap[0] && !t->form.wrap[1] &&
         !t->form.wrap[2] &&
-        !(t->form.decode == SGX535_FS_DECODE_ALWAYS && facts_of(b->resource)->srgb))
-        sgx535_texture_words_magnify_linear(&t->words);
+        !(t->form.decode == SGX_FS_DECODE_ALWAYS && facts_of(b->resource)->srgb))
+        sgx_texture_words_magnify_linear(&t->words);
     if (pot_image)
         poulsback_ws_image_unref(pot_image);
     return e;
@@ -1212,16 +1197,15 @@ static int laid_out_texture(struct poulsback_context *c, struct poulsback_textur
 
 /* S as the words of a depth read, whose filters and what wraps the unit lacks are USE's. False: it
  * has none. */
-static bool depth_sampler(const struct pipe_sampler_state *s,
-                          struct sgx535_texture_sampler *sampler,
+static bool depth_sampler(const struct pipe_sampler_state *s, struct sgx_texture_sampler *sampler,
                           struct poulsback_fragment_texture *t)
 {
     const bool nearest = s->min_img_filter == PIPE_TEX_FILTER_NEAREST &&
                          s->mag_img_filter == PIPE_TEX_FILTER_NEAREST;
-    *sampler = (struct sgx535_texture_sampler){.min_filter = SGX535_FILTER_NEAREST,
-                                               .mag_filter = SGX535_FILTER_NEAREST,
-                                               .mip_filter = SGX535_MIP_NONE,
-                                               .wrap = {0, 0, SGX535_WRAP_CLAMP_TO_EDGE}};
+    *sampler = (struct sgx_texture_sampler){.min_filter = SGX_FILTER_NEAREST,
+                                            .mag_filter = SGX_FILTER_NEAREST,
+                                            .mip_filter = SGX_MIP_NONE,
+                                            .wrap = {0, 0, SGX_WRAP_CLAMP_TO_EDGE}};
     return !s->unnormalized_coords && s->max_anisotropy <= 1 &&
            wrap(s->wrap_s, nearest, true, &sampler->wrap[0], &t->form.wrap[0]) &&
            wrap(s->wrap_t, nearest, true, &sampler->wrap[1], &t->form.wrap[1]);
@@ -1232,12 +1216,12 @@ static bool depth_sampler(const struct pipe_sampler_state *s,
 static int depth_chain(struct poulsback_context *c, const struct poulsback_sampler_binding *b,
                        struct poulsback_fragment_texture *t, const char **refusal,
                        struct poulsback_texture_capture *cap,
-                       const struct sgx535_texture_layout *layout)
+                       const struct sgx_texture_layout *layout)
 {
     const struct pipe_sampler_state *s = &b->sampler;
     struct pipe_resource *r = b->resource;
     struct poulsback_ws_image *image = NULL;
-    struct sgx535_texture_sampler sampler;
+    struct sgx_texture_sampler sampler;
     uint64_t va = 0;
     int e;
     *refusal = "a packed depth chain's view or sampler";
@@ -1253,11 +1237,11 @@ static int depth_chain(struct poulsback_context *c, const struct poulsback_sampl
         e = poulsback_ws_image_gpu(image, &t->handle, &va);
     for (unsigned k = b->first_level; !e && k <= b->last_level; k++) {
         const unsigned relative = k - b->first_level;
-        const struct sgx535_texture_view one = {k, k, 0};
+        const struct sgx_texture_view one = {k, k, 0};
         const float size[2] = {(float)MAX2(r->width0 >> k, 1u), (float)MAX2(r->height0 >> k, 1u)};
         if (va > UINT32_MAX ||
             core_of(r)->texture_words(layout, &sampler, &one, (uint32_t)va,
-                                      &t->level_words[relative][0]) != SGX535_TEXTURE_OK)
+                                      &t->level_words[relative][0]) != SGX_TEXTURE_OK)
             e = -EOPNOTSUPP;
         memcpy(t->level_size[relative], size, sizeof(size));
     }
@@ -1271,7 +1255,7 @@ static int depth_chain(struct poulsback_context *c, const struct poulsback_sampl
         return e;
     }
     levels_form(t, s, c->base.screen, b->last_level - b->first_level + 1u);
-    t->form.result = SGX535_FS_RESULT_D24S8;
+    t->form.result = SGX_FS_RESULT_D24S8;
     t->form.compare =
         s->compare_mode == PIPE_TEX_COMPARE_R_TO_TEXTURE ? (uint8_t)(s->compare_func + 1u) : 0;
     t->words = t->level_words[0][0];
@@ -1292,10 +1276,10 @@ static int depth_texture(struct poulsback_context *c, const struct poulsback_sam
                          s->mag_img_filter == PIPE_TEX_FILTER_NEAREST;
     const bool bilinear =
         s->min_img_filter == PIPE_TEX_FILTER_LINEAR && s->mag_img_filter == PIPE_TEX_FILTER_LINEAR;
-    const struct sgx535_texture_view view = {0, 0, 0};
-    struct sgx535_texture_sampler sampler;
+    const struct sgx_texture_view view = {0, 0, 0};
+    struct sgx_texture_sampler sampler;
     struct pipe_resource *r = b->resource;
-    struct sgx535_texture_layout layout;
+    struct sgx_texture_layout layout;
     struct poulsback_ws_depth *depth = NULL;
     const bool floats = sgx_frame_core_of(c->core)->stencil_apart;
     uint64_t va = 0;
@@ -1323,13 +1307,12 @@ static int depth_texture(struct poulsback_context *c, const struct poulsback_sam
         if (e == -EBUSY)
             e = -EOPNOTSUPP, *refusal = "a tiled depth's planes";
     }
-    if (!e &&
-        (core_of(r)->texture_layout(&layout, SGX535_TEXTURE_2D,
-                                    floats ? SGX535_TEXEL_R32_FLOAT : SGX535_TEXEL_B8G8R8A8_UNORM,
-                                    r->width0, r->height0, 1, 0, true) != SGX535_TEXTURE_OK ||
-         va > UINT32_MAX ||
-         core_of(r)->texture_words(&layout, &sampler, &view, (uint32_t)va, &t->words) !=
-             SGX535_TEXTURE_OK))
+    if (!e && (core_of(r)->texture_layout(&layout, SGX_TEXTURE_2D,
+                                          floats ? SGX_TEXEL_R32_FLOAT : SGX_TEXEL_B8G8R8A8_UNORM,
+                                          r->width0, r->height0, 1, 0, true) != SGX_TEXTURE_OK ||
+               va > UINT32_MAX ||
+               core_of(r)->texture_words(&layout, &sampler, &view, (uint32_t)va, &t->words) !=
+                   SGX_TEXTURE_OK))
         e = -EOPNOTSUPP;
     if (!e && !capture_hold(cap, r, NULL, depth, false, 0))
         e = -EOPNOTSUPP, *refusal = "more textures than an operation holds";
@@ -1338,7 +1321,7 @@ static int depth_texture(struct poulsback_context *c, const struct poulsback_sam
             poulsback_ws_depth_unref(depth);
         return e;
     }
-    t->form.result = floats ? SGX535_FS_RESULT_F32 : SGX535_FS_RESULT_D24S8;
+    t->form.result = floats ? SGX_FS_RESULT_F32 : SGX_FS_RESULT_D24S8;
     /* USE filters on either core: interpolated packed bytes would lose the carries between them. */
     t->form.linear = bilinear;
     t->form.compare =
@@ -1403,7 +1386,7 @@ static bool unit_linear(const struct poulsback_sampler_binding *b, enum pipe_tex
     struct poulsback_sampler_binding clamped;
     const struct pipe_sampler_state *s = &b->sampler;
     struct pipe_resource *r = b->resource;
-    struct sgx535_texture_layout layout;
+    struct sgx_texture_layout layout;
     uint32_t stride;
     const enum pipe_format format = util_format_linear(b->format);
     if (!r || s->wrap_s != wrap || s->wrap_t != wrap || b->target != r->target ||
@@ -1464,16 +1447,16 @@ static int colour_texture(struct poulsback_context *c, struct poulsback_texture_
                          s->mag_img_filter == PIPE_TEX_FILTER_NEAREST,
                linear = s->min_img_filter == PIPE_TEX_FILTER_LINEAR &&
                         s->mag_img_filter == PIPE_TEX_FILTER_LINEAR;
-    struct sgx535_texture_sampler sampler = {
-        .min_filter = s->min_img_filter == PIPE_TEX_FILTER_LINEAR ? SGX535_FILTER_LINEAR
-                                                                  : SGX535_FILTER_NEAREST,
-        .mag_filter = s->mag_img_filter == PIPE_TEX_FILTER_LINEAR ? SGX535_FILTER_LINEAR
-                                                                  : SGX535_FILTER_NEAREST,
-        .mip_filter = SGX535_MIP_NONE,
+    struct sgx_texture_sampler sampler = {
+        .min_filter =
+            s->min_img_filter == PIPE_TEX_FILTER_LINEAR ? SGX_FILTER_LINEAR : SGX_FILTER_NEAREST,
+        .mag_filter =
+            s->mag_img_filter == PIPE_TEX_FILTER_LINEAR ? SGX_FILTER_LINEAR : SGX_FILTER_NEAREST,
+        .mip_filter = SGX_MIP_NONE,
         .lod_bias = clamped_lod_bias(c, s),
         .min_lod = s->min_lod,
         .srgb = util_format_is_srgb(b->format)};
-    struct sgx535_texture_layout layout;
+    struct sgx_texture_layout layout;
     const bool laid_out = r && !poulsback_resource_texture(r, &layout);
     *refusal = "a texture other than a B8G8R8A8 or B8G8R8X8 2D image of one level or a texture "
                "in the GPU's twiddled or stride layout, or a view of another format";
@@ -1490,7 +1473,7 @@ static int colour_texture(struct poulsback_context *c, struct poulsback_texture_
                "mirrored clamp)";
     if (s->compare_mode != PIPE_TEX_COMPARE_NONE || s->unnormalized_coords || s->max_anisotropy > 1)
         return -EOPNOTSUPP;
-    sampler.wrap[2] = SGX535_WRAP_CLAMP_TO_EDGE;
+    sampler.wrap[2] = SGX_WRAP_CLAMP_TO_EDGE;
     /* An image under REPEAT or MIRRORED_REPEAT whose size the unit wraps, or any under two filters
      * where its rows hold one: its twiddled shadow under the unit's wraps, with its own minification
      * and magnification filters. */
@@ -1500,12 +1483,12 @@ static int colour_texture(struct poulsback_context *c, struct poulsback_texture_
          ((s->wrap_s == PIPE_TEX_WRAP_REPEAT || s->wrap_s == PIPE_TEX_WRAP_MIRROR_REPEAT ||
            s->wrap_t == PIPE_TEX_WRAP_REPEAT || s->wrap_t == PIPE_TEX_WRAP_MIRROR_REPEAT) &&
           unit_wraps(r))) &&
-        r->width0 <= SGX535_TEXTURE_MAX_SIZE && r->height0 <= SGX535_TEXTURE_MAX_SIZE &&
+        r->width0 <= SGX_TEXTURE_MAX_SIZE && r->height0 <= SGX_TEXTURE_MAX_SIZE &&
         s->wrap_s != PIPE_TEX_WRAP_CLAMP_TO_BORDER && s->wrap_t != PIPE_TEX_WRAP_CLAMP_TO_BORDER &&
         (nearest || (s->wrap_s != PIPE_TEX_WRAP_CLAMP && s->wrap_t != PIPE_TEX_WRAP_CLAMP))) {
         uint8_t tw0 = 0, tw1 = 0;
         if (twiddled_wrap(s->wrap_s, nearest, &tw0) && twiddled_wrap(s->wrap_t, nearest, &tw1)) {
-            struct sgx535_texture_sampler hw = sampler;
+            struct sgx_texture_sampler hw = sampler;
             hw.wrap[0] = tw0, hw.wrap[1] = tw1;
             const int e = shadow_texture(cap, r, false, &hw, t, refusal);
             if (e != 1)
@@ -1520,24 +1503,22 @@ static int colour_texture(struct poulsback_context *c, struct poulsback_texture_
     if (!laid_out && linear && stage == MESA_SHADER_FRAGMENT && !sampler.srgb &&
         b->target == PIPE_TEXTURE_2D) {
         /* MIRRORED_REPEAT folds onto [0, 1], where the taps across the fold are CLAMP_TO_EDGE's. */
-        if ((t->form.wrap[0] == SGX535_FS_WRAP_HW || t->form.wrap[0] == SGX535_FS_WRAP_MIRRORED) &&
-            (t->form.wrap[1] == SGX535_FS_WRAP_HW || t->form.wrap[1] == SGX535_FS_WRAP_MIRRORED)) {
+        if ((t->form.wrap[0] == SGX_FS_WRAP_HW || t->form.wrap[0] == SGX_FS_WRAP_MIRRORED) &&
+            (t->form.wrap[1] == SGX_FS_WRAP_HW || t->form.wrap[1] == SGX_FS_WRAP_MIRRORED)) {
             /* the fold's coordinate carries the unit's 1/128-texel bias (APRON constants) */
-            if (t->form.wrap[0] == SGX535_FS_WRAP_MIRRORED ||
-                t->form.wrap[1] == SGX535_FS_WRAP_MIRRORED)
-                t->form.apron = SGX535_FS_APRON_BIAS;
+            if (t->form.wrap[0] == SGX_FS_WRAP_MIRRORED || t->form.wrap[1] == SGX_FS_WRAP_MIRRORED)
+                t->form.apron = SGX_FS_APRON_BIAS;
             return image_texture(c, cap, r, &sampler, t, refusal);
         }
         /* Inside the box REPEAT's taps are CLAMP_TO_EDGE's; the vertex program adds the unit's
          * 1/128-texel bias. */
-        if (box && t->form.wrap[0] == SGX535_FS_WRAP_REPEAT &&
-            t->form.wrap[1] == SGX535_FS_WRAP_REPEAT) {
-            t->form.wrap[0] = t->form.wrap[1] = SGX535_FS_WRAP_HW;
+        if (box && t->form.wrap[0] == SGX_FS_WRAP_REPEAT && t->form.wrap[1] == SGX_FS_WRAP_REPEAT) {
+            t->form.wrap[0] = t->form.wrap[1] = SGX_FS_WRAP_HW;
             return image_texture(c, cap, r, &sampler, t, refusal);
         }
         /* REPEAT wraps in USE, then the unit filters the apron copy, whose border holds the
          * taps across each edge; without one, the USE filters */
-        if (t->form.wrap[0] == SGX535_FS_WRAP_REPEAT && t->form.wrap[1] == SGX535_FS_WRAP_REPEAT) {
+        if (t->form.wrap[0] == SGX_FS_WRAP_REPEAT && t->form.wrap[1] == SGX_FS_WRAP_REPEAT) {
             const int e = shadow_texture(cap, r, true, &sampler, t, refusal);
             if (e != 1)
                 return e;
@@ -1579,7 +1560,7 @@ static int texture(struct poulsback_context *c, mesa_shader_stage stage,
     }
     /* what a vertex read's explicit LOD does with a word's bias is not measured */
     t->rows_bias = !e && !depth && stage == MESA_SHADER_FRAGMENT
-                       ? (uint8_t)sgx535_texture_rows_bias(&t->words)
+                       ? (uint8_t)sgx_texture_rows_bias(&t->words)
                        : 0u;
     /* a coordinate the program computes reaches the unit lower than an iterated one: the
      * program adds the NPOT axes' bias (docs/internals/mesa/resources.md#linear-coordinate-bias).
@@ -1588,7 +1569,7 @@ static int texture(struct poulsback_context *c, mesa_shader_stage stage,
     if (!e && !depth && !t->form.apron && !t->form.linear && !t->form.wrap[0] && !t->form.wrap[1] &&
         b->sampler.min_img_filter == b->sampler.mag_img_filter &&
         poulsback_context_bias_texture(b, &width, &height)) {
-        t->form.apron = SGX535_FS_APRON_BIAS;
+        t->form.apron = SGX_FS_APRON_BIAS;
         poulsback_metrics_bias(POULSBACK_METRICS_BIAS_MAP, 1);
     }
     t->level0 =
@@ -1635,18 +1616,18 @@ int poulsback_context_target_texture_capture(struct poulsback_context *c,
                                              const char **refusal,
                                              struct poulsback_texture_capture *cap)
 {
-    const struct sgx535_texture_sampler nearest = {
-        {SGX535_WRAP_CLAMP_TO_EDGE, SGX535_WRAP_CLAMP_TO_EDGE, SGX535_WRAP_CLAMP_TO_EDGE},
-        SGX535_FILTER_NEAREST,
-        SGX535_FILTER_NEAREST,
-        SGX535_MIP_NONE,
+    const struct sgx_texture_sampler nearest = {
+        {SGX_WRAP_CLAMP_TO_EDGE, SGX_WRAP_CLAMP_TO_EDGE, SGX_WRAP_CLAMP_TO_EDGE},
+        SGX_FILTER_NEAREST,
+        SGX_FILTER_NEAREST,
+        SGX_MIP_NONE,
         0,
         0,
         0.0f,
         0.0f};
-    const struct sgx535_texture_view view = {0, 0, 0};
+    const struct sgx_texture_view view = {0, 0, 0};
     struct pipe_resource *r = c->fb.cbufs[0].texture;
-    struct sgx535_texture_layout layout, level;
+    struct sgx_texture_layout layout, level;
     struct poulsback_ws_target place;
     memset(t, 0, sizeof(*t));
     if (!r || poulsback_context_target_place(c, &place))
@@ -1657,8 +1638,8 @@ int poulsback_context_target_texture_capture(struct poulsback_context *c,
     const unsigned width = u_minify(r->width0, c->fb.cbufs[0].level),
                    height = u_minify(r->height0, c->fb.cbufs[0].level);
     *refusal = "a texture target's words";
-    if (core_of(r)->texture_layout(&level, SGX535_TEXTURE_2D, layout.format, width, height, 1, 0,
-                                   !place.twiddled) != SGX535_TEXTURE_OK ||
+    if (core_of(r)->texture_layout(&level, SGX_TEXTURE_2D, layout.format, width, height, 1, 0,
+                                   !place.twiddled) != SGX_TEXTURE_OK ||
         (!place.twiddled && level.level_pitch[0] != place.stride))
         return -EOPNOTSUPP;
     int e = texture_words(cap, r, place.offset, &level, &nearest, &view, t, refusal);
@@ -1675,20 +1656,20 @@ int poulsback_context_slice_texture(struct pipe_resource *r, unsigned level,
                                     struct poulsback_fragment_texture *t,
                                     struct poulsback_texture_capture *cap, const char **refusal)
 {
-    const struct sgx535_texture_sampler sampler = {
-        .wrap = {SGX535_WRAP_CLAMP_TO_EDGE, SGX535_WRAP_CLAMP_TO_EDGE, SGX535_WRAP_CLAMP_TO_EDGE},
-        .min_filter = SGX535_FILTER_NEAREST,
-        .mag_filter = SGX535_FILTER_NEAREST};
-    const struct sgx535_texture_view view = {0, 0, 0};
-    struct sgx535_texture_layout full, physical;
+    const struct sgx_texture_sampler sampler = {
+        .wrap = {SGX_WRAP_CLAMP_TO_EDGE, SGX_WRAP_CLAMP_TO_EDGE, SGX_WRAP_CLAMP_TO_EDGE},
+        .min_filter = SGX_FILTER_NEAREST,
+        .mag_filter = SGX_FILTER_NEAREST};
+    const struct sgx_texture_view view = {0, 0, 0};
+    struct sgx_texture_layout full, physical;
     memset(t, 0, sizeof(*t));
     if (r->target != PIPE_TEXTURE_3D)
         return stride_texture(cap, r, &sampler, t, refusal);
     *refusal = "a volume level's words";
     if (poulsback_resource_texture(r, &full) || level >= full.levels ||
-        core_of(r)->texture_layout(&physical, SGX535_TEXTURE_3D, full.format,
+        core_of(r)->texture_layout(&physical, SGX_TEXTURE_3D, full.format,
                                    MAX2(full.width >> level, 1u), MAX2(full.height >> level, 1u),
-                                   MAX2(full.depth >> level, 1u), 0, false) != SGX535_TEXTURE_OK)
+                                   MAX2(full.depth >> level, 1u), 0, false) != SGX_TEXTURE_OK)
         return -EOPNOTSUPP;
     int e = texture_words(cap, r, full.level_offset[level], &physical, &sampler, &view, t, refusal);
     if (!e) {
@@ -1701,24 +1682,24 @@ int poulsback_context_slice_texture(struct pipe_resource *r, unsigned level,
 static bool target_format(enum pipe_format format, uint8_t *out)
 {
     switch (poulsback_texture_texel(format)) {
-    case SGX535_TEXEL_B8G8R8A8_UNORM:
-    case SGX535_TEXEL_B8G8R8X8_UNORM:
+    case SGX_TEXEL_B8G8R8A8_UNORM:
+    case SGX_TEXEL_B8G8R8X8_UNORM:
         *out = POULSBACK_FRAME_TARGET_B8G8R8A8;
         return true;
-    case SGX535_TEXEL_B5G6R5_UNORM:
+    case SGX_TEXEL_B5G6R5_UNORM:
         *out = POULSBACK_FRAME_TARGET_R5G6B5;
         return true;
-    case SGX535_TEXEL_B5G5R5A1_UNORM:
+    case SGX_TEXEL_B5G5R5A1_UNORM:
         *out = POULSBACK_FRAME_TARGET_A1R5G5B5;
         return true;
-    case SGX535_TEXEL_B4G4R4A4_UNORM:
+    case SGX_TEXEL_B4G4R4A4_UNORM:
         *out = POULSBACK_FRAME_TARGET_A4R4G4B4;
         return true;
-    case SGX535_TEXEL_U8:
+    case SGX_TEXEL_U8:
         *out =
             format == PIPE_FORMAT_R8_UNORM ? POULSBACK_FRAME_TARGET_R8 : POULSBACK_FRAME_TARGET_A8;
         return format == PIPE_FORMAT_A8_UNORM || format == PIPE_FORMAT_R8_UNORM;
-    case SGX535_TEXEL_U8U8:
+    case SGX_TEXEL_U8U8:
         *out = POULSBACK_FRAME_TARGET_R8G8;
         return format == PIPE_FORMAT_R8G8_UNORM;
     default:
@@ -1770,7 +1751,7 @@ static int place_of(const struct poulsback_context *c, const struct pipe_framebu
         /* An import's rows may be wider than its width's: a frame ends there under a depth of the
          * same pitch only, and the draws' own load samples none. A drawable over 2048 is drawn
          * through its stage, whose copies take any pitch. */
-        if (view.width <= SGX535_TEXTURE_MAX_SIZE && view.height <= SGX535_TEXTURE_MAX_SIZE &&
+        if (view.width <= SGX_TEXTURE_MAX_SIZE && view.height <= SGX_TEXTURE_MAX_SIZE &&
             view.pitch != ((view.width * 4u + 127u) & ~127u))
             return -EOPNOTSUPP;
         *out = place;
@@ -1778,10 +1759,10 @@ static int place_of(const struct poulsback_context *c, const struct pipe_framebu
     }
     if (!target_format((enum pipe_format)view.format, &place.format))
         return -EOPNOTSUPP;
-    if (view.layout != SGX535_TEXTYPE_STRIDE) {
+    if (view.layout != SGX_TEXTYPE_STRIDE) {
         /* A canonical BGRA8 level spanning one row has no y address bits;
          * its twiddle and the PBE's linear x addresses are identical. */
-        const bool contiguous = view.layout == SGX535_TEXTYPE_2D &&
+        const bool contiguous = view.layout == SGX_TEXTYPE_2D &&
                                 view.format == PIPE_FORMAT_B8G8R8A8_UNORM && !fb->zsbuf.texture &&
                                 view.span == (uint64_t)view.width * 4u;
         if (contiguous && view.width != view.height) {
@@ -1845,7 +1826,7 @@ bool poulsback_context_copied_target(const struct poulsback_context *c,
     return fb->nr_cbufs == 1 && s->texture && s->texture->target != PIPE_TEXTURE_3D &&
            !poulsback_resource_texture(s->texture, NULL) && s->first_layer == s->last_layer &&
            !poulsback_resource_view_get(s->texture, s->level, s->first_layer, &view) &&
-           view.planes == 1 && view.layout != SGX535_TEXTYPE_STRIDE &&
+           view.planes == 1 && view.layout != SGX_TEXTYPE_STRIDE &&
            (poulsback_surface_mixed(fb) ||
             (fb->width == view.width && fb->height == view.height)) &&
            target_format((enum pipe_format)view.format, &place.format) && place_of(c, fb, &place);
@@ -1908,9 +1889,9 @@ static int cached_image_hold(struct poulsback_texture_capture *cap, struct pipe_
     uint64_t gen = 0, va = 0;
     uint32_t handle = 0;
     const int aq = !kept->shadow ? poulsback_resource_image_acquire(r, &image)
-                   : kept->t.form.apron == SGX535_FS_APRON_COPY
+                   : kept->t.form.apron == SGX_FS_APRON_COPY
                        ? poulsback_resource_apron_acquire(r, NULL, &gen, &image)
-                   : kept->t.form.apron == SGX535_FS_APRON_CONTAINER
+                   : kept->t.form.apron == SGX_FS_APRON_CONTAINER
                        ? poulsback_resource_container_acquire(r, NULL, &gen, &image)
                        : poulsback_resource_pot_acquire(r, NULL, &gen, &image);
     /* texture_words names the refusal */
@@ -2002,20 +1983,20 @@ poulsback_context_container_kept(const struct poulsback_context *c,
         &c->texture_cache[texture_cache_index(b->resource)];
     const struct poulsback_fragment_texture *t = &e->kept.t;
     /* no LOD clamp or bias, which the words of a read without USE would lack */
-    return t->form.apron == SGX535_FS_APRON_CONTAINER && t->form.container_unit_lod == 3u &&
-                   t->form.wrap[0] != SGX535_FS_WRAP_MIRRORED &&
-                   t->form.wrap[1] != SGX535_FS_WRAP_MIRRORED && cache_entry_of(e, b)
+    return t->form.apron == SGX_FS_APRON_CONTAINER && t->form.container_unit_lod == 3u &&
+                   t->form.wrap[0] != SGX_FS_WRAP_MIRRORED &&
+                   t->form.wrap[1] != SGX_FS_WRAP_MIRRORED && cache_entry_of(e, b)
                ? t
                : NULL;
 }
 bool poulsback_context_container_direct(struct poulsback_fragment_texture *t)
 {
-    if (t->form.apron != SGX535_FS_APRON_CONTAINER)
+    if (t->form.apron != SGX_FS_APRON_CONTAINER)
         return false;
     /* the words clamp each axis that USE would wrap */
-    t->form.apron = SGX535_FS_APRON_NONE;
+    t->form.apron = SGX_FS_APRON_NONE;
     t->form.container_unit_lod = 0;
-    memset(t->form.wrap, SGX535_FS_WRAP_HW, sizeof(t->form.wrap));
+    memset(t->form.wrap, SGX_FS_WRAP_HW, sizeof(t->form.wrap));
     return true;
 }
 static uint32_t capture_find_colour(const struct poulsback_texture_capture *cap,
@@ -2050,7 +2031,7 @@ static void unit_keep(struct poulsback_context *c, uint32_t u, uint32_t binds, b
 {
     /* a depth read's words or refusal follow the frame's depth target and copy, which no key
      * holds: it is captured again at each draw */
-    if (t->form.result == SGX535_FS_RESULT_D24S8 || t->form.result == SGX535_FS_RESULT_F32)
+    if (t->form.result == SGX_FS_RESULT_D24S8 || t->form.result == SGX_FS_RESULT_F32)
         return;
     uint64_t va = 0;
     const uint32_t i = capture_find_colour(cap, b->resource, t->handle, &va);
@@ -2066,7 +2047,7 @@ static void unit_keep(struct poulsback_context *c, uint32_t u, uint32_t binds, b
         .t = *t,
     };
     unit_take(c, u, binds, b->resource, &kept);
-    c->container_seen |= t->form.apron == SGX535_FS_APRON_CONTAINER;
+    c->container_seen |= t->form.apron == SGX_FS_APRON_CONTAINER;
     c->texture_move_due |= kept.move_due;
     struct poulsback_texture_cache_entry *e = &c->texture_cache[texture_cache_index(b->resource)];
     e->valid = true;
@@ -2074,42 +2055,42 @@ static void unit_keep(struct poulsback_context *c, uint32_t u, uint32_t binds, b
     e->key = *b;
     kept_copy(&e->kept, &kept);
 }
-/* What the unit cannot do alone from vertex words is made in USE (sgx535_vertex_nir_texture). NULL,
+/* What the unit cannot do alone from vertex words is made in USE (sgx_vertex_nir_texture). NULL,
  * or what the unit is instead of a texture the stage reads. */
 static const char *vertex_texture_refusal(const struct poulsback_sampler_binding *b)
 {
-    struct sgx535_texture_layout layout;
+    struct sgx_texture_layout layout;
     const bool cube = b->target == PIPE_TEXTURE_CUBE, volume = b->target == PIPE_TEXTURE_3D;
     const bool laid_out = b->resource && !poulsback_resource_texture(b->resource, &layout);
-    const enum sgx535_texture_target want = cube     ? SGX535_TEXTURE_CUBE
-                                            : volume ? SGX535_TEXTURE_3D
-                                                     : SGX535_TEXTURE_2D;
+    const enum sgx_texture_target want = cube     ? SGX_TEXTURE_CUBE
+                                         : volume ? SGX_TEXTURE_3D
+                                                  : SGX_TEXTURE_2D;
     if ((b->target != PIPE_TEXTURE_2D && b->target != PIPE_TEXTURE_RECT &&
          b->target != PIPE_TEXTURE_1D && !cube && !volume) ||
         !b->resource || (laid_out && layout.target != want))
         return "a vertex texture other than a 1D, 2D, rectangle, cube or 3D one (an array)";
     return NULL;
 }
-/* NULL, or the first thing the captured read lacks for a vertex form (sgx535_vertex_sampler). */
+/* NULL, or the first thing the captured read lacks for a vertex form (sgx_vertex_sampler). */
 static const char *vertex_form_refusal(const struct poulsback_fragment_texture *t,
                                        const struct pipe_sampler_state *s,
                                        enum pipe_texture_target target)
 {
-    const struct sgx535_fs_sampler *f = &t->form;
+    const struct sgx_fs_sampler *f = &t->form;
     /* a compare of a 1D, 2D or rectangle texture, bordered too (USE reads the border's depth):
      * no GLSL 1.20 or ARB program reaches a vertex compare of a cube */
     if (f->compare && (target == PIPE_TEXTURE_CUBE || target == PIPE_TEXTURE_3D))
         return "a vertex texture read that needs USE: a depth compare of a cube";
-    if (f->result == SGX535_FS_RESULT_U16X4 && !f->decode_linear && !t->vertex_levels &&
+    if (f->result == SGX_FS_RESULT_U16X4 && !f->decode_linear && !t->vertex_levels &&
         (s->min_img_filter != PIPE_TEX_FILTER_NEAREST ||
          s->mag_img_filter != PIPE_TEX_FILTER_NEAREST ||
          s->min_mip_filter == PIPE_TEX_MIPFILTER_LINEAR))
         return "a vertex texture read that needs USE: an sRGB view filtered by the unit outside "
                "the per-level form";
     /* (neither is made for a vertex unit: its LOD clamps are USE's, lod_use) */
-    if (f->fractional_lod_clamp || f->padded_cube == SGX535_FS_PADDED_POT_CHAIN)
+    if (f->fractional_lod_clamp || f->padded_cube == SGX_FS_PADDED_POT_CHAIN)
         return "a vertex texture read that needs USE: a fragment-only level choice";
-    if (f->apron && f->apron != SGX535_FS_APRON_BIAS)
+    if (f->apron && f->apron != SGX_FS_APRON_BIAS)
         return "a vertex texture read that needs USE: a texture copy with an apron";
     return NULL;
 }
@@ -2166,7 +2147,7 @@ static bool vertex_lod_use(const struct poulsback_sampler_binding *b)
 }
 void poulsback_context_texture_units_release(struct poulsback_context *c)
 {
-    for (uint32_t u = 0; u < SGX535_FS_MAX_SAMPLERS; u++)
+    for (uint32_t u = 0; u < SGX_FS_MAX_SAMPLERS; u++)
         pipe_resource_reference(&c->texture_unit[u].resource, NULL);
 }
 static void kept_words_drop(struct poulsback_context *c)
@@ -2256,9 +2237,9 @@ int poulsback_context_textures_capture(struct poulsback_context *c, mesa_shader_
                 t[u].lod_use = lod_use;
                 /* GL's lambda in USE reads the sampler's own (a level choice's, lod_use's) */
                 lod_state(&t[u], &b.sampler, c->base.screen);
-                t[u].vertex_target = b.target == PIPE_TEXTURE_CUBE ? SGX535_VERTEX_TARGET_CUBE
-                                     : b.target == PIPE_TEXTURE_3D ? SGX535_VERTEX_TARGET_3D
-                                                                   : SGX535_VERTEX_TARGET_2D;
+                t[u].vertex_target = b.target == PIPE_TEXTURE_CUBE ? SGX_VERTEX_TARGET_CUBE
+                                     : b.target == PIPE_TEXTURE_3D ? SGX_VERTEX_TARGET_3D
+                                                                   : SGX_VERTEX_TARGET_2D;
             }
         }
         if (!e && cached) {
@@ -2291,7 +2272,7 @@ void poulsback_context_picture_ended(struct poulsback_context *c)
     c->picture_frames = 0;
     if (!c->texture_move_due)
         return;
-    for (uint32_t u = 0; u < SGX535_FS_MAX_SAMPLERS; u++)
+    for (uint32_t u = 0; u < SGX_FS_MAX_SAMPLERS; u++)
         if (c->texture_unit[u].kept.move_due)
             pipe_resource_reference(&c->texture_unit[u].resource, NULL);
     for (uint32_t i = 0; i < POULSBACK_TEXTURE_CACHE_SIZE; i++)

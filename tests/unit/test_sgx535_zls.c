@@ -19,9 +19,9 @@ static unsigned long checks;
         }                                                                                          \
     } while (0)
 
-#define D SGX535_SPM_DEPTH
-#define S SGX535_SPM_STENCIL
-#define DS (SGX535_SPM_DEPTH | SGX535_SPM_STENCIL)
+#define D SGX_SPM_DEPTH
+#define S SGX_SPM_STENCIL
+#define DS (SGX_SPM_DEPTH | SGX_SPM_STENCIL)
 
 static void words(void)
 {

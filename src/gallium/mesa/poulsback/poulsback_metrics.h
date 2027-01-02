@@ -68,7 +68,7 @@ static inline bool poulsback_metrics_active(void)
 /* DRAWS are accepted subdraws, and VERTICES those the frame receives. */
 void poulsback_metrics_draws(uint32_t draws, uint32_t vertices);
 /* One fragment texture unit that an accepted draw samples; FORMAT is its hardware format (DOUTT1
- * 28:24). USE_FILTER: the program blends nearest reads itself (sgx535_fs_sampler.linear). */
+ * 28:24). USE_FILTER: the program blends nearest reads itself (sgx_fs_sampler.linear). */
 #define POULSBACK_METRICS_TEXFORMATS 32u
 void poulsback_metrics_sampled(uint32_t format, bool use_filter, uint32_t draws, uint32_t vertices);
 /* CPU time in a stage, from a start read with poulsback_metrics_clock(); a start of 0 adds

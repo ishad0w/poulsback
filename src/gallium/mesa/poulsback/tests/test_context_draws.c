@@ -36,7 +36,7 @@ static unsigned checks;
 
 /* The draws that the writer took since the last reset, in order. */
 struct taken {
-    uint32_t cull, isp_groups, isp[6], constants[SGX535_VERTEX_CONSTANTS], constant_count;
+    uint32_t cull, isp_groups, isp[6], constants[SGX_VERTEX_CONSTANTS], constant_count;
     uint32_t fragment_constants[256], fragment_constant_count;
     uint64_t index_address;
     uint32_t count;
@@ -408,7 +408,7 @@ static void scratch_areas(void)
     CHECK(areas[0].stride == ARRAY * 16u && areas[1].stride);
     for (unsigned k = 0; k < 2; k++)
         CHECK(areas[k].address &&
-              areas[k].bytes >= (2u * SGX535_USE_LOCAL_PIPE_INSTANCES - 1u) * areas[k].stride &&
+              areas[k].bytes >= (2u * SGX_USE_LOCAL_PIPE_INSTANCES - 1u) * areas[k].stride &&
               !(areas[k].address & 15u));
     CHECK(areas[0].address + areas[0].bytes <= areas[1].address ||
           areas[1].address + areas[1].bytes <= areas[0].address);

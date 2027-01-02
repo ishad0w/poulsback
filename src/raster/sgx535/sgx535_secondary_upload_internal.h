@@ -16,7 +16,7 @@ static inline int sgx535_ordinary_secondary_dms(uint32_t primary, uint32_t tempo
 {
     struct sgx535_ordinary_secondary_dms p;
     uint32_t rounded_primary, bound;
-    if (!out || primary > 127u || !temporary || temporary > 96u /* SGX535_PIXEL_PDS_MAX_TEMPS */ ||
+    if (!out || primary > 127u || !temporary || temporary > 96u /* SGX_PIXEL_PDS_MAX_TEMPS */ ||
         secondary > 128u) /* PIXELSIZE 6:0 */
         return 0;
     rounded_primary = (primary + 3u) & ~3u;

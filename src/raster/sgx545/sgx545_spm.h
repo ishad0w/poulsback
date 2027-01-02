@@ -12,18 +12,18 @@
 
 /* The limit from BASE to BASE + 2, with the allocations paused; the caller writes RESTART (0x69c = 1)
  * after it. */
-enum sgx535_engine121_status sgx545_spm_raise_build(uint32_t base, struct sgx535_spm_program *out);
+enum sgx_engine_status sgx545_spm_raise_build(uint32_t base, struct sgx_spm_program *out);
 
 /* The limit back to BASE, for a scene that has ended: after the flush of its end. */
-enum sgx535_engine121_status sgx545_spm_lower_build(uint32_t base, struct sgx535_spm_program *out);
+enum sgx_engine_status sgx545_spm_lower_build(uint32_t base, struct sgx_spm_program *out);
 
 /* sgx535_spm_handoff_build's. Each context has a state address of its own: 0x62c and 0x674. */
-enum sgx535_engine121_status sgx545_spm_handoff_build(uint32_t dpm_id, uint32_t context,
-                                                      uint32_t state_table, int partial,
-                                                      struct sgx535_spm_program *out);
+enum sgx_engine_status sgx545_spm_handoff_build(uint32_t dpm_id, uint32_t context,
+                                                uint32_t state_table, int partial,
+                                                struct sgx_spm_program *out);
 
 /* sgx535_spm_render_build's. Without planes nothing of depth or stencil passes from one render to
  * the next. The depth plane keeps the draw mask, so there is no scratch for it. */
-enum sgx535_engine121_status sgx545_spm_render_build(const struct sgx535_spm_render *render,
-                                                     struct sgx535_spm_program *out);
+enum sgx_engine_status sgx545_spm_render_build(const struct sgx_spm_render *render,
+                                               struct sgx_spm_program *out);
 #endif

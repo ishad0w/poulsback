@@ -25,12 +25,12 @@
 #define REFUSED 10u
 struct layout {
     bool used;
-    uint8_t components[SGX535_VERTEX_INPUTS];
+    uint8_t components[SGX_VERTEX_INPUTS];
     uint32_t tc_count;
-    uint8_t clip_planes; /* sgx535_vertex_nir_link_clip's mask */
-    struct sgx535_vertex_tc tc[SGX535_VERTEX_LINK_TCS];
+    uint8_t clip_planes; /* sgx_vertex_nir_link_clip's mask */
+    struct sgx_vertex_tc tc[SGX_VERTEX_LINK_TCS];
     /* zero for the units the program does not read */
-    struct sgx535_vertex_sampler sampler[SGX535_VERTEX_SAMPLERS];
+    struct sgx_vertex_sampler sampler[SGX_VERTEX_SAMPLERS];
     /* bit 4 t + c: coordinate T's component C carries a bias; bit T: it carries a scale */
     uint64_t biased;
     uint32_t scaled;
@@ -44,20 +44,20 @@ struct facts {
 struct variant {
     struct layout layout;
     struct poulsback_frame_gpu_program program;
-    struct sgx535_vertex_code *code; /* owned, no longer than its words */
-    bool scratch, shorter;           /* linked from that program of the shader, not from IR */
+    struct sgx_vertex_code *code; /* owned, no longer than its words */
+    bool scratch, shorter;        /* linked from that program of the shader, not from IR */
     /* the program with the layout's biases or its forms' USE reads added; owned, or NULL */
-    struct sgx535_vertex_nir_program *biased;
+    struct sgx_vertex_nir_program *biased;
     struct facts biased_facts;
 };
 struct poulsback_vertex_shader {
     /* The program with arrays in the scratch area, or NULL: for a layout that the two below do not
      * link, or that this one links to a faster program (faster). */
-    struct sgx535_vertex_nir_program *scratch;
+    struct sgx_vertex_nir_program *scratch;
     /* IR's shorter form, or the program with all arrays in the scratch area where SCRATCH has the
      * F32 ones alone there, or NULL; linked first. What it does not link IR does, as if there were
      * none; a draw's questions about the shader before the link are answered from IR. */
-    struct sgx535_vertex_nir_program *shorter;
+    struct sgx_vertex_nir_program *shorter;
     struct facts ir_facts, scratch_facts, shorter_facts;
     struct variant variant[VARIANTS];
     unsigned next;
@@ -69,14 +69,14 @@ struct poulsback_vertex_shader {
     uint32_t shared_inputs;
     uint8_t outputs;    /* the most dwords of a vertex (poulsback_vertex_shader_limit_outputs) */
     uint64_t invariant; /* poulsback_vertex_shader_invariant's */
-    int position_input; /* sgx535_vertex_nir_position_matrix's result and matrix, IR's */
-    struct sgx535_vertex_constant position_matrix[4][5];
-    /* the input each of IR's outputs passes whole (sgx535_vertex_nir_vec4_input), or -1 */
-    int8_t passed[SGX535_VERTEX_NIR_OUTPUTS];
+    int position_input; /* sgx_vertex_nir_position_matrix's result and matrix, IR's */
+    struct sgx_vertex_constant position_matrix[4][5];
+    /* the input each of IR's outputs passes whole (sgx_vertex_nir_vec4_input), or -1 */
+    int8_t passed[SGX_VERTEX_NIR_OUTPUTS];
     char name[64];
     /* the biased or expanded IR of the program last returned, or NULL; its facts are stale while it
      * is NULL */
-    const struct sgx535_vertex_nir_program *biased;
+    const struct sgx_vertex_nir_program *biased;
     const struct facts *biased_facts;
     /* the words of the biased program last returned; no other program has constants that read them */
     struct poulsback_vertex_bias bias;
@@ -91,24 +91,24 @@ struct poulsback_vertex_shader {
     struct layout *refused;
     unsigned next_refused;
     /* last: the shader is allocated to its last instruction */
-    struct sgx535_vertex_nir_program ir;
+    struct sgx_vertex_nir_program ir;
 };
 /* P, or its smaller copy, without the room its instructions leave. */
-static struct sgx535_vertex_nir_program *trimmed(struct sgx535_vertex_nir_program *p)
+static struct sgx_vertex_nir_program *trimmed(struct sgx_vertex_nir_program *p)
 {
-    struct sgx535_vertex_nir_program *small = realloc(p, sgx535_vertex_nir_bytes(p));
+    struct sgx_vertex_nir_program *small = realloc(p, sgx_vertex_nir_bytes(p));
     return small ? small : p;
 }
 
 static struct poulsback_vertex_shader *trimmed_shader(struct poulsback_vertex_shader *vs)
 {
-    struct poulsback_vertex_shader *small = realloc(
-        vs, offsetof(struct poulsback_vertex_shader, ir) + sgx535_vertex_nir_bytes(&vs->ir));
+    struct poulsback_vertex_shader *small =
+        realloc(vs, offsetof(struct poulsback_vertex_shader, ir) + sgx_vertex_nir_bytes(&vs->ir));
     return small ? small : vs;
 }
 
 /* The draw's constants, scratch area and memory words are numbered per program. */
-static const struct sgx535_vertex_nir_program *program_ir(const struct poulsback_vertex_shader *vs)
+static const struct sgx_vertex_nir_program *program_ir(const struct poulsback_vertex_shader *vs)
 {
     return vs->biased        ? vs->biased
            : vs->use_scratch ? vs->scratch
@@ -130,21 +130,21 @@ static uint64_t next_id(void)
     return __atomic_add_fetch(&id, 1, __ATOMIC_RELAXED);
 }
 
-static uint32_t samplers_of(const struct sgx535_vertex_nir_program *p)
+static uint32_t samplers_of(const struct sgx_vertex_nir_program *p)
 {
     uint32_t units = 0;
     for (uint32_t k = 0; k < p->constant_count; k++)
-        if (p->constant[k].kind == SGX535_VERTEX_TEXTURE)
+        if (p->constant[k].kind == SGX_VERTEX_TEXTURE)
             units |= 1u << (p->constant[k].value >> 2);
     return units;
 }
-static struct facts facts_of(const struct sgx535_vertex_nir_program *p)
+static struct facts facts_of(const struct sgx_vertex_nir_program *p)
 {
     struct facts f = {.samplers = samplers_of(p), .local_fits = true};
     for (uint32_t k = 0; k < p->constant_count; k++) {
-        if (p->constant[k].kind == SGX535_VERTEX_LOOP_CAP)
+        if (p->constant[k].kind == SGX_VERTEX_LOOP_CAP)
             f.loop_cap = p->constant[k].value;
-        if (p->constant[k].kind == SGX535_VERTEX_LOCAL && f.local_fits &&
+        if (p->constant[k].kind == SGX_VERTEX_LOCAL && f.local_fits &&
             !poulsback_local_area_add(&f.local, p->core, k, p->constant[k].value))
             f.local_fits = false;
     }
@@ -152,48 +152,47 @@ static struct facts facts_of(const struct sgx535_vertex_nir_program *p)
 }
 
 /* Whether every draw of one uniform buffer has the same constant block. */
-static bool uniform_constants(const struct sgx535_vertex_nir_program *p)
+static bool uniform_constants(const struct sgx_vertex_nir_program *p)
 {
     for (uint32_t k = 0; k < p->constant_count; k++) {
         const uint32_t kind = p->constant[k].kind;
-        if (kind != SGX535_VERTEX_RESERVED && kind != SGX535_VERTEX_WORD &&
-            kind != SGX535_VERTEX_LITERAL && kind != SGX535_VERTEX_INTEGER)
+        if (kind != SGX_VERTEX_RESERVED && kind != SGX_VERTEX_WORD && kind != SGX_VERTEX_LITERAL &&
+            kind != SGX_VERTEX_INTEGER)
             return false;
     }
     return true;
 }
 /* Whether P reads IR's inputs and units: the draw captured IR's, so another unit would reach the TA
  * unheld. */
-static bool same_reads(const struct sgx535_vertex_nir_program *p,
-                       const struct sgx535_vertex_nir_program *ir)
+static bool same_reads(const struct sgx_vertex_nir_program *p,
+                       const struct sgx_vertex_nir_program *ir)
 {
     return p->input_count == ir->input_count &&
            !memcmp(p->input_components, ir->input_components, sizeof(ir->input_components)) &&
            samplers_of(p) == samplers_of(ir);
 }
-static bool in_scratch(const struct sgx535_vertex_nir_program *p)
+static bool in_scratch(const struct sgx_vertex_nir_program *p)
 {
     for (uint32_t k = 0; k < p->constant_count; k++)
-        if (p->constant[k].kind == SGX535_VERTEX_LOCAL)
+        if (p->constant[k].kind == SGX_VERTEX_LOCAL)
             return true;
     return false;
 }
 /* The program of NIR with ARRAYS in scratch for the draws of its program IR
  * (docs/internals/compiler/vertex.md#vertex-programs), or NULL. */
-static struct sgx535_vertex_nir_program *scratch_program(const struct nir_shader *nir,
-                                                         enum sgx535_vertex_scratch arrays,
-                                                         const struct sgx535_vertex_nir_program *ir)
+static struct sgx_vertex_nir_program *scratch_program(const struct nir_shader *nir,
+                                                      enum sgx_vertex_scratch arrays,
+                                                      const struct sgx_vertex_nir_program *ir)
 {
-    struct sgx535_vertex_nir_program *scratch = malloc(sizeof(*scratch));
-    if (scratch &&
-        sgx535_nir_vertex_ir_scratch(ir->core, nir, arrays, scratch) == SGX535_VERTEX_OK &&
+    struct sgx_vertex_nir_program *scratch = malloc(sizeof(*scratch));
+    if (scratch && sgx_nir_vertex_ir_scratch(ir->core, nir, arrays, scratch) == SGX_VERTEX_OK &&
         same_reads(scratch, ir))
         return trimmed(scratch);
     free(scratch);
     return NULL;
 }
 /* Every texture read by the unit alone, from RGBA8. */
-static const struct sgx535_vertex_sampler no_forms[SGX535_VERTEX_SAMPLERS];
+static const struct sgx_vertex_sampler no_forms[SGX_VERTEX_SAMPLERS];
 
 /* Whether P, the only program of NIR, links with the varyings of its draws. Mesa's link leaves a
  * shader followed by a fragment shader only the components that one reads, which its draws ask
@@ -201,18 +200,18 @@ static const struct sgx535_vertex_sampler no_forms[SGX535_VERTEX_SAMPLERS];
  * back colours are read in two-sided draws alone. Every form is the shortest a draw may have: no
  * colour clamped, any element width, and texture reads by the unit alone (a draw whose sampler
  * takes more code may still not link). LAST: the last of the link's steps that counts. */
-static bool links_varyings(const struct nir_shader *nir, const struct sgx535_vertex_nir_program *p,
-                           enum sgx535_vertex_step last)
+static bool links_varyings(const struct nir_shader *nir, const struct sgx_vertex_nir_program *p,
+                           enum sgx_vertex_step last)
 {
-    struct sgx535_vertex_tc tc[SGX535_VERTEX_TCS];
-    uint8_t components[SGX535_VERTEX_INPUTS];
-    struct sgx535_vertex_code *code;
+    struct sgx_vertex_tc tc[SGX_VERTEX_TCS];
+    uint8_t components[SGX_VERTEX_INPUTS];
+    struct sgx_vertex_code *code;
     uint32_t n = 0;
     bool range = true;
     if (nir->info.next_stage != MESA_SHADER_FRAGMENT)
         return true;
-    for (uint32_t i = 0; i < p->output_count && n < SGX535_VERTEX_TCS; i++) {
-        const struct sgx535_vertex_nir_output *o = &p->output[i];
+    for (uint32_t i = 0; i < p->output_count && n < SGX_VERTEX_TCS; i++) {
+        const struct sgx_vertex_nir_output *o = &p->output[i];
         const bool varying =
             o->location == VARYING_SLOT_COL0 || o->location == VARYING_SLOT_COL1 ||
             o->location == VARYING_SLOT_FOGC ||
@@ -220,55 +219,52 @@ static bool links_varyings(const struct nir_shader *nir, const struct sgx535_ver
             o->location >= VARYING_SLOT_VAR0;
         if (varying && (o->written & 0xfu))
             tc[n++] =
-                (struct sgx535_vertex_tc){.location = o->location,
-                                          .components = (uint8_t)util_last_bit(o->written & 0xfu),
-                                          .unclamped = 1};
+                (struct sgx_vertex_tc){.location = o->location,
+                                       .components = (uint8_t)util_last_bit(o->written & 0xfu),
+                                       .unclamped = 1};
     }
     code = malloc(sizeof(*code));
     for (uint8_t width = 4; code && range && width >= 1u; width--) {
         memset(components, width, sizeof(components));
         for (unsigned step = 0; range && step <= last; step++)
-            range = sgx535_vertex_nir_link_step(p, components, tc, n, 0, no_forms,
-                                                (enum sgx535_vertex_step)step,
-                                                code) == SGX535_VERTEX_RANGE;
+            range = sgx_vertex_nir_link_step(p, components, tc, n, 0, no_forms,
+                                             (enum sgx_vertex_step)step, code) == SGX_VERTEX_RANGE;
     }
     range = range && code;
     free(code);
     return !range;
 }
 /* Whether P is shorter than IR for the same draws, with a loop cap no lower. */
-static bool shorter(const struct sgx535_vertex_nir_program *p,
-                    const struct sgx535_vertex_nir_program *ir)
+static bool shorter(const struct sgx_vertex_nir_program *p, const struct sgx_vertex_nir_program *ir)
 {
     return p->count < ir->count && facts_of(p).loop_cap <= facts_of(ir).loop_cap;
 }
 /* A shorter program than IR for the same draws, its loops' cap no lower, or when IR is REFUSED any
  * that links; NULL without one. */
-static struct sgx535_vertex_nir_program *shorter_program(const struct nir_shader *nir,
-                                                         const struct sgx535_vertex_nir_program *ir,
-                                                         bool refused)
+static struct sgx_vertex_nir_program *
+shorter_program(const struct nir_shader *nir, const struct sgx_vertex_nir_program *ir, bool refused)
 {
-    struct sgx535_vertex_nir_program *made[2] = {NULL, NULL}, *kept = NULL;
-    enum sgx535_vertex_status status[2];
+    struct sgx_vertex_nir_program *made[2] = {NULL, NULL}, *kept = NULL;
+    enum sgx_vertex_status status[2];
     if (!ir->all_selects && !ir->unused_strides)
         return NULL;
     /* without scratch, then with it; for a refused IR both again with each later step of the link
      * up to STEP_LONG, which STEP_UNPACK repeats here. That needs another compile only for tables
      * that did not link fetched. */
-    for (unsigned n = 0; !kept && n < (refused          ? 2u * SGX535_VERTEX_STEP_UNPACK
+    for (unsigned n = 0; !kept && n < (refused          ? 2u * SGX_VERTEX_STEP_UNPACK
                                        : in_scratch(ir) ? 2u
                                                         : 1u);
          n++) {
         const unsigned scratch = n & 1u;
-        const enum sgx535_vertex_step step = (enum sgx535_vertex_step)(n / 2u);
-        struct sgx535_vertex_nir_program *p = made[scratch];
+        const enum sgx_vertex_step step = (enum sgx_vertex_step)(n / 2u);
+        struct sgx_vertex_nir_program *p = made[scratch];
         if (!step)
             p = made[scratch] = malloc(sizeof(*p));
         if (!p)
             continue;
         if (!step || p->tables_unlinked)
-            status[scratch] = sgx535_nir_vertex_ir_shorter(nir, ir, scratch, step, p);
-        if (status[scratch] == SGX535_VERTEX_OK &&
+            status[scratch] = sgx_nir_vertex_ir_shorter(nir, ir, scratch, step, p);
+        if (status[scratch] == SGX_VERTEX_OK &&
             (refused ? links_varyings(nir, p, step) : shorter(p, ir) && same_reads(p, ir)))
             kept = p;
     }
@@ -282,14 +278,14 @@ static const char no_link[] = "its instructions or temporaries do not fit one li
 /* The last program of NIR that a compile makes, into P, which holds the refused first one: with all
  * its arrays in the scratch area, the F32 ones, or none. False: none links, and *REFUSAL says why:
  * its size when one of them compiles. */
-static bool last_program(const struct nir_shader *nir, struct sgx535_vertex_nir_program *p,
+static bool last_program(const struct nir_shader *nir, struct sgx_vertex_nir_program *p,
                          const char **refusal)
 {
     bool compiled = false;
-    for (unsigned scratch = SGX535_VERTEX_SCRATCH_ALL + 1u; scratch-- > 0;)
-        if (sgx535_nir_vertex_ir_last(p->core, nir, (enum sgx535_vertex_scratch)scratch, p) ==
-            SGX535_VERTEX_OK) {
-            if (links_varyings(nir, p, SGX535_VERTEX_STEP_LONG))
+    for (unsigned scratch = SGX_VERTEX_SCRATCH_ALL + 1u; scratch-- > 0;)
+        if (sgx_nir_vertex_ir_last(p->core, nir, (enum sgx_vertex_scratch)scratch, p) ==
+            SGX_VERTEX_OK) {
+            if (links_varyings(nir, p, SGX_VERTEX_STEP_LONG))
                 return true;
             compiled = true;
         }
@@ -315,7 +311,7 @@ struct poulsback_vertex_shader *poulsback_vertex_shader_create(enum sgx_use_core
         *refusal = "memory";
         return NULL;
     }
-    const bool refused = sgx535_nir_vertex_ir(core, nir, &vs->ir) != SGX535_VERTEX_OK;
+    const bool refused = sgx_nir_vertex_ir(core, nir, &vs->ir) != SGX_VERTEX_OK;
     vs->shorter = shorter_program(nir, &vs->ir, refused);
     if (refused && !vs->shorter && !last_program(nir, &vs->ir, refusal)) {
         free(vs);
@@ -323,17 +319,16 @@ struct poulsback_vertex_shader *poulsback_vertex_shader_create(enum sgx_use_core
     }
     if (!refused)
         vs->scratch =
-            in_scratch(&vs->ir) ? NULL : scratch_program(nir, SGX535_VERTEX_SCRATCH_F32, &vs->ir);
+            in_scratch(&vs->ir) ? NULL : scratch_program(nir, SGX_VERTEX_SCRATCH_F32, &vs->ir);
     else if (vs->shorter) { /* its scratch program was refused too */
-        memcpy(&vs->ir, vs->shorter, sgx535_vertex_nir_bytes(vs->shorter));
+        memcpy(&vs->ir, vs->shorter, sgx_vertex_nir_bytes(vs->shorter));
         free(vs->shorter);
         vs->shorter = NULL;
     }
     /* All its arrays in scratch, beside the F32 ones' program only where it has fewer IR
      * instructions than IR: it may not link what that one does. */
     if (!vs->shorter || !vs->scratch) {
-        struct sgx535_vertex_nir_program *all =
-            scratch_program(nir, SGX535_VERTEX_SCRATCH_ALL, &vs->ir);
+        struct sgx_vertex_nir_program *all = scratch_program(nir, SGX_VERTEX_SCRATCH_ALL, &vs->ir);
         if (!vs->scratch)
             vs->scratch = all;
         else if (all && !vs->shorter && shorter(all, &vs->ir))
@@ -346,14 +341,14 @@ struct poulsback_vertex_shader *poulsback_vertex_shader_create(enum sgx_use_core
         vs->shorter_facts = facts_of(vs->shorter);
     if (vs->scratch)
         vs->scratch_facts = facts_of(vs->scratch);
-    vs->outputs = SGX535_VERTEX_OUTPUTS;
+    vs->outputs = SGX_VERTEX_OUTPUTS;
     vs->edge_flags = !!(nir->info.inputs_read & VERT_BIT_EDGEFLAG);
-    vs->position_input = sgx535_vertex_nir_position_matrix(&vs->ir, vs->position_matrix);
+    vs->position_input = sgx_vertex_nir_position_matrix(&vs->ir, vs->position_matrix);
     for (uint32_t i = 0; i < vs->ir.output_count; i++) {
-        const struct sgx535_vertex_nir_output *o = &vs->ir.output[i];
+        const struct sgx_vertex_nir_output *o = &vs->ir.output[i];
         if (o->location < 64u && o->written && !(o->written & ~o->invariant))
             vs->invariant |= UINT64_C(1) << o->location;
-        vs->passed[i] = (int8_t)sgx535_vertex_nir_vec4_input(&vs->ir, o->location);
+        vs->passed[i] = (int8_t)sgx_vertex_nir_vec4_input(&vs->ir, o->location);
     }
     poulsback_program_name(vs->name, sizeof(vs->name), "vertex", nir);
     vs->shared_inputs =
@@ -367,7 +362,7 @@ poulsback_vertex_shader_create_split(const struct nir_shader *nir,
 {
     const uint32_t shared = poulsback_vertex_shader_shared_inputs(vs), first = vs->ir.input_count;
     const uint32_t copies = (uint32_t)util_bitcount(shared);
-    if (first + copies > SGX535_VERTEX_INPUTS)
+    if (first + copies > SGX_VERTEX_INPUTS)
         return NULL;
     nir_shader *s = poulsback_nir_split_colours(nir, shared, first);
     const char *refusal;
@@ -385,17 +380,17 @@ poulsback_vertex_shader_create_split(const struct nir_shader *nir,
 }
 
 /* P for a narrower viewport, or passing one more input to PASS; false without room. */
-static bool change_ir(struct sgx535_vertex_nir_program *p, uint16_t pass, bool attribute)
+static bool change_ir(struct sgx_vertex_nir_program *p, uint16_t pass, bool attribute)
 {
-    return pass ? sgx535_vertex_nir_pass(p, pass) : sgx535_vertex_nir_narrow(p, attribute);
+    return pass ? sgx_vertex_nir_pass(p, pass) : sgx_vertex_nir_narrow(p, attribute);
 }
 /* A changed copy of the program P; NULL without P or room. */
-static struct sgx535_vertex_nir_program *changed_ir(const struct sgx535_vertex_nir_program *p,
-                                                    uint16_t pass, bool attribute)
+static struct sgx_vertex_nir_program *changed_ir(const struct sgx_vertex_nir_program *p,
+                                                 uint16_t pass, bool attribute)
 {
-    struct sgx535_vertex_nir_program *changed = p ? malloc(sizeof(*p)) : NULL;
+    struct sgx_vertex_nir_program *changed = p ? malloc(sizeof(*p)) : NULL;
     if (changed) {
-        memcpy(changed, p, sgx535_vertex_nir_bytes(p));
+        memcpy(changed, p, sgx_vertex_nir_bytes(p));
         if (change_ir(changed, pass, attribute))
             return trimmed(changed);
     }
@@ -405,11 +400,11 @@ static struct sgx535_vertex_nir_program *changed_ir(const struct sgx535_vertex_n
 static struct poulsback_vertex_shader *changed_shader(const struct poulsback_vertex_shader *vs,
                                                       uint16_t pass)
 {
-    const bool attribute = vs->ir.constant_count + 4u > SGX535_VERTEX_CONSTANTS;
+    const bool attribute = vs->ir.constant_count + 4u > SGX_VERTEX_CONSTANTS;
     struct poulsback_vertex_shader *n = calloc(1, sizeof(*n));
     if (!n)
         return NULL;
-    memcpy(&n->ir, &vs->ir, sgx535_vertex_nir_bytes(&vs->ir));
+    memcpy(&n->ir, &vs->ir, sgx_vertex_nir_bytes(&vs->ir));
     n->ir_facts = vs->ir_facts;
     n->scratch = changed_ir(vs->scratch, pass, attribute);
     n->scratch_facts = vs->scratch_facts;
@@ -452,7 +447,7 @@ struct poulsback_vertex_shader *poulsback_vertex_shader_lined(struct poulsback_v
 
 void poulsback_vertex_shader_limit_outputs(struct poulsback_vertex_shader *vs, uint32_t outputs)
 {
-    assert(outputs <= SGX535_VERTEX_OUTPUTS);
+    assert(outputs <= SGX_VERTEX_OUTPUTS);
     vs->outputs = (uint8_t)outputs;
 }
 
@@ -467,11 +462,10 @@ int poulsback_vertex_shader_edge_input(const struct poulsback_vertex_shader *vs)
     if (!vs || !vs->edge_flags)
         return -1;
     for (uint32_t i = 0; i < vs->ir.output_count; ++i) {
-        const struct sgx535_vertex_nir_output *o = &vs->ir.output[i];
-        const struct sgx535_vertex_source src = o->source[0];
+        const struct sgx_vertex_nir_output *o = &vs->ir.output[i];
+        const struct sgx_vertex_source src = o->source[0];
         if (o->location == VARYING_SLOT_EDGE && (o->written & 1u) &&
-            src.kind == SGX535_VERTEX_ATTRIBUTE && !src.negate && !src.absolute &&
-            !(src.index & 3u))
+            src.kind == SGX_VERTEX_ATTRIBUTE && !src.negate && !src.absolute && !(src.index & 3u))
             return (int)(src.index / 4u);
     }
     return -1;
@@ -495,7 +489,7 @@ void poulsback_vertex_shader_destroy(struct poulsback_vertex_shader *vs)
 
 int poulsback_vertex_shader_tc_input(const struct poulsback_vertex_shader *vs, uint16_t location)
 {
-    return sgx535_vertex_nir_tc_input(&vs->ir, location);
+    return sgx_vertex_nir_tc_input(&vs->ir, location);
 }
 /* The IR's masks: the shader's other programs compute the same values from the same NIR. */
 uint64_t poulsback_vertex_shader_invariant(const struct poulsback_vertex_shader *vs)
@@ -513,7 +507,7 @@ uint64_t poulsback_vertex_shader_passed(const struct poulsback_vertex_shader *vs
 int poulsback_vertex_shader_position_input(const struct poulsback_vertex_shader *vs, float zw[2])
 {
     uint32_t bits[2];
-    const int input = sgx535_vertex_nir_position_input(&vs->ir, bits);
+    const int input = sgx_vertex_nir_position_input(&vs->ir, bits);
     memcpy(zw, bits, sizeof(bits));
     return input;
 }
@@ -521,9 +515,9 @@ int poulsback_vertex_shader_position_input(const struct poulsback_vertex_shader 
 int poulsback_vertex_shader_position_matrix(const struct poulsback_vertex_shader *vs,
                                             const void *cb0, uint32_t bytes, float m[4][5])
 {
-    const struct sgx535_vertex_constant *from = vs->position_matrix[0];
+    const struct sgx_vertex_constant *from = vs->position_matrix[0];
     for (float *to = m[0]; vs->position_input >= 0 && to < m[4]; to++, from++) {
-        if (from->kind != SGX535_VERTEX_WORD)
+        if (from->kind != SGX_VERTEX_WORD)
             memcpy(to, &from->value, 4);
         else if (from->value < bytes / 4u)
             memcpy(to, (const uint8_t *)cb0 + 4u * from->value, 4);
@@ -538,8 +532,8 @@ int poulsback_vertex_shader_position_passed(const struct poulsback_vertex_shader
 {
     bool w_input = false;
     uint32_t bits = 0;
-    const int input = sgx535_vertex_nir_position_passed(&vs->ir, &w_input, &bits);
-    *clamped = sgx535_vertex_nir_clamped_inputs(&vs->ir);
+    const int input = sgx_vertex_nir_position_passed(&vs->ir, &w_input, &bits);
+    *clamped = sgx_vertex_nir_clamped_inputs(&vs->ir);
     *colour = vs->ir.colour_inputs;
     memcpy(w, &bits, sizeof(bits));
     if (w_input)
@@ -554,11 +548,11 @@ static uint64_t bias_mask(const struct poulsback_vertex_bias *bias)
 {
     uint64_t mask = 0;
     uint32_t any = 0;
-    for (uint32_t t = 0; t < SGX535_VERTEX_TCS; t++)
+    for (uint32_t t = 0; t < SGX_VERTEX_TCS; t++)
         any |= bias->word[t][0] | bias->word[t][1] | bias->word[t][2] | bias->word[t][3];
     if (!any)
         return 0;
-    for (uint32_t t = 0; t < SGX535_VERTEX_TCS; t++)
+    for (uint32_t t = 0; t < SGX_VERTEX_TCS; t++)
         for (uint32_t c = 0; c < 4u; c++)
             mask |= (uint64_t)(bias->word[t][c] != 0) << (4u * t + c);
     return mask;
@@ -566,20 +560,19 @@ static uint64_t bias_mask(const struct poulsback_vertex_bias *bias)
 
 /* A copy of IR with the draw's bias on the components of MASK and its scale on the coordinates of
  * SCALED, each on an output of its own; or NULL. */
-static struct sgx535_vertex_nir_program *biased_ir(const struct sgx535_vertex_nir_program *ir,
-                                                   const struct sgx535_vertex_tc *tc,
-                                                   uint32_t tc_count, uint64_t mask,
-                                                   uint32_t scaled)
+static struct sgx_vertex_nir_program *biased_ir(const struct sgx_vertex_nir_program *ir,
+                                                const struct sgx_vertex_tc *tc, uint32_t tc_count,
+                                                uint64_t mask, uint32_t scaled)
 {
-    struct sgx535_vertex_nir_program *p = malloc(sizeof(*p));
+    struct sgx_vertex_nir_program *p = malloc(sizeof(*p));
     if (!p)
         return NULL;
-    memcpy(p, ir, sgx535_vertex_nir_bytes(ir));
+    memcpy(p, ir, sgx_vertex_nir_bytes(ir));
     for (uint32_t t = 0; t < tc_count; t++) {
         const uint32_t words = (uint32_t)(mask >> 4u * t & 15u);
-        if ((words || (scaled >> t & 1u) || (tc[t].location & SGX535_VERTEX_TWIN)) &&
-            !sgx535_vertex_nir_bias(p, ir, tc[t].location & ~SGX535_VERTEX_FROM_Z, t, words,
-                                    scaled >> t & 1u)) {
+        if ((words || (scaled >> t & 1u) || (tc[t].location & SGX_VERTEX_TWIN)) &&
+            !sgx_vertex_nir_bias(p, ir, tc[t].location & ~SGX_VERTEX_FROM_Z, t, words,
+                                 scaled >> t & 1u)) {
             free(p);
             return NULL;
         }
@@ -587,9 +580,9 @@ static struct sgx535_vertex_nir_program *biased_ir(const struct sgx535_vertex_ni
     return p;
 }
 
-bool poulsback_vertex_forms_expand(const struct sgx535_vertex_sampler forms[SGX535_VERTEX_SAMPLERS])
+bool poulsback_vertex_forms_expand(const struct sgx_vertex_sampler forms[SGX_VERTEX_SAMPLERS])
 {
-    for (uint32_t u = 0; forms && u < SGX535_VERTEX_SAMPLERS; u++)
+    for (uint32_t u = 0; forms && u < SGX_VERTEX_SAMPLERS; u++)
         if (forms[u].expand)
             return true;
     return false;
@@ -597,13 +590,13 @@ bool poulsback_vertex_forms_expand(const struct sgx535_vertex_sampler forms[SGX5
 
 /* A copy of P with the reads that FORMS expand made in USE, with SPILL also uniforms read from the
  * draw's copy to make room for their constants; NULL: no memory, or past the program's limits. */
-static struct sgx535_vertex_nir_program *
-expanded_ir(const struct sgx535_vertex_nir_program *p,
-            const struct sgx535_vertex_sampler forms[SGX535_VERTEX_SAMPLERS], bool spill)
+static struct sgx_vertex_nir_program *
+expanded_ir(const struct sgx_vertex_nir_program *p,
+            const struct sgx_vertex_sampler forms[SGX_VERTEX_SAMPLERS], bool spill)
 {
-    struct sgx535_vertex_nir_program *x = malloc(sizeof(*x));
-    if (x && (spill ? sgx535_vertex_nir_texture_spill(p, forms, x)
-                    : sgx535_vertex_nir_texture(p, forms, x)) == SGX535_VERTEX_OK)
+    struct sgx_vertex_nir_program *x = malloc(sizeof(*x));
+    if (x && (spill ? sgx_vertex_nir_texture_spill(p, forms, x)
+                    : sgx_vertex_nir_texture(p, forms, x)) == SGX_VERTEX_OK)
         return x;
     free(x);
     return NULL;
@@ -622,20 +615,20 @@ uint32_t poulsback_vertex_shader_shared_inputs(const struct poulsback_vertex_sha
     return vs->shared_inputs;
 }
 uint8_t poulsback_vertex_shader_tex_w_one_mask(const struct poulsback_vertex_shader *vs,
-                                               const uint8_t components[SGX535_VERTEX_INPUTS])
+                                               const uint8_t components[SGX_VERTEX_INPUTS])
 {
     _Static_assert(VARYING_SLOT_TEX7 == VARYING_SLOT_TEX0 + 7,
                    "VARYING_SLOT_TEX0..TEX7 must be contiguous");
-    return vs ? sgx535_vertex_nir_tex_w_one_mask(&vs->ir, components, VARYING_SLOT_TEX0) : 0;
+    return vs ? sgx_vertex_nir_tex_w_one_mask(&vs->ir, components, VARYING_SLOT_TEX0) : 0;
 }
 
-static bool same_layout(const struct layout *l, const uint8_t components[SGX535_VERTEX_INPUTS],
-                        const struct sgx535_vertex_tc *tc, uint32_t n, uint8_t clip_planes,
-                        const struct sgx535_vertex_sampler forms[SGX535_VERTEX_SAMPLERS],
-                        uint64_t biased, uint32_t scaled)
+static bool same_layout(const struct layout *l, const uint8_t components[SGX_VERTEX_INPUTS],
+                        const struct sgx_vertex_tc *tc, uint32_t n, uint8_t clip_planes,
+                        const struct sgx_vertex_sampler forms[SGX_VERTEX_SAMPLERS], uint64_t biased,
+                        uint32_t scaled)
 {
     if (!l->used || l->tc_count != n || l->clip_planes != clip_planes || l->biased != biased ||
-        l->scaled != scaled || memcmp(l->components, components, SGX535_VERTEX_INPUTS) ||
+        l->scaled != scaled || memcmp(l->components, components, SGX_VERTEX_INPUTS) ||
         memcmp(l->sampler, forms, sizeof(l->sampler)))
         return false;
     for (uint32_t t = 0; t < n; t++)
@@ -651,47 +644,47 @@ uint32_t poulsback_vertex_shader_samplers(const struct poulsback_vertex_shader *
     return vs->ir_facts.samplers;
 }
 
-_Static_assert(SGX535_VERTEX_SAMPLERS == SGX535_FS_MAX_SAMPLERS,
+_Static_assert(SGX_VERTEX_SAMPLERS == SGX_FS_MAX_SAMPLERS,
                "a vertex unit is captured into the fragment capture's per-unit arrays");
 /* the texel classes are the fragment results, and the wraps the fragment stage's: each pair of
  * enums is sequential, so its first and last members settle it */
-_Static_assert((int)SGX535_VERTEX_TEXEL_U8X4 == (int)SGX535_FS_RESULT_U8X4 &&
-                   (int)SGX535_VERTEX_TEXEL_D24S8 == (int)SGX535_FS_RESULT_D24S8 &&
-                   (int)SGX535_VERTEX_WRAP_HW == (int)SGX535_FS_WRAP_HW &&
-                   (int)SGX535_VERTEX_WRAP_CLAMP == (int)SGX535_FS_WRAP_CLAMP,
+_Static_assert((int)SGX_VERTEX_TEXEL_U8X4 == (int)SGX_FS_RESULT_U8X4 &&
+                   (int)SGX_VERTEX_TEXEL_D24S8 == (int)SGX_FS_RESULT_D24S8 &&
+                   (int)SGX_VERTEX_WRAP_HW == (int)SGX_FS_WRAP_HW &&
+                   (int)SGX_VERTEX_WRAP_CLAMP == (int)SGX_FS_WRAP_CLAMP,
                "a vertex form takes the fragment capture's texel class and wraps as they are");
 void poulsback_vertex_forms(uint32_t samplers, const struct poulsback_fragment_texture *t,
-                            struct sgx535_vertex_sampler forms[SGX535_VERTEX_SAMPLERS])
+                            struct sgx_vertex_sampler forms[SGX_VERTEX_SAMPLERS])
 {
-    memset(forms, 0, SGX535_VERTEX_SAMPLERS * sizeof(*forms));
-    for (uint32_t u = 0; u < SGX535_VERTEX_SAMPLERS; u++)
+    memset(forms, 0, SGX_VERTEX_SAMPLERS * sizeof(*forms));
+    for (uint32_t u = 0; u < SGX_VERTEX_SAMPLERS; u++)
         if (samplers >> u & 1u) {
-            const struct sgx535_fs_sampler *f = &t[u].form;
-            struct sgx535_vertex_sampler *v = &forms[u];
+            const struct sgx_fs_sampler *f = &t[u].form;
+            struct sgx_vertex_sampler *v = &forms[u];
             /* an sRGB view: its storage's class, decoded in USE (never the unit's gamma read) */
-            v->decode = f->result == SGX535_FS_RESULT_U16X4;
+            v->decode = f->result == SGX_FS_RESULT_U16X4;
             v->texel = v->decode ? f->storage : f->result;
             memcpy(v->swizzle, f->swizzle, sizeof(v->swizzle));
             v->lod_cutoff = t[u].lod_cutoff;
             v->target = t[u].vertex_target;
             memcpy(v->wrap, f->wrap, sizeof(v->wrap));
             v->linear = v->decode ? f->decode_linear : f->linear;
-            v->bias = f->apron == SGX535_FS_APRON_BIAS;
+            v->bias = f->apron == SGX_FS_APRON_BIAS;
             v->lod = t[u].lod_use;
             v->compare = f->compare;
-            if (f->padded_volume == SGX535_FS_VOLUME_MIP) {
+            if (f->padded_volume == SGX_FS_VOLUME_MIP) {
                 v->levels = f->volume_levels;
-                v->mip = f->volume_filter & SGX535_FS_VOLUME_FILTER_MIP_LINEAR ? 2u : 1u;
-                v->min_linear = !!(f->volume_filter & SGX535_FS_VOLUME_FILTER_MIN_LINEAR);
-                v->mag_linear = !!(f->volume_filter & SGX535_FS_VOLUME_FILTER_MAG_LINEAR);
+                v->mip = f->volume_filter & SGX_FS_VOLUME_FILTER_MIP_LINEAR ? 2u : 1u;
+                v->min_linear = !!(f->volume_filter & SGX_FS_VOLUME_FILTER_MIN_LINEAR);
+                v->mag_linear = !!(f->volume_filter & SGX_FS_VOLUME_FILTER_MAG_LINEAR);
             } else if (f->padded_volume) {
                 v->levels = 1;
-                v->min_linear = f->padded_volume == SGX535_FS_VOLUME_ALIKE
+                v->min_linear = f->padded_volume == SGX_FS_VOLUME_ALIKE
                                     ? f->linear
-                                    : f->padded_volume == SGX535_FS_VOLUME_MIN_LINEAR;
-                v->mag_linear = f->padded_volume == SGX535_FS_VOLUME_ALIKE
+                                    : f->padded_volume == SGX_FS_VOLUME_MIN_LINEAR;
+                v->mag_linear = f->padded_volume == SGX_FS_VOLUME_ALIKE
                                     ? f->linear
-                                    : f->padded_volume == SGX535_FS_VOLUME_MAG_LINEAR;
+                                    : f->padded_volume == SGX_FS_VOLUME_MAG_LINEAR;
             } else if (t[u].vertex_levels) {
                 v->levels = f->stride_levels;
                 v->mip = t[u].vertex_mip;
@@ -709,32 +702,32 @@ void poulsback_vertex_forms(uint32_t samplers, const struct poulsback_fragment_t
             }
             if (v->levels) /* (its filters are MIN_LINEAR and MAG_LINEAR) */
                 v->linear = 0;
-            v->volume = f->padded_volume != SGX535_FS_VOLUME_NONE;
+            v->volume = f->padded_volume != SGX_FS_VOLUME_NONE;
             v->select = f->lod_select;
             /* a POT cube's map starts at its base level */
             v->cube = f->padded_cube;
             v->cube_levels = f->padded_levels;
             v->cube_first = f->padded_first;
-            if (f->padded_cube == SGX535_FS_PADDED_CHAIN)
+            if (f->padded_cube == SGX_FS_PADDED_CHAIN)
                 v->mip = 1;
-            else if (f->padded_cube == SGX535_FS_PADDED_POT_BASE)
+            else if (f->padded_cube == SGX_FS_PADDED_POT_BASE)
                 v->mip = f->padded_levels > f->padded_first + 1u;
-            v->expand = v->texel > SGX535_VERTEX_TEXEL_U88 || v->wrap[0] || v->wrap[1] ||
-                        v->wrap[2] || v->linear || v->bias || v->lod || v->decode || v->compare ||
-                        v->levels || v->select || v->cube;
+            v->expand = v->texel > SGX_VERTEX_TEXEL_U88 || v->wrap[0] || v->wrap[1] || v->wrap[2] ||
+                        v->linear || v->bias || v->lod || v->decode || v->compare || v->levels ||
+                        v->select || v->cube;
         }
 }
 
-/* Words of a coordinate packed into an output's z and w (SGX535_VERTEX_FROM_Z) move to that
+/* Words of a coordinate packed into an output's z and w (SGX_VERTEX_FROM_Z) move to that
  * output's components. */
 static const struct poulsback_vertex_bias *output_bias(const struct poulsback_vertex_bias *bias,
-                                                       const struct sgx535_vertex_tc *tc,
+                                                       const struct sgx_vertex_tc *tc,
                                                        uint32_t tc_count,
                                                        struct poulsback_vertex_bias *out)
 {
     const struct poulsback_vertex_bias *given = bias;
     for (uint32_t t = 0; t < tc_count; t++)
-        if (tc[t].location & SGX535_VERTEX_FROM_Z) {
+        if (tc[t].location & SGX_VERTEX_FROM_Z) {
             if (bias == given) {
                 *out = *given;
                 bias = out;
@@ -745,42 +738,41 @@ static const struct poulsback_vertex_bias *output_bias(const struct poulsback_ve
     return bias;
 }
 
-static enum sgx535_vertex_status
-layout_link(const struct sgx535_vertex_nir_program *p,
-            const uint8_t components[SGX535_VERTEX_INPUTS], const struct sgx535_vertex_tc *tc,
-            uint32_t tc_count, uint8_t clip_planes,
-            const struct sgx535_vertex_sampler forms[SGX535_VERTEX_SAMPLERS],
-            enum sgx535_vertex_step step, struct sgx535_vertex_code *out)
+static enum sgx_vertex_status
+layout_link(const struct sgx_vertex_nir_program *p, const uint8_t components[SGX_VERTEX_INPUTS],
+            const struct sgx_vertex_tc *tc, uint32_t tc_count, uint8_t clip_planes,
+            const struct sgx_vertex_sampler forms[SGX_VERTEX_SAMPLERS], enum sgx_vertex_step step,
+            struct sgx_vertex_code *out)
 {
     poulsback_metrics_compiled(POULSBACK_METRICS_VS_LINK);
-    return sgx535_vertex_nir_link_step(p, components, tc, tc_count, clip_planes, forms, step, out);
+    return sgx_vertex_nir_link_step(p, components, tc, tc_count, clip_planes, forms, step, out);
 }
 /* Links P for L into OUT, with L's biases and the USE reads of FORMS in a copy of it, *DERIVED
- * (NULL without either). STEP as in sgx535_vertex_nir_link_step, SPILL as in expanded_ir. RANGE
+ * (NULL without either). STEP as in sgx_vertex_nir_link_step, SPILL as in expanded_ir. RANGE
  * comes from the link alone: a copy that cannot be made is UNSUPPORTED. */
-static enum sgx535_vertex_status
-link_program(const struct sgx535_vertex_nir_program *p, const struct layout *l,
-             const struct sgx535_vertex_sampler forms[SGX535_VERTEX_SAMPLERS], bool spill,
-             enum sgx535_vertex_step step, struct sgx535_vertex_nir_program **derived,
-             struct sgx535_vertex_code *out)
+static enum sgx_vertex_status
+link_program(const struct sgx_vertex_nir_program *p, const struct layout *l,
+             const struct sgx_vertex_sampler forms[SGX_VERTEX_SAMPLERS], bool spill,
+             enum sgx_vertex_step step, struct sgx_vertex_nir_program **derived,
+             struct sgx_vertex_code *out)
 {
-    struct sgx535_vertex_nir_program *biased = NULL;
+    struct sgx_vertex_nir_program *biased = NULL;
     if (l->biased || l->scaled) {
         biased = biased_ir(p, l->tc, l->tc_count, l->biased, l->scaled);
         if (!biased)
-            return SGX535_VERTEX_UNSUPPORTED;
+            return SGX_VERTEX_UNSUPPORTED;
     }
     *derived = biased;
     if (poulsback_vertex_forms_expand(forms)) {
         *derived = expanded_ir(biased ? biased : p, forms, spill);
         free(biased);
         if (!*derived)
-            return SGX535_VERTEX_UNSUPPORTED;
+            return SGX_VERTEX_UNSUPPORTED;
     }
-    const enum sgx535_vertex_status status =
+    const enum sgx_vertex_status status =
         layout_link(*derived ? *derived : p, l->components, l->tc, l->tc_count, l->clip_planes,
                     forms, step, out);
-    if (status != SGX535_VERTEX_OK) {
+    if (status != SGX_VERTEX_OK) {
         free(*derived);
         *derived = NULL;
     }
@@ -788,26 +780,26 @@ link_program(const struct sgx535_vertex_nir_program *p, const struct layout *l,
 }
 /* What CODE takes, in ordinary instructions. A loop left in it runs four rounds or more: shorter
  * ones are unrolled. */
-static uint32_t duration(const struct sgx535_vertex_code *code)
+static uint32_t duration(const struct sgx_vertex_code *code)
 {
     return code->weight + 3u * code->loop_weight;
 }
 /* P, linked for layout L over CODE, the first step's link of another program: true where it takes
  * less time and a round of its loops no more. IR counts do not tell: an access to scratch memory is
  * several instructions, which wait. */
-static bool faster(const struct sgx535_vertex_nir_program *p, const struct layout *l,
-                   const struct sgx535_vertex_sampler forms[SGX535_VERTEX_SAMPLERS], bool spill,
-                   struct sgx535_vertex_nir_program **derived, struct sgx535_vertex_code *code)
+static bool faster(const struct sgx_vertex_nir_program *p, const struct layout *l,
+                   const struct sgx_vertex_sampler forms[SGX_VERTEX_SAMPLERS], bool spill,
+                   struct sgx_vertex_nir_program **derived, struct sgx_vertex_code *code)
 {
-    struct sgx535_vertex_nir_program *other = NULL;
-    struct sgx535_vertex_code *made = malloc(sizeof(*made));
+    struct sgx_vertex_nir_program *other = NULL;
+    struct sgx_vertex_code *made = malloc(sizeof(*made));
     if (!made)
         return false;
-    const bool taken = link_program(p, l, forms, spill, SGX535_VERTEX_STEP_ORDINARY, &other,
-                                    made) == SGX535_VERTEX_OK &&
-                       duration(made) < duration(code) && made->loop_weight <= code->loop_weight;
+    const bool taken =
+        link_program(p, l, forms, spill, SGX_VERTEX_STEP_ORDINARY, &other, made) == SGX_VERTEX_OK &&
+        duration(made) < duration(code) && made->loop_weight <= code->loop_weight;
     if (taken) {
-        memcpy(code, made, sgx535_vertex_code_bytes(made));
+        memcpy(code, made, sgx_vertex_code_bytes(made));
         free(*derived);
         *derived = other;
     } else
@@ -817,8 +809,8 @@ static bool faster(const struct sgx535_vertex_nir_program *p, const struct layou
 }
 const char *poulsback_vertex_shader_trial(struct poulsback_vertex_shader *vs)
 {
-    uint8_t components[SGX535_VERTEX_INPUTS];
-    struct sgx535_vertex_code *code;
+    uint8_t components[SGX_VERTEX_INPUTS];
+    struct sgx_vertex_code *code;
     const char *reason = NULL;
     if (vs->ir_facts.samplers)
         return NULL;
@@ -829,14 +821,14 @@ const char *poulsback_vertex_shader_trial(struct poulsback_vertex_shader *vs)
      * width is tried, and each later step of the link after them. Only RANGE under all of them is a
      * verdict. No width is packed, for which STEP_UNPACK would repeat the step before it. */
     reason = no_link;
-    for (unsigned n = 0; reason && n < 4u * SGX535_VERTEX_STEP_UNPACK; n++) {
-        const enum sgx535_vertex_step step = (enum sgx535_vertex_step)(n / 4u);
+    for (unsigned n = 0; reason && n < 4u * SGX_VERTEX_STEP_UNPACK; n++) {
+        const enum sgx_vertex_step step = (enum sgx_vertex_step)(n / 4u);
         memset(components, 4 - (int)(n & 3u), sizeof(components));
-        if (layout_link(&vs->ir, components, NULL, 0, 0, NULL, step, code) != SGX535_VERTEX_RANGE ||
+        if (layout_link(&vs->ir, components, NULL, 0, 0, NULL, step, code) != SGX_VERTEX_RANGE ||
             (vs->shorter && layout_link(vs->shorter, components, NULL, 0, 0, NULL, step, code) !=
-                                SGX535_VERTEX_RANGE) ||
+                                SGX_VERTEX_RANGE) ||
             (vs->scratch && layout_link(vs->scratch, components, NULL, 0, 0, NULL, step, code) !=
-                                SGX535_VERTEX_RANGE))
+                                SGX_VERTEX_RANGE))
             reason = NULL;
     }
     free(code);
@@ -844,11 +836,11 @@ const char *poulsback_vertex_shader_trial(struct poulsback_vertex_shader *vs)
 }
 /* The components of the SCALED coordinates: one is two MADs whatever its words, so all of them are
  * one layout. */
-static uint64_t scaled_mask(const struct sgx535_vertex_tc *tc, uint32_t tc_count, uint32_t scaled)
+static uint64_t scaled_mask(const struct sgx_vertex_tc *tc, uint32_t tc_count, uint32_t scaled)
 {
     uint64_t mask = 0;
     for (uint32_t t = 0; t < tc_count; t++)
-        if (scaled >> t & 1u && !(tc[t].location & (SGX535_VERTEX_TWIN | SGX535_VERTEX_FROM_Z)))
+        if (scaled >> t & 1u && !(tc[t].location & (SGX_VERTEX_TWIN | SGX_VERTEX_FROM_Z)))
             mask |= UINT64_C(3) << 4u * t;
     return mask;
 }
@@ -892,22 +884,22 @@ static void refuse_layout(struct poulsback_vertex_shader *vs, const struct layou
     *entry = *l;
 }
 const struct poulsback_frame_gpu_program *poulsback_vertex_shader_program_biased(
-    struct poulsback_vertex_shader *vs, const uint8_t components[SGX535_VERTEX_INPUTS],
-    const struct sgx535_vertex_tc *tc, uint32_t tc_count, uint8_t clip_planes,
-    const struct sgx535_vertex_sampler forms[SGX535_VERTEX_SAMPLERS],
+    struct poulsback_vertex_shader *vs, const uint8_t components[SGX_VERTEX_INPUTS],
+    const struct sgx_vertex_tc *tc, uint32_t tc_count, uint8_t clip_planes,
+    const struct sgx_vertex_sampler forms[SGX_VERTEX_SAMPLERS],
     const struct poulsback_vertex_bias *bias)
 {
     struct variant *v;
-    const struct sgx535_vertex_sampler *key = forms ? forms : no_forms;
+    const struct sgx_vertex_sampler *key = forms ? forms : no_forms;
     struct layout layout = {.used = true, .tc_count = tc_count, .clip_planes = clip_planes};
     /* A layout the ones before do not link takes the next. The link's later steps come after all of
      * them: they would take the trees' program before the scratch one
      * (docs/internals/compiler/vertex.md#scratch-arrays). */
-    const struct sgx535_vertex_nir_program *const programs[] = {vs->shorter, &vs->ir, vs->scratch};
-    struct sgx535_vertex_nir_program *biased = NULL;
+    const struct sgx_vertex_nir_program *const programs[] = {vs->shorter, &vs->ir, vs->scratch};
+    struct sgx_vertex_nir_program *biased = NULL;
     struct poulsback_vertex_bias aligned;
     unsigned from = 0;
-    if (tc_count > SGX535_VERTEX_LINK_TCS)
+    if (tc_count > SGX_VERTEX_LINK_TCS)
         return NULL;
     /* the layout keys on which coordinates carry a bias; the words are the draw's constants */
     uint64_t mask = 0;
@@ -930,7 +922,7 @@ const struct poulsback_frame_gpu_program *poulsback_vertex_shader_program_biased
             vs->last = i;
             return &vs->variant[i].program;
         }
-    memcpy(layout.components, components, SGX535_VERTEX_INPUTS);
+    memcpy(layout.components, components, SGX_VERTEX_INPUTS);
     memcpy(layout.sampler, key, sizeof(layout.sampler));
     layout.biased = mask;
     layout.scaled = scaled;
@@ -939,36 +931,35 @@ const struct poulsback_frame_gpu_program *poulsback_vertex_shader_program_biased
     for (uint32_t t = 0; t < tc_count; t++) {
         layout.tc[t] = tc[t];
         outputs += tc[t].components;
-        other |= (tc[t].location & SGX535_VERTEX_TWIN) != 0;
+        other |= (tc[t].location & SGX_VERTEX_TWIN) != 0;
     }
     const uint64_t plain = scaled_mask(tc, tc_count, scaled);
     if (refused_layout(vs, &layout, plain))
         return NULL;
     /* A failed link leaves the slot's variant as it was. */
     v = &vs->variant[vs->next];
-    struct sgx535_vertex_code *code = malloc(sizeof(*code));
+    struct sgx_vertex_code *code = malloc(sizeof(*code));
     if (!code)
         return NULL;
-    enum sgx535_vertex_status status[ARRAY_SIZE(programs)];
+    enum sgx_vertex_status status[ARRAY_SIZE(programs)];
     bool linked = false, packed = false;
-    for (unsigned i = 0; i < SGX535_VERTEX_INPUTS; i++)
-        packed |= components[i] & SGX535_VERTEX_PACKED;
+    for (unsigned i = 0; i < SGX_VERTEX_INPUTS; i++)
+        packed |= components[i] & SGX_VERTEX_PACKED;
     /* STEP_UNPACK not where the draw's plain layout may link by an earlier one, nor without a packed
      * element, for which it repeats STEP_LONG. All of it again with uniforms read from the draw's
      * copy, for the plain layout alone: a draw asks for the others first, and what draws without
      * that keeps its program. */
-    const unsigned turn = (other || !packed ? SGX535_VERTEX_STEP_UNPACK : SGX535_VERTEX_STEPS) *
+    const unsigned turn = (other || !packed ? SGX_VERTEX_STEP_UNPACK : SGX_VERTEX_STEPS) *
                           ARRAY_SIZE(programs),
                    ends = !other && poulsback_vertex_forms_expand(forms) ? 2u * turn : turn;
     for (unsigned n = 0; !linked && outputs <= vs->outputs && n < ends; n++) {
         const bool spill = n >= turn;
-        const enum sgx535_vertex_step step =
-            (enum sgx535_vertex_step)(n % turn / ARRAY_SIZE(programs));
+        const enum sgx_vertex_step step = (enum sgx_vertex_step)(n % turn / ARRAY_SIZE(programs));
         from = n % ARRAY_SIZE(programs);
-        if (!programs[from] || (step && status[from] != SGX535_VERTEX_RANGE))
+        if (!programs[from] || (step && status[from] != SGX_VERTEX_RANGE))
             continue;
         status[from] = link_program(programs[from], &layout, forms, spill, step, &biased, code);
-        linked = status[from] == SGX535_VERTEX_OK;
+        linked = status[from] == SGX_VERTEX_OK;
         /* two programs of which one has arrays in scratch: the faster one draws */
         for (unsigned k = from + 1u; linked && !step && k < ARRAY_SIZE(programs); k++)
             if (programs[k] && (in_scratch(programs[from]) || in_scratch(programs[k])) &&
@@ -981,7 +972,7 @@ const struct poulsback_frame_gpu_program *poulsback_vertex_shader_program_biased
         return NULL;
     }
     free(v->code);
-    v->code = realloc(code, sgx535_vertex_code_bytes(code));
+    v->code = realloc(code, sgx_vertex_code_bytes(code));
     if (!v->code)
         v->code = code;
     free(v->biased);
@@ -1049,16 +1040,15 @@ bool poulsback_vertex_shader_again(struct poulsback_vertex_shader *vs,
     return false;
 }
 
-struct sgx535_loop_draw poulsback_vertex_shader_loops(const struct poulsback_vertex_shader *vs,
-                                                      const void *cb0, uint32_t bytes,
-                                                      uint64_t vertices, uint64_t least,
-                                                      bool pixel_loops)
+struct sgx_loop_draw poulsback_vertex_shader_loops(const struct poulsback_vertex_shader *vs,
+                                                   const void *cb0, uint32_t bytes,
+                                                   uint64_t vertices, uint64_t least,
+                                                   bool pixel_loops)
 {
     const uint32_t instructions = poulsback_vertex_shader_loop_instructions(vs);
-    return sgx535_loop_draw(&program_ir(vs)->trips, cb0, bytes / 4u, vertices, least,
-                            SGX535_LOOP_N_OCC, sgx535_loop_vertex_price(instructions),
-                            sgx535_loop_cap(vertices, instructions),
-                            pixel_loops ? 0 : sgx535_loop_room(0), pixel_loops);
+    return sgx_loop_draw(&program_ir(vs)->trips, cb0, bytes / 4u, vertices, least, SGX_LOOP_N_OCC,
+                         sgx_loop_vertex_price(instructions), sgx_loop_cap(vertices, instructions),
+                         pixel_loops ? 0 : sgx_loop_room(0), pixel_loops);
 }
 
 const char *poulsback_vertex_shader_name(const struct poulsback_vertex_shader *vs)
@@ -1082,7 +1072,7 @@ uint32_t poulsback_vertex_shader_loop_instructions(const struct poulsback_vertex
 bool poulsback_local_area_add(struct poulsback_local_area *local, uint8_t core, uint32_t slot,
                               uint32_t stride)
 {
-    const uint32_t bytes = sgx535_use_local_area_bytes(core, stride);
+    const uint32_t bytes = sgx_use_local_area_bytes(core, stride);
     /* sa0 is the memory base's, and the encoder takes one area and the strides it can */
     if (local->slot || !slot || !bytes)
         return false;
@@ -1115,38 +1105,38 @@ uint32_t poulsback_vertex_shader_constants(const struct poulsback_vertex_shader 
                                            const void *cb0, uint32_t bytes, uint32_t loop_cap,
                                            uint32_t *out, uint32_t *mask_slot)
 {
-    const struct sgx535_vertex_nir_program *p = program_ir(vs);
+    const struct sgx_vertex_nir_program *p = program_ir(vs);
     *mask_slot = 0;
     /* the dwords it reads from the copy must lie in the bound buffer, as the SA ones */
     if (p->cb0_words > bytes / 4u)
         return 0;
     for (uint32_t k = 0; k < p->constant_count; k++) {
-        const struct sgx535_vertex_constant *c = &p->constant[k];
-        if (c->kind == SGX535_VERTEX_WORD || c->kind == SGX535_VERTEX_INTEGER) {
+        const struct sgx_vertex_constant *c = &p->constant[k];
+        if (c->kind == SGX_VERTEX_WORD || c->kind == SGX_VERTEX_INTEGER) {
             if (c->value >= bytes / 4u)
                 return 0;
             memcpy(&out[k], (const uint8_t *)cb0 + 4u * c->value, 4);
-            if (c->kind == SGX535_VERTEX_INTEGER) {
+            if (c->kind == SGX_VERTEX_INTEGER) {
                 /* The program computes integers as F32 values. */
                 float f = (float)(int32_t)out[k];
                 memcpy(&out[k], &f, 4);
             }
-        } else if (c->kind == SGX535_VERTEX_CB0_MASK) {
+        } else if (c->kind == SGX_VERTEX_CB0_MASK) {
             if (!bytes && !p->memory_words)
                 return 0;
             *mask_slot = k;
             out[k] = 0;
-        } else if (c->kind == SGX535_VERTEX_LOOP_CAP) {
+        } else if (c->kind == SGX_VERTEX_LOOP_CAP) {
             const float cap = (float)loop_cap;
             memcpy(&out[k], &cap, 4);
-        } else if (c->kind == SGX535_VERTEX_TC_BIAS) {
+        } else if (c->kind == SGX_VERTEX_TC_BIAS) {
             out[k] = vs->bias.word[c->value >> 2][c->value & 3u];
-        } else if (c->kind == SGX535_VERTEX_TC_SCALE) {
+        } else if (c->kind == SGX_VERTEX_TC_SCALE) {
             out[k] = vs->bias.scale[c->value >> 2][c->value & 1u];
-        } else if (c->kind == SGX535_VERTEX_NARROW) {
+        } else if (c->kind == SGX_VERTEX_NARROW) {
             memcpy(&out[k], &vs->narrow[c->value], 4);
         } else
-            out[k] = c->kind == SGX535_VERTEX_LITERAL ? c->value : 0;
+            out[k] = c->kind == SGX_VERTEX_LITERAL ? c->value : 0;
     }
     return p->constant_count;
 }
@@ -1154,25 +1144,25 @@ uint32_t poulsback_vertex_shader_constants(const struct poulsback_vertex_shader 
 bool poulsback_vertex_shader_textures(const struct poulsback_vertex_shader *vs,
                                       const struct poulsback_fragment_texture *t, uint32_t *out)
 {
-    const struct sgx535_vertex_nir_program *p = program_ir(vs);
+    const struct sgx_vertex_nir_program *p = program_ir(vs);
     const uint32_t units = vs->ir_facts.samplers;
     for (uint32_t k = 0; k < p->constant_count; k++)
-        if (p->constant[k].kind == SGX535_VERTEX_TEXTURE) {
+        if (p->constant[k].kind == SGX_VERTEX_TEXTURE) {
             out[k] = t[p->constant[k].value >> 2].words.word[p->constant[k].value & 3u];
-        } else if (p->constant[k].kind == SGX535_VERTEX_STATE &&
+        } else if (p->constant[k].kind == SGX_VERTEX_STATE &&
                    !poulsback_fragment_texture_constant(t, units, p->constant[k].value >> 16,
                                                         p->constant[k].value & 0xffffu, &out[k]))
             return false;
     return true;
 }
 
-_Static_assert(SGX535_VERTEX_SAMPLERS <= POULSBACK_FRAME_VERTEX_TEXTURES,
+_Static_assert(SGX_VERTEX_SAMPLERS <= POULSBACK_FRAME_VERTEX_TEXTURES,
                "a draw's list takes the BO of every vertex unit");
 uint32_t poulsback_vertex_texture_bos(uint32_t samplers, const struct poulsback_fragment_texture *t,
                                       uint32_t out[POULSBACK_FRAME_VERTEX_TEXTURES])
 {
     uint32_t count = 0;
-    for (uint32_t u = 0; u < SGX535_VERTEX_SAMPLERS; u++) {
+    for (uint32_t u = 0; u < SGX_VERTEX_SAMPLERS; u++) {
         uint32_t k = 0;
         if (!(samplers >> u & 1u))
             continue;
@@ -1226,7 +1216,7 @@ int poulsback_vertex_shader_program_memory(struct poulsback_ws_render *render,
                                            const void *cb0, uint32_t bytes, uint32_t mask_slot,
                                            uint32_t *out)
 {
-    const struct sgx535_vertex_nir_program *ir = program_ir(vs);
+    const struct sgx_vertex_nir_program *ir = program_ir(vs);
     return poulsback_vertex_stream_memory(render, ir->memory, 4u * ir->memory_words, cb0, bytes,
                                           mask_slot, out, NULL);
 }
@@ -1255,39 +1245,38 @@ uint8_t poulsback_vertex_element(unsigned format)
     const struct util_format_description *d = util_format_description((enum pipe_format)format);
     unsigned n = d ? d->nr_channels : 0, bits = d ? d->channel[0].size : 0;
     if (format == PIPE_FORMAT_B8G8R8A8_UNORM)
-        return 4u | SGX535_VERTEX_PACKED | SGX535_VERTEX_BGRA;
+        return 4u | SGX_VERTEX_PACKED | SGX_VERTEX_BGRA;
     switch (format) {
     case PIPE_FORMAT_R32_FIXED:
     case PIPE_FORMAT_R32G32_FIXED:
     case PIPE_FORMAT_R32G32B32_FIXED:
     case PIPE_FORMAT_R32G32B32A32_FIXED:
-        return (uint8_t)(n | SGX535_VERTEX_FIXED);
+        return (uint8_t)(n | SGX_VERTEX_FIXED);
     case PIPE_FORMAT_R16_FLOAT:
     case PIPE_FORMAT_R16G16_FLOAT:
     case PIPE_FORMAT_R16G16B16_FLOAT:
     case PIPE_FORMAT_R16G16B16A16_FLOAT:
-        return (uint8_t)(n | SGX535_VERTEX_HALF);
+        return (uint8_t)(n | SGX_VERTEX_HALF);
     case PIPE_FORMAT_R32_USCALED:
     case PIPE_FORMAT_R32G32_USCALED:
     case PIPE_FORMAT_R32G32B32_USCALED:
     case PIPE_FORMAT_R32G32B32A32_USCALED:
-        return (uint8_t)(n | SGX535_VERTEX_WORD32);
+        return (uint8_t)(n | SGX_VERTEX_WORD32);
     case PIPE_FORMAT_R32_SSCALED:
     case PIPE_FORMAT_R32G32_SSCALED:
     case PIPE_FORMAT_R32G32B32_SSCALED:
     case PIPE_FORMAT_R32G32B32A32_SSCALED:
-        return (uint8_t)(n | SGX535_VERTEX_WORD32 | SGX535_VERTEX_SIGNED);
+        return (uint8_t)(n | SGX_VERTEX_WORD32 | SGX_VERTEX_SIGNED);
     case PIPE_FORMAT_R32_UNORM:
     case PIPE_FORMAT_R32G32_UNORM:
     case PIPE_FORMAT_R32G32B32_UNORM:
     case PIPE_FORMAT_R32G32B32A32_UNORM:
-        return (uint8_t)(n | SGX535_VERTEX_WORD32 | SGX535_VERTEX_WORD32_NORMALIZED);
+        return (uint8_t)(n | SGX_VERTEX_WORD32 | SGX_VERTEX_WORD32_NORMALIZED);
     case PIPE_FORMAT_R32_SNORM:
     case PIPE_FORMAT_R32G32_SNORM:
     case PIPE_FORMAT_R32G32B32_SNORM:
     case PIPE_FORMAT_R32G32B32A32_SNORM:
-        return (uint8_t)(n | SGX535_VERTEX_WORD32 | SGX535_VERTEX_WORD32_NORMALIZED |
-                         SGX535_VERTEX_SIGNED);
+        return (uint8_t)(n | SGX_VERTEX_WORD32 | SGX_VERTEX_WORD32_NORMALIZED | SGX_VERTEX_SIGNED);
     default:
         break;
     }
@@ -1313,9 +1302,9 @@ uint8_t poulsback_vertex_element(unsigned format)
             return 0;
     if (bits == 32)
         return (uint8_t)n;
-    return (uint8_t)(n | SGX535_VERTEX_PACKED | (bits == 16 ? SGX535_VERTEX_SHORT : 0u) |
-                     (d->channel[0].type == UTIL_FORMAT_TYPE_SIGNED ? SGX535_VERTEX_SIGNED : 0u) |
-                     (d->channel[0].normalized ? 0u : SGX535_VERTEX_RAW));
+    return (uint8_t)(n | SGX_VERTEX_PACKED | (bits == 16 ? SGX_VERTEX_SHORT : 0u) |
+                     (d->channel[0].type == UTIL_FORMAT_TYPE_SIGNED ? SGX_VERTEX_SIGNED : 0u) |
+                     (d->channel[0].normalized ? 0u : SGX_VERTEX_RAW));
 }
 
 /* Whether the first row's address and the whole extent fit the address field. BASE is index zero's
@@ -1340,7 +1329,7 @@ static inline int element_dma_base(uint64_t va, uint64_t offset, uint64_t bytes,
 static bool stage_strides_fit(const struct poulsback_element_source *source, uint32_t count,
                               uint32_t row)
 {
-    uint32_t seen[SGX535_VERTEX_PDS_STRIDES], used = 0;
+    uint32_t seen[SGX_VERTEX_PDS_STRIDES], used = 0;
     for (uint32_t i = 0; i < count; i++) {
         uint32_t stride = source[i].stride, k;
         if (!stride)
@@ -1351,7 +1340,7 @@ static bool stage_strides_fit(const struct poulsback_element_source *source, uin
         }
         if (k < used)
             continue;
-        if (used == SGX535_VERTEX_PDS_STRIDES)
+        if (used == SGX_VERTEX_PDS_STRIDES)
             return false;
         seen[used++] = stride;
     }
@@ -1392,7 +1381,7 @@ static void fetch_span(const struct poulsback_element_source *source, uint32_t c
  * its bytes. */
 static bool direct_spans(struct poulsback_vertex_plan *p)
 {
-    uint32_t descriptors = 0, strides[SGX535_VERTEX_PDS_STRIDES], stride_count = 0;
+    uint32_t descriptors = 0, strides[SGX_VERTEX_PDS_STRIDES], stride_count = 0;
     for (uint32_t i = 0; i < p->count;) {
         const struct poulsback_element_source *first = &p->source[i];
         const struct poulsback_element_buffer *b = &p->buffer[first->buffer];
@@ -1404,7 +1393,7 @@ static bool direct_spans(struct poulsback_vertex_plan *p)
             while (k < stride_count && strides[k] != first->stride)
                 ++k;
             if (k == stride_count) {
-                if (stride_count == SGX535_VERTEX_PDS_STRIDES)
+                if (stride_count == SGX_VERTEX_PDS_STRIDES)
                     return false;
                 strides[stride_count++] = first->stride;
             }
@@ -1602,7 +1591,7 @@ int poulsback_vertex_elements_prepare(struct poulsback_context *c, int32_t bias,
     uint32_t row = 0, fixed = 0;
     int e;
 
-    if (count > SGX535_VERTEX_INPUTS || high < low)
+    if (count > SGX_VERTEX_INPUTS || high < low)
         return POULSBACK_REFUSED(-EINVAL);
     for (uint32_t k = 0; k < vb_count; k++)
         buffer[k] = (struct poulsback_element_buffer){0};
@@ -2346,7 +2335,7 @@ int poulsback_vertex_rect_read(struct poulsback_context *c, const struct pipe_dr
 {
     const struct state *ve = c->bound[ELEMENTS];
     const unsigned count = info->mode == MESA_PRIM_TRIANGLES ? 6u : 4u;
-    if (!ve || position >= ve->u.ve.count || ve->u.ve.count > SGX535_VERTEX_INPUTS ||
+    if (!ve || position >= ve->u.ve.count || ve->u.ve.count > SGX_VERTEX_INPUTS ||
         info->instance_count != 1 || d->count != count ||
         (info->mode != MESA_PRIM_TRIANGLES && info->mode != MESA_PRIM_TRIANGLE_STRIP &&
          info->mode != MESA_PRIM_TRIANGLE_FAN) ||
@@ -2361,7 +2350,7 @@ int poulsback_vertex_rect_read(struct poulsback_context *c, const struct pipe_dr
     if (info->index_size && index_source(info, d, count, &indices, &resource))
         return -EOPNOTSUPP;
     float xy[6][2];
-    float values[6][SGX535_VERTEX_INPUTS][4];
+    float values[6][SGX_VERTEX_INPUTS][4];
     for (unsigned k = 0; k < count; k++) {
         const int64_t row =
             indices ? (int64_t)poulsback_index_at(indices, info->index_size, d->start + k) +
@@ -3174,7 +3163,7 @@ const char *poulsback_vertex_stipple_lines(struct poulsback_context *c,
         if (!e || e == -E2BIG)
             e = indices_canonical_once(&p, &part);
         const uint8_t *place = NULL;
-        struct flat_rows source[SGX535_VERTEX_INPUTS];
+        struct flat_rows source[SGX_VERTEX_INPUTS];
         unsigned sources = 0;
         if (!e) {
             poulsback_index_bounds(p.canonical, 4, p.count, &low, &high);

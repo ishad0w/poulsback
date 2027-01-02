@@ -10,20 +10,20 @@ static DEFINE_SPINLOCK(engine_irq_lock);
 static struct drm_device *executor_device;
 static void (*executor_irq)(struct drm_device *, u32, u32);
 
-unsigned long sgx535_engine_irq_lock(void)
+unsigned long poulsback_engine_irq_lock(void)
 {
 	unsigned long flags;
 	spin_lock_irqsave(&engine_irq_lock, flags);
 	return flags;
 }
 
-void sgx535_engine_irq_unlock(unsigned long flags)
+void poulsback_engine_irq_unlock(unsigned long flags)
 {
 	spin_unlock_irqrestore(&engine_irq_lock, flags);
 }
 
-int sgx535_engine_irq_bind_executor_locked(struct drm_device *dev,
-					   void (*handler)(struct drm_device *, u32, u32))
+int poulsback_engine_irq_bind_executor_locked(struct drm_device *dev,
+					      void (*handler)(struct drm_device *, u32, u32))
 {
 	if (!dev || !handler)
 		return POULSBACK_ERRSITE(-EINVAL);
@@ -34,7 +34,7 @@ int sgx535_engine_irq_bind_executor_locked(struct drm_device *dev,
 	return 0;
 }
 
-void sgx535_engine_irq_unbind_executor_locked(struct drm_device *dev)
+void poulsback_engine_irq_unbind_executor_locked(struct drm_device *dev)
 {
 	if (executor_device == dev) {
 		executor_device = NULL;
@@ -42,7 +42,7 @@ void sgx535_engine_irq_unbind_executor_locked(struct drm_device *dev)
 	}
 }
 
-bool sgx535_engine_irq_route_locked(struct drm_device *dev, u32 status1, u32 status2)
+bool poulsback_engine_irq_route_locked(struct drm_device *dev, u32 status1, u32 status2)
 {
 	if (executor_device == dev && dev) {
 		executor_irq(dev, status1, status2);
@@ -51,9 +51,9 @@ bool sgx535_engine_irq_route_locked(struct drm_device *dev, u32 status1, u32 sta
 	return false;
 }
 
-void sgx535_engine_irq_capture_locked(struct drm_device *dev, u32 status1, u32 status2)
+void poulsback_engine_irq_capture_locked(struct drm_device *dev, u32 status1, u32 status2)
 {
 	/* No owner takes an event on this path; the master bit alone is no event. */
 	if ((status1 & ~(1U << 31)) || status2)
-		sgx535_epoch_lost(dev, SGX535_EPOCH_FAULT);
+		poulsback_epoch_lost(dev, POULSBACK_EPOCH_FAULT);
 }

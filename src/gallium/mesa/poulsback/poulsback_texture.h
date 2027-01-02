@@ -53,7 +53,7 @@ struct poulsback_texture_facts {
 const struct poulsback_texture_facts *poulsback_texture_facts(enum sgx_use_core core);
 
 /* Textures in EMGD's layouts (docs/hardware/3d.md#texture-memory): a mipmapped 2D texture, a cube
- * map or a 3D texture is stored as sgx535_texture_layout says, all its levels and faces in one
+ * map or a 3D texture is stored as sgx_texture_layout says, all its levels and faces in one
  * image that holds bytes only. A 2D B8G8R8A8 or B8G8R8X8 texture of one level stays a stride image,
  * which the frame also renders into, but for a square that it has drawn into
  * (poulsback_texture_drawn_square). CPU only: no Gallium context or GPU state. */
@@ -64,13 +64,13 @@ static inline bool poulsback_texture_flat(enum pipe_texture_target target)
 {
     return target == PIPE_TEXTURE_2D || target == PIPE_TEXTURE_RECT || target == PIPE_TEXTURE_1D;
 }
-/* The stored form of a sampled format, SGX535_TEXEL_NONE for one without: EMGD's RGBA8 (sRGB as its
+/* The stored form of a sampled format, SGX_TEXEL_NONE for one without: EMGD's RGBA8 (sRGB as its
  * UNORM twin, the sampler decoding it), RGBA4, RGB5_A1 and RGB565 (which the PBE packs into as
  * render targets), L8, A8 and I8 as U8 and LA8 as U88 (the hardware's channel replication), and
  * DXT1, DXT3 and DXT5 (twiddled only: a power-of-two size; a cube of one level), and RGBA16F and
  * RGBA32F in two or four planes. R8 and R8G8 are U8 and U88. DXT of another size is stored decoded
  * (sgx535_texture_layout_encoded). */
-enum sgx535_texel_format poulsback_texture_texel(enum pipe_format format);
+enum sgx_texel_format poulsback_texture_texel(enum pipe_format format);
 
 struct poulsback_resource_view;
 struct poulsback_depth_capture_description;
@@ -92,7 +92,7 @@ void poulsback_texture_query_modifiers(struct pipe_screen *, enum pipe_format, i
 /* The 16-bit RGB forms whose dma-buf imports as a sampled texture. */
 bool poulsback_texture_import_rgb16(enum pipe_format);
 bool poulsback_texture_modifier_supported(struct pipe_screen *, uint64_t, enum pipe_format, bool *);
-int poulsback_texture_view(const struct sgx535_texture_layout *texture,
+int poulsback_texture_view(const struct sgx_texture_layout *texture,
                            const struct poulsback_image_info *linear, enum pipe_format format,
                            uint64_t storage_bytes, unsigned level, unsigned layer,
                            struct poulsback_resource_view *out);
@@ -106,27 +106,27 @@ bool poulsback_texture_drawn_square(enum sgx_use_core core, const struct pipe_re
  * use or format, and for a B8G8R8A8 or B8G8R8X8 2D texture of one level, which is an image. A
  * render target of one 2D level has a stride layout. The rest is as CORE stores it. */
 bool poulsback_texture_layout(enum sgx_use_core core, const struct pipe_resource *t,
-                              struct sgx535_texture_layout *out);
+                              struct sgx_texture_layout *out);
 
 /* The layout's size rounded up to 128 bytes; FALSE above POULSBACK_IMAGE_MAX_BYTES. */
-bool poulsback_texture_storage_bytes(const struct sgx535_texture_layout *layout, uint32_t *out);
+bool poulsback_texture_storage_bytes(const struct sgx_texture_layout *layout, uint32_t *out);
 
 /* z and depth are cube faces or 3D slices. */
-bool poulsback_texture_box_valid(const struct sgx535_texture_layout *layout, unsigned level,
+bool poulsback_texture_box_valid(const struct sgx_texture_layout *layout, unsigned level,
                                  const struct pipe_box *box);
 
 /* A linear copy of BOX for a transfer, read from STORAGE when READ, in rows of the box's width
  * (DXT: rows of blocks). It is REUSE when that has room, else a new allocation; NULL without
  * memory. */
-void *poulsback_texture_staging(const struct sgx535_texture_layout *layout, const void *storage,
+void *poulsback_texture_staging(const struct sgx_texture_layout *layout, const void *storage,
                                 unsigned level, const struct pipe_box *box, bool read,
                                 unsigned *stride, uintptr_t *layer_stride, void *reuse,
                                 size_t reuse_bytes);
 
 /* BOX's first texel in STORAGE when a transfer can use the layout's own rows, *STRIDE bytes apart:
  * linear, of one plane and in the format's own bytes. NULL otherwise. */
-void *poulsback_texture_rows(const struct sgx535_texture_layout *layout, void *storage,
-                             unsigned level, const struct pipe_box *box, unsigned *stride);
+void *poulsback_texture_rows(const struct sgx_texture_layout *layout, void *storage, unsigned level,
+                             const struct pipe_box *box, unsigned *stride);
 
 /* Puts BYTES of FORMAT's blocks into the order that CORE's unit reads right, before they are stored:
  * DXT3 and DXT5 where it lacks any_block_order. The colours stay the same, the bytes do not. */
@@ -134,27 +134,27 @@ void poulsback_texture_order_blocks(enum sgx_use_core core, enum pipe_format for
                                     uint8_t *blocks, size_t bytes);
 
 /* Writes linear rows into BOX; FALSE when the layout refuses the box. */
-bool poulsback_texture_write(const struct sgx535_texture_layout *layout, void *storage,
-                             unsigned level, const struct pipe_box *box, const void *src,
-                             unsigned stride, uintptr_t layer_stride);
+bool poulsback_texture_write(const struct sgx_texture_layout *layout, void *storage, unsigned level,
+                             const struct pipe_box *box, const void *src, unsigned stride,
+                             uintptr_t layer_stride);
 
 /* Whether poulsback_texture_mipmap can average the layout's format. */
-bool poulsback_texture_filters(const struct sgx535_texture_layout *layout);
+bool poulsback_texture_filters(const struct sgx_texture_layout *layout);
 
 /* Makes levels BASE + 1 to LAST, each from the one above by a 2 x 2 (3D: 2 x 2 x 2) box filter, in
  * the faces or the 2D layer from FIRST_LAYER to LAST_LAYER. DEPTH_BITS: 16 or 24 averages depth at
  * that precision, 32 averages 24-bit depth and keeps the level's stencil, 0 filters colour. */
-int poulsback_texture_mipmap(const struct sgx535_texture_layout *layout, void *storage,
-                             unsigned base, unsigned last, unsigned first_layer,
-                             unsigned last_layer, unsigned depth_bits);
+int poulsback_texture_mipmap(const struct sgx_texture_layout *layout, void *storage, unsigned base,
+                             unsigned last, unsigned first_layer, unsigned last_layer,
+                             unsigned depth_bits);
 
 /* A level of an NPOT chain made into a level of its POT shadow, in a new linear buffer that the
  * caller frees: resampled, or with CONTAINER copied unscaled into the top-left corner, its last
  * column and row repeated into the rest. Reads of a container scale their coordinates by N/P
  * (poulsback_resource_container_acquire). */
-int poulsback_texture_pot_level(const struct sgx535_texture_layout *src_layout,
+int poulsback_texture_pot_level(const struct sgx_texture_layout *src_layout,
                                 const void *src_storage, unsigned src_level,
-                                const struct sgx535_texture_layout *dst_layout, unsigned dst_level,
+                                const struct sgx_texture_layout *dst_layout, unsigned dst_level,
                                 bool container, void **out_pixels, uint32_t *out_stride);
 
 #endif

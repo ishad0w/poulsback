@@ -41,13 +41,13 @@ enum poulsback_twod_status {
 };
 
 struct poulsback_bo_span {
-	sgx535_u64 va, size;
+	poulsback_u64 va, size;
 };
 
 struct poulsback_twod_plan {
-	sgx535_u32 count;    /* words */
-	sgx535_u32 expected; /* BLIT_STATUS count delta at completion */
-	sgx535_u32 writes;   /* bit i: an operation writes BO i */
+	poulsback_u32 count;	/* words */
+	poulsback_u32 expected; /* BLIT_STATUS count delta at completion */
+	poulsback_u32 writes;	/* bit i: an operation writes BO i */
 };
 
 /* Plans one job into words[0, capacity). The caller has bounded bo_count, surface_count and
@@ -55,8 +55,8 @@ struct poulsback_twod_plan {
  * that encodes anything ends with a 1x1 fill of the file's 2D scratch page (HW-2D-004). On failure
  * the plan is unset and words hold no defined content. */
 enum poulsback_twod_status
-poulsback_twod_plan(const struct poulsback_bo_span *bos, sgx535_u32 bo_count,
-		    const struct poulsback_2d_surface *surfaces, sgx535_u32 surface_count,
-		    const struct poulsback_2d_op *ops, sgx535_u32 op_count, sgx535_u32 *words,
-		    sgx535_u32 capacity, struct poulsback_twod_plan *plan);
+poulsback_twod_plan(const struct poulsback_bo_span *bos, poulsback_u32 bo_count,
+		    const struct poulsback_2d_surface *surfaces, poulsback_u32 surface_count,
+		    const struct poulsback_2d_op *ops, poulsback_u32 op_count, poulsback_u32 *words,
+		    poulsback_u32 capacity, struct poulsback_twod_plan *plan);
 #endif

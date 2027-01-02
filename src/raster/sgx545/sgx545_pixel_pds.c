@@ -37,20 +37,19 @@ static uint32_t output(uint32_t at, uint32_t port)
     static const uint16_t order[4] = {0x0360, 0x0de0, 0x1620, 0x18a0};
     return UINT32_C(0x07000000) | (at + 2u) / 4u << 18 | at / 4u << 13 | order[at % 4u] | port;
 }
-uint32_t sgx545_pixel_pds_iterate(const struct sgx535_fs_iteration *it, bool color)
+uint32_t sgx545_pixel_pds_iterate(const struct sgx_fs_iteration *it, bool color)
 {
-    static const uint8_t source[SGX535_FS_FROM_TC] = {[SGX535_FS_FROM_PACKED_V0] = SOURCE_COLOUR,
-                                                      [SGX535_FS_FROM_PACKED_V1] =
-                                                          SOURCE_COLOUR + 1u,
-                                                      [SGX535_FS_FROM_POSITION] = SOURCE_POSITION,
-                                                      [SGX535_FS_FROM_ZABS] = SOURCE_DEPTH};
-    const uint32_t set = it->source - (uint32_t)SGX535_FS_FROM_TC + 1u;
+    static const uint8_t source[SGX_FS_FROM_TC] = {[SGX_FS_FROM_PACKED_V0] = SOURCE_COLOUR,
+                                                   [SGX_FS_FROM_PACKED_V1] = SOURCE_COLOUR + 1u,
+                                                   [SGX_FS_FROM_POSITION] = SOURCE_POSITION,
+                                                   [SGX_FS_FROM_ZABS] = SOURCE_DEPTH};
+    const uint32_t set = it->source - (uint32_t)SGX_FS_FROM_TC + 1u;
     (void)color;
     if (it->texture)
         return set | TEXTURE_BY_W | SOURCE(SOURCE_NONE) | SMOOTH;
-    return SOURCE(it->source < SGX535_FS_FROM_TC ? source[it->source] : set) |
+    return SOURCE(it->source < SGX_FS_FROM_TC ? source[it->source] : set) |
            (it->components - 1u) << 22 | PERSPECTIVE |
-           (it->interp == SGX535_FS_FLAT ? FLAT_VERTEX_2 : SMOOTH);
+           (it->interp == SGX_FS_FLAT ? FLAT_VERTEX_2 : SMOOTH);
 }
 bool sgx545_pixel_pds_inputs(const uint32_t *iteration, uint32_t count, uint32_t selection,
                              uint32_t sizes, uint32_t control)
@@ -84,20 +83,18 @@ bool sgx545_pixel_pds_flat(const uint32_t *iteration, uint32_t count)
             return true;
     return false;
 }
-_Static_assert(((TASK_WORDS +
-                 SGX535_PIXEL_PDS_MAX_ITERATIONS * (ITERATE_WORDS + 1u + SAMPLE_WORDS) + 3u) &
-                ~3u) + 1u +
-                       SGX535_PIXEL_PDS_MAX_OUTPUTS + 1u <=
-                   SGX535_PIXEL_PDS_MAX_WORDS,
-               "the longest program");
-bool sgx545_pixel_pds_build(const struct sgx535_pixel_pds_request *r, struct sgx535_pixel_pds *p)
+_Static_assert(
+    ((TASK_WORDS + SGX_PIXEL_PDS_MAX_ITERATIONS * (ITERATE_WORDS + 1u + SAMPLE_WORDS) + 3u) & ~3u) +
+            1u + SGX_PIXEL_PDS_MAX_OUTPUTS + 1u <=
+        SGX_PIXEL_PDS_MAX_WORDS,
+    "the longest program");
+bool sgx545_pixel_pds_build(const struct sgx_pixel_pds_request *r, struct sgx_pixel_pds *p)
 {
-    uint32_t code[1u + SGX535_PIXEL_PDS_MAX_OUTPUTS + 1u], count = 0, at = TASK_WORDS;
-    if (!r || !p || r->temps > SGX535_PIXEL_PDS_MAX_TEMPS || r->per_instance > 1u ||
-        r->iteration_count > SGX535_PIXEL_PDS_MAX_ITERATIONS ||
+    uint32_t code[1u + SGX_PIXEL_PDS_MAX_OUTPUTS + 1u], count = 0, at = TASK_WORDS;
+    if (!r || !p || r->temps > SGX_PIXEL_PDS_MAX_TEMPS || r->per_instance > 1u ||
+        r->iteration_count > SGX_PIXEL_PDS_MAX_ITERATIONS ||
         r->texture_mask >> r->iteration_count ||
-        sgx535_pixel_pds_outputs(r->iteration_count, r->texture_mask) >
-            SGX535_PIXEL_PDS_MAX_OUTPUTS)
+        sgx_pixel_pds_outputs(r->iteration_count, r->texture_mask) > SGX_PIXEL_PDS_MAX_OUTPUTS)
         return false;
     memset(p, 0, sizeof(*p));
     const uint32_t values = ((UINT32_C(1) << r->iteration_count) - 1u) & ~r->texture_mask;
@@ -124,7 +121,7 @@ bool sgx545_pixel_pds_build(const struct sgx535_pixel_pds_request *r, struct sgx
             at += SAMPLE_WORDS;
         }
     }
-    code[count++] = SGX535_PDS_HALT;
+    code[count++] = SGX_PDS_HALT;
     p->data_words = (at + 3u) & ~3u;
     p->word_count = p->data_words + count;
     memcpy(p->words + p->data_words, code, 4u * count);
@@ -138,7 +135,7 @@ bool sgx545_pixel_pds_state(uint32_t primary, uint32_t temps, uint32_t secondary
     const uint32_t block = 4u * ((primary + 3u) & ~3u), parts = 12u - (secondary + 63u) / 64u;
     const uint32_t room = 64u * ((parts + 1u) / 2u);
     uint32_t instances = 4, blocks = 32;
-    if (!word || primary > SGX535_PIXEL_PDS_MAX_PRIMARY || temps > SGX535_PIXEL_PDS_MAX_TEMPS ||
+    if (!word || primary > SGX_PIXEL_PDS_MAX_PRIMARY || temps > SGX_PIXEL_PDS_MAX_TEMPS ||
         secondary > 128u)
         return false;
     if (temps) {

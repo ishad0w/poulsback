@@ -401,7 +401,7 @@ if with_tests
     include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_poulsback],
     dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
     link_with : [libpoulsback, libgallium],
-    link_args : ['-Wl,--wrap=poulsback_ws_render_open_frame,--wrap=poulsback_fragment_draw,--wrap=sgx535_fs_link'],
+    link_args : ['-Wl,--wrap=poulsback_ws_render_open_frame,--wrap=poulsback_fragment_draw,--wrap=sgx_fs_link'],
     c_args : [poulsback_selfcheck],
   )
   test('poulsback-stencil-scissor', poulsback_stencil_scissor_test, suite : 'poulsback')
@@ -551,7 +551,7 @@ if with_tests
     link_with : [libpoulsback, libmesa, libglapi, libgallium],
     dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
     link_args : ['-Wl,--wrap=poulsback_metrics_skipped,--wrap=poulsback_ws_render_draw_gpu,--wrap=poulsback_ws_render_stream,--wrap=poulsback_vertex_shader_narrowed',
-                 '-Wl,--wrap=sgx535_vertex_nir_bias,--wrap=poulsback_vertex_shader_program_biased'],
+                 '-Wl,--wrap=sgx_vertex_nir_bias,--wrap=poulsback_vertex_shader_program_biased'],
     c_args : [poulsback_selfcheck],
   )
   test('poulsback-viewport-range', poulsback_viewport_range_test, suite : 'poulsback')
@@ -575,7 +575,7 @@ if with_tests
     link_with : [libpoulsback, libmesa, libglapi, libgallium],
     dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
     link_args : ['-Wl,--wrap=poulsback_metrics_skipped,--wrap=poulsback_ws_render_draw_gpu',
-                 '-Wl,--wrap=nir_shader_clone,--wrap=sgx535_fs_from_nir_reserved',
+                 '-Wl,--wrap=nir_shader_clone,--wrap=sgx_fs_from_nir_reserved',
                  '-Wl,--wrap=poulsback_vertex_shader_program_biased'],
     c_args : [poulsback_selfcheck],
   )

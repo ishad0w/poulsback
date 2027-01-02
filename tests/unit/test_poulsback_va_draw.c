@@ -91,65 +91,63 @@ static bool program_for(enum sgx_use_core core)
     programs++;
     return true;
 }
-bool poulsback_video_program(enum sgx_use_core core, const struct sgx535_render_key *key,
-                             const struct sgx535_fs_epilogue_key *epilogue,
-                             struct sgx535_fs_variant *out)
+bool poulsback_video_program(enum sgx_use_core core, const struct sgx_render_key *key,
+                             const struct sgx_fs_epilogue_key *epilogue, struct sgx_fs_variant *out)
 {
     (void)key, (void)epilogue, (void)out;
     return program_for(core);
 }
-bool poulsback_video_program_ir(enum sgx_use_core core, const struct sgx535_render_ir *ir,
-                                const struct sgx535_fs_epilogue_key *epilogue,
-                                struct sgx535_fs_variant *out)
+bool poulsback_video_program_ir(enum sgx_use_core core, const struct sgx_render_ir *ir,
+                                const struct sgx_fs_epilogue_key *epilogue,
+                                struct sgx_fs_variant *out)
 {
     (void)ir, (void)epilogue, (void)out;
     return program_for(core);
 }
-enum sgx535_vertex_status sgx535_vertex_passthrough(uint8_t core, uint32_t outputs,
-                                                    struct sgx535_vertex_code *out)
+enum sgx_vertex_status sgx_vertex_passthrough(uint8_t core, uint32_t outputs,
+                                              struct sgx_vertex_code *out)
 {
     (void)outputs, (void)out;
-    return program_for((enum sgx_use_core)core) ? SGX535_VERTEX_OK : SGX535_VERTEX_INVALID;
+    return program_for((enum sgx_use_core)core) ? SGX_VERTEX_OK : SGX_VERTEX_INVALID;
 }
-const struct sgx535_fs_epilogue_key pb_va_epilogue;
-int pb_va_bob_ir(bool chroma, struct sgx535_render_ir *out)
+const struct sgx_fs_epilogue_key pb_va_epilogue;
+int pb_va_bob_ir(bool chroma, struct sgx_render_ir *out)
 {
     (void)chroma, (void)out;
-    return SGX535_FS_OK;
+    return SGX_FS_OK;
 }
 
 /* Each core's texture words name it. */
-static enum sgx535_texture_status rows(struct sgx535_texture_layout *layout,
-                                       enum sgx535_texel_format format, uint32_t width,
-                                       uint32_t height, uint32_t pitch)
+static enum sgx_texture_status rows(struct sgx_texture_layout *layout, enum sgx_texel_format format,
+                                    uint32_t width, uint32_t height, uint32_t pitch)
 {
     (void)layout, (void)format, (void)width, (void)height, (void)pitch;
-    return SGX535_TEXTURE_OK;
+    return SGX_TEXTURE_OK;
 }
-static enum sgx535_texture_status words(const struct sgx535_texture_layout *layout,
-                                        const struct sgx535_texture_sampler *sampler,
-                                        const struct sgx535_texture_view *view, uint32_t address,
-                                        struct sgx_texture_words *out, enum sgx_use_core core)
+static enum sgx_texture_status words(const struct sgx_texture_layout *layout,
+                                     const struct sgx_texture_sampler *sampler,
+                                     const struct sgx_texture_view *view, uint32_t address,
+                                     struct sgx_texture_words *out, enum sgx_use_core core)
 {
     (void)layout, (void)sampler, (void)view, (void)address;
     *out = (struct sgx_texture_words){.word = {(uint32_t)core + 1u}};
-    return SGX535_TEXTURE_OK;
+    return SGX_TEXTURE_OK;
 }
-static enum sgx535_texture_status words_535(const struct sgx535_texture_layout *layout,
-                                            const struct sgx535_texture_sampler *sampler,
-                                            const struct sgx535_texture_view *view,
-                                            uint32_t address, struct sgx_texture_words *out)
+static enum sgx_texture_status words_535(const struct sgx_texture_layout *layout,
+                                         const struct sgx_texture_sampler *sampler,
+                                         const struct sgx_texture_view *view, uint32_t address,
+                                         struct sgx_texture_words *out)
 {
     return words(layout, sampler, view, address, out, SGX_USE_SGX535);
 }
-static enum sgx535_texture_status words_545(const struct sgx535_texture_layout *layout,
-                                            const struct sgx535_texture_sampler *sampler,
-                                            const struct sgx535_texture_view *view,
-                                            uint32_t address, struct sgx_texture_words *out)
+static enum sgx_texture_status words_545(const struct sgx_texture_layout *layout,
+                                         const struct sgx_texture_sampler *sampler,
+                                         const struct sgx_texture_view *view, uint32_t address,
+                                         struct sgx_texture_words *out)
 {
     return words(layout, sampler, view, address, out, SGX_USE_SGX545);
 }
-bool poulsback_video_fragment(const struct sgx535_fs_variant *v, uint64_t id, uint32_t generation,
+bool poulsback_video_fragment(const struct sgx_fs_variant *v, uint64_t id, uint32_t generation,
                               const struct poulsback_video_sources *src, uint32_t *constants,
                               struct poulsback_frame_fragment *f)
 {

@@ -349,7 +349,7 @@ static inline bool uniform_selects(nir_shader *s, enum indexed_reads reads, bool
     }
     if (real && context.integer && context.chosen) {
         if (reads == READS_CONDITION)
-            sgx535_nir_condition_sources(impl, choose_read, &context);
+            sgx_nir_condition_sources(impl, choose_read, &context);
         nir_gather_types(impl, real, context.integer);
         progress = nir_shader_intrinsics_pass(s, uniform_selects_load, nir_metadata_control_flow,
                                               &context);

@@ -55,19 +55,19 @@ static inline bool poulsback_edge_flags_apply(enum mesa_prim mode)
 #include <stdlib.h>
 #include <string.h>
 
-#define PB_VERTEX_BUFFERS SGX535_VERTEX_INPUTS
-static inline bool poulsback_rect_holds(const struct sgx535_rect *out, const struct sgx535_rect *in)
+#define PB_VERTEX_BUFFERS SGX_VERTEX_INPUTS
+static inline bool poulsback_rect_holds(const struct sgx_rect *out, const struct sgx_rect *in)
 {
     return in->x0 >= out->x0 && in->y0 >= out->y0 && in->x1 <= out->x1 && in->y1 <= out->y1;
 }
 /* The pixels of a target that S holds, NULL: all. */
-static inline struct sgx535_rect poulsback_scissor_rect(const struct pipe_scissor_state *s,
-                                                        uint32_t width, uint32_t height)
+static inline struct sgx_rect poulsback_scissor_rect(const struct pipe_scissor_state *s,
+                                                     uint32_t width, uint32_t height)
 {
     if (!s)
-        return (struct sgx535_rect){0, 0, (int32_t)width, (int32_t)height};
-    return (struct sgx535_rect){(int32_t)MIN2(s->minx, width), (int32_t)MIN2(s->miny, height),
-                                (int32_t)MIN2(s->maxx, width), (int32_t)MIN2(s->maxy, height)};
+        return (struct sgx_rect){0, 0, (int32_t)width, (int32_t)height};
+    return (struct sgx_rect){(int32_t)MIN2(s->minx, width), (int32_t)MIN2(s->miny, height),
+                             (int32_t)MIN2(s->maxx, width), (int32_t)MIN2(s->maxy, height)};
 }
 /* Texts by their hash, each named once; full, it takes and names no more. */
 struct poulsback_reasons {
@@ -165,10 +165,10 @@ struct state {
              * not made, or refused at a draw that the program drew: the program draws, where it is
              * not refused), the compile budget (FOLD_FRAME: the context's FRAMES at the last
              * compile, 0: none), and FOLD_CURRENT, set only while a draw is prepared. */
-            struct sgx535_fs_fold fold[SGX535_FS_FOLDS];
+            struct sgx_fs_fold fold[SGX_FS_FOLDS];
             uint8_t folds, fold_held, fold_last, fold_spent;
             struct {
-                uint32_t key[SGX535_FS_FOLDS];
+                uint32_t key[SGX_FS_FOLDS];
                 struct poulsback_fragment *fragment;
                 uint64_t used;
                 struct poulsback_room room;
@@ -182,7 +182,7 @@ struct state {
              * the last two unit groupings' variants (FRAGMENT NULL: refused, the program draws) and
              * TWIN_CURRENT, set only while a draw is prepared. */
             struct {
-                uint8_t group[SGX535_FS_MAX_SAMPLERS];
+                uint8_t group[SGX_FS_MAX_SAMPLERS];
                 struct poulsback_fragment *fragment;
                 /* the vertex program that does not link with its coordinates */
                 const struct poulsback_vertex_shader *refused_vs;
@@ -196,7 +196,7 @@ struct state {
 #define POULSBACK_CONTEXT_FRAME_TEXTURES 160u
 #define POULSBACK_CONTEXT_FRAME_HOLDS 512u /* a power of two */
 /* every unit of both stages, and the target's loads */
-#define POULSBACK_OPERATION_TEXTURES (2u * SGX535_FS_MAX_SAMPLERS + 2u)
+#define POULSBACK_OPERATION_TEXTURES (2u * SGX_FS_MAX_SAMPLERS + 2u)
 struct poulsback_texture_capture {
     uint32_t count;
     struct pipe_resource *resource[POULSBACK_OPERATION_TEXTURES];
@@ -259,7 +259,7 @@ int poulsback_context_texture_capture_share(struct poulsback_texture_capture *,
                                             const struct poulsback_texture_capture *held);
 struct poulsback_rect_object {
     struct poulsback_frame_shape shape;
-    struct sgx535_rect rect;
+    struct sgx_rect rect;
     float z;
     uint32_t colour[4], isp[3], isp_groups;
     /* a draw-mask object (sgx_draw_mask.h) or a polygon offset's: it sets the ISP's per-pixel
@@ -272,17 +272,17 @@ enum { POULSBACK_WANTS_STENCIL = 1, POULSBACK_WANTS_OFFSET = 2 };
 struct poulsback_object_plan {
     /* a mask change, or the four of a stencil set-up under a cut: the mask set, the stencil, a cut;
      * and an offset */
-    struct poulsback_rect_object object[SGX535_MASK_OBJECTS + 1u];
+    struct poulsback_rect_object object[SGX_MASK_OBJECTS + 1u];
     uint32_t count;
     bool mask_cut, stencil_ready, stencil_dirty;
     uint8_t stencil_value;
     /* object_plan_mask's changes, counted when emitted, and POULSBACK_PLAN_OFFSET */
     uint8_t changes;
-    struct sgx535_rect mask, mask_box;        /* the box only with a change of the mask */
+    struct sgx_rect mask, mask_box;           /* the box only with a change of the mask */
     uint32_t offset[SGX545_ISP_OFFSET_WORDS]; /* only with POULSBACK_PLAN_OFFSET */
     /* the draw's pixel mask, the whole target included: its cover in the frame's use
      * (poulsback_frame_gpu_draw) */
-    struct sgx535_rect cover;
+    struct sgx_rect cover;
 };
 /* WANTS: POULSBACK_WANTS_ bits. */
 int poulsback_context_objects_draw_prepare(struct poulsback_context *, uint8_t wants, bool scissor,
@@ -292,7 +292,7 @@ int poulsback_context_objects_draw_prepare(struct poulsback_context *, uint8_t w
 bool poulsback_context_draw_mask_cut(const struct poulsback_context *, bool scissor);
 /* The bound state's draw mask (viewport and scissor inside the target, a band's rows when banded),
  * and its pixels. For wide points and lines range_draw has grown the viewport. */
-void poulsback_context_draw_mask(const struct poulsback_context *, struct sgx535_rect *);
+void poulsback_context_draw_mask(const struct poulsback_context *, struct sgx_rect *);
 uint64_t poulsback_context_draw_pixels(const struct poulsback_context *);
 int poulsback_context_full_clear_objects(struct poulsback_context *, const union pipe_color_union *,
                                          double depth);
@@ -342,7 +342,7 @@ static inline bool poulsback_loop_job_over(uint64_t job, uint64_t cost, uint64_t
     return job && job + cost > limit;
 }
 /* The charge of a draw whose UNITS of TEXTURES hold a mip-filtered padded volume, else 0: PIXELS
- * times its faces' instructions (BACK 0 without a polygon pair) times 11/4, SGX535_LOOP_RATE over
+ * times its faces' instructions (BACK 0 without a polygon pair) times 11/4, SGX_LOOP_RATE over
  * that read's rate on GMA 500
  * (docs/internals/compiler/index.md#mip-filtered-padded-volume-reads). */
 static inline uint64_t poulsback_volume_mip_cost(const struct poulsback_fragment_texture *textures,
@@ -350,14 +350,14 @@ static inline uint64_t poulsback_volume_mip_cost(const struct poulsback_fragment
                                                  uint32_t back)
 {
     bool mip = false;
-    for (unsigned u = 0; u < SGX535_FS_MAX_SAMPLERS; u++)
-        mip |= (units >> u & 1u) && textures[u].form.padded_volume == SGX535_FS_VOLUME_MIP;
+    for (unsigned u = 0; u < SGX_FS_MAX_SAMPLERS; u++)
+        mip |= (units >> u & 1u) && textures[u].form.padded_volume == SGX_FS_VOLUME_MIP;
     return mip ? pixels * ((uint64_t)front + back) * 11u / 4u : 0;
 }
 /* Whether that charge with the draw's LOOPS passes one draw's budget. */
 static inline bool poulsback_volume_mip_refused(uint64_t loops, uint64_t volume)
 {
-    return volume && (volume > SGX535_LOOP_BUDGET || loops > SGX535_LOOP_BUDGET - volume);
+    return volume && (volume > SGX_LOOP_BUDGET || loops > SGX_LOOP_BUDGET - volume);
 }
 enum poulsback_capacity {
     CAPACITY_RECLAIM,
@@ -416,7 +416,7 @@ struct poulsback_flat_key {
     struct {
         uint32_t offset, stride, divisor, format;
         uint8_t buffer, bytes;
-    } element[SGX535_VERTEX_INPUTS];
+    } element[SGX_VERTEX_INPUTS];
 };
 /* Every row lies in the box from LOW to HIGH and in the ball of RADIUS about its centre. */
 struct poulsback_flat_bounds {
@@ -547,7 +547,7 @@ struct poulsback_element_buffer {
     bool user;
 };
 struct poulsback_vertex_plan {
-    struct poulsback_element_source source[SGX535_VERTEX_INPUTS];
+    struct poulsback_element_source source[SGX_VERTEX_INPUTS];
     struct poulsback_element_buffer buffer[PB_VERTEX_BUFFERS];
     struct poulsback_frame_gpu_element element[POULSBACK_FRAME_GPU_ELEMENTS];
     uint8_t descriptor_source[POULSBACK_FRAME_GPU_ELEMENTS];
@@ -574,7 +574,7 @@ struct poulsback_vertex_rect {
     float w;
     bool reversed; /* its first triangle wound negatively in window coordinates */
     /* at corners (x0, y0), (x1, y0) and (x0, y1) */
-    float value[SGX535_VERTEX_INPUTS][3][4];
+    float value[SGX_VERTEX_INPUTS][3][4];
 };
 /* The rectangle of D under viewport VP, from POSITION's xy over the constant W (0: its own w).
  * -EOPNOTSUPP where the two triangles form none, an element is not a float one without a divisor or
@@ -757,7 +757,7 @@ struct poulsback_wide_plane {
     bool clear_z, clear_s;
     /* drawable pixels whose depth (stencil) this plane alone holds, used since the last whole
      * clear; empty as all zero */
-    struct sgx535_rect z_drawn, s_drawn;
+    struct sgx_rect z_drawn, s_drawn;
 };
 /* A clear's part outside the stage (poulsback_context_wide_clear), applied by its commit. */
 struct poulsback_wide_clear {
@@ -790,7 +790,7 @@ struct poulsback_wide {
     double clear_depth;
     uint8_t clear_stencil;
     /* drawable pixels whose depth (stencil) left with a replaced plane: no plane holds them */
-    struct sgx535_rect z_lost, s_lost;
+    struct sgx_rect z_lost, s_lost;
     bool active; /* the bound framebuffer draws through the stage */
     bool loaded; /* the stage holds the drawable's pixels at its origin */
     bool moved;  /* the context's viewport and scissor are the stage's */
@@ -802,7 +802,7 @@ struct poulsback_wide {
     bool replay;
     /* the stage followed the last draw's vertices, not its viewport: no later draw joins it */
     bool narrowed;
-    struct sgx535_rect tile, tiles[4];
+    struct sgx_rect tile, tiles[4];
     unsigned tile_count;
     struct poulsback_vertex_rect rect;
     uint8_t rows[PB_VERTEX_BUFFERS][POULSBACK_RECT_ROW_BYTES];
@@ -811,24 +811,24 @@ struct poulsback_wide {
  * 4095 high. */
 bool poulsback_wide_view_init(uint32_t width, uint32_t height, struct poulsback_wide_view *out);
 /* The drawable pixels a draw may write (viewport, and SCISSOR when not NULL); empty as all zero. */
-struct sgx535_rect poulsback_wide_mask(const struct poulsback_wide_view *,
-                                       const struct pipe_viewport_state *,
-                                       const struct pipe_scissor_state *scissor);
-bool poulsback_wide_inside(const struct poulsback_wide_view *, const struct sgx535_rect *r);
+struct sgx_rect poulsback_wide_mask(const struct poulsback_wide_view *,
+                                    const struct pipe_viewport_state *,
+                                    const struct pipe_scissor_state *scissor);
+bool poulsback_wide_inside(const struct poulsback_wide_view *, const struct sgx_rect *r);
 /* Moves the stage over R, which is at most its size: the origin aligned down to 32 pixels (whole
  * tiles) where R still fits. Also keeps REACH, the pixels the draw's vertices may reach, at
  * -1024 to 2048 from the origin, inside the SGX535's vertex range, where an origin over R can. */
-void poulsback_wide_place(struct poulsback_wide_view *, const struct sgx535_rect *r,
-                          const struct sgx535_rect *reach);
+void poulsback_wide_place(struct poulsback_wide_view *, const struct sgx_rect *r,
+                          const struct sgx_rect *reach);
 /* Whether some origin over R keeps REACH in the vertex range (R empty: true). */
-bool poulsback_wide_reachable(const struct poulsback_wide_view *, const struct sgx535_rect *r,
-                              const struct sgx535_rect *reach);
+bool poulsback_wide_reachable(const struct poulsback_wide_view *, const struct sgx_rect *r,
+                              const struct sgx_rect *reach);
 /* Whether a draw over R needs no move. */
-bool poulsback_wide_settled(const struct poulsback_wide_view *, const struct sgx535_rect *r,
-                            const struct sgx535_rect *reach);
+bool poulsback_wide_settled(const struct poulsback_wide_view *, const struct sgx_rect *r,
+                            const struct sgx_rect *reach);
 /* R's parts outside the stage, disjoint: their count. */
-unsigned poulsback_wide_outside(const struct poulsback_wide_view *, const struct sgx535_rect *r,
-                                struct sgx535_rect out[4]);
+unsigned poulsback_wide_outside(const struct poulsback_wide_view *, const struct sgx_rect *r,
+                                struct sgx_rect out[4]);
 void poulsback_wide_viewport(const struct poulsback_wide_view *,
                              const struct pipe_viewport_state *in, struct pipe_viewport_state *out);
 void poulsback_wide_scissor(const struct poulsback_wide_view *, const struct pipe_scissor_state *in,
@@ -836,14 +836,14 @@ void poulsback_wide_scissor(const struct poulsback_wide_view *, const struct pip
 /* The refusal's name when a depth (stencil) use over MASK meets pixels that another origin's plane
  * holds or that a replaced plane took away, else NULL. */
 const char *poulsback_wide_plane_shadowed(const struct poulsback_wide *,
-                                          const struct sgx535_rect *mask, bool depth, bool stencil);
+                                          const struct sgx_rect *mask, bool depth, bool stencil);
 /* Gives SLOT's plane the stage's origin: its drawn pixels are lost, and it takes the last whole
  * clears before its first frame. */
 void poulsback_wide_plane_take(struct poulsback_wide *, unsigned slot, bool stencil);
 /* The bound plane's buffers still to clear before its frame, without those of SKIP, which the frame
  * clears itself. */
 unsigned poulsback_wide_plane_pending(const struct poulsback_wide *, unsigned skip);
-void poulsback_wide_plane_drawn(struct poulsback_wide *, const struct sgx535_rect *mask, bool depth,
+void poulsback_wide_plane_drawn(struct poulsback_wide *, const struct sgx_rect *mask, bool depth,
                                 bool stencil);
 /* WRITES other than the count this context last saw: another context wrote the depth, so all of it
  * is lost here until a whole clear. */
@@ -923,7 +923,7 @@ struct poulsback_context {
     bool viewport_apart;
     /* The pixels that a draw under it can touch without a draw mask, the whole target when they are
      * more than half of it (docs/internals/mesa/draw-state.md#the-box-of-a-draw-mask). */
-    struct sgx535_rect mask_reach;
+    struct sgx_rect mask_reach;
     const struct pipe_viewport_state *sent_viewport; /* range_draw's for the hardware, or NULL */
     struct pipe_scissor_state scissor;
     struct pipe_blend_color blend_color;
@@ -963,7 +963,7 @@ struct poulsback_context {
     uint64_t loop_job;
     /* gpu_banded's band, which cuts the draw mask while BANDED, and the band height gpu_operation
      * asked for */
-    struct sgx535_rect band;
+    struct sgx_rect band;
     bool banded;
     bool band_partial;  /* some bands are drawn, a later one is not */
     bool vertex_sliced; /* gpu_operation's -E2BIG was vertex code past what one operation takes */
@@ -1079,7 +1079,7 @@ struct poulsback_context {
      * MASK_BOX, which holds all that a draw under a cut can reach (MASK_REACH), and every pixel
      * outside it. */
     bool mask_cut;
-    struct sgx535_rect mask, mask_box;
+    struct sgx_rect mask, mask_box;
     /* The SGX545's polygon offset for the open frame's next object, once a draw of it had one, and
      * the one that the frame began with. */
     bool offset_set;
@@ -1091,7 +1091,7 @@ struct poulsback_context {
      * next one. */
     bool mask_cut_ended;
     struct poulsback_fragment *load_fragment;
-    struct sgx535_vertex_code load_code;
+    struct sgx_vertex_code load_code;
     struct poulsback_frame_gpu_program load_program;
     /* What the open frame samples, held until it is submitted; each entry is an image or depth
      * planes. */
@@ -1112,7 +1112,7 @@ struct poulsback_context {
         uint32_t binds;
         struct pipe_resource *resource;
         struct poulsback_texture_kept kept;
-    } texture_unit[SGX535_FS_MAX_SAMPLERS];
+    } texture_unit[SGX_FS_MAX_SAMPLERS];
 #define POULSBACK_TEXTURE_CACHE_SIZE 64u
     struct poulsback_texture_cache_entry {
         bool valid;
@@ -1125,14 +1125,14 @@ struct poulsback_context {
     bool texture_no_memory;
     uint32_t texture_layouts; /* poulsback_resource_layouts as these words were kept */
     bool texture_move_due;    /* some of them are kept with MOVE_DUE */
-    /* A container was read (SGX535_FS_APRON_CONTAINER): only then do draws look for one that they
+    /* A container was read (SGX_FS_APRON_CONTAINER): only then do draws look for one that they
      * read within one period (docs/internals/mesa/resources.md#npot-chain-within-one-period). */
     bool container_seen;
     /* The containers that the draw reads within one period, held from the choice of its vertex
      * program until its last operation. OFF: this draw could not take them. */
     struct {
         struct poulsback_texture_capture capture;
-        struct poulsback_fragment_texture t[SGX535_FS_MAX_SAMPLERS];
+        struct poulsback_fragment_texture t[SGX_FS_MAX_SAMPLERS];
     } period;
     bool period_off;
     /* The packed fragment states and frame shapes of the last two sets of RASTER, BLEND
@@ -1226,15 +1226,15 @@ void poulsback_context_wide_fragment(const struct poulsback_context *,
  * stage's edge. */
 #define POULSBACK_WIDE_REPLAY 1
 /* R in tiles of at most the stage's size: their count, 0 past four. */
-unsigned poulsback_wide_tiles(const struct poulsback_wide_view *, const struct sgx535_rect *r,
-                              struct sgx535_rect out[4]);
+unsigned poulsback_wide_tiles(const struct poulsback_wide_view *, const struct sgx_rect *r,
+                              struct sgx_rect out[4]);
 int poulsback_context_wide_draw(struct poulsback_context *, const struct pipe_draw_info *info,
                                 const struct pipe_draw_start_count_bias *draws, unsigned n);
 /* MASK's pixels inside the vertices' drawable bounds into *OUT; whether one stage holds them with
  * every vertex at -1024 to 2048 from the origin, inside the range past which the SGX535 clamps
  * positions without moving varyings. */
-bool poulsback_wide_vertex_rect(const struct poulsback_wide_view *, const struct sgx535_rect *mask,
-                                const float low[2], const float high[2], struct sgx535_rect *out);
+bool poulsback_wide_vertex_rect(const struct poulsback_wide_view *, const struct sgx_rect *mask,
+                                const float low[2], const float high[2], struct sgx_rect *out);
 /* Plans a clear inside S (NULL: the drawable), or refuses it before anything changes: *INNER is the
  * stage's part in stage pixels, *EMPTY when it has none; the 2D core fills the colour outside at
  * the commit. */
@@ -1247,7 +1247,7 @@ int poulsback_context_wide_clear(struct poulsback_context *, unsigned buffers, u
 int poulsback_context_wide_clear_commit(struct poulsback_context *, int status);
 /* A draw's or part clear's depth and stencil use over MASK: -EOPNOTSUPP, named, where another plane
  * or context holds those pixels (docs/internals/mesa/frames.md#depth), else recorded. */
-int poulsback_context_wide_plane_use(struct poulsback_context *, const struct sgx535_rect *mask,
+int poulsback_context_wide_plane_use(struct poulsback_context *, const struct sgx_rect *mask,
                                      bool use_z, bool use_s, bool write_z, bool write_s);
 /* Loads the stage from the drawable unless it holds those pixels. */
 int poulsback_context_wide_load(struct poulsback_context *);

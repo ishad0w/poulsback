@@ -71,8 +71,8 @@ struct route_family {
     enum poulsback_route_class cls;
 };
 #define ROW(op, source, mask, repeat, cls)                                                         \
-    {POULSBACK_ROUTE_##op, SGX535_RENDER_##source, SGX535_RENDER_MASK_##mask,                      \
-     SGX535_RENDER_##repeat, POULSBACK_ROUTE_##cls}
+    {POULSBACK_ROUTE_##op, SGX_RENDER_##source, SGX_RENDER_MASK_##mask, SGX_RENDER_##repeat,       \
+     POULSBACK_ROUTE_##cls}
 #define FB2(op, source) ROW(op, source, NONE, NONE, FB)
 #define FB3(op, source, mask) ROW(op, source, mask, NONE, FB)
 static const struct route_family families[] = {
@@ -96,9 +96,9 @@ static const struct route_family families[] = {
 };
 
 enum poulsback_route_class poulsback_route_class_of(enum poulsback_route_op op, bool opaque_solid,
-                                                    const struct sgx535_render_key *key)
+                                                    const struct sgx_render_key *key)
 {
-    if (!key->target_opaque || key->mask_repeat != SGX535_RENDER_NONE)
+    if (!key->target_opaque || key->mask_repeat != SGX_RENDER_NONE)
         return POULSBACK_ROUTE_UNMEASURED;
     for (unsigned f = 0; f < sizeof(families) / sizeof(families[0]); f++) {
         const struct route_family *family = &families[f];

@@ -263,7 +263,7 @@ PROJECT_ITEMS = (
 # The debug category the fixture's switch answers for, and the registers its model names before
 # the source that defines them.
 PROJECT_DEFINES = {
-    "kernel/debug/poulsback_debug.h": r"#define SGX535_DEBUG_DISPLAY [^\n]*",
+    "kernel/debug/poulsback_debug.h": r"#define POULSBACK_DEBUG_DISPLAY [^\n]*",
     "kernel/display/poulsback_display_psb_source.c": (
         r"#define PSB_(?:FW_BLC[123]|MI_ARB_STATE|G_DEBUG) [^\n]*"
     ),

@@ -19,18 +19,18 @@ static unsigned checks;
     } while (0)
 
 /* The encoder refuses its REFUSE-th instruction (0: none) since APPENDS was
- * last cleared: tools/build-userspace.py wraps sgx535_use_append for this test. */
-enum sgx535_use_status __real_sgx535_use_append(uint32_t *, uint32_t *, uint32_t,
-                                                const struct sgx535_use_instruction *);
-enum sgx535_use_status __wrap_sgx535_use_append(uint32_t *, uint32_t *, uint32_t,
-                                                const struct sgx535_use_instruction *);
+ * last cleared: tools/build-userspace.py wraps sgx_use_append for this test. */
+enum sgx_use_status __real_sgx_use_append(uint32_t *, uint32_t *, uint32_t,
+                                          const struct sgx_use_instruction *);
+enum sgx_use_status __wrap_sgx_use_append(uint32_t *, uint32_t *, uint32_t,
+                                          const struct sgx_use_instruction *);
 static unsigned appends, refuse;
-enum sgx535_use_status __wrap_sgx535_use_append(uint32_t *words, uint32_t *count, uint32_t capacity,
-                                                const struct sgx535_use_instruction *in)
+enum sgx_use_status __wrap_sgx_use_append(uint32_t *words, uint32_t *count, uint32_t capacity,
+                                          const struct sgx_use_instruction *in)
 {
     if (++appends == refuse)
-        return SGX535_USE_ERR_RANGE;
-    return __real_sgx535_use_append(words, count, capacity, in);
+        return SGX_USE_ERR_RANGE;
+    return __real_sgx_use_append(words, count, capacity, in);
 }
 
 /* Four colour moves, the two constants, the clamp of each channel and the four byte packs. */

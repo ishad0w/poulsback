@@ -327,7 +327,7 @@ static int fake_idle(void *data)
 static void test_local_areas(void)
 {
     const struct poulsback_frame_bo_ops ops = {NULL, fake_alloc, fake_free, fake_idle};
-    /* strides and their areas (sgx535_use_local_area_bytes: 127 strides, the farthest access of
+    /* strides and their areas (sgx_use_local_area_bytes: 127 strides, the farthest access of
      * the last and 16 bytes of slack); a fifth stride */
     const uint32_t stride[] = {176, 44, 1020, 4}, bytes[] = {22636, 5680, 130592, 540}, extra = 28;
     uint64_t address[4], again, next, fragment;

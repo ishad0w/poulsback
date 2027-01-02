@@ -18,7 +18,7 @@ struct image {
     unsigned core; /* 535 or 545, whose words these are */
     struct poulsback_mk_image image;
     /* before a raster */
-    struct sgx535_engine121_action begin[2];
+    struct sgx_engine_action begin[2];
     unsigned begins;
 };
 
@@ -30,8 +30,8 @@ static const struct image images[] = {
                .events = POULSBACK_MK_PDS_ENABLE_BASE,
                .host = ENGINE_HOST_ENABLE_MK,
                .r3d_free = 0x00400000U},
-     .begin = {{SGX535_ENGINE121_WRITE, REG_SOFT_RESET, SOFT_RESET_ISP_TSP, 0},
-               {SGX535_ENGINE121_WRITE, REG_SOFT_RESET, 0, 0}},
+     .begin = {{SGX_ENGINE_WRITE, REG_SOFT_RESET, SOFT_RESET_ISP_TSP, 0},
+               {SGX_ENGINE_WRITE, REG_SOFT_RESET, 0, 0}},
      .begins = 2},
     {.core = 545,
      .image = {.use = poulsback_mk_sgx545_use,
@@ -524,9 +524,9 @@ static struct poulsback_mk_packer packer(unsigned slot)
  * Phase 1 and leaves those of Phase 2 in *RASTER. */
 static uint32_t pack_job(unsigned slot, uint32_t mark, uint32_t *raster)
 {
-    const struct sgx535_engine121_action ta[] = {{SGX535_ENGINE121_WRITE, REG_A, mark, 0},
-                                                 {SGX535_ENGINE121_WRITE, TA_KICK, 1, 0}},
-                                         kick = {SGX535_ENGINE121_WRITE, RASTER_KICK, 1, 0};
+    const struct sgx_engine_action ta[] = {{SGX_ENGINE_WRITE, REG_A, mark, 0},
+                                           {SGX_ENGINE_WRITE, TA_KICK, 1, 0}},
+                                   kick = {SGX_ENGINE_WRITE, RASTER_KICK, 1, 0};
     struct poulsback_mk_packer p = packer(slot);
     uint32_t first;
 
@@ -577,18 +577,18 @@ static void raster_end(void)
 
 static void test_packets(void)
 {
-    static const struct sgx535_engine121_action list[] = {
-        {SGX535_ENGINE121_WRITE, REG_A, 0x11, 0}, /* a pair */
-        {SGX535_ENGINE121_WRITE, REG_B, 0x80000022, 0},
-        {SGX535_ENGINE121_WRITE, REG_C, 0x0f0, 0}, /* a single one */
-        {SGX535_ENGINE121_READBACK, REG_C, 0, 0},
-        {SGX535_ENGINE121_WAIT_SET, 0x0118, 0, 0x5},
-        {SGX535_SPM_SET_BITS, REG_C, 0x00f, 0},
-        {SGX535_SPM_CLEAR_BITS, REG_C, 0x0c0, 0},
-        {SGX535_ENGINE121_WAIT_CLEAR, REG_C, 0, 0x0c0},
-        {SGX535_ENGINE121_WRITE, REG_USE_CACHE, 1, 0},
-        {SGX535_ENGINE121_READBACK, REG_USE_CACHE, 0, 0},
-        {SGX535_ENGINE121_WRITE, REG_A, 0x33, 0},
+    static const struct sgx_engine_action list[] = {
+        {SGX_ENGINE_WRITE, REG_A, 0x11, 0}, /* a pair */
+        {SGX_ENGINE_WRITE, REG_B, 0x80000022, 0},
+        {SGX_ENGINE_WRITE, REG_C, 0x0f0, 0}, /* a single one */
+        {SGX_ENGINE_READBACK, REG_C, 0, 0},
+        {SGX_ENGINE_WAIT_SET, 0x0118, 0, 0x5},
+        {SGX_SPM_SET_BITS, REG_C, 0x00f, 0},
+        {SGX_SPM_CLEAR_BITS, REG_C, 0x0c0, 0},
+        {SGX_ENGINE_WAIT_CLEAR, REG_C, 0, 0x0c0},
+        {SGX_ENGINE_WRITE, REG_USE_CACHE, 1, 0},
+        {SGX_ENGINE_READBACK, REG_USE_CACHE, 0, 0},
+        {SGX_ENGINE_WRITE, REG_A, 0x33, 0},
     };
     struct poulsback_mk_packer p = packer(3);
 
@@ -743,8 +743,8 @@ static void test_ta_beside_raster(void)
 
 static void test_abort(void)
 {
-    const struct sgx535_engine121_action list[] = {{SGX535_ENGINE121_WAIT_SET, 0x0118, 0, 1},
-                                                   {SGX535_ENGINE121_WRITE, REG_A, 1, 0}};
+    const struct sgx_engine_action list[] = {{SGX_ENGINE_WAIT_SET, 0x0118, 0, 1},
+                                             {SGX_ENGINE_WRITE, REG_A, 1, 0}};
     struct poulsback_mk_packer p = packer(0);
     struct poulsback_mk_scratch_page before;
 

@@ -19,13 +19,14 @@ static unsigned checks, failures;
         }                                                                                          \
     } while (0)
 
-static enum poulsback_teardown_refusal idle(sgx535_u32 e1, sgx535_u32 e2, sgx535_u32 blit,
-                                            sgx535_u32 bif)
+static enum poulsback_teardown_refusal idle(poulsback_u32 e1, poulsback_u32 e2, poulsback_u32 blit,
+                                            poulsback_u32 bif)
 {
     struct poulsback_teardown_idle r = {e1, e2, blit, bif, 0, 0, 0};
     return poulsback_teardown_idle(&r);
 }
-static enum poulsback_teardown_refusal usse(sgx535_u32 busy, sgx535_u32 pending, sgx535_u32 clocks)
+static enum poulsback_teardown_refusal usse(poulsback_u32 busy, poulsback_u32 pending,
+                                            poulsback_u32 clocks)
 {
     struct poulsback_teardown_idle r = {0x80000000u, 0, 0, 0, busy, pending, clocks};
     return poulsback_teardown_idle(&r);
@@ -34,7 +35,7 @@ static enum poulsback_teardown_refusal usse(sgx535_u32 busy, sgx535_u32 pending,
 int main(void)
 {
     /* P: EMGD's power-down writes as captured, w: o=a58 ... o=0, every value 0. */
-    static const sgx535_u32 captured[8] = {0xa58, 0xa68, 0xa6c, 0xa70, 0xa48, 0x130, 0x110, 0x0};
+    static const poulsback_u32 captured[8] = {0xa58, 0xa68, 0xa6c, 0xa70, 0xa48, 0x130, 0x110, 0x0};
     struct poulsback_teardown_engine e;
     unsigned ok = 0, combos = 0;
 
@@ -78,9 +79,9 @@ int main(void)
      * job, hold or live fence; otherwise the first refusal in that order. */
     for (int ready = 0; ready < 2; ready++)
         for (int quiesced = 0; quiesced < 2; quiesced++)
-            for (sgx535_u32 slots = 0; slots < 3; slots++)
-                for (sgx535_u32 held = 0; held < 2; held++)
-                    for (sgx535_u32 fences = 0; fences < 4; fences++) {
+            for (poulsback_u32 slots = 0; slots < 3; slots++)
+                for (poulsback_u32 held = 0; held < 2; held++)
+                    for (poulsback_u32 fences = 0; fences < 4; fences++) {
                         enum poulsback_teardown_refusal want = !ready  ? POULSBACK_TEARDOWN_LOST
                                                                : held  ? POULSBACK_TEARDOWN_HELD
                                                                : slots ? POULSBACK_TEARDOWN_BUSY

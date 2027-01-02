@@ -29,7 +29,7 @@
 #define DOUTU2 UINT32_C(0x20)
 
 /* Output K in DS0 dwords 2K, 2K + 1 and DS1 dwords 2K, 2K + 1, and its MOVS to OUT. */
-static void output(struct sgx535_pixel_pds *p, uint32_t k, uint32_t out, const uint32_t data[4])
+static void output(struct sgx_pixel_pds *p, uint32_t k, uint32_t out, const uint32_t data[4])
 {
     p->words[sgx535_pds_data(0, 2u * k)] = data[0];
     p->words[sgx535_pds_data(0, 2u * k + 1u)] = data[1];
@@ -41,26 +41,25 @@ static void output(struct sgx535_pixel_pds *p, uint32_t k, uint32_t out, const u
  * USEISSUE 15:12, USECOLFLOAT 20, USEDIM 23:22, USEPERSPECTIVE 24, FLATSHADE 27:26 (Gouraud 3 or
  * vertex 2, docs/re/findings/vertex-fetch-and-output.md#state-and-output-convention). USEFORMAT
  * stays 0; with USECOLFLOAT clear it makes V0 or V1 one U8 dword (0x0dc0a00f). */
-uint32_t sgx535_pixel_pds_douti(const struct sgx535_fs_iteration *it, bool color)
+uint32_t sgx535_pixel_pds_douti(const struct sgx_fs_iteration *it, bool color)
 {
-    static const uint8_t issue[SGX535_FS_FROM_TC] = {[SGX535_FS_FROM_PACKED_V0] = 10,
-                                                     [SGX535_FS_FROM_PACKED_V1] = 11,
-                                                     [SGX535_FS_FROM_POSITION] = 13,
-                                                     [SGX535_FS_FROM_ZABS] = 14};
-    const uint32_t source = it->source < SGX535_FS_FROM_TC
-                                ? issue[it->source]
-                                : it->source - (uint32_t)SGX535_FS_FROM_TC;
+    static const uint8_t issue[SGX_FS_FROM_TC] = {[SGX_FS_FROM_PACKED_V0] = 10,
+                                                  [SGX_FS_FROM_PACKED_V1] = 11,
+                                                  [SGX_FS_FROM_POSITION] = 13,
+                                                  [SGX_FS_FROM_ZABS] = 14};
+    const uint32_t source =
+        it->source < SGX_FS_FROM_TC ? issue[it->source] : it->source - (uint32_t)SGX_FS_FROM_TC;
     if (it->texture)
         return source | TEXTURE_BY_W | USEISSUE_NONE << 12 | GOURAUD;
     return TEXISSUE_NONE | source << 12 | (uint32_t)color << 20 | (it->components - 1u) << 22 |
-           USEPERSPECTIVE | (it->interp == SGX535_FS_FLAT ? FLAT_VERTEX_2 : GOURAUD);
+           USEPERSPECTIVE | (it->interp == SGX_FS_FLAT ? FLAT_VERTEX_2 : GOURAUD);
 }
-bool sgx535_pixel_pds_build(const struct sgx535_pixel_pds_request *r, struct sgx535_pixel_pds *p)
+bool sgx535_pixel_pds_build(const struct sgx_pixel_pds_request *r, struct sgx_pixel_pds *p)
 {
     uint32_t outputs, last, entry, k = 0, waits = 0, last_use = UINT32_MAX,
                                    last_texture = UINT32_MAX;
-    if (!r || !p || r->temps > SGX535_PIXEL_PDS_MAX_TEMPS || (r->phase2 & 1u) ||
-        r->per_instance > 1u || r->iteration_count > SGX535_PIXEL_PDS_MAX_ITERATIONS ||
+    if (!r || !p || r->temps > SGX_PIXEL_PDS_MAX_TEMPS || (r->phase2 & 1u) ||
+        r->per_instance > 1u || r->iteration_count > SGX_PIXEL_PDS_MAX_ITERATIONS ||
         r->texture_mask >> r->iteration_count)
         return false;
     entry = (r->link >> 8) & 0x7ffu;
@@ -79,12 +78,12 @@ bool sgx535_pixel_pds_build(const struct sgx535_pixel_pds_request *r, struct sgx
         }
     }
     outputs = 1u + r->iteration_count + (uint32_t)__builtin_popcount(r->texture_mask);
-    if (outputs > SGX535_PIXEL_PDS_MAX_OUTPUTS)
+    if (outputs > SGX_PIXEL_PDS_MAX_OUTPUTS)
         return false;
     last = sgx535_pds_data(1, 2u * outputs - 1u);
     memset(p, 0, sizeof(*p));
     p->data_words = (last + 4u) & ~3u;
-    if (p->data_words + outputs + 1u > SGX535_PIXEL_PDS_MAX_WORDS)
+    if (p->data_words + outputs + 1u > SGX_PIXEL_PDS_MAX_WORDS)
         return false;
     output(p, k++, OUT_DOUTU,
            (const uint32_t[4]){
@@ -101,7 +100,7 @@ bool sgx535_pixel_pds_build(const struct sgx535_pixel_pds_request *r, struct sgx
         if (r->texture_mask >> i & 1u)
             output(p, k++, OUT_DOUTT, r->texture[i].word);
     }
-    p->words[p->data_words + outputs] = SGX535_PDS_HALT;
+    p->words[p->data_words + outputs] = SGX_PDS_HALT;
     p->word_count = p->data_words + outputs + 1u;
     return true;
 }
@@ -110,7 +109,7 @@ bool sgx535_pixel_pds_dms(uint32_t primary, uint32_t temps, uint32_t secondary, 
     struct sgx535_ordinary_secondary_dms dms;
     /* PIXELSIZE is bits 6:0 of the DMS info word: 128 would read as 0 and lose the GPU (measured
      * on the GMA 500) */
-    if (!word || primary > SGX535_PIXEL_PDS_MAX_PRIMARY || temps > SGX535_PIXEL_PDS_MAX_TEMPS ||
+    if (!word || primary > SGX_PIXEL_PDS_MAX_PRIMARY || temps > SGX_PIXEL_PDS_MAX_TEMPS ||
         secondary > 128u)
         return false;
     /* Without SAs too, the instances and the PDS task size follow EMGD 1.8's pixel

@@ -12,7 +12,7 @@
 #include <errno.h>
 #include <string.h>
 
-void poulsback_frame_fragment_init(const struct sgx535_fs_variant *v, uint64_t id,
+void poulsback_frame_fragment_init(const struct sgx_fs_variant *v, uint64_t id,
                                    const uint32_t *constants, struct poulsback_frame_fragment *out)
 {
     memset(out, 0, sizeof(*out));
@@ -299,7 +299,7 @@ static int secondary(struct poulsback_frame_writer *w, const uint32_t *constants
                      uint32_t pixel, struct sgx_frame_constants *at)
 {
     uint32_t task[3] = {0};
-    struct sgx535_vertex_secondary sec;
+    struct sgx_vertex_secondary sec;
     uint64_t block_va;
     uint32_t handle;
     void *block;
@@ -307,7 +307,7 @@ static int secondary(struct poulsback_frame_writer *w, const uint32_t *constants
     ret = program_link(w, NOP_END_ID, pixel, &task[0]);
     if (ret)
         return ret;
-    if (sgx535_vertex_secondary_build(w->core->use, count, task, &sec) != SGX535_VERTEX_OK)
+    if (sgx_vertex_secondary_build(w->core->use, count, task, &sec) != SGX_VERTEX_OK)
         return POULSBACK_REFUSED(-EINVAL);
     ret = poulsback_frame_stream(w, count * 4u, 16, &block, &block_va, &handle);
     if (ret)
@@ -319,39 +319,39 @@ static int secondary(struct poulsback_frame_writer *w, const uint32_t *constants
     return gpu_pds(w, sec.words, sec.word_count, &at->pds);
 }
 /* ISP groups GROUPS (ISPA's bit set, BF-ISPC's highest) of WORDS into REC. */
-static void isp_groups(struct sgx535_mte_state *rec, uint32_t groups, const uint32_t *words)
+static void isp_groups(struct sgx_mte_state *rec, uint32_t groups, const uint32_t *words)
 {
-    for (unsigned g = SGX535_MTE_ISPA; g <= SGX535_MTE_BF_ISPC; g++)
+    for (unsigned g = SGX_MTE_ISPA; g <= SGX_MTE_BF_ISPC; g++)
         if (groups >> g & 1u)
-            sgx535_mte_set(rec, (enum sgx535_mte_group)g, &words[g]);
+            sgx_mte_set(rec, (enum sgx_mte_group)g, &words[g]);
 }
 /* The TA state record of REC's groups in MASK in the stream, the state task
  * that delivers it through the copy-and-emit program at EMIT_LINK, and ENTRY,
  * the STATE entry naming the task. */
-static int state_task(struct poulsback_frame_writer *w, const struct sgx535_mte_state *rec,
+static int state_task(struct poulsback_frame_writer *w, const struct sgx_mte_state *rec,
                       uint32_t mask, uint32_t emit_link, uint32_t entry[2])
 {
-    uint32_t record[SGX535_MTE_STATE_WORDS], start[3], handle, count;
-    struct sgx535_vertex_secondary task;
+    uint32_t record[SGX_MTE_STATE_WORDS], start[3], handle, count;
+    struct sgx_vertex_secondary task;
     uint64_t record_va, task_va;
     void *block;
     int ret;
-    count = sgx535_mte_record(rec, mask, record);
+    count = sgx_mte_record(rec, mask, record);
     ret = count ? poulsback_frame_stream(w, count * 4u, 16, &block, &record_va, &handle)
                 : POULSBACK_REFUSED(-EINVAL);
     if (ret)
         return ret;
     memcpy(block, record, count * 4u);
     w->core->vertex_task(emit_link + (count - 1u) * w->core->emit_step, 0, false, start);
-    if (record_va > UINT32_MAX || count > SGX535_MTE_EMIT_COUNT ||
-        sgx535_vertex_secondary_build(w->core->use, count, start, &task) != SGX535_VERTEX_OK)
+    if (record_va > UINT32_MAX || count > SGX_MTE_EMIT_COUNT ||
+        sgx_vertex_secondary_build(w->core->use, count, start, &task) != SGX_VERTEX_OK)
         return POULSBACK_REFUSED(-EINVAL);
     task.words[task.source_word[0]] = (uint32_t)record_va;
     ret = gpu_pds(w, task.words, task.word_count, &task_va);
     if (ret)
         return ret;
-    sgx_frame_state_entry(w->core, task_va, w->core->emit_step ? count : SGX535_MTE_EMIT_COUNT,
-                          false, entry);
+    sgx_frame_state_entry(w->core, task_va, w->core->emit_step ? count : SGX_MTE_EMIT_COUNT, false,
+                          entry);
     return 0;
 }
 /* A CPU-shaded draw's own ISP words (a clear object): a record
@@ -359,7 +359,7 @@ static int state_task(struct poulsback_frame_writer *w, const struct sgx535_mte_
 int poulsback_frame_cpu_state(struct poulsback_frame_writer *w,
                               const struct poulsback_frame_vertices *in, struct draw *x)
 {
-    struct sgx535_mte_state rec = {0};
+    struct sgx_mte_state rec = {0};
     uint32_t emit_link;
     int ret;
     if (in->isp_groups > 0x3fu || !(in->isp_groups & 1u) || !in->isp)
@@ -450,10 +450,10 @@ static bool record_split(const struct poulsback_frame_writer *w,
                          const struct poulsback_frame_fragment *f, bool outputs)
 {
     const uint32_t words = 1u + (uint32_t)__builtin_popcount(f->isp_groups) +
-                           sgx535_mte_group_size(SGX535_MTE_PDS) +
-                           (f->has_viewport ? sgx535_mte_group_size(SGX535_MTE_VIEWPORT) : 0) +
+                           sgx_mte_group_size(SGX_MTE_PDS) +
+                           (f->has_viewport ? sgx_mte_group_size(SGX_MTE_VIEWPORT) : 0) +
                            (outputs ? (uint32_t)__builtin_popcount(w->core->output_groups) : 0);
-    return words > SGX535_MTE_EMIT_COUNT;
+    return words > SGX_MTE_EMIT_COUNT;
 }
 static bool own_outputs(const struct sgx_frame_core *core, const struct poulsback_frame_gpu_draw *d)
 {
@@ -498,7 +498,7 @@ static bool pixel_cached(const struct poulsback_frame_writer *w,
 }
 static uint32_t primary_pds_bytes(enum sgx_use_core core, const struct poulsback_frame_gpu_draw *d)
 {
-    uint32_t stride[SGX535_VERTEX_PDS_STRIDES], strides = 0;
+    uint32_t stride[SGX_VERTEX_PDS_STRIDES], strides = 0;
     for (uint32_t i = 0; i < d->element_count; ++i) {
         uint32_t value = d->element[i].stride, k;
         if (!value)
@@ -506,7 +506,7 @@ static uint32_t primary_pds_bytes(enum sgx_use_core core, const struct poulsback
         for (k = 0; k < strides && stride[k] != value; ++k) {
         }
         if (k == strides) {
-            if (strides == SGX535_VERTEX_PDS_STRIDES)
+            if (strides == SGX_VERTEX_PDS_STRIDES)
                 return 0;
             stride[strides++] = value;
         }
@@ -543,14 +543,14 @@ static bool space_plan(const struct poulsback_frame_writer *w,
             s->stream_bytes += item->vertex_bytes + 15u;
             if (item->isp_groups) {
                 s->stream_bytes += 4u * (1u + (uint32_t)__builtin_popcount(item->isp_groups)) + 15u;
-                s->gpu_pds_bytes += pds_charge(SGX535_MTE_TASK_WORDS * 4u);
+                s->gpu_pds_bytes += pds_charge(SGX_MTE_TASK_WORDS * 4u);
                 if (!plan_program(s, STATE_EMIT_ID, NULL, w->core->emit_instructions))
                     return false;
             }
         } else {
             if (!d->program || !d->element_count ||
                 d->element_count > POULSBACK_FRAME_GPU_ELEMENTS || !d->constant_count ||
-                d->constant_count > SGX535_VERTEX_CONSTANTS ||
+                d->constant_count > SGX_VERTEX_CONSTANTS ||
                 !plan_program(s, NOP_END_ID, w->core->end_program, w->core->end_instructions) ||
                 !plan_program(s, d->program->id, d->program->words, d->program->instruction_count))
                 return false;
@@ -559,8 +559,7 @@ static bool space_plan(const struct poulsback_frame_writer *w,
                 return false;
             s->stream_bytes += d->constant_count * 4u + 15u;
             s->gpu_pds_bytes +=
-                pds_charge((d->constant_count <= 16u ? 15u : SGX535_VERTEX_SECONDARY_MAX_WORDS) *
-                           4u) +
+                pds_charge((d->constant_count <= 16u ? 15u : SGX_VERTEX_SECONDARY_MAX_WORDS) * 4u) +
                 pds_charge(primary);
             for (uint32_t k = 0; k < d->element_count; ++k)
                 if (!plan_bo(s, d->element[k].handle))
@@ -575,8 +574,8 @@ static bool space_plan(const struct poulsback_frame_writer *w,
             const struct poulsback_frame_fragment *f = d->fragment;
             if (f) {
                 if (f->iteration_count > POULSBACK_FRAME_FRAGMENT_ITERATIONS ||
-                    sgx535_pixel_pds_outputs(f->iteration_count, f->texture_mask) >
-                        SGX535_PIXEL_PDS_MAX_OUTPUTS ||
+                    sgx_pixel_pds_outputs(f->iteration_count, f->texture_mask) >
+                        SGX_PIXEL_PDS_MAX_OUTPUTS ||
                     f->constant_count > 128u ||
                     f->texture_bo_count > POULSBACK_FRAME_FRAGMENT_TEXTURES)
                     return false;
@@ -596,12 +595,12 @@ static bool space_plan(const struct poulsback_frame_writer *w,
                         !plan_program(s, STATE_EMIT_ID, NULL, w->core->emit_instructions))
                         return false;
                     const uint32_t records = record_split(w, f, own) ? 2u : 1u;
-                    s->stream_bytes += records * (SGX535_MTE_EMIT_COUNT * 4u + 15u);
-                    s->gpu_pds_bytes += pds_charge(SGX535_PIXEL_PDS_MAX_WORDS * 4u) +
-                                        records * pds_charge(SGX535_MTE_TASK_WORDS * 4u);
+                    s->stream_bytes += records * (SGX_MTE_EMIT_COUNT * 4u + 15u);
+                    s->gpu_pds_bytes += pds_charge(SGX_PIXEL_PDS_MAX_WORDS * 4u) +
+                                        records * pds_charge(SGX_MTE_TASK_WORDS * 4u);
                     if (f->constant_count) {
                         s->stream_bytes += f->constant_count * 4u + 15u;
-                        s->gpu_pds_bytes += pds_charge(SGX535_VERTEX_SECONDARY_MAX_WORDS * 4u);
+                        s->gpu_pds_bytes += pds_charge(SGX_VERTEX_SECONDARY_MAX_WORDS * 4u);
                     }
                 }
             }
@@ -651,12 +650,11 @@ bool poulsback_frame_space_quick(const struct poulsback_frame_writer *w,
     const struct poulsback_frame_gpu_draw *d = in->items->gpu;
     const struct poulsback_frame_fragment *f = d->fragment;
     if (!d->program || !d->element_count || d->element_count > POULSBACK_FRAME_GPU_ELEMENTS ||
-        !d->constant_count || d->constant_count > SGX535_VERTEX_CONSTANTS ||
+        !d->constant_count || d->constant_count > SGX_VERTEX_CONSTANTS ||
         d->texture_bo_count > POULSBACK_FRAME_VERTEX_TEXTURES ||
         (f &&
          (f->iteration_count > POULSBACK_FRAME_FRAGMENT_ITERATIONS ||
-          sgx535_pixel_pds_outputs(f->iteration_count, f->texture_mask) >
-              SGX535_PIXEL_PDS_MAX_OUTPUTS ||
+          sgx_pixel_pds_outputs(f->iteration_count, f->texture_mask) > SGX_PIXEL_PDS_MAX_OUTPUTS ||
           f->constant_count > 128u || f->texture_bo_count > POULSBACK_FRAME_FRAGMENT_TEXTURES)))
         return false;
     const uint32_t primary = primary_pds_bytes(w->core->use, d);
@@ -665,13 +663,12 @@ bool poulsback_frame_space_quick(const struct poulsback_frame_writer *w,
     /* space_plan's charges with a new pixel state of two records, every BO new to the frame */
     uint32_t stream = in->stream_bytes + d->constant_count * 4u + 15u;
     uint32_t pds =
-        PDS_FIRST_START + pds_charge(primary) + pds_charge(SGX535_VERTEX_SECONDARY_MAX_WORDS * 4u);
+        PDS_FIRST_START + pds_charge(primary) + pds_charge(SGX_VERTEX_SECONDARY_MAX_WORDS * 4u);
     uint32_t bos = in->anonymous_bos + d->element_count + 1u + d->texture_bo_count;
     if (f) {
-        stream += 2u * (SGX535_MTE_EMIT_COUNT * 4u + 15u) + f->constant_count * 4u + 15u;
-        pds += pds_charge(SGX535_PIXEL_PDS_MAX_WORDS * 4u) +
-               2u * pds_charge(SGX535_MTE_TASK_WORDS * 4u) +
-               pds_charge(SGX535_VERTEX_SECONDARY_MAX_WORDS * 4u);
+        stream += 2u * (SGX_MTE_EMIT_COUNT * 4u + 15u) + f->constant_count * 4u + 15u;
+        pds += pds_charge(SGX_PIXEL_PDS_MAX_WORDS * 4u) + 2u * pds_charge(SGX_MTE_TASK_WORDS * 4u) +
+               pds_charge(SGX_VERTEX_SECONDARY_MAX_WORDS * 4u);
         bos += f->texture_bo_count;
     }
     const struct frame_limits limit = open_limits(w);
@@ -719,9 +716,9 @@ static int pixel_state(struct poulsback_frame_writer *w, const struct poulsback_
                        const uint32_t *outputs, struct draw *x)
 {
     static const uint32_t texfloat = 0;
-    struct sgx535_pixel_pds_request r;
-    struct sgx535_pixel_pds pds;
-    struct sgx535_mte_state rec = {0};
+    struct sgx_pixel_pds_request r;
+    struct sgx_pixel_pds pds;
+    struct sgx_mte_state rec = {0};
     struct sgx_frame_constants constants;
     uint32_t link, emit_link, group[3], key[MEMO_KEY], words;
     uint64_t pds_va;
@@ -730,8 +727,7 @@ static int pixel_state(struct poulsback_frame_writer *w, const struct poulsback_
         (f->per_instance && !f->instruction_count) ||
         (f->instruction_count ? !f->words : f->iteration_count || f->constant_count) ||
         f->iteration_count > POULSBACK_FRAME_FRAGMENT_ITERATIONS ||
-        sgx535_pixel_pds_outputs(f->iteration_count, f->texture_mask) >
-            SGX535_PIXEL_PDS_MAX_OUTPUTS ||
+        sgx_pixel_pds_outputs(f->iteration_count, f->texture_mask) > SGX_PIXEL_PDS_MAX_OUTPUTS ||
         (f->constant_count && !f->constants) || f->constant_count > 128u || f->isp_groups > 0x3fu ||
         (f->isp_groups && !(f->isp_groups & 1u)) || f->texture_mask >> f->iteration_count ||
         f->texture_bo_count > POULSBACK_FRAME_FRAGMENT_TEXTURES)
@@ -760,8 +756,8 @@ static int pixel_state(struct poulsback_frame_writer *w, const struct poulsback_
         ret = frame_bo(w, f->texture_bo[i]);
     if (ret)
         return ret;
-    r = (struct sgx535_pixel_pds_request){link, f->temps,        f->phase2, f->iteration_count,
-                                          {0},  f->texture_mask, {{{0}}},   f->per_instance};
+    r = (struct sgx_pixel_pds_request){link, f->temps,        f->phase2, f->iteration_count,
+                                       {0},  f->texture_mask, {{{0}}},   f->per_instance};
     memcpy(r.iteration, f->iteration, f->iteration_count * 4u);
     memcpy(r.texture, f->texture, sizeof(r.texture));
     if (!w->core->pixel_pds(&r, &pds) ||
@@ -770,30 +766,29 @@ static int pixel_state(struct poulsback_frame_writer *w, const struct poulsback_
     ret = gpu_pds(w, pds.words, pds.word_count, &pds_va);
     if (ret)
         return ret;
-    /* the pds group holds 24 bits of 16-byte units above SGX535_FRAME_PDS_EXEC_BASE */
-    if (pds_va < SGX535_FRAME_PDS_EXEC_BASE || pds_va - SGX535_FRAME_PDS_EXEC_BASE >= UINT64_C(1)
-                                                                                          << 28)
+    /* the pds group holds 24 bits of 16-byte units above SGX_FRAME_PDS_EXEC_BASE */
+    if (pds_va < SGX_FRAME_PDS_EXEC_BASE || pds_va - SGX_FRAME_PDS_EXEC_BASE >= UINT64_C(1) << 28)
         return POULSBACK_REFUSED(-EINVAL);
     group[0] = w->fs->words.no_constants;
-    group[2] = sgx535_frame_pds_word(pds_va, pds.data_words);
+    group[2] = sgx_frame_pds_word(pds_va, pds.data_words);
     if (f->constant_count) {
         ret = secondary(w, f->constants, f->constant_count, 1, &constants);
         if (ret)
             return ret;
-        group[0] = sgx535_frame_pds_word(constants.pds, constants.data_words);
+        group[0] = sgx_frame_pds_word(constants.pds, constants.data_words);
     }
     /* the record: the draw's ISP groups, the pds group, its viewport, its
      * outputs (F32 texture coordinates: TEXFLOAT 0) */
     isp_groups(&rec, f->isp_groups, f->isp);
-    sgx535_mte_set(&rec, SGX535_MTE_PDS, group);
+    sgx_mte_set(&rec, SGX_MTE_PDS, group);
     if (f->has_viewport)
-        sgx535_mte_set(&rec, SGX535_MTE_VIEWPORT, f->viewport);
+        sgx_mte_set(&rec, SGX_MTE_VIEWPORT, f->viewport);
     if (outputs) {
-        sgx535_mte_set(&rec, SGX535_MTE_OUTSELECTS, &outputs[SGX_FRAME_SELECTION]);
-        if (w->core->output_groups >> SGX535_MTE_MTECTRL & 1u)
-            sgx535_mte_set(&rec, SGX535_MTE_MTECTRL, &outputs[SGX_FRAME_CONTROL]);
-        sgx535_mte_set(&rec, SGX535_MTE_TEXSIZE, &outputs[SGX_FRAME_SIZES]);
-        sgx535_mte_set(&rec, SGX535_MTE_TEXFLOAT, &texfloat);
+        sgx_mte_set(&rec, SGX_MTE_OUTSELECTS, &outputs[SGX_FRAME_SELECTION]);
+        if (w->core->output_groups >> SGX_MTE_MTECTRL & 1u)
+            sgx_mte_set(&rec, SGX_MTE_MTECTRL, &outputs[SGX_FRAME_CONTROL]);
+        sgx_mte_set(&rec, SGX_MTE_TEXSIZE, &outputs[SGX_FRAME_SIZES]);
+        sgx_mte_set(&rec, SGX_MTE_TEXFLOAT, &texfloat);
     }
     const bool split = record_split(w, f, outputs != NULL);
     x->state.count = split ? 2u : 1u;
@@ -831,10 +826,10 @@ static uint8_t state_kept(const struct draw *last, const struct draw *x)
 static int draw_gpu(struct poulsback_frame_writer *w, const struct poulsback_frame_shape *s,
                     const struct poulsback_frame_gpu_draw *d)
 {
-    struct sgx535_frame_vertex_task v = {.outputs = d->color ? 8u : 4u};
+    struct sgx_frame_vertex_task v = {.outputs = d->color ? 8u : 4u};
     uint32_t outputs[SGX_FRAME_OUTPUT_WORDS];
-    struct sgx535_vertex_pds_layout layout = {d->element_count, {{0}}, {0}};
-    struct sgx535_vertex_pds *vpds;
+    struct sgx_vertex_pds_layout layout = {d->element_count, {{0}}, {0}};
+    struct sgx_vertex_pds *vpds;
     struct group *g;
     struct draw *x;
     uint32_t link;
@@ -845,7 +840,7 @@ static int draw_gpu(struct poulsback_frame_writer *w, const struct poulsback_fra
                                               : 3u)) ||
         d->points + d->lines + d->edges > 1 || (d->edges && d->index32) || d->count > 0x3fffffu ||
         !d->element_count || d->element_count > POULSBACK_FRAME_GPU_ELEMENTS || !d->constants ||
-        !d->constant_count || d->constant_count > SGX535_VERTEX_CONSTANTS ||
+        !d->constant_count || d->constant_count > SGX_VERTEX_CONSTANTS ||
         d->index_address > UINT32_MAX || (d->index_address & (d->index32 ? 3u : 1u)) ||
         (d->tc_count && !d->fragment) || d->tc_count > POULSBACK_FRAME_TCS || d->clip_planes > 8u ||
         (d->clip_planes && !d->fragment) || d->texture_bo_count > POULSBACK_FRAME_VERTEX_TEXTURES ||
@@ -857,10 +852,10 @@ static int draw_gpu(struct poulsback_frame_writer *w, const struct poulsback_fra
         const struct poulsback_frame_gpu_element *a = &d->element[e];
         if (!a->dwords || a->dwords > 16u)
             return POULSBACK_REFUSED(-EINVAL);
-        layout.element[e] = (struct sgx535_vertex_pds_element){v.inputs, a->dwords, a->stride};
+        layout.element[e] = (struct sgx_vertex_pds_element){v.inputs, a->dwords, a->stride};
         v.inputs += (a->dwords + 3u) & ~3u;
     }
-    if (v.inputs > SGX535_VERTEX_ATTRIBUTES)
+    if (v.inputs > SGX_VERTEX_ATTRIBUTES)
         return POULSBACK_REFUSED(-EINVAL);
     const bool own = own_outputs(w->core, d);
     if (own) {
@@ -902,7 +897,7 @@ static int draw_gpu(struct poulsback_frame_writer *w, const struct poulsback_fra
         vpds = &w->vpds_memo[vidx].vpds;
         if (!w->vpds_memo[vidx].valid ||
             memcmp(&w->vpds_memo[vidx].layout, &layout, sizeof(layout))) {
-            if (sgx535_vertex_pds_build(w->core->use, &layout, vpds) != SGX535_VERTEX_OK)
+            if (sgx_vertex_pds_build(w->core->use, &layout, vpds) != SGX_VERTEX_OK)
                 return POULSBACK_REFUSED(-EOPNOTSUPP);
             w->vpds_memo[vidx].valid = true;
             w->vpds_memo[vidx].layout = layout;
@@ -944,7 +939,7 @@ static int draw_gpu(struct poulsback_frame_writer *w, const struct poulsback_fra
     }
     x->tail_words = w->core->gpu_draw(d, &v, constants, x->tail);
     if (d->program->per_instance) {
-        const uint32_t *list = x->tail + x->tail_words - SGX535_FRAME_LIST_WORDS;
+        const uint32_t *list = x->tail + x->tail_words - SGX_FRAME_LIST_WORDS;
         POULSBACK_TRACE("vs: per-instance program %llu task %08x,%08x,%08x primary %u temps %u "
                         "output %u input-bound %u output-partition %u\n",
                         (unsigned long long)d->program->id, layout.task[0], layout.task[1],
@@ -960,8 +955,8 @@ static int draw_gpu(struct poulsback_frame_writer *w, const struct poulsback_fra
     w->window_bytes += draw_ta_bytes(w->core, x);
     w->draw_count++;
     w->ta_samples |= d->texture_bo_count != 0;
-    use_draw(w, !d->fragment || sgx535_isp_uses_zs(d->fragment->isp, d->fragment->isp_groups),
-             !d->fragment || sgx535_isp_writes_zs(d->fragment->isp, d->fragment->isp_groups),
+    use_draw(w, !d->fragment || sgx_isp_uses_zs(d->fragment->isp, d->fragment->isp_groups),
+             !d->fragment || sgx_isp_writes_zs(d->fragment->isp, d->fragment->isp_groups),
              d->fragment && d->fragment->has_viewport ? d->cover : NULL);
     return 0;
 }

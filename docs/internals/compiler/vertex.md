@@ -155,7 +155,7 @@ Addressing:
 Emitted IR (the operations are described under
 [vertex IR local memory](#vertex-ir-local-memory)):
 
-- one `LOCAL_AREA` with one `SGX535_VERTEX_LOCAL` constant: the stride, 4 bytes
+- one `LOCAL_AREA` with one `SGX_VERTEX_LOCAL` constant: the stride, 4 bytes
   a dword of all the arrays; never sa0, and a second area is refused;
 - per access, one `LOCAL_INDEX`: the address under an SA mask (the next power of
   two over the area's dwords, less one); a constant address shares the block's
@@ -166,7 +166,7 @@ Emitted IR (the operations are described under
 These keep the trees' refusal: a stride past 1020 bytes, any other use of the
 array (passed on, copied whole), or an index that is not 32 bits.
 
-Order of attempts. `sgx535_nir_vertex_ir` tries scratch, for the F32 arrays alone, only after the
+Order of attempts. `sgx_nir_vertex_ir` tries scratch, for the F32 arrays alone, only after the
 trees are refused. `poulsback_vertex.c` also keeps the scratch program of a shader the trees took.
 Where the [first step](#linking-and-scheduling) of the link takes a layout of both, the faster
 program draws (`faster`), unless a round of its loops takes longer. The count before the link does
@@ -276,7 +276,7 @@ When a program reads more float uniform dwords than SA has room for:
 - each other is read from the draw's copy of the constant buffer, as the indexed
   loads are: one four-dword load per vec4 (`ldad.fetch4`), emitted at its first
   use and reused within the block, from an index the program holds in a
-  temporary (`SGX535_VERTEX_INDEX`, a `limm`).
+  temporary (`SGX_VERTEX_INDEX`, a `limm`).
 
 Dwords read as integers or Booleans stay in SA (the copy holds raw bits; SA
 words convert at the upload), but in [the last program](#the-last-program).
@@ -295,12 +295,12 @@ A shader has up to three programs, and each draw layout takes the first that lin
 faster one behind it where either has [arrays in scratch](#scratch-arrays). When none links, all
 three are tried again in the same order with each [later step](#linking-and-scheduling) of the link:
 
-1. the shorter program (`sgx535_nir_vertex_ir_shorter`), if there is one: only the uniforms the
+1. the shorter program (`sgx_nir_vertex_ir_shorter`), if there is one: only the uniforms the
    conditions read are selects, found after the optimizer, so an if that became selects does not
    count. Constant tables become [if-else trees](#if-else-trees) only when the program is refused or
    does not link with them fetched, all its outputs written and signed 16-bit attributes. A shader
    without one can have the program with [all its arrays in scratch](#scratch-arrays) here;
-2. the first program (`sgx535_nir_vertex_ir`): one such read makes every indexed array selects,
+2. the first program (`sgx_nir_vertex_ir`): one such read makes every indexed array selects,
    constant tables included;
 3. the [scratch program](#scratch-arrays) of the first one.
 
@@ -365,7 +365,7 @@ its stride reaches more than 192 elements. [The last program](#the-last-program)
 ### The last program
 
 A shader whose first program is refused, and for which no [shorter
-one](#arrays-a-branch-condition-reads) links, is compiled once more by `sgx535_nir_vertex_ir_last`
+one](#arrays-a-branch-condition-reads) links, is compiled once more by `sgx_nir_vertex_ir_last`
 (`last_program` in `poulsback_vertex.c`), with limits that no other attempt lifts:
 
 - it may have 4095 IR instructions;
@@ -408,7 +408,7 @@ For a program without texture reads, the compile also links the least every draw
 contains (no texture coordinates, clip planes or point size) with F32 elements of
 four, three, two and one components, the same width for every element, and refuses
 the program only when
-none of them fits (`SGX535_VERTEX_RANGE` from each of the shader's programs by
+none of them fits (`SGX_VERTEX_RANGE` from each of the shader's programs by
 [every step of the link](#linking-and-scheduling)): a size, so that refusal fails the link.
 
 A narrower element matters: its missing components read GL's defaults (0, 0, 0,
@@ -487,7 +487,7 @@ colours and fog: GL's MAX_TEXTURE_COORDS is 8).
 
 It then iterates a one-component fog or generic varying as a guest in the r or q dword that a
 4-dword texture or generic coordinate of the same interpolation does not read (a projective
-coordinate's r). The link writes the guest's value there (`sgx535_fs_guest`).
+coordinate's r). The link writes the guest's value there (`sgx_fs_guest`).
 
 ### Split coordinate pairs
 
@@ -495,8 +495,8 @@ A smooth slot whose x, y and z, w are each read only as 2D texture coordinates a
 LOD (two vec2 coordinates the GLSL linker packed) splits into two
 two-component slots when a slot is free.
 
-The second iterates the location's z and w (`sgx535_fs_nir.varying_component`,
-`SGX535_VERTEX_FROM_Z` in the link), so both reads can be the pixel PDS's own (`split_pairs` in
+The second iterates the location's z and w (`sgx_fs_nir.varying_component`,
+`SGX_VERTEX_FROM_Z` in the link), so both reads can be the pixel PDS's own (`split_pairs` in
 `fs_nir.c`). A flat or centroid slot, any other use and a projective read keep one slot.
 
 ### Output size limit
@@ -549,7 +549,7 @@ read from the register itself, where it is not written before the reader. One th
 temporaries can be encoded again with each output's values computed just before the output, but not
 a program with branches, registers, scratch accesses or loads of four dwords.
 
-A link has five steps (`enum sgx535_vertex_step`). `poulsback_vertex.c` takes a later one only for
+A link has five steps (`enum sgx_vertex_step`). `poulsback_vertex.c` takes a later one only for
 a layout that no program of the shader links by the ones before, so that arrays in scratch come
 before if-else trees that need it ([order of attempts](#scratch-arrays)):
 
@@ -594,7 +594,7 @@ waits for the PDS DMA and ends with `emitvtx.end.freep`.
 
 `sgx_vertex_dma.c` encodes the DMA descriptors of both programs and of the self-contained
 packets in `src/raster`. The two users have different words for the same transfer, and
-`enum sgx535_vertex_dma_form` in its header names the form and its differences.
+`enum sgx_vertex_dma_form` in its header names the form and its differences.
 
 The same builders write the SGX545's programs. `sgx_pds_target[]` in `sgx_pds_words.h` holds the
 two differences: a program's data alternate between the two banks by rows of two dwords instead of
@@ -611,7 +611,7 @@ The vertex encoder emits its instructions through `use_encode.c`, as the fragmen
 backend does.
 
 A draw of the driver's own that passes its inputs through (the load draw, a volume slice, the X
-driver's Render draws and the video draw) takes `sgx535_vertex_passthrough`: one repeated move for
+driver's Render draws and the video draw) takes `sgx_vertex_passthrough`: one repeated move for
 each sixteen dwords, then that terminal word. The packets in `src/raster` use the same generator
 (`sgx_vertex_use.c`).
 
@@ -619,20 +619,20 @@ each sixteen dwords, then that terminal word. The packets in `src/raster` use th
 
 `use_encode.c` also assembles the forms of per-instance local memory (the vertex
 IR below carries them; the adapter emits them for indexed arrays, above). Each is a
-sequence of instruction records through `sgx535_use_encode`, like every other
+sequence of instruction records through `sgx_use_encode`, like every other
 instruction.
 
 The forms:
 
-- `sgx535_use_index` is the first half of the constant-memory read (`pcku16f32`
+- `sgx_use_index` is the first half of the constant-memory read (`pcku16f32`
   and `and`, the dword index masked by an SA word).
-- `sgx535_use_local` is the second: `imae` of that index by #4 plus an SA word
+- `sgx_use_local` is the second: `imae` of that index by #4 plus an SA word
   (stride << 16 | byte offset), then one `ldld` or `stld` per dword (AMODE local;
   a load also `bpcache`, DRC0 and never predicated; the offset always a register).
   All words of an access and of its base carry `.skipinv`, or none, for a fragment
   program that runs its quad's
   [invalid pixels](fragment.md#invalid-instances).
-- `sgx535_use_pipe_base` adds 64 strides per USE pipe to the base once (`limm`,
+- `sgx_use_pipe_base` adds 64 strides per USE pipe to the base once (`limm`,
   `and` of g17 with the number of pipes less one, `imae`), because the instance
   number covers 64 instances per pipe.
 - `idf` (the ST path) and `wdf` fence a store before a later load and at the
@@ -733,7 +733,7 @@ Each has a `CHANNEL` placeholder for each component of the result the program re
 
 A read without a LOD is read at LOD 0, and a projective or 1D read is made a 2D one
 (`nir_lower_tex`). So is a rectangle read, whose coordinate is divided by the texture's size:
-`SGX535_VERTEX_STATE` constants (the fragment stage's `TEXSIZE`), which the draw fills.
+`SGX_VERTEX_STATE` constants (the fragment stage's `TEXSIZE`), which the draw fills.
 
 A sampler array's element (GLSL 1.20 indexes one by a constant or a loop index; st passes the
 array's first unit and the index as a texture and sampler offset) is one unit's read:
@@ -749,7 +749,7 @@ An index past the array reads its last unit.
 A read with gradients of its own (`texture2DGradARB` and the like) is one at the LOD
 [made of them](fragment.md#lod-and-level-selection), as in a fragment program.
 
-The sampler's state words are `SGX535_VERTEX_TEXTURE` constants
+The sampler's state words are `SGX_VERTEX_TEXTURE` constants
 (`sampler << 2 | word`), appended together so that they are consecutive SA
 registers, the first of them the sample's target. The draw supplies them from
 the textures it captures for the units `poulsback_vertex_shader_samplers` names
@@ -763,12 +763,12 @@ Refused by name:
   EGLImage being a 2D texture);
 - array (cube arrays too) and integer samplers;
 - offsets;
-- a unit past `SGX535_VERTEX_SAMPLERS`.
+- a unit past `SGX_VERTEX_SAMPLERS`.
 
 ### Channel forms
 
-`sgx535_vertex_nir_link_forms` resolves each `CHANNEL` for its sampler's form
-(`struct sgx535_vertex_sampler`: the texel class and the GL swizzle). Each
+`sgx_vertex_nir_link_forms` resolves each `CHANNEL` for its sampler's form
+(`struct sgx_vertex_sampler`: the texel class and the GL swizzle). Each
 channel becomes either:
 
 - the `UNPACK` of the byte of the texel dword that holds the component (R, G, B,
@@ -779,7 +779,7 @@ channel becomes either:
 
 A program that reads a texture does not link without forms, and a shader's variant is keyed by
 them (`poulsback_vertex_shader_program_biased`). The screen reports
-`POULSBACK_VERTEX_TEXTURE_UNITS` (8) vertex samplers of the program's `SGX535_VERTEX_SAMPLERS`
+`POULSBACK_VERTEX_TEXTURE_UNITS` (8) vertex samplers of the program's `SGX_VERTEX_SAMPLERS`
 (16).
 
 Eight, because a program reading every published unit with each read expanded must still link:
@@ -790,7 +790,7 @@ limits at any unit count.
 ### Expanded reads
 
 A read the texture unit does not make alone from vertex state words is rewritten
-in USE before the link (`sgx535_vertex_nir_texture`, `vertex_texture.c`). Its
+in USE before the link (`sgx_vertex_nir_texture`, `vertex_texture.c`). Its
 sampler's form has `expand` set, with the texture's target (2D, cube or 3D), the
 wrap of each coordinate, the filter and whether USE computes the LOD. The
 arithmetic is the fragment stage's for the same form (`fs_emit.c`), so both
@@ -857,16 +857,16 @@ SA words only when moving uniforms out of them, below, does not help. One read o
 2048-sided trilinear chain fits, of RGBA8, sRGB, RGBA16F or depth, wrapped in USE or
 not; the trilinear sRGB one is 2352 instructions.
 
-The new reads name `SGX535_VERTEX_STATE` constants (the fragment stage's
+The new reads name `SGX_VERTEX_STATE` constants (the fragment stage's
 constant kind and value), which the draw fills as the fragment stage fills that
 constant from the same capture. The first state words that the reads of a unit name take the place
-of the unit's `SGX535_VERTEX_TEXTURE` constants, which no read uses any more. A sampler without
+of the unit's `SGX_VERTEX_TEXTURE` constants, which no read uses any more. A sampler without
 `expand` keeps the read above.
 
 The adapter does not know a texture's format, so it may have filled SA with uniforms, and an RGBA32F
 texture needs three reads' words more than its first: a skinned vertex with lights and shadows that
 reads its bones from one. Such a program is expanded with uniforms read from the draw's copy, as
-those past SA are (`sgx535_vertex_nir_texture_spill`):
+those past SA are (`sgx_vertex_nir_texture_spill`):
 
 - It takes one vec4 of CB0 after another until the constants fit, first the one that frees the most
   words, then the one with the fewest reads, a read inside a loop counted four times.

@@ -15,7 +15,7 @@ static unsigned checks, failures;
 static unsigned poulsback_overlap_holders(const struct poulsback_overlap *s)
 {
     unsigned n = (unsigned)s->ta + s->raster_ctx;
-    for (sgx535_u32 ctx = s->ready_ctx; ctx; ctx &= ctx - 1U)
+    for (poulsback_u32 ctx = s->ready_ctx; ctx; ctx &= ctx - 1U)
         n++;
     return n;
 }
@@ -44,7 +44,7 @@ enum {
     TAD = POULSBACK_OVERLAP_TA_DEFERRED
 };
 /* RO: which waiting 3D jobs are raster-only (bit i: the i-th); 0 in the TA -> 3D sequences. */
-static sgx535_u32 ro;
+static poulsback_u32 ro;
 static bool event(struct poulsback_overlap *s, int e, bool joins, struct poulsback_overlap_start *o)
 {
     return poulsback_overlap_event(s, (enum poulsback_overlap_event)e, joins, ro, o);
@@ -53,7 +53,7 @@ static bool event(struct poulsback_overlap *s, int e, bool joins, struct poulsba
 /* One event that fits: what it starts (raster, TA, 2D) and the BANK0 after it. */
 static unsigned want_ready_ro; /* the raster-only jobs the next step moves */
 static void step(struct poulsback_overlap *s, int e, bool joins, bool raster, bool ta, bool twod,
-                 sgx535_u32 bank0, int line)
+                 poulsback_u32 bank0, int line)
 {
     struct poulsback_overlap_start o;
     bool fits = event(s, e, joins, &o);
@@ -95,7 +95,7 @@ static void refused(struct poulsback_overlap *s, int e, int line)
 static unsigned queued_ro(const struct poulsback_overlap *s)
 {
     unsigned n = s->ready;
-    for (sgx535_u32 c = s->ready_ctx; c; c &= c - 1u)
+    for (poulsback_u32 c = s->ready_ctx; c; c &= c - 1u)
         n--;
     return n;
 }
@@ -342,7 +342,7 @@ int main(void)
             struct poulsback_overlap_start o;
             int e = (int)(next_random() % 5u);
             bool joins = (next_random() & 3u) != 0, id_bad = false;
-            sgx535_u32 ro_before = ro;
+            poulsback_u32 ro_before = ro;
             if (e == A3 && in3d < (unsigned)POULSBACK_OVERLAP_JOBS_3D && next_random() % 3u != 0)
                 ARRIVE_RO(&r);
             /* now and then a TA is deferred instead of finishing: its job, no

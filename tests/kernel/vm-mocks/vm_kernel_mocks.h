@@ -28,7 +28,7 @@ typedef unsigned int gfp_t;
  * (mock_debug_mask 0); a suite sets a category to reach its prints. Actual
  * enabled release arguments/order have a separate source-body fixture. */
 static u32 mock_debug_mask;
-static inline bool sgx535_debug_on(u32 categories)
+static inline bool poulsback_debug_on(u32 categories)
 {
     return (mock_debug_mask & categories) != 0;
 }

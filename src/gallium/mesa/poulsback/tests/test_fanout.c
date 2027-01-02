@@ -41,7 +41,7 @@ static struct {
     const char *why;
     /* on a wide drawable: the replayed tile (zero outside a replay), the stage's origin and the
      * vertex rows read */
-    struct sgx535_rect tile;
+    struct sgx_rect tile;
     uint32_t x;
     const void *rows;
 } skipped[4];
@@ -57,7 +57,7 @@ void __wrap_poulsback_metrics_skipped(enum poulsback_metrics_skip what, const ch
     assert(what == POULSBACK_METRICS_DRAW && skips < 4);
     skipped[skips].target = drawing->fb.cbufs[0].texture;
     skipped[skips].paused = drawing->query_paused;
-    skipped[skips].tile = drawing->wide.replay ? drawing->wide.tile : (struct sgx535_rect){0};
+    skipped[skips].tile = drawing->wide.replay ? drawing->wide.tile : (struct sgx_rect){0};
     skipped[skips].x = drawing->wide.view.x;
     skipped[skips].rows = drawing->vb[0].buffer.user;
     skipped[skips++].why = why;
@@ -132,8 +132,8 @@ bool __wrap_poulsback_ws_render_has_2d(const struct poulsback_ws_render *r)
     assert(!r);
     return has_2d;
 }
-int __wrap_poulsback_resource_texture(struct pipe_resource *r, struct sgx535_texture_layout *out);
-int __wrap_poulsback_resource_texture(struct pipe_resource *r, struct sgx535_texture_layout *out)
+int __wrap_poulsback_resource_texture(struct pipe_resource *r, struct sgx_texture_layout *out);
+int __wrap_poulsback_resource_texture(struct pipe_resource *r, struct sgx_texture_layout *out)
 {
     (void)r;
     (void)out;
@@ -644,7 +644,7 @@ static void wide_dispatch(struct pipe_screen *screen)
     assert(c->wide.depth == depth && plane && staged.zsbuf.texture == plane);
     /* a depth nothing drew is not lost (a scissored depth clear per view draws); one another
      * context drew or cleared since (its write count moved) is lost whole until a whole clear */
-    const struct sgx535_rect used = {10, 10, 20, 20}, far = {3700, 1000, 3800, 1070};
+    const struct sgx_rect used = {10, 10, 20, 20}, far = {3700, 1000, 3800, 1070};
     assert(!poulsback_wide_plane_shadowed(&c->wide, &used, true, true) &&
            !poulsback_wide_plane_shadowed(&c->wide, &far, true, true));
     wrap_depth_writes++; /* another context's draw */
@@ -707,7 +707,7 @@ static void wide_dispatch(struct pipe_screen *screen)
            c->wide.has_clear_z && c->wide.has_clear_s);
     /* a colour-only binding of another wide image whose stage has another size: the planes go,
      * and the depth they drew is lost (a later use refused by name), not read from a new plane */
-    const struct sgx535_rect drawn = {100, 100, 200, 200};
+    const struct sgx_rect drawn = {100, 100, 200, 200};
     poulsback_wide_plane_drawn(&c->wide, &drawn, true, true);
     const struct pipe_resource tall_t = {.target = PIPE_TEXTURE_2D,
                                          .format = PIPE_FORMAT_B8G8R8A8_UNORM,

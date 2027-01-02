@@ -46,7 +46,7 @@ static void destroy_resource(struct pipe_screen *s, struct pipe_resource *r)
     destroyed++;
     free(r);
 }
-int poulsback_resource_texture(struct pipe_resource *r, struct sgx535_texture_layout *out)
+int poulsback_resource_texture(struct pipe_resource *r, struct sgx_texture_layout *out)
 {
     (void)r;
     (void)out;

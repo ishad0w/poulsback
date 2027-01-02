@@ -271,7 +271,7 @@ static int emit_objects(struct poulsback_context *c, const struct poulsback_obje
     const bool cut = c->mask_cut;
     const bool ready = c->stencil_ready, dirty = c->stencil_dirty;
     const uint8_t stencil = c->stencil_value;
-    const struct sgx535_rect old = c->mask;
+    const struct sgx_rect old = c->mask;
     const unsigned objects = capacity_writer ? poulsback_frame_draws(capacity_writer) : 0;
     int e = mask_operation_prepare(c, NULL, p, foreground, 0, 0);
     CHECK(calls == before && c->mask_cut == cut && !memcmp(&old, &c->mask, sizeof(old)) &&
@@ -398,8 +398,8 @@ static void stencil_capacity(bool compare)
     struct poulsback_frame_bo pds, stream, vbo, ibo, target, depth, background_code,
         background_object;
     struct poulsback_frame_job job;
-    struct sgx535_vertex_code code;
-    struct sgx535_vertex_instruction ir[4];
+    struct sgx_vertex_code code;
+    struct sgx_vertex_instruction ir[4];
     const struct poulsback_frame_bo_ops ops = {NULL, capacity_alloc, capacity_free, capacity_idle};
     memcpy(capacity_va, capacity_first, sizeof(capacity_first));
     scene(&c, 256, 256);
@@ -422,10 +422,10 @@ static void stencil_capacity(bool compare)
     CHECK(!stencil_object(&c));
     c.stencil_ready = true;
     for (unsigned i = 0; i < 4; i++)
-        ir[i] = (struct sgx535_vertex_instruction){.opcode = SGX535_VERTEX_MOV,
-                                                   .output = (int8_t)i,
-                                                   .source = {{SGX535_VERTEX_ATTRIBUTE, 0, 0, i}}};
-    CHECK(sgx535_vertex_encode(ir, 4, 4, &code) == SGX535_VERTEX_OK);
+        ir[i] = (struct sgx_vertex_instruction){.opcode = SGX_VERTEX_MOV,
+                                                .output = (int8_t)i,
+                                                .source = {{SGX_VERTEX_ATTRIBUTE, 0, 0, i}}};
+    CHECK(sgx535_vertex_encode(ir, 4, 4, &code) == SGX_VERTEX_OK);
     const struct poulsback_frame_gpu_program program = {123, code.words, code.instruction_count,
                                                         code.temps};
     const uint32_t constants[1] = {0};
@@ -667,7 +667,7 @@ static bool fill_is(unsigned i, const struct pipe_resource *window, unsigned par
            part < k->fills && k->pixel == pixel && f->x == x0 && f->y == y0 &&
            f->width == (uint32_t)(x1 - x0) && f->height == (uint32_t)(y1 - y0);
 }
-static bool rect_is(const struct sgx535_rect *r, int32_t x0, int32_t y0, int32_t x1, int32_t y1)
+static bool rect_is(const struct sgx_rect *r, int32_t x0, int32_t y0, int32_t x1, int32_t y1)
 {
     return r->x0 == x0 && r->y0 == y0 && r->x1 == x1 && r->y1 == y1;
 }
@@ -686,8 +686,8 @@ static void wide_planes(void)
                       lost[] = "depth drawn at a wide stage origin no longer held";
     struct pipe_resource planes[POULSBACK_WIDE_PLANES];
     struct poulsback_wide w = {.view = {2944, 1080, 2048, 1080, 0, 0}};
-    const struct sgx535_rect left = {0, 0, 1472, 1080}, right = {1472, 0, 2944, 1080},
-                             middle = {1000, 0, 2500, 1080};
+    const struct sgx_rect left = {0, 0, 1472, 1080}, right = {1472, 0, 2944, 1080},
+                          middle = {1000, 0, 2500, 1080};
     /* a two-player split screen on a 2944 x 1080 window: each half at its own origin, with
      * depth and stencil, both draw (the stages overlap, the halves do not) */
     w.planes[0].plane = &planes[0];
@@ -772,14 +772,14 @@ static void wide_vertices(void)
 {
     struct poulsback_wide_view v;
     CHECK(poulsback_wide_view_init(2944, 1080, &v));
-    const struct sgx535_rect whole = {0, 0, 2944, 1080};
-    struct sgx535_rect r;
+    const struct sgx_rect whole = {0, 0, 2944, 1080};
+    struct sgx_rect r;
     /* a glyph right of column 2048: its 16 x 16 pixels, the stage at 896 holds it */
     float low[2] = {2400.0f, 100.0f}, high[2] = {2416.0f, 116.0f};
     CHECK(poulsback_wide_vertex_rect(&v, &whole, low, high, &r) &&
           rect_is(&r, 2400, 100, 2416, 116));
     /* a scissor cuts it as the mask does */
-    const struct sgx535_rect cut = {2408, 0, 2944, 1080};
+    const struct sgx_rect cut = {2408, 0, 2944, 1080};
     CHECK(poulsback_wide_vertex_rect(&v, &cut, low, high, &r) && rect_is(&r, 2408, 100, 2416, 116));
     /* a 1900-wide zoomed glDrawPixels at 1000: one stage, its vertices in range */
     low[0] = 1000.0f, high[0] = 2900.0f;
@@ -805,14 +805,14 @@ static void wide_vertices(void)
 static void wide_rectangles(void)
 {
     struct poulsback_wide_view v;
-    struct sgx535_rect tiles[4];
+    struct sgx_rect tiles[4];
     CHECK(poulsback_wide_view_init(2944, 1080, &v));
-    const struct sgx535_rect whole = {0, 0, 2944, 1080}, small = {100, 0, 900, 1080};
+    const struct sgx_rect whole = {0, 0, 2944, 1080}, small = {100, 0, 900, 1080};
     CHECK(poulsback_wide_tiles(&v, &whole, tiles) == 2 && rect_is(&tiles[0], 0, 0, 2048, 1080) &&
           rect_is(&tiles[1], 2048, 0, 2944, 1080));
     CHECK(poulsback_wide_tiles(&v, &small, tiles) == 1 && rect_is(&tiles[0], 100, 0, 900, 1080));
     CHECK(poulsback_wide_view_init(4064, 4095, &v));
-    const struct sgx535_rect big = {0, 0, 4064, 4095};
+    const struct sgx_rect big = {0, 0, 4064, 4095};
     CHECK(poulsback_wide_tiles(&v, &big, tiles) == 4 && rect_is(&tiles[3], 2048, 2048, 4064, 4095));
     /* st's quad over a 2944 x 1080 drawable: position and texture coordinate, four floats each */
     static float quad[4][8] = {{-1, -1, 0, 1, 0, 0, 0, 1},
@@ -935,7 +935,7 @@ static void wide_tile_pixels(void)
     CHECK(poulsback_wide_view_init(2944, 1080, &c.wide.view));
     c.wide.view.x = 896;
     c.wide.active = c.wide.replay = true;
-    c.wide.tile = (struct sgx535_rect){2048, 0, 2944, 1080};
+    c.wide.tile = (struct sgx_rect){2048, 0, 2944, 1080};
     CHECK(poulsback_context_draw_pixels(&c) == 896u * 1080u);
     c.wide.replay = false;
     CHECK(poulsback_context_draw_pixels(&c) == 2048u * 1080u);
@@ -948,7 +948,7 @@ static void wide_reach(void)
     struct poulsback_wide_view v;
     CHECK(poulsback_wide_view_init(3840, 1080, &v));
     /* GL's viewport 0..2048 under a scissor at 1900..2000: not 1888 (window 768 would clamp) */
-    const struct sgx535_rect mask = {1900, 0, 2000, 1080}, viewport = {0, 0, 2048, 1080};
+    const struct sgx_rect mask = {1900, 0, 2000, 1080}, viewport = {0, 0, 2048, 1080};
     CHECK(poulsback_wide_reachable(&v, &mask, &viewport));
     poulsback_wide_place(&v, &mask, &viewport);
     CHECK(v.x == 1024 && poulsback_wide_inside(&v, &mask) &&
@@ -959,12 +959,12 @@ static void wide_reach(void)
           !poulsback_wide_settled(&v, &mask, &viewport));
     /* Mesa's whole-drawable viewport under a scissor at 100..200: no origin over the mask holds
      * 0..3840 (the vertices decide); the move keeps the mask's corner */
-    const struct sgx535_rect whole = {0, 0, 3840, 1080}, left = {100, 0, 200, 10};
+    const struct sgx_rect whole = {0, 0, 3840, 1080}, left = {100, 0, 200, 10};
     CHECK(!poulsback_wide_reachable(&v, &left, &whole));
     poulsback_wide_place(&v, &left, &whole);
     CHECK(v.x == 96 && poulsback_wide_settled(&v, &left, &whole));
     /* an empty mask: reachable and settled anywhere */
-    const struct sgx535_rect none = {0};
+    const struct sgx_rect none = {0};
     CHECK(poulsback_wide_reachable(&v, &none, &whole) && poulsback_wide_settled(&v, &none, &whole));
 }
 
@@ -973,7 +973,7 @@ static void wide_reach(void)
 static void wide_model(void)
 {
     struct poulsback_wide_view v;
-    struct sgx535_rect r, out[4];
+    struct sgx_rect r, out[4];
     CHECK(poulsback_wide_view_init(2944, 1080, &v));
     /* GL's whole-window viewport is cut to the advertised 2048: the stage at the origin holds it */
     struct pipe_viewport_state vp = gl_viewport(0, 0, 2048, 1080, 1080);
@@ -988,7 +988,7 @@ static void wide_model(void)
     CHECK(rect_is(&r, 2500, 680, 2900, 980) && !poulsback_wide_inside(&v, &r));
     poulsback_wide_place(&v, &r, &r);
     CHECK(v.x == 896 && !v.y && poulsback_wide_inside(&v, &r)); /* clamped: 2944 - 2048 */
-    r = (struct sgx535_rect){1000, 0, 1400, 10};
+    r = (struct sgx_rect){1000, 0, 1400, 10};
     poulsback_wide_place(&v, &r, &r);
     CHECK(v.x == 896 && !v.y); /* 992 would leave the drawable */
     /* on a wider drawable the corner aligns down to 32 pixels */
@@ -996,7 +996,7 @@ static void wide_model(void)
     poulsback_wide_place(&v, &r, &r);
     CHECK(v.x == 992 && !v.y && poulsback_wide_inside(&v, &r));
     /* a mask exactly the stage's width keeps its own unaligned corner */
-    r = (struct sgx535_rect){100, 0, 2148, 10};
+    r = (struct sgx_rect){100, 0, 2148, 10};
     poulsback_wide_place(&v, &r, &r);
     CHECK(v.x == 100 && poulsback_wide_inside(&v, &r));
     CHECK(poulsback_wide_view_init(2944, 1080, &v));
@@ -1021,24 +1021,24 @@ static void wide_model(void)
     poulsback_wide_scissor(&v, &left, &ss);
     CHECK(!ss.minx && !ss.maxx); /* outside the stage: empty */
     /* the whole drawable outside the stage at 896: the left columns */
-    r = (struct sgx535_rect){0, 0, 2944, 1080};
+    r = (struct sgx_rect){0, 0, 2944, 1080};
     CHECK(poulsback_wide_outside(&v, &r, out) == 1 && rect_is(&out[0], 0, 0, 896, 1080));
     v.x = 0;
     CHECK(poulsback_wide_outside(&v, &r, out) == 1 && rect_is(&out[0], 2048, 0, 2944, 1080));
     /* a tall drawable's stage in the middle: above, below, and nothing beside a full width */
     CHECK(poulsback_wide_view_init(1024, 3000, &v));
     v.y = 500;
-    r = (struct sgx535_rect){0, 0, 1024, 3000};
+    r = (struct sgx_rect){0, 0, 1024, 3000};
     CHECK(poulsback_wide_outside(&v, &r, out) == 2 && rect_is(&out[0], 0, 0, 1024, 500) &&
           rect_is(&out[1], 0, 2548, 1024, 3000));
     /* both axes over: a stage in the middle leaves four disjoint parts */
     CHECK(poulsback_wide_view_init(4000, 4000, &v));
     v.x = v.y = 1000;
-    r = (struct sgx535_rect){0, 0, 4000, 4000};
+    r = (struct sgx_rect){0, 0, 4000, 4000};
     CHECK(poulsback_wide_outside(&v, &r, out) == 4 && rect_is(&out[0], 0, 0, 4000, 1000) &&
           rect_is(&out[1], 0, 3048, 4000, 4000) && rect_is(&out[2], 0, 1000, 1000, 3048) &&
           rect_is(&out[3], 3048, 1000, 4000, 3048));
-    r = (struct sgx535_rect){1100, 1100, 1200, 1200};
+    r = (struct sgx_rect){1100, 1100, 1200, 1200};
     CHECK(!poulsback_wide_outside(&v, &r, out));
     /* planes: the one at the origin, else an empty slot, else the next replaced */
     struct poulsback_wide w = {0};
@@ -1267,7 +1267,7 @@ static void wide_no_plane(void)
         for (unsigned i = 0; i < POULSBACK_WIDE_PLANES; i++)
             c.wide.planes[i] =
                 (struct poulsback_wide_plane){.plane = full || !i ? &plane : NULL, .y = 32u * i};
-        c.wide.planes[0].z_drawn = (struct sgx535_rect){0, 0, 64, 64};
+        c.wide.planes[0].z_drawn = (struct sgx_rect){0, 0, 64, 64};
         const struct poulsback_wide_plane was = c.wide.planes[0];
         for (unsigned made = 0; made < 2; made++) {
             pipe_reference_init(&foreign.reference, 1);
@@ -1304,7 +1304,7 @@ static void wide_no_plane(void)
  * words its fragment state carries (the load draw's form: a passthrough program and a fragment
  * that uses no depth or stencil). */
 static struct poulsback_frame_bo use_bo[6]; /* PDS, stream, background code and object, VBO, IBO */
-static struct sgx535_vertex_code use_code;
+static struct sgx_vertex_code use_code;
 static struct poulsback_frame_gpu_program use_program;
 static struct poulsback_fragment *use_fragment;
 static void use_writer(bool on)
@@ -1327,7 +1327,7 @@ static void use_writer(bool on)
     CHECK(!poulsback_frame_writer_create(&ops, SGX_USE_SGX535, &capacity_writer));
     for (unsigned i = 0; i < ARRAY_SIZE(use_bo); i++)
         CHECK(!capacity_alloc(NULL, classes[i], bytes[i], &use_bo[i]));
-    CHECK(sgx535_vertex_passthrough(SGX_USE_SGX535, 6, &use_code) == SGX535_VERTEX_OK);
+    CHECK(sgx_vertex_passthrough(SGX_USE_SGX535, 6, &use_code) == SGX_VERTEX_OK);
     use_program = (struct poulsback_frame_gpu_program){321, use_code.words,
                                                        use_code.instruction_count, use_code.temps};
     CHECK((use_fragment = poulsback_fragment_create_load(SGX_USE_SGX535)));
@@ -2116,9 +2116,9 @@ static void mask_boxes(void)
     change(&c, false, 2, 2u * 64u * 64u, one, both);
     /* bands of it and a scissor in it, too */
     c.banded = true;
-    c.band = (struct sgx535_rect){40, 300, 104, 320};
+    c.band = (struct sgx_rect){40, 300, 104, 320};
     change(&c, false, 2, 64u * 64u + 64u * 20u, (const int[4]){40, 300, 104, 320}, both);
-    c.band = (struct sgx535_rect){40, 320, 104, 364};
+    c.band = (struct sgx_rect){40, 320, 104, 364};
     change(&c, false, 2, 64u * 20u + 64u * 44u, (const int[4]){40, 320, 104, 364}, both);
     c.banded = false;
     c.scissor = (struct pipe_scissor_state){50, 0, 60, 384};

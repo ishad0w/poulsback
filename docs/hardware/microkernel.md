@@ -165,8 +165,8 @@ lock, writes:
 | `EVENT_PDS_ENABLE` (`0xa58`) | 0, read back |
 | `EVENT_KICK` (`0xac8`) | 1 |
 
-`PDS` control (`0xabc`) is not among them: its one writer is the engine121
-bootstrap earlier in `engine_program`, with `0x4c` (attribute chunk start 12,
+`PDS` control (`0xabc`) is not among them: its one writer is
+`sgx535_engine_bootstrap`, earlier in `engine_program`, with `0x4c` (attribute chunk start 12,
 DOUT timeout off), as EMGD's capture uses.
 
 The kick runs primary 1 → `init-emit.use`, which emits the secondary PDS (it copies the control
@@ -290,8 +290,8 @@ A packet list is an array of 16-byte quads `{w0, w1, w2, w3}`
 | Single write | `w2` = `0x80000000` | register `w0` ← `w1` |
 | Extended | `w0` = `0x80000000 \| op << 16 \| index` | `op` 1 `READ`; 2 `WAIT_EQ` until `(reg & w1) == w2`; 5 `SET_BITS` (`reg \|= w1`); 6 `CLEAR_BITS` (`reg &= w1`, the packer stores the inverted mask); 7 `USE_INV`: `USE_CACHE` ← 1, read back and wait, within one 128-byte instruction-cache line |
 
-Other extended operations are skipped. `struct poulsback_mk_packer` turns engine121 and SPM actions
-into quads: writes pair up, readbacks become `READ`, waits `WAIT_EQ`, a `USE_CACHE` write,
+Other extended operations are skipped. `struct poulsback_mk_packer` turns `sgx_engine` and `sgx_spm`
+actions into quads: writes pair up, readbacks become `READ`, waits `WAIT_EQ`, a `USE_CACHE` write,
 with its readback if it has one, becomes `USE_INV`.
 
 `SUBMIT` packs a TA → 3D job's two phases once, into at most 72 quads

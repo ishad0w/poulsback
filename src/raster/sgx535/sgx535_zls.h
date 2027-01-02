@@ -50,8 +50,8 @@ static inline uint32_t sgx535_zls_reload_format(uint32_t zlsctl)
     return (zlsctl & ~UINT32_C(0x00030000)) | (zlsctl >> 2 & UINT32_C(0x00030000));
 }
 
-/* The bits render k (0-based) of a chain of n renders adds for planes (SGX535_SPM_DEPTH |
- * SGX535_SPM_STENCIL): every render but the last stores, every render but the first loads, and the
+/* The bits render k (0-based) of a chain of n renders adds for planes (SGX_SPM_DEPTH |
+ * SGX_SPM_STENCIL): every render but the last stores, every render but the first loads, and the
  * last one's store bits are the job's own. across: the renders are separate jobs, whose depth load
  * adds FORCEZLOAD; 0: the TA's partial renders within one scene, whose first render sets the load
  * enables too. */
@@ -62,20 +62,20 @@ static inline uint32_t sgx535_zls_render_bits(uint32_t planes, uint32_t k, uint3
     if (n < 2u || k >= n)
         return 0;
     if (k < n - 1u) {
-        if (planes & SGX535_SPM_DEPTH)
+        if (planes & SGX_SPM_DEPTH)
             bits |= SGX535_ZLS_DEPTH_STORE;
-        if (planes & SGX535_SPM_STENCIL)
+        if (planes & SGX_SPM_STENCIL)
             bits |= SGX535_ZLS_STENCIL_STORE;
     }
     if (k) {
-        if (planes & SGX535_SPM_DEPTH)
+        if (planes & SGX_SPM_DEPTH)
             bits |= SGX535_ZLS_DEPTH_LOAD | (across ? SGX535_ZLS_FORCE_LOAD : 0u);
-        if (planes & SGX535_SPM_STENCIL)
+        if (planes & SGX_SPM_STENCIL)
             bits |= SGX535_ZLS_STENCIL_LOAD;
     } else if (!across) {
-        if (planes & SGX535_SPM_DEPTH)
+        if (planes & SGX_SPM_DEPTH)
             bits |= SGX535_ZLS_ZLOADEN;
-        if (planes & SGX535_SPM_STENCIL)
+        if (planes & SGX_SPM_STENCIL)
             bits |= SGX535_ZLS_SLOADEN;
     }
     return bits;

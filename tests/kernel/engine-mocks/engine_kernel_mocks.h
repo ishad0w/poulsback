@@ -969,7 +969,7 @@ static unsigned engine_sched_kill(struct drm_sched_entity *entity)
 /* The SGX source epoch's executor claim and the IRQ route (another file). */
 static int engine_claim_error;
 static unsigned engine_claims, engine_releases;
-int sgx535_epoch_executor_claim(struct drm_device *dev)
+int poulsback_epoch_executor_claim(struct drm_device *dev)
 {
     (void)dev;
     if (engine_claim_error)
@@ -977,7 +977,7 @@ int sgx535_epoch_executor_claim(struct drm_device *dev)
     engine_claims++;
     return 0;
 }
-void sgx535_epoch_executor_release(struct drm_device *dev)
+void poulsback_epoch_executor_release(struct drm_device *dev)
 {
     (void)dev;
     engine_releases++;
@@ -992,7 +992,7 @@ static bool engine_interrupt(u32 status1, u32 status2);
  * acquisition (mock_irq_lock_hook_at counts down to it). */
 static void (*mock_irq_lock_hook)(void);
 static unsigned mock_irq_lock_hook_at;
-unsigned long sgx535_engine_irq_lock(void)
+unsigned long poulsback_engine_irq_lock(void)
 {
     if (mock_irq_lock_hook && !engine_irq_depth && !--mock_irq_lock_hook_at) {
         void (*hook)(void) = mock_irq_lock_hook;
@@ -1005,7 +1005,7 @@ unsigned long sgx535_engine_irq_lock(void)
     mock_in_irq = true;
     return 0;
 }
-void sgx535_engine_irq_unlock(unsigned long flags)
+void poulsback_engine_irq_unlock(unsigned long flags)
 {
     (void)flags;
     if (!engine_irq_depth--)
@@ -1020,8 +1020,8 @@ void sgx535_engine_irq_unlock(unsigned long flags)
 }
 static struct drm_device *engine_irq_dev;
 static void (*engine_irq_handler)(struct drm_device *dev, u32 status1, u32 status2);
-int sgx535_engine_irq_bind_executor_locked(struct drm_device *dev,
-                                           void (*handler)(struct drm_device *, u32, u32))
+int poulsback_engine_irq_bind_executor_locked(struct drm_device *dev,
+                                              void (*handler)(struct drm_device *, u32, u32))
 {
     if (!engine_irq_depth || engine_irq_dev)
         abort();
@@ -1029,7 +1029,7 @@ int sgx535_engine_irq_bind_executor_locked(struct drm_device *dev,
     engine_irq_handler = handler;
     return 0;
 }
-void sgx535_engine_irq_unbind_executor_locked(struct drm_device *dev)
+void poulsback_engine_irq_unbind_executor_locked(struct drm_device *dev)
 {
     if (!engine_irq_depth)
         abort();
@@ -1051,11 +1051,11 @@ static bool engine_interrupt(u32 status1, u32 status2)
         engine_irq_pending2 |= status2;
         return engine_irq_handler != NULL;
     }
-    flags = sgx535_engine_irq_lock();
+    flags = poulsback_engine_irq_lock();
     routed = engine_irq_handler != NULL;
     if (routed)
         engine_irq_handler(engine_irq_dev, status1, status2);
-    sgx535_engine_irq_unlock(flags);
+    poulsback_engine_irq_unlock(flags);
     return routed;
 }
 #endif

@@ -98,22 +98,22 @@ void sgx_log(struct drm_device *d, const char *format, ...)
     CHECK(d == dev && format);
     logs++;
 }
-unsigned long sgx535_engine_irq_lock(void)
+unsigned long poulsback_engine_irq_lock(void)
 {
     CHECK(!locked++);
     return 0x200UL;
 }
-void sgx535_engine_irq_unlock(unsigned long flags)
+void poulsback_engine_irq_unlock(unsigned long flags)
 {
     CHECK(flags == 0x200UL && locked-- == 1);
 }
-bool sgx535_engine_irq_route_locked(struct drm_device *d, u32 first, u32 second)
+bool poulsback_engine_irq_route_locked(struct drm_device *d, u32 first, u32 second)
 {
     CHECK(d == dev && locked && first == EV_TWOD_COMPLETE && second == ENGINE_HOST_ENABLE2);
     routed++;
     return engine_takes;
 }
-void sgx535_engine_irq_capture_locked(struct drm_device *d, u32 first, u32 second)
+void poulsback_engine_irq_capture_locked(struct drm_device *d, u32 first, u32 second)
 {
     CHECK(d == dev && locked && first == EV_TWOD_COMPLETE && second == ENGINE_HOST_ENABLE2);
     captured++;

@@ -20,11 +20,11 @@
 #define LOWERED(field) .field = true,
 static const nir_shader_compiler_options fragment_options = {
     .coarse_ddx = true,
-    SGX535_NIR_FRAGMENT_LOWERING(LOWERED).io_options = nir_io_has_intrinsics,
+    SGX_NIR_FRAGMENT_LOWERING(LOWERED).io_options = nir_io_has_intrinsics,
     /* A colour split over two varyings has no byte form and iterates both. What the link does
      * not see still finds a slot: two back colours, a line stipple's coordinate and SGX545's two
      * for clip planes. */
-    .max_fs_inputs_keep_vec4s = SGX535_FS_MAX_VARYINGS - 5u,
+    .max_fs_inputs_keep_vec4s = SGX_FS_MAX_VARYINGS - 5u,
 };
 #undef LOWERED
 
@@ -52,7 +52,7 @@ static void finalize(struct pipe_screen *screen, nir_shader *nir, bool optimize)
 
 void poulsback_nir_screen_init(struct pipe_screen *screen)
 {
-    screen->nir_options[MESA_SHADER_VERTEX] = &sgx535_vertex_frontend_options;
+    screen->nir_options[MESA_SHADER_VERTEX] = &sgx_vertex_frontend_options;
     screen->nir_options[MESA_SHADER_FRAGMENT] = &fragment_options;
     screen->finalize_nir = finalize;
 }

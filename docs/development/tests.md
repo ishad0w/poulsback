@@ -1474,7 +1474,7 @@ the original one within 2^-11 per texel.
 
 `unit_clamp_bias` checks the clamped form: every read of such a unit (an unchanged smooth varying,
 a computed coordinate, a packed p and q, a flat varying) is a USE sample without `.skipinv` that
-reaches the unit `sgx535_fs_npot_bias_steps(n)` / 1024 texel higher on an NPOT axis of n texels
+reaches the unit `sgx_fs_npot_bias_steps(n)` / 1024 texel higher on an NPOT axis of n texels
 (14 to 16, pinned at 37, 832, 900, 1000, 1280 and 2047) and unchanged on a POT one.
 
 ### External API test selection

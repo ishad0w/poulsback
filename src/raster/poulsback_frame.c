@@ -13,19 +13,19 @@
 #include "poulsback_frame_private.h"
 #include "sgx_bytes.h"
 
-static const uint32_t bo_class[SGX535_FRAME_MEMORIES] = {
-    [SGX535_FRAME_PDS] = POULSBACK_BO_CLASS_PDS,
-    [SGX535_FRAME_VERTEX_CODE] = POULSBACK_BO_CLASS_CODE,
-    [SGX535_FRAME_FRAGMENT_CODE] = POULSBACK_BO_CLASS_CODE,
-    [SGX535_FRAME_VERTICES] = POULSBACK_BO_CLASS_GENERAL};
+static const uint32_t bo_class[SGX_FRAME_MEMORIES] = {
+    [SGX_FRAME_PDS] = POULSBACK_BO_CLASS_PDS,
+    [SGX_FRAME_VERTEX_CODE] = POULSBACK_BO_CLASS_CODE,
+    [SGX_FRAME_FRAGMENT_CODE] = POULSBACK_BO_CLASS_CODE,
+    [SGX_FRAME_VERTICES] = POULSBACK_BO_CLASS_GENERAL};
 /* A code arena's first chunk is CODE_FIRST_CHUNK. */
 static uint32_t arena_bytes(unsigned which, uint32_t chunk)
 {
-    return which == SGX535_FRAME_PDS ? 65536u : code_chunk_bytes(chunk, ARENA_CODE_CHUNK);
+    return which == SGX_FRAME_PDS ? 65536u : code_chunk_bytes(chunk, ARENA_CODE_CHUNK);
 }
 static uint32_t arena_chunks(unsigned which)
 {
-    return which == SGX535_FRAME_PDS ? ARENA_PDS_CHUNKS : ARENA_CHUNKS;
+    return which == SGX_FRAME_PDS ? ARENA_PDS_CHUNKS : ARENA_CHUNKS;
 }
 
 void poulsback_frame_put(const struct poulsback_frame_bo *bo, uint64_t offset, const void *data,
@@ -55,7 +55,7 @@ static bool group_is(const struct group *g, const struct poulsback_frame_shape *
             !memcmp(g->shape.colour, s->colour, sizeof(s->colour)));
 }
 
-static void state_bo_free(struct poulsback_frame_writer *w, enum sgx535_frame_memory memory,
+static void state_bo_free(struct poulsback_frame_writer *w, enum sgx_frame_memory memory,
                           struct poulsback_frame_bo *bo)
 {
     if (bo_class[memory] == POULSBACK_BO_CLASS_CODE)
@@ -68,7 +68,7 @@ static void state_free(struct poulsback_frame_writer *w, struct state *fs)
         return;
     for (uint32_t i = 0; i < fs->group_count; i++)
         free(fs->groups[i]);
-    for (unsigned i = 0; i < SGX535_FRAME_MEMORIES; i++)
+    for (unsigned i = 0; i < SGX_FRAME_MEMORIES; i++)
         if (fs->bo[i].handle)
             state_bo_free(w, i, &fs->bo[i]);
     for (unsigned i = 0; i < ARENAS; i++) {
@@ -98,8 +98,7 @@ static bool state_evict(struct poulsback_frame_writer *w, const struct state *ke
 /* A BO of MEMORY for state KEEP: a CODE one first evicts other states while the states' CODE
  * would pass STATE_CODE_BYTES. */
 static int state_alloc(struct poulsback_frame_writer *w, const struct state *keep,
-                       enum sgx535_frame_memory memory, uint64_t bytes,
-                       struct poulsback_frame_bo *bo)
+                       enum sgx_frame_memory memory, uint64_t bytes, struct poulsback_frame_bo *bo)
 {
     const bool code = bo_class[memory] == POULSBACK_BO_CLASS_CODE;
     while (code && w->state_code + bytes > STATE_CODE_BYTES && state_evict(w, keep))
@@ -227,13 +226,13 @@ static int state_build(struct poulsback_frame_writer *w, struct state *fs, bool 
 {
     int ret = 0;
     w->state_builds++;
-    for (unsigned i = 0; !ret && i < SGX535_FRAME_MEMORIES; i++)
-        ret = state_alloc(w, fs, i, SGX535_FRAME_STATE_BYTES, &fs->bo[i]);
+    for (unsigned i = 0; !ret && i < SGX_FRAME_MEMORIES; i++)
+        ret = state_alloc(w, fs, i, SGX_FRAME_STATE_BYTES, &fs->bo[i]);
     if (!ret && !w->core->state(fs->bo, fs->width, fs->height, inputs, &fs->words))
         ret = POULSBACK_REFUSED(-EOPNOTSUPP);
     fs->built = !ret;
     if (ret) {
-        for (unsigned i = 0; i < SGX535_FRAME_MEMORIES; i++)
+        for (unsigned i = 0; i < SGX_FRAME_MEMORIES; i++)
             if (fs->bo[i].handle)
                 state_bo_free(w, i, &fs->bo[i]);
         memset(fs->bo, 0, sizeof(fs->bo));
@@ -242,7 +241,7 @@ static int state_build(struct poulsback_frame_writer *w, struct state *fs, bool 
 }
 
 static int arena_place(struct poulsback_frame_writer *w, struct state *fs, unsigned which,
-                       uint32_t bytes, uint32_t alignment, struct sgx535_frame_place *place)
+                       uint32_t bytes, uint32_t alignment, struct sgx_frame_place *place)
 {
     struct arena *a = &fs->arena[which];
     uint32_t at = align(a->used, alignment);
@@ -262,16 +261,16 @@ static int arena_place(struct poulsback_frame_writer *w, struct state *fs, unsig
         a->current = next;
         at = 0;
     }
-    *place = (struct sgx535_frame_place){&a->bo[a->current], at};
+    *place = (struct sgx_frame_place){&a->bo[a->current], at};
     a->used = at + bytes;
     return 0;
 }
 /* The state of G's draws, placed in FS's arenas. */
 static int kind_build(struct poulsback_frame_writer *w, struct state *fs, struct group *g)
 {
-    struct sgx535_frame_place at[SGX535_FRAME_PARTS] = {{0}};
-    for (unsigned i = 0; i < SGX535_FRAME_PARTS; i++) {
-        enum sgx535_frame_memory memory;
+    struct sgx_frame_place at[SGX_FRAME_PARTS] = {{0}};
+    for (unsigned i = 0; i < SGX_FRAME_PARTS; i++) {
+        enum sgx_frame_memory memory;
         uint32_t bytes, alignment;
         if (!sgx_frame_part(w->core, i, g->inputs, g->inputs != fs->words.colours, &memory, &bytes,
                             &alignment))
@@ -559,8 +558,8 @@ static int draw_cpu(struct poulsback_frame_writer *w, const struct poulsback_fra
     w->vertex_bytes += bytes;
     /* a polygon offset's object draws nothing, and its words are no tests */
     const bool tests = !in->isp_groups || !sgx545_isp_is_offset(in->isp[0]);
-    use_draw(w, tests && sgx535_isp_uses_zs(in->isp, in->isp_groups),
-             tests && sgx535_isp_writes_zs(in->isp, in->isp_groups), in->cover);
+    use_draw(w, tests && sgx_isp_uses_zs(in->isp, in->isp_groups),
+             tests && sgx_isp_writes_zs(in->isp, in->isp_groups), in->cover);
     return 0;
 }
 int poulsback_frame_draw(struct poulsback_frame_writer *w, const struct poulsback_frame_shape *s,
@@ -639,16 +638,16 @@ static bool target_background(const struct sgx_frame_core *core,
                               uint32_t height, uint32_t texture_width,
                               struct poulsback_frame_background *out)
 {
-    static const uint8_t texel[] = {SGX535_TEXEL_B8G8R8A8_UNORM,
-                                    SGX535_TEXEL_B5G6R5_UNORM,
-                                    SGX535_TEXEL_B5G5R5A1_UNORM,
-                                    SGX535_TEXEL_B4G4R4A4_UNORM,
-                                    SGX535_TEXEL_U8,
-                                    SGX535_TEXEL_U8,
-                                    SGX535_TEXEL_U8U8},
+    static const uint8_t texel[] = {SGX_TEXEL_B8G8R8A8_UNORM,
+                                    SGX_TEXEL_B5G6R5_UNORM,
+                                    SGX_TEXEL_B5G5R5A1_UNORM,
+                                    SGX_TEXEL_B4G4R4A4_UNORM,
+                                    SGX_TEXEL_U8,
+                                    SGX_TEXEL_U8,
+                                    SGX_TEXEL_U8U8},
                          bytes[] = {4, 2, 2, 2, 1, 1, 2};
-    static const struct sgx535_texture_sampler nearest = {
-        .wrap = {SGX535_WRAP_CLAMP_TO_EDGE, SGX535_WRAP_CLAMP_TO_EDGE}};
+    static const struct sgx_texture_sampler nearest = {
+        .wrap = {SGX_WRAP_CLAMP_TO_EDGE, SGX_WRAP_CLAMP_TO_EDGE}};
     uint32_t w = texture_width, h = height, left = 0;
     *out = (struct poulsback_frame_background){.sampled = true};
     if (!target->twiddled && target->format == POULSBACK_FRAME_TARGET_B8G8R8A8) {
@@ -662,7 +661,7 @@ static bool target_background(const struct sgx_frame_core *core,
         core->background_rows(target->gpu_va - left * 4u, w, h, &out->texture);
     } else {
         const uint32_t b = bytes[target->format];
-        struct sgx535_texture_layout layout;
+        struct sgx_texture_layout layout;
         w = target->twiddled && target->level_width ? target->level_width : width;
         h = target->twiddled && target->level_height ? target->level_height : height;
         if (!target->twiddled && ((w + 31u) & ~31u) * b != target->stride) {
@@ -671,12 +670,12 @@ static bool target_background(const struct sgx_frame_core *core,
                 return false;
         }
         if ((target->twiddled && w != h) ||
-            core->texture_layout(&layout, SGX535_TEXTURE_2D, texel[target->format], w, h, 1, 0,
-                                 !target->twiddled) != SGX535_TEXTURE_OK ||
+            core->texture_layout(&layout, SGX_TEXTURE_2D, texel[target->format], w, h, 1, 0,
+                                 !target->twiddled) != SGX_TEXTURE_OK ||
             layout.level_pitch[0] != (target->twiddled ? 0u : target->stride) ||
             (b == 1u && !layout.chan_replicate) ||
-            core->texture_words(&layout, &nearest, &(struct sgx535_texture_view){0},
-                                (uint32_t)target->gpu_va, &out->texture) != SGX535_TEXTURE_OK)
+            core->texture_words(&layout, &nearest, &(struct sgx_texture_view){0},
+                                (uint32_t)target->gpu_va, &out->texture) != SGX_TEXTURE_OK)
             return false;
     }
     out->uv[0] = (float)left / (float)w;
@@ -747,7 +746,7 @@ static int continuation(struct poulsback_frame_job *job, struct poulsback_frame_
     const uint32_t pds_at = background_pds_at(w) + BACKGROUND_PDS_SECOND;
     struct poulsback_frame_background b;
     if (w->load_object) {
-        job->continuation = object_bo | SGX535_FRAME_BACKGROUND_TAG;
+        job->continuation = object_bo | SGX_FRAME_BACKGROUND_TAG;
         return 0;
     }
     if (!w->cont_object ||
@@ -758,7 +757,7 @@ static int continuation(struct poulsback_frame_job *job, struct poulsback_frame_
         return 0;
     job->bos[job->bo_count++] = (struct poulsback_submit_bo){w->cont_code->handle, 0};
     job->bos[job->bo_count++] = (struct poulsback_submit_bo){w->cont_object->handle, 0};
-    job->continuation = job->bo_count | SGX535_FRAME_BACKGROUND_TAG;
+    job->continuation = job->bo_count | SGX_FRAME_BACKGROUND_TAG;
     return 0;
 }
 
@@ -899,13 +898,13 @@ static bool region_vertices(struct poulsback_frame_writer *w, uint32_t width, ui
  * WIDTH x HEIGHT whose region starts at pixel (X0, Y0), a whole tile. The raster's DPM
  * deallocation frees a macrotile's parameter pages as the ISP renders it, and on the GMA 500 a
  * box that missed a macrotile left its pages allocated. So the box starts no later than the last
- * tile before the macrotile split on each axis (sgx535_engine121_macrotile_tiles) and reaches every
+ * tile before the macrotile split on each axis (sgx_engine_macrotile_tiles) and reaches every
  * macrotile; the last holds its far corner. */
 static void region_first_tile(uint32_t width, uint32_t height, uint32_t x0, uint32_t y0,
                               uint32_t *x, uint32_t *y)
 {
-    const uint32_t mx = sgx535_engine121_macrotile_tiles((width + 15u) / 16u);
-    const uint32_t my = sgx535_engine121_macrotile_tiles((height + 15u) / 16u);
+    const uint32_t mx = sgx_engine_macrotile_tiles((width + 15u) / 16u);
+    const uint32_t my = sgx_engine_macrotile_tiles((height + 15u) / 16u);
     *x = x0 / 16u < mx ? x0 / 16u : mx - 1u;
     *y = y0 / 16u < my ? y0 / 16u : my - 1u;
 }
@@ -967,8 +966,7 @@ static int region_frame(struct poulsback_frame_writer *w,
 /* Writes the end of the tiles of DESC's job, whose program goes into CODE of the job's list, its
  * registers, and what the kernel is told of DESC. */
 static int job_words(struct poulsback_frame_writer *w, const struct state *fs,
-                     const struct poulsback_frame_desc *desc,
-                     const struct sgx535_frame_places *places,
+                     const struct poulsback_frame_desc *desc, const struct sgx_frame_places *places,
                      const struct poulsback_frame_bo *code, struct poulsback_frame_job *job)
 {
     if (!w->core->tile_end(&fs->words, desc, &w->pds, places->event_at, code) ||
@@ -1073,7 +1071,7 @@ int poulsback_frame_end(struct poulsback_frame_writer *w,
     objects = 0;
     for (uint32_t i = 0; i < w->draw_count; i++) {
         const struct draw *d = &w->draws[i];
-        const struct sgx535_frame_kind *kind = &d->g->kind;
+        const struct sgx_frame_kind *kind = &d->g->kind;
         if (!d->kept || d->kept == AFTER_POINTS) {
             if (d->kept) {
                 memcpy(ta + ta_bytes, fs->words.after_points, 4u * w->core->after_points_words);
@@ -1091,7 +1089,7 @@ int poulsback_frame_end(struct poulsback_frame_writer *w,
             ta_bytes += 4u * d->tail_words;
         } else {
             const uint32_t pds_at = VERTEX_PDS_DRAW * objects++;
-            uint32_t program[SGX535_FRAME_VERTEX_PDS_WORDS], list[SGX_FRAME_CPU_LIST_WORDS];
+            uint32_t program[SGX_FRAME_VERTEX_PDS_WORDS], list[SGX_FRAME_CPU_LIST_WORDS];
             w->core->cpu_draw(&fs->words, kind, d->count, w->vertices.gpu_va + d->offset,
                               w->indices.gpu_va, w->pds.gpu_va + pds_at, program, list);
             memcpy(w->pds.map + pds_at, program, sizeof(program));
@@ -1108,7 +1106,7 @@ int poulsback_frame_end(struct poulsback_frame_writer *w,
     job->stream_bytes = w->vertex_bytes;
     job->bos[n++] = (struct poulsback_submit_bo){w->pds.handle, 0};
     job->bos[n++] = (struct poulsback_submit_bo){w->vertices.handle, 0};
-    for (unsigned i = 0; i < SGX535_FRAME_MEMORIES; i++)
+    for (unsigned i = 0; i < SGX_FRAME_MEMORIES; i++)
         job->bos[n++] = (struct poulsback_submit_bo){fs->bo[i].handle, 0};
     job->bos[n++] = (struct poulsback_submit_bo){w->indices.handle, 0};
     for (unsigned i = 0; i < ARENAS; i++)
@@ -1170,7 +1168,7 @@ int poulsback_frame_end(struct poulsback_frame_writer *w,
                .scratch_bo = n,
                .stencil_at = depth->stencil_at,
                .scratch_stencil_at = chain ? (uint32_t)chain_bytes(chain, false) : 0u}};
-    const struct sgx535_frame_places places = {
+    const struct sgx_frame_places places = {
         .pds = 1u + JOB_SLOT_PDS, .stream_at = ta_at, .event_at = event_at, .object = object_bo};
     ret = job_words(w, fs, &desc, &places, background_code, job);
     if (ret)
@@ -1262,12 +1260,12 @@ int poulsback_frame_end_copy(struct poulsback_frame_writer *w, const struct poul
                                                          .left = left},
                                               .zs = {.pitch = align(width, 32)}};
     job->bos[n++] = (struct poulsback_submit_bo){w->pds.handle, 0};
-    job->bos[n++] = (struct poulsback_submit_bo){fs->bo[SGX535_FRAME_FRAGMENT_CODE].handle, 0};
+    job->bos[n++] = (struct poulsback_submit_bo){fs->bo[SGX_FRAME_FRAGMENT_CODE].handle, 0};
     if (fs->words.no_constants) /* the background runs this program of the state's */
-        job->bos[n++] = (struct poulsback_submit_bo){fs->bo[SGX535_FRAME_PDS].handle, 0};
+        job->bos[n++] = (struct poulsback_submit_bo){fs->bo[SGX_FRAME_PDS].handle, 0};
     job->bos[n++] = (struct poulsback_submit_bo){w->background_code.handle, 0};
     job->bos[n++] = (struct poulsback_submit_bo){w->background_object.handle, 0};
-    const struct sgx535_frame_places places = {
+    const struct sgx_frame_places places = {
         .pds = 1u + JOB_SLOT_PDS, .event_at = COPY_EVENT, .object = n};
     ret = job_words(w, fs, &desc, &places, &w->background_code, job);
     if (ret)

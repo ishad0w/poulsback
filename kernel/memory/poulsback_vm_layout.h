@@ -75,19 +75,19 @@ enum poulsback_vm_status {
  * the address space. The profile names it (struct poulsback_gpu). */
 struct poulsback_vm_layout {
 	struct poulsback_vm_range {
-		sgx535_u64 start, end;
+		poulsback_u64 start, end;
 	} depth, images;
-	sgx535_u64 end;
+	poulsback_u64 end;
 };
 extern const struct poulsback_vm_layout poulsback_vm_sgx535, poulsback_vm_sgx545;
 
 /* [start, end) of a class's range on this core. */
 enum poulsback_vm_status poulsback_vm_core_range(const struct poulsback_vm_layout *core,
-						 sgx535_u32 vm_class, sgx535_u64 *start,
-						 sgx535_u64 *end);
+						 poulsback_u32 vm_class, poulsback_u64 *start,
+						 poulsback_u64 *end);
 /* The same with a 2D core. The other classes than DEPTH and 2D lie there on every core. */
-enum poulsback_vm_status poulsback_vm_class_range(sgx535_u32 vm_class, sgx535_u64 *start,
-						  sgx535_u64 *end);
+enum poulsback_vm_status poulsback_vm_class_range(poulsback_u32 vm_class, poulsback_u64 *start,
+						  poulsback_u64 *end);
 
 /* Our own limit (the ZLS constraint is the 256 MiB window), which holds the largest draw-mask
  * scratch: 2048 x 2048 pixels at 5 bytes (F32Z, then stencil). */
@@ -95,38 +95,39 @@ enum poulsback_vm_status poulsback_vm_class_range(sgx535_u32 vm_class, sgx535_u6
 
 /* Rounds a BO's size to pages, within the class limit, and gives the alignment that keeps a code BO
  * inside one 512 KiB bank. */
-enum poulsback_vm_status poulsback_vm_check_bo(sgx535_u32 vm_class, sgx535_u64 size,
-					       sgx535_u64 *rounded, sgx535_u64 *alignment);
+enum poulsback_vm_status poulsback_vm_check_bo(poulsback_u32 vm_class, poulsback_u64 size,
+					       poulsback_u64 *rounded, poulsback_u64 *alignment);
 
 /* SCANOUT BOs: GENERAL or 2D class (the 2D core reaches only the 2D range). */
 #define POULSBACK_VM_SCANOUT_MAX_BYTES (16U << 20)
-int poulsback_vm_scanout_ok(sgx535_u32 vm_class, sgx535_u64 size);
+int poulsback_vm_scanout_ok(poulsback_u32 vm_class, poulsback_u64 size);
 
 /* One LINEAR 32 bpp plane of a framebuffer over a SCANOUT BO of bo_size
  * bytes: nonzero size, pitch a multiple of 64 holding a row, all rows inside. */
-int poulsback_vm_scanout_view_ok(sgx535_u32 width, sgx535_u32 height, sgx535_u32 pitch,
-				 sgx535_u64 bo_size);
+int poulsback_vm_scanout_view_ok(poulsback_u32 width, poulsback_u32 height, poulsback_u32 pitch,
+				 poulsback_u64 bo_size);
 
 /* Whether [va, va + size) lies in the class range (and, for code, one bank). DEPTH and 2D are the
  * ranges with a 2D core: only the check of a 2D job may ask for them. */
-int poulsback_vm_span_ok(sgx535_u32 vm_class, sgx535_u64 va, sgx535_u64 size);
+int poulsback_vm_span_ok(poulsback_u32 vm_class, poulsback_u64 va, poulsback_u64 size);
 
 /* The flags of every page we allocate for SGX, MSVDX or a display plane to reach: page-table words
  * and base registers hold 32 bits, and a 64-bit kernel keeps only this zone below 4 GiB. */
 #define POULSBACK_VM_GFP (GFP_KERNEL | __GFP_DMA32)
 
 /* PTE for a page at phys with BITS: SNOOPED for write-back CPU pages, READ_ONLY for shader code. */
-enum poulsback_vm_status poulsback_vm_pte(sgx535_u64 phys, sgx535_u32 bits, sgx535_u32 *word);
+enum poulsback_vm_status poulsback_vm_pte(poulsback_u64 phys, poulsback_u32 bits,
+					  poulsback_u32 *word);
 
-enum poulsback_vm_status poulsback_vm_pde(sgx535_u64 phys, sgx535_u32 *word);
+enum poulsback_vm_status poulsback_vm_pde(poulsback_u64 phys, poulsback_u32 *word);
 
-static inline sgx535_u32 poulsback_vm_pde_index(sgx535_u64 va)
+static inline poulsback_u32 poulsback_vm_pde_index(poulsback_u64 va)
 {
-	return (sgx535_u32)(va >> 22) & 1023U;
+	return (poulsback_u32)(va >> 22) & 1023U;
 }
 
-static inline sgx535_u32 poulsback_vm_pte_index(sgx535_u64 va)
+static inline poulsback_u32 poulsback_vm_pte_index(poulsback_u64 va)
 {
-	return (sgx535_u32)(va >> 12) & 1023U;
+	return (poulsback_u32)(va >> 12) & 1023U;
 }
 #endif

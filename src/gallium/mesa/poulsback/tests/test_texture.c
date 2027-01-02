@@ -160,7 +160,7 @@ static void creation_hints(void)
                                     targets[target] == PIPE_TEXTURE_3D ? n[2] : 1, n[3]);
                         t.bind = binds[binding];
                         t.usage = staging ? PIPE_USAGE_STAGING : PIPE_USAGE_DEFAULT;
-                        struct sgx535_texture_layout layout, got_layout;
+                        struct sgx_texture_layout layout, got_layout;
                         struct poulsback_ws_layout image, got_image;
                         struct poulsback_depth_capture_description depth, got_depth;
                         const bool has_layout = poulsback_texture_layout(core, &t, &layout),
@@ -185,7 +185,7 @@ static void creation_hints(void)
             continue;
         struct pipe_resource t =
             sampled(PIPE_FORMAT_R32G32B32A32_FLOAT, PIPE_TEXTURE_2D, 32, 32, 1, 0);
-        struct sgx535_texture_layout layout;
+        struct sgx_texture_layout layout;
         struct poulsback_ws_layout image;
         struct poulsback_depth_capture_description depth;
         t.flags = flag | PIPE_RESOURCE_FLAG_MAP_UNSYNCHRONIZED;
@@ -209,7 +209,7 @@ static void staging_float_hint(void)
             sampled(PIPE_FORMAT_R32G32B32A32_FLOAT, PIPE_TEXTURE_2D, width, height, 1, 0);
         t.flags = PIPE_RESOURCE_FLAG_MAP_UNSYNCHRONIZED;
         t.usage = PIPE_USAGE_STAGING;
-        struct sgx535_texture_layout layout;
+        struct sgx_texture_layout layout;
         CHECK(poulsback_texture_layout(core, &t, &layout) && layout.planes == 4);
         uint8_t *native = malloc(layout.size), *expected = malloc(layout.size);
         uint32_t *linear = malloc((size_t)width * height * 16u);
@@ -222,7 +222,7 @@ static void staging_float_hint(void)
                     uint32_t value = 0x3e000000u + (c << 23) + y * width + x;
                     linear[(y * width + x) * 4 + c] = value;
                     unsigned at = y * layout.level_pitch[0] + x * 4u;
-                    if (layout.type != SGX535_TEXTYPE_STRIDE) {
+                    if (layout.type != SGX_TEXTYPE_STRIDE) {
                         at = 0;
                         for (unsigned bit = 0; (1u << bit) < width; bit++)
                             at |= ((y >> bit) & 1u) << (2u * bit + 2u) | ((x >> bit) & 1u)
@@ -262,18 +262,17 @@ static struct pipe_box box(int x, int y, int z, int w, int h, int d)
 #define BOX(x, y, z, w, h, d) (&(struct pipe_box){(x), (w), (y), (h), (z), (d)})
 
 /* A level's whole box. */
-static struct pipe_box level_box(const struct sgx535_texture_layout *l, unsigned level)
+static struct pipe_box level_box(const struct sgx_texture_layout *l, unsigned level)
 {
     const uint32_t w = l->logical_width >> level ? l->logical_width >> level : 1,
                    h = l->logical_height >> level ? l->logical_height >> level : 1,
-                   d = l->target == SGX535_TEXTURE_3D ? (l->depth >> level ? l->depth >> level : 1)
-                                                      : l->faces;
+                   d = l->target == SGX_TEXTURE_3D ? (l->depth >> level ? l->depth >> level : 1)
+                                                   : l->faces;
     return box(0, 0, 0, (int)w, (int)h, (int)d);
 }
 
 /* Reads LEVEL's whole box into a new linear buffer. */
-static uint8_t *read_level(const struct sgx535_texture_layout *l, const void *storage,
-                           unsigned level)
+static uint8_t *read_level(const struct sgx_texture_layout *l, const void *storage, unsigned level)
 {
     const struct pipe_box whole = level_box(l, level);
     unsigned stride;
@@ -341,11 +340,11 @@ static void depth_templates(void)
 
 static void layouts(void)
 {
-    struct sgx535_texture_layout l;
+    struct sgx_texture_layout l;
     uint32_t storage_bytes;
     struct pipe_resource t = texture(PIPE_TEXTURE_2D, 64, 64, 1, 6);
-    CHECK(poulsback_texture_layout(core, &t, &l) && l.levels == 7 && l.type == SGX535_TEXTYPE_2D &&
-          l.target == SGX535_TEXTURE_2D);
+    CHECK(poulsback_texture_layout(core, &t, &l) && l.levels == 7 && l.type == SGX_TEXTYPE_2D &&
+          l.target == SGX_TEXTURE_2D);
     CHECK(poulsback_texture_storage_bytes(&l, &storage_bytes) && storage_bytes >= l.size &&
           storage_bytes - 128u < l.size && !(storage_bytes & 127u));
     /* a 2D texture of one level is a stride image; other uses, formats and
@@ -365,19 +364,18 @@ static void layouts(void)
     CHECK(!poulsback_texture_layout(core, &t, &l));
     /* NPOT: stride levels; cube: six faces, of one level too; 3D */
     t = texture(PIPE_TEXTURE_2D, 30, 20, 1, 4);
-    CHECK(poulsback_texture_layout(core, &t, &l) && l.type == SGX535_TEXTYPE_STRIDE &&
-          l.levels > 1);
+    CHECK(poulsback_texture_layout(core, &t, &l) && l.type == SGX_TEXTYPE_STRIDE && l.levels > 1);
     t = texture(PIPE_TEXTURE_CUBE, 32, 32, 1, 0);
     CHECK(poulsback_texture_layout(core, &t, &l) && l.faces == 6 && l.levels == 1 &&
-          l.type == SGX535_TEXTYPE_CEM);
+          l.type == SGX_TEXTYPE_CEM);
     t = texture(PIPE_TEXTURE_3D, 16, 16, 16, 4);
-    CHECK(poulsback_texture_layout(core, &t, &l) && l.type == SGX535_TEXTYPE_3D && l.levels == 5);
+    CHECK(poulsback_texture_layout(core, &t, &l) && l.type == SGX_TEXTYPE_3D && l.levels == 5);
     t = texture(PIPE_TEXTURE_CUBE, 32, 16, 1, 0);
     CHECK(!poulsback_texture_layout(core, &t, &l));
     /* a cube of a side not a power of two is the stored cube of the next power of two, whose
      * sides are not its own */
     t = texture(PIPE_TEXTURE_CUBE, 15, 15, 1, 0);
-    CHECK(poulsback_texture_layout(core, &t, &l) && l.type == SGX535_TEXTYPE_CEM && l.levels == 1 &&
+    CHECK(poulsback_texture_layout(core, &t, &l) && l.type == SGX_TEXTYPE_CEM && l.levels == 1 &&
           l.width == 16 && l.logical_width == 15 && l.logical_height == 15 && l.face_bytes == 1024);
     t = texture(PIPE_TEXTURE_CUBE, 50, 50, 1, 5);
     CHECK(poulsback_texture_layout(core, &t, &l) && l.levels == 7 && l.height == 64 &&
@@ -390,12 +388,12 @@ static void layouts(void)
      * when NPOT), U8 for L8, A8 and I8, U88 for LA8; the packed 16-bit
      * forms are not stored (st keeps them as RGBA8, which renders) */
     t = sampled(PIPE_FORMAT_L8_UNORM, PIPE_TEXTURE_2D, 64, 64, 1, 0);
-    CHECK(poulsback_texture_layout(core, &t, &l) && l.type == SGX535_TEXTYPE_2D && l.levels == 1 &&
-          l.format == SGX535_TEXEL_U8 && l.element_bytes == 1 && l.chan_replicate &&
+    CHECK(poulsback_texture_layout(core, &t, &l) && l.type == SGX_TEXTYPE_2D && l.levels == 1 &&
+          l.format == SGX_TEXEL_U8 && l.element_bytes == 1 && l.chan_replicate &&
           poulsback_texture_filters(&l));
     t = sampled(PIPE_FORMAT_L8A8_UNORM, PIPE_TEXTURE_2D, 30, 20, 1, 0);
-    CHECK(poulsback_texture_layout(core, &t, &l) && l.type == SGX535_TEXTYPE_STRIDE &&
-          l.hw_format == SGX535_TEXFORMAT_U88 && poulsback_texture_filters(&l));
+    CHECK(poulsback_texture_layout(core, &t, &l) && l.type == SGX_TEXTYPE_STRIDE &&
+          l.hw_format == SGX_TEXFORMAT_U88 && poulsback_texture_filters(&l));
     /* GL's RED and RG render targets (texture_rg): one level is a stride level (the PBE writes
      * MONO8/MONO16 to stride rows only), st's renderbuffers (a RENDER_TARGET bind alone)
      * included; a chain stays twiddled, render target or not, so its levels sample trilinearly
@@ -403,15 +401,14 @@ static void layouts(void)
     for (unsigned k = 0; k < 2; k++) {
         const enum pipe_format f = k ? PIPE_FORMAT_R8G8_UNORM : PIPE_FORMAT_R8_UNORM;
         t = sampled(f, PIPE_TEXTURE_2D, 64, 64, 1, 6);
-        CHECK(poulsback_texture_layout(core, &t, &l) && l.type == SGX535_TEXTYPE_2D);
+        CHECK(poulsback_texture_layout(core, &t, &l) && l.type == SGX_TEXTYPE_2D);
         t.bind |= PIPE_BIND_RENDER_TARGET;
-        CHECK(poulsback_texture_layout(core, &t, &l) && l.type == SGX535_TEXTYPE_2D &&
-              l.levels == 7);
+        CHECK(poulsback_texture_layout(core, &t, &l) && l.type == SGX_TEXTYPE_2D && l.levels == 7);
         t.last_level = 0;
-        CHECK(poulsback_texture_layout(core, &t, &l) && l.type == SGX535_TEXTYPE_STRIDE &&
+        CHECK(poulsback_texture_layout(core, &t, &l) && l.type == SGX_TEXTYPE_STRIDE &&
               l.levels == 1 && l.level_pitch[0] >= 64u * (k + 1u));
         t.bind = PIPE_BIND_RENDER_TARGET, t.last_level = 0, t.width0 = 33;
-        CHECK(poulsback_texture_layout(core, &t, &l) && l.type == SGX535_TEXTYPE_STRIDE &&
+        CHECK(poulsback_texture_layout(core, &t, &l) && l.type == SGX_TEXTYPE_STRIDE &&
               l.levels == 1 && l.level_pitch[0] >= 33u * (k + 1u));
         t.target = PIPE_TEXTURE_CUBE, t.array_size = 6;
         CHECK(!poulsback_texture_layout(core, &t, &l));
@@ -419,39 +416,38 @@ static void layouts(void)
     /* the 16-bit forms: twiddled when sampled alone, a stride layout as a
      * render target of one level (any size), filtered channel by channel */
     t = sampled(PIPE_FORMAT_B5G6R5_UNORM, PIPE_TEXTURE_2D, 32, 32, 1, 0);
-    CHECK(poulsback_texture_layout(core, &t, &l) && l.type == SGX535_TEXTYPE_2D &&
-          l.hw_format == SGX535_TEXFORMAT_R5G6B5 && poulsback_texture_filters(&l));
+    CHECK(poulsback_texture_layout(core, &t, &l) && l.type == SGX_TEXTYPE_2D &&
+          l.hw_format == SGX_TEXFORMAT_R5G6B5 && poulsback_texture_filters(&l));
     t.bind |= PIPE_BIND_RENDER_TARGET, t.width0 = 50, t.height0 = 30;
-    CHECK(poulsback_texture_layout(core, &t, &l) && l.type == SGX535_TEXTYPE_STRIDE &&
+    CHECK(poulsback_texture_layout(core, &t, &l) && l.type == SGX_TEXTYPE_STRIDE &&
           l.level_pitch[0] == 64u * 2u && l.element_bytes == 2);
     t = sampled(PIPE_FORMAT_L8A8_UNORM, PIPE_TEXTURE_CUBE, 16, 16, 1, 4);
     CHECK(poulsback_texture_layout(core, &t, &l) && l.faces == 6 &&
-          l.hw_format == SGX535_TEXFORMAT_U88 && l.element_bytes == 2 && l.chan_replicate);
+          l.hw_format == SGX_TEXFORMAT_U88 && l.element_bytes == 2 && l.chan_replicate);
     t = sampled(PIPE_FORMAT_A8_UNORM, PIPE_TEXTURE_3D, 8, 8, 8, 3);
-    CHECK(poulsback_texture_layout(core, &t, &l) && l.type == SGX535_TEXTYPE_3D &&
-          l.format == SGX535_TEXEL_U8);
+    CHECK(poulsback_texture_layout(core, &t, &l) && l.type == SGX_TEXTYPE_3D &&
+          l.format == SGX_TEXEL_U8);
     /* sRGB: the UNORM twin, in a layout even of one 2D level (no image) */
     t = sampled(PIPE_FORMAT_B8G8R8A8_SRGB, PIPE_TEXTURE_2D, 32, 32, 1, 0);
-    CHECK(poulsback_texture_layout(core, &t, &l) && l.format == SGX535_TEXEL_B8G8R8A8_UNORM &&
-          l.type == SGX535_TEXTYPE_2D);
+    CHECK(poulsback_texture_layout(core, &t, &l) && l.format == SGX_TEXEL_B8G8R8A8_UNORM &&
+          l.type == SGX_TEXTYPE_2D);
     /* DXT: 4x4 blocks, twiddled; no stride layout takes them (NPOT: their
      * levels decoded, below), nor a render target; the filter leaves their
      * levels to Mesa */
     t = sampled(PIPE_FORMAT_DXT1_RGB, PIPE_TEXTURE_2D, 32, 32, 1, 5);
     CHECK(poulsback_texture_layout(core, &t, &l) && l.hw_format == SGX535_TEXFORMAT_DXT1 &&
-          l.type == SGX535_TEXTYPE_2D && l.block == 4 && l.element_bytes == 8 &&
+          l.type == SGX_TEXTYPE_2D && l.block == 4 && l.element_bytes == 8 &&
           !poulsback_texture_filters(&l));
     t = sampled(PIPE_FORMAT_DXT5_RGBA, PIPE_TEXTURE_CUBE, 16, 16, 1, 0);
     CHECK(poulsback_texture_layout(core, &t, &l) && l.hw_format == SGX535_TEXFORMAT_DXT5 &&
           l.faces == 6);
     t.last_level = 4;
     CHECK(poulsback_texture_layout(core, &t, &l) && l.levels == 5 && l.face_bytes == 368 &&
-          l.size == 2240 && sgx535_texture_offset(&l, 0, 5, 4) == 2192);
+          l.size == 2240 && sgx_texture_offset(&l, 0, 5, 4) == 2192);
     t = sampled(PIPE_FORMAT_DXT3_RGBA, PIPE_TEXTURE_2D, 48, 32, 1, 0);
-    CHECK(poulsback_texture_layout(core, &t, &l) && l.type == SGX535_TEXTYPE_STRIDE &&
-          l.hw_format == SGX535_TEXFORMAT_B8G8R8A8 && l.block == 1 &&
-          l.encoded == SGX535_TEXEL_DXT3 && l.encoded_block_bytes == 16 &&
-          !poulsback_texture_filters(&l));
+    CHECK(poulsback_texture_layout(core, &t, &l) && l.type == SGX_TEXTYPE_STRIDE &&
+          l.hw_format == SGX_TEXFORMAT_B8G8R8A8 && l.block == 1 && l.encoded == SGX_TEXEL_DXT3 &&
+          l.encoded_block_bytes == 16 && !poulsback_texture_filters(&l));
     t.bind |= PIPE_BIND_RENDER_TARGET;
     CHECK(!poulsback_texture_layout(core, &t, &l));
     /* a chain's levels each their own rows (a cube's: encoded_cube) */
@@ -465,16 +461,16 @@ static void layouts(void)
     /* float: two F1616 or four F32 planes of 4-byte elements */
     t = sampled(PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_TEXTURE_2D, 32, 32, 1, 5);
     CHECK(poulsback_texture_layout(core, &t, &l) && l.planes == 2 && l.element_bytes == 4 &&
-          l.hw_format == SGX535_TEXFORMAT_F1616 && !poulsback_texture_filters(&l));
+          l.hw_format == SGX_TEXFORMAT_F1616 && !poulsback_texture_filters(&l));
     t = sampled(PIPE_FORMAT_R32G32B32A32_FLOAT, PIPE_TEXTURE_CUBE, 16, 16, 1, 0);
     CHECK(poulsback_texture_layout(core, &t, &l) && l.planes == 4 && l.faces == 6);
-    CHECK(poulsback_texture_texel(PIPE_FORMAT_I8_UNORM) == SGX535_TEXEL_U8 &&
-          poulsback_texture_texel(PIPE_FORMAT_B4G4R4A4_UNORM) == SGX535_TEXEL_B4G4R4A4_UNORM &&
-          poulsback_texture_texel(PIPE_FORMAT_B5G5R5A1_UNORM) == SGX535_TEXEL_B5G5R5A1_UNORM &&
-          poulsback_texture_texel(PIPE_FORMAT_B5G5R5X1_UNORM) == SGX535_TEXEL_B5G5R5A1_UNORM &&
-          poulsback_texture_texel(PIPE_FORMAT_R8_UNORM) == SGX535_TEXEL_U8 &&
-          poulsback_texture_texel(PIPE_FORMAT_R8G8_UNORM) == SGX535_TEXEL_U8U8 &&
-          poulsback_texture_texel(PIPE_FORMAT_R16_UNORM) == SGX535_TEXEL_NONE);
+    CHECK(poulsback_texture_texel(PIPE_FORMAT_I8_UNORM) == SGX_TEXEL_U8 &&
+          poulsback_texture_texel(PIPE_FORMAT_B4G4R4A4_UNORM) == SGX_TEXEL_B4G4R4A4_UNORM &&
+          poulsback_texture_texel(PIPE_FORMAT_B5G5R5A1_UNORM) == SGX_TEXEL_B5G5R5A1_UNORM &&
+          poulsback_texture_texel(PIPE_FORMAT_B5G5R5X1_UNORM) == SGX_TEXEL_B5G5R5A1_UNORM &&
+          poulsback_texture_texel(PIPE_FORMAT_R8_UNORM) == SGX_TEXEL_U8 &&
+          poulsback_texture_texel(PIPE_FORMAT_R8G8_UNORM) == SGX_TEXEL_U8U8 &&
+          poulsback_texture_texel(PIPE_FORMAT_R16_UNORM) == SGX_TEXEL_NONE);
 }
 
 /* The SGX545 stores levels, faces, slices and blocks of any size as they are; only a render target
@@ -482,28 +478,28 @@ static void layouts(void)
 static void own_layouts(void)
 {
     struct pipe_resource t = texture(PIPE_TEXTURE_2D, 50, 30, 1, 5);
-    struct sgx535_texture_layout l;
-    CHECK(poulsback_texture_layout(core, &t, &l) && l.type == SGX535_TEXTYPE_2D && l.levels == 6 &&
+    struct sgx_texture_layout l;
+    CHECK(poulsback_texture_layout(core, &t, &l) && l.type == SGX_TEXTYPE_2D && l.levels == 6 &&
           l.tile == 16 && l.width == 50 && l.height == 30);
     t.last_level = 0;
     CHECK(!poulsback_texture_layout(core, &t, &l)); /* an image */
     t = texture(PIPE_TEXTURE_CUBE, 50, 50, 1, 5);
     CHECK(poulsback_texture_layout(core, &t, &l) && l.faces == 6 && l.levels == 6 && l.width == 50);
     t = texture(PIPE_TEXTURE_3D, 12, 10, 6, 0);
-    CHECK(poulsback_texture_layout(core, &t, &l) && l.type == SGX535_TEXTYPE_3D && l.width == 12 &&
+    CHECK(poulsback_texture_layout(core, &t, &l) && l.type == SGX_TEXTYPE_3D && l.width == 12 &&
           l.height == 10 && l.depth == 6);
     t = sampled(PIPE_FORMAT_DXT1_RGB, PIPE_TEXTURE_2D, 257, 277, 1, 8);
-    CHECK(poulsback_texture_layout(core, &t, &l) && l.type == SGX535_TEXTYPE_2D && l.block == 4 &&
+    CHECK(poulsback_texture_layout(core, &t, &l) && l.type == SGX_TEXTYPE_2D && l.block == 4 &&
           !l.encoded && l.levels == 9);
     t = sampled(PIPE_FORMAT_R8_UNORM, PIPE_TEXTURE_2D, 33, 20, 1, 0);
-    CHECK(poulsback_texture_layout(core, &t, &l) && l.type == SGX535_TEXTYPE_2D);
+    CHECK(poulsback_texture_layout(core, &t, &l) && l.type == SGX_TEXTYPE_2D);
     t.bind |= PIPE_BIND_RENDER_TARGET;
-    CHECK(poulsback_texture_layout(core, &t, &l) && l.type == SGX535_TEXTYPE_STRIDE);
+    CHECK(poulsback_texture_layout(core, &t, &l) && l.type == SGX_TEXTYPE_STRIDE);
 }
 
 static void boxes(void)
 {
-    struct sgx535_texture_layout l;
+    struct sgx_texture_layout l;
     struct pipe_resource t = texture(PIPE_TEXTURE_CUBE, 16, 16, 1, 4);
     CHECK(poulsback_texture_layout(core, &t, &l));
     CHECK(poulsback_texture_box_valid(&l, 0, BOX(0, 0, 0, 16, 16, 6)));
@@ -532,7 +528,7 @@ static void boxes(void)
  * as it was. */
 static void staging(void)
 {
-    struct sgx535_texture_layout l;
+    struct sgx_texture_layout l;
     struct pipe_resource t = texture(PIPE_TEXTURE_2D, 64, 32, 1, 5);
     const struct pipe_box area = box(3, 2, 0, 7, 5, 1);
     uint8_t *storage, *before, *rows, *copy;
@@ -654,7 +650,7 @@ static void packed_mipmap(enum pipe_format format, unsigned count, const uint8_t
                           const uint8_t bits[4])
 {
     struct pipe_resource t = sampled(format, PIPE_TEXTURE_2D, 8, 8, 1, 3);
-    struct sgx535_texture_layout l;
+    struct sgx_texture_layout l;
     uint8_t *storage, *above, *below;
     CHECK(poulsback_texture_layout(core, &t, &l) && l.element_bytes == 2);
     storage = malloc(l.size);
@@ -688,7 +684,7 @@ static void packed_mipmap(enum pipe_format format, unsigned count, const uint8_t
 static void mipmap(struct pipe_resource t, unsigned base, unsigned last, unsigned first_layer,
                    unsigned last_layer)
 {
-    struct sgx535_texture_layout l;
+    struct sgx_texture_layout l;
     uint8_t *storage, *before;
     const bool volume = t.target == PIPE_TEXTURE_3D;
     unsigned bytes;
@@ -753,7 +749,7 @@ static void own_rows(void)
                                                cases[i].height, 1, cases[i].last);
         const unsigned level = cases[i].last ? 1u : 0u, bytes = cases[i].bytes;
         const struct pipe_box area = box(4, 4, 0, 13, 5, 1);
-        struct sgx535_texture_layout l;
+        struct sgx_texture_layout l;
         unsigned stride = 0;
         uint8_t source[13 * 5 * 4];
         CHECK(poulsback_texture_layout(core, &t, &l));
@@ -783,7 +779,7 @@ static void own_rows(void)
 static void padded_cube(void)
 {
     struct pipe_resource t = texture(PIPE_TEXTURE_CUBE, 50, 50, 1, 5);
-    struct sgx535_texture_layout l;
+    struct sgx_texture_layout l;
     struct poulsback_resource_view view;
     const struct pipe_box face = box(0, 0, 2, 50, 50, 1);
     uint8_t *storage, *rows, *copy;
@@ -814,7 +810,7 @@ static void padded_cube(void)
         CHECK(!poulsback_texture_view(&l, NULL, t.format, l.size, level, 2, &view));
         CHECK(view.width == 50u >> level && view.height == 50u >> level &&
               view.level_width == 64u >> level && view.level_height == 64u >> level &&
-              view.offset == sgx535_texture_offset(&l, 0, 2, level) &&
+              view.offset == sgx_texture_offset(&l, 0, 2, level) &&
               view.span == l.level_bytes[level]);
     }
     t = texture(PIPE_TEXTURE_CUBE, 16, 16, 1, 4);
@@ -877,13 +873,13 @@ static void encoded_cube(unsigned last_level)
 {
     struct pipe_resource t =
         sampled(PIPE_FORMAT_DXT5_RGBA, PIPE_TEXTURE_CUBE, 12, 12, 1, last_level);
-    struct sgx535_texture_layout l;
+    struct sgx_texture_layout l;
     struct poulsback_resource_view view;
     uint8_t blocks[4][2 * 9 * 16], texels[12 * 12 * 4], *storage, *copy;
     unsigned stride;
     uintptr_t layer;
-    CHECK(poulsback_texture_layout(core, &t, &l) && l.type == SGX535_TEXTYPE_CEM &&
-          l.width == 16u && l.logical_width == 12u && l.encoded == SGX535_TEXEL_DXT5);
+    CHECK(poulsback_texture_layout(core, &t, &l) && l.type == SGX_TEXTYPE_CEM && l.width == 16u &&
+          l.logical_width == 12u && l.encoded == SGX_TEXEL_DXT5);
     storage = malloc(l.size);
     CHECK(storage && last_level < 4u);
     memset(storage, 0, l.size);
@@ -894,8 +890,8 @@ static void encoded_cube(unsigned last_level)
         CHECK(poulsback_texture_write(&l, storage, level, BOX(0, 0, 1, side, side, 2),
                                       blocks[level], row, face));
     }
-    struct sgx535_texture_layout rgba = l;
-    rgba.encoded = SGX535_TEXEL_NONE;
+    struct sgx_texture_layout rgba = l;
+    rgba.encoded = SGX_TEXEL_NONE;
     for (unsigned level = 0; level <= last_level; level++) {
         const unsigned side = 12u >> level, row = (side + 3u) / 4u * 16u, face = row * row / 16u;
         for (unsigned f = 0; f < 2u; f++) {
@@ -929,14 +925,14 @@ static void encoded_cube(unsigned last_level)
  * also reach rows only after their shorter axis has dropped out. */
 static void contiguous_levels(void)
 {
-    for (unsigned width = 2; width <= SGX535_TEXTURE_MAX_SIZE; width *= 2)
+    for (unsigned width = 2; width <= SGX_TEXTURE_MAX_SIZE; width *= 2)
         for (unsigned height = 1; height <= 4; height *= 4) {
             const struct pipe_resource t =
                 texture(height == 1 ? PIPE_TEXTURE_1D : PIPE_TEXTURE_2D, width, height, 1, 1);
-            struct sgx535_texture_layout layout;
+            struct sgx_texture_layout layout;
             CHECK(poulsback_texture_layout(core, &t, &layout));
             uint8_t *storage = malloc(layout.size + 8u), *expected = malloc(layout.size + 8u);
-            uint32_t source[SGX535_TEXTURE_MAX_SIZE];
+            uint32_t source[SGX_TEXTURE_MAX_SIZE];
             CHECK(storage && expected);
             memset(storage, 0xa5, layout.size + 8u);
             memcpy(expected, storage, layout.size + 8u);
@@ -949,11 +945,11 @@ static void contiguous_levels(void)
                 const uint32_t bytes = view.width * 4u;
                 for (unsigned x = 0; x < view.width; x++)
                     source[x] = 0xff000000u | level << 16 | x;
-                const struct sgx535_texture_box row = {0, 0, 0, view.width, 1, 1};
-                CHECK(sgx535_texture_upload(&layout, storage + 4, level, &row, layout.format,
-                                            source, bytes, bytes) == SGX535_TEXTURE_OK);
+                const struct sgx_texture_box row = {0, 0, 0, view.width, 1, 1};
+                CHECK(sgx_texture_upload(&layout, storage + 4, level, &row, layout.format, source,
+                                         bytes, bytes) == SGX_TEXTURE_OK);
                 memcpy(expected + 4 + view.offset, source, bytes);
-                CHECK(view.layout == SGX535_TEXTYPE_2D && view.planes == 1 && !view.pitch &&
+                CHECK(view.layout == SGX_TEXTYPE_2D && view.planes == 1 && !view.pitch &&
                       view.span == bytes && !(view.offset & 3u) &&
                       !memcmp(storage, expected, layout.size + 8u));
             }
@@ -965,9 +961,9 @@ static void contiguous_levels(void)
 static void depth_chain_templates(void)
 {
     struct pipe_resource t = sampled(PIPE_FORMAT_Z24X8_UNORM, PIPE_TEXTURE_2D, 33, 17, 1, 5);
-    struct sgx535_texture_layout l, before;
+    struct sgx_texture_layout l, before;
     CHECK(poulsback_texture_layout(core, &t, &l));
-    CHECK(l.type == SGX535_TEXTYPE_STRIDE && l.levels == 6 && l.element_bytes == 4);
+    CHECK(l.type == SGX_TEXTYPE_STRIDE && l.levels == 6 && l.element_bytes == 4);
     CHECK(l.level_pitch[0] == 256 && l.level_pitch[1] == 128);
     before = l;
     t.bind |= PIPE_BIND_DEPTH_STENCIL;
@@ -1013,7 +1009,7 @@ static void depth_chain_templates(void)
 static void depth_mipmap(void)
 {
     struct pipe_resource t = sampled(PIPE_FORMAT_Z24X8_UNORM, PIPE_TEXTURE_2D, 2, 2, 1, 1);
-    struct sgx535_texture_layout l;
+    struct sgx_texture_layout l;
     const uint8_t source[16] = {0xff, 0,    0, 0xa5, 1, 1, 0, 0x5a,
                                 0xff, 0xff, 0, 0x42, 1, 0, 1, 0x99};
     uint8_t *storage, *below;
@@ -1053,25 +1049,25 @@ static uint32_t reference_element(const uint8_t *p, uint32_t w, uint32_t h, uint
     return v;
 }
 
-static int reference_mipmap(const struct sgx535_texture_layout *layout, void *storage,
-                            unsigned base, unsigned last, unsigned first_layer, unsigned last_layer,
+static int reference_mipmap(const struct sgx_texture_layout *layout, void *storage, unsigned base,
+                            unsigned last, unsigned first_layer, unsigned last_layer,
                             unsigned depth_bits)
 {
     static const struct {
-        enum sgx535_texel_format format;
+        enum sgx_texel_format format;
         unsigned count;
         uint8_t shift[4], bits[4];
     } forms[] = {
-        {SGX535_TEXEL_B8G8R8A8_UNORM, 4, {0, 8, 16, 24}, {8, 8, 8, 8}},
-        {SGX535_TEXEL_B8G8R8X8_UNORM, 4, {0, 8, 16, 24}, {8, 8, 8, 8}},
-        {SGX535_TEXEL_U8, 1, {0}, {8}},
-        {SGX535_TEXEL_U8U8, 2, {0, 8}, {8, 8}},
-        {SGX535_TEXEL_B5G6R5_UNORM, 3, {0, 5, 11}, {5, 6, 5}},
-        {SGX535_TEXEL_B5G5R5A1_UNORM, 4, {0, 5, 10, 15}, {5, 5, 5, 1}},
-        {SGX535_TEXEL_B4G4R4A4_UNORM, 4, {0, 4, 8, 12}, {4, 4, 4, 4}},
+        {SGX_TEXEL_B8G8R8A8_UNORM, 4, {0, 8, 16, 24}, {8, 8, 8, 8}},
+        {SGX_TEXEL_B8G8R8X8_UNORM, 4, {0, 8, 16, 24}, {8, 8, 8, 8}},
+        {SGX_TEXEL_U8, 1, {0}, {8}},
+        {SGX_TEXEL_U8U8, 2, {0, 8}, {8, 8}},
+        {SGX_TEXEL_B5G6R5_UNORM, 3, {0, 5, 11}, {5, 6, 5}},
+        {SGX_TEXEL_B5G5R5A1_UNORM, 4, {0, 5, 10, 15}, {5, 5, 5, 1}},
+        {SGX_TEXEL_B4G4R4A4_UNORM, 4, {0, 4, 8, 12}, {4, 4, 4, 4}},
     };
     const bool depth24 = depth_bits != 0;
-    const bool volume = layout->target == SGX535_TEXTURE_3D;
+    const bool volume = layout->target == SGX_TEXTURE_3D;
     const unsigned bytes = layout->element_bytes;
     uint8_t shift[4] = {0}, bits[4] = {24};
     unsigned count = depth24;
@@ -1143,7 +1139,7 @@ static int reference_mipmap(const struct sgx535_texture_layout *layout, void *st
 static void matches_reference(struct pipe_resource t, unsigned base, unsigned last,
                               unsigned first_layer, unsigned last_layer, unsigned depth_bits)
 {
-    struct sgx535_texture_layout l;
+    struct sgx_texture_layout l;
     uint8_t *ours, *theirs;
     CHECK(poulsback_texture_layout(core, &t, &l));
     ours = malloc(l.size);
@@ -1238,7 +1234,7 @@ static void bench(void)
     const double texels = (512.0 * 512.0 - 1.0) / 3.0;
     for (unsigned f = 0; f < ARRAY_SIZE(formats); f++) {
         struct pipe_resource t = sampled(formats[f], PIPE_TEXTURE_2D, 512, 512, 1, 9);
-        struct sgx535_texture_layout l;
+        struct sgx_texture_layout l;
         uint8_t *storage;
         double ns[2];
         CHECK(poulsback_texture_layout(core, &t, &l) && (storage = malloc(l.size)));
@@ -1307,7 +1303,7 @@ static void imported_pitches(void)
 
 int main(int argc, char **argv)
 {
-    struct sgx535_texture_layout l;
+    struct sgx_texture_layout l;
     struct pipe_resource t;
     static uint8_t storage[384];
     if (argc > 1 && !strcmp(argv[1], "bench")) {

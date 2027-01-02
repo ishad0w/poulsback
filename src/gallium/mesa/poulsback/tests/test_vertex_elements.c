@@ -437,7 +437,7 @@ static void spans(unsigned count, unsigned vertices, bool constant)
           acquires == previous_acquires && direct == previous_direct + 1u);
     CHECK(g.element_count == plan.element_count);
     for (uint32_t v = 0; v < vertices; ++v) {
-        uint8_t pa[SGX535_VERTEX_INPUTS * 16u] = {0};
+        uint8_t pa[SGX_VERTEX_INPUTS * 16u] = {0};
         uint32_t at = 0;
         for (uint32_t d = 0; d < g.element_count; ++d) {
             const struct poulsback_frame_gpu_element *element = &g.element[d];
@@ -1027,13 +1027,13 @@ static void loop_job_split(void)
      * budget with margin (at most 0.41 of it, a polygon pair of two such faces 0.81), 162,277
      * pixels fit and one more is refused, 1024x600 is refused; a polygon pair costs both faces;
      * a unit outside the draw's set or another form costs nothing */
-    struct poulsback_fragment_texture textures[SGX535_FS_MAX_SAMPLERS] = {0};
-    textures[2].form.padded_volume = SGX535_FS_VOLUME_MIP;
-    textures[3].form.padded_volume = SGX535_FS_VOLUME_MAG_LINEAR;
+    struct poulsback_fragment_texture textures[SGX_FS_MAX_SAMPLERS] = {0};
+    textures[2].form.padded_volume = SGX_FS_VOLUME_MIP;
+    textures[3].form.padded_volume = SGX_FS_VOLUME_MAG_LINEAR;
     const uint64_t fits = poulsback_volume_mip_cost(textures, 1u << 2, 256 * 256, 803, 0);
     const uint64_t past = poulsback_volume_mip_cost(textures, 0x5u, 1024 * 600, 803, 0);
     CHECK(fits == 144719872u && !poulsback_volume_mip_refused(0, fits));
-    CHECK(fits * 100u <= (uint64_t)SGX535_LOOP_BUDGET * 41u);
+    CHECK(fits * 100u <= (uint64_t)SGX_LOOP_BUDGET * 41u);
     CHECK(past == 1356748800u && poulsback_volume_mip_refused(0, past));
     CHECK(
         !poulsback_volume_mip_refused(0, poulsback_volume_mip_cost(textures, 4u, 162277, 803, 0)));
@@ -1042,10 +1042,10 @@ static void loop_job_split(void)
     CHECK(!poulsback_volume_mip_refused(
         0, poulsback_volume_mip_cost(textures, 4u, 256 * 256, 803, 803)));
     CHECK(!poulsback_volume_mip_cost(textures, 0x1bu, 1024 * 600, 803, 803));
-    CHECK(!poulsback_volume_mip_refused(SGX535_LOOP_BUDGET + 1u, 0));
+    CHECK(!poulsback_volume_mip_refused(SGX_LOOP_BUDGET + 1u, 0));
     /* the loops and the read together: a read that fits alone is refused past the budget */
-    CHECK(!poulsback_volume_mip_refused(SGX535_LOOP_BUDGET - fits, fits));
-    CHECK(poulsback_volume_mip_refused(SGX535_LOOP_BUDGET - fits + 1u, fits));
+    CHECK(!poulsback_volume_mip_refused(SGX_LOOP_BUDGET - fits, fits));
+    CHECK(poulsback_volume_mip_refused(SGX_LOOP_BUDGET - fits + 1u, fits));
     CHECK(poulsback_volume_mip_refused(UINT64_MAX - fits, fits));
 }
 /* A program's scratch area: its address goes into the program's SA word and no other, the

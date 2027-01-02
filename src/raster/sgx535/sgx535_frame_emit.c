@@ -39,8 +39,8 @@ static uint32_t use_link(const struct poulsback_frame_bo *bo, uint32_t offset, u
 {
     /* the code banks: a vertex and a pixel one for each 512 KiB window */
     const uint32_t bank = 3u + 2u * (uint32_t)((bo->gpu_va - SGX_FRAME_CODE_VA) / 0x80000u) + pixel;
-    const struct sgx535_use_code_bank_input code = {(uint32_t)bo->gpu_va, (uint32_t)bo->size,
-                                                    (uint32_t)bo->gpu_va + offset, bank, pixel};
+    const struct sgx_use_code_bank_input code = {(uint32_t)bo->gpu_va, (uint32_t)bo->size,
+                                                 (uint32_t)bo->gpu_va + offset, bank, pixel};
     struct sgx535_pds_use_link_projection link;
     return sgx535_pds_use_link_project(&code, &link) == SGX535_PDS_USE_LINK_OK ? link.address_fields
                                                                                : SGX_FRAME_NO_LINK;
@@ -52,13 +52,11 @@ static uint32_t use_link(const struct poulsback_frame_bo *bo, uint32_t offset, u
 #define VIEWPORT_AT 5u /* in it */
 #define TERMINATE_RECORD_WORDS 2u
 #define DRAW_GROUPS                                                                                \
-    (1u << SGX535_MTE_ISPA | 1u << SGX535_MTE_PDS | 1u << SGX535_MTE_VIEWPORT |                    \
-     1u << SGX535_MTE_OUTSELECTS | 1u << SGX535_MTE_WCLAMP | 1u << SGX535_MTE_MTECTRL |            \
-     1u << SGX535_MTE_TEXSIZE)
+    (1u << SGX_MTE_ISPA | 1u << SGX_MTE_PDS | 1u << SGX_MTE_VIEWPORT | 1u << SGX_MTE_OUTSELECTS |  \
+     1u << SGX_MTE_WCLAMP | 1u << SGX_MTE_MTECTRL | 1u << SGX_MTE_TEXSIZE)
 #define QUAD_GROUPS                                                                                \
-    (1u << SGX535_MTE_ISPA | 1u << SGX535_MTE_ISPC | 1u << SGX535_MTE_PDS |                        \
-     1u << SGX535_MTE_RGNCLIP | 1u << SGX535_MTE_OUTSELECTS | 1u << SGX535_MTE_MTECTRL |           \
-     1u << SGX535_MTE_TEXSIZE)
+    (1u << SGX_MTE_ISPA | 1u << SGX_MTE_ISPC | 1u << SGX_MTE_PDS | 1u << SGX_MTE_RGNCLIP |         \
+     1u << SGX_MTE_OUTSELECTS | 1u << SGX_MTE_MTECTRL | 1u << SGX_MTE_TEXSIZE)
 
 /* The PDS program that DMAs a record of COUNT dwords at RECORD into a vertex task's attributes and
  * starts LINK, the USE program that emits it, once they are there. */
@@ -69,18 +67,18 @@ static void state_task(uint64_t record, uint32_t count, uint32_t link,
                                                          0x80000000u | (count - 1u) << 21 |
                                                              (count - 1u),
                                                          SGX535_PDS_TASK_WAITS_DMA | link,
-                                                         [12] = sgx535_pds_dma(0),
-                                                         sgx535_pds_task(1, 2),
-                                                         SGX535_PDS_HALT};
+                                                         [12] = sgx_pds_dma(0),
+                                                         sgx_pds_task(1, 2),
+                                                         SGX_PDS_HALT};
     memcpy(words, task, sizeof(task));
 }
-static void terminate(const struct sgx535_frame_state *s, uint32_t width, uint32_t height,
+static void terminate(const struct sgx_frame_state *s, uint32_t width, uint32_t height,
                       uint32_t tile_x, uint32_t tile_y, const struct poulsback_frame_bo *pds,
                       uint32_t task, uint32_t record, uint32_t end[SGX_FRAME_END_WORDS])
 {
     /* the group TERMINATE alone: the render clip's box of 16-pixel tiles, the last column (23:16)
      * and row (7:0) past the first (31:24, 15:8) */
-    const uint32_t words[TERMINATE_RECORD_WORDS] = {1u << SGX535_MTE_TERMINATE,
+    const uint32_t words[TERMINATE_RECORD_WORDS] = {1u << SGX_MTE_TERMINATE,
                                                     tile_x << 24 | (width + 15u) / 16u << 16 |
                                                         tile_y << 8 | (height + 15u) / 16u};
     uint32_t program[SGX535_FRAME_TASK_BYTES / 4u];
@@ -108,8 +106,7 @@ static void terminate(const struct sgx535_frame_state *s, uint32_t width, uint32
  * pixel tasks (the PBE wrote through garbage addresses), and an index list naming one vertex stalled
  * the TA. */
 static void index_list(uint32_t head, uint32_t options, uint64_t indices,
-                       const struct sgx535_frame_vertex_task *v,
-                       uint32_t list[SGX535_FRAME_LIST_WORDS])
+                       const struct sgx_frame_vertex_task *v, uint32_t list[SGX_FRAME_LIST_WORDS])
 {
     const uint32_t size = (v->outputs + 3u) / 4u;
     uint32_t instances = 458u / v->inputs, partition = 16u / size;
@@ -154,8 +151,8 @@ static uint32_t quads_at(bool colours)
 
 static void put_copy(const struct poulsback_frame_bo *code, uint32_t at, uint32_t dwords)
 {
-    struct sgx535_vertex_use_projection copy;
-    sgx535_vertex_use_project(SGX_USE_SGX535, dwords, &copy);
+    struct sgx_vertex_use_projection copy;
+    sgx_vertex_use_project(SGX_USE_SGX535, dwords, &copy);
     poulsback_frame_put(code, at, copy.words, 8u * copy.instruction_count);
 }
 static void put_emit(const struct poulsback_frame_bo *code, uint32_t at, uint32_t dwords)
@@ -169,19 +166,19 @@ static void put_emit(const struct poulsback_frame_bo *code, uint32_t at, uint32_
 static void put_pixel_pds(const struct poulsback_frame_bo *pds, uint32_t at, uint32_t link,
                           uint32_t temps)
 {
-    const uint32_t words[14] = {link, temps << 27, [8] = 0x20u, [12] = sgx535_pds_task(0, 0),
-                                SGX535_PDS_HALT};
+    const uint32_t words[14] = {link, temps << 27, [8] = 0x20u, [12] = sgx_pds_task(0, 0),
+                                SGX_PDS_HALT};
     poulsback_frame_put(pds, at, words, sizeof(words));
 }
 /* The vertex PDS program of DWORDS a vertex, packed at VERTICES, for the USE program LINK. */
 static void vertex_pds(uint32_t dwords, uint64_t vertices, uint32_t link,
-                       uint32_t words[SGX535_FRAME_VERTEX_PDS_WORDS])
+                       uint32_t words[SGX_FRAME_VERTEX_PDS_WORDS])
 {
     struct sgx535_vertex_pds_program program;
     sgx535_vertex_pds_project(dwords, dwords, &program);
     program.words[0] = (uint32_t)vertices;
     program.words[4] |= link;
-    memcpy(words, program.words, SGX535_FRAME_VERTEX_PDS_WORDS * 4u);
+    memcpy(words, program.words, SGX_FRAME_VERTEX_PDS_WORDS * 4u);
 }
 /* IDXPRES3 (bit 23) of an INDEXLIST's word 0, and the WRAPCOUNT word it announces after word 2:
  * 21:0 all ones, no wrap inside a list's 22-bit count. A stream's first list has it and the later
@@ -203,34 +200,34 @@ static void quad(const struct poulsback_frame_bo *pds, uint32_t task, uint32_t r
     const uint32_t list[] = {
         SGX535_FRAME_TRIANGLES | LIST_WRAPS | 6u,         (uint32_t)indices, 0, LIST_WRAPCOUNT,
         (uint32_t)((pds->gpu_va + QUAD_VERTEX_PDS) >> 4), 0x02000103u};
-    memcpy(header + SGX535_FRAME_ENTRY_WORDS, list, sizeof(list));
+    memcpy(header + SGX_FRAME_ENTRY_WORDS, list, sizeof(list));
 }
-static bool frame_state(const struct poulsback_frame_bo bo[SGX535_FRAME_MEMORIES], uint32_t width,
-                        uint32_t height, bool colours, struct sgx535_frame_state *s)
+static bool frame_state(const struct poulsback_frame_bo bo[SGX_FRAME_MEMORIES], uint32_t width,
+                        uint32_t height, bool colours, struct sgx_frame_state *s)
 {
-    const struct poulsback_frame_bo *pds = &bo[SGX535_FRAME_PDS];
-    const struct poulsback_frame_bo *vertex = &bo[SGX535_FRAME_VERTEX_CODE];
-    const struct poulsback_frame_bo *fragment = &bo[SGX535_FRAME_FRAGMENT_CODE];
+    const struct poulsback_frame_bo *pds = &bo[SGX_FRAME_PDS];
+    const struct poulsback_frame_bo *vertex = &bo[SGX_FRAME_VERTEX_CODE];
+    const struct poulsback_frame_bo *fragment = &bo[SGX_FRAME_FRAGMENT_CODE];
     const uint32_t event_at = pass_end_at(colours), vertices_at = quads_at(colours);
-    const uint64_t vertices = bo[SGX535_FRAME_VERTICES].gpu_va + vertices_at;
+    const uint64_t vertices = bo[SGX_FRAME_VERTICES].gpu_va + vertices_at;
     const uint32_t w = uint_f32(width), h = uint_f32(height), one = 0x3f800000u;
     const uint32_t corners[4][4] = {
         {0, 0, one, one}, {w, 0, one, one}, {0, h, one, one}, {w, h, one, one}};
     static const uint16_t indices[6] = {0, 1, 2, 3, 2, 1};
-    static const uint32_t halt = SGX535_PDS_HALT;
+    static const uint32_t halt = SGX_PDS_HALT;
     const struct sgx535_pixel_event_program *event = &sgx535_pixel_event;
-    uint32_t red[4], clear[2], program[SGX535_FRAME_VERTEX_PDS_WORDS];
+    uint32_t red[4], clear[2], program[SGX_FRAME_VERTEX_PDS_WORDS];
     const uint32_t quad_copy = use_link(vertex, QUAD_COPY, 0),
                    quad_emit = use_link(vertex, QUAD_EMIT, 0),
                    clear_link = use_link(fragment, CLEAR_PROGRAM, 1);
-    *s = (struct sgx535_frame_state){.colours = colours,
-                                     .copy = use_link(vertex, DRAW_COPY, 0),
-                                     .draw_emit = use_link(vertex, DRAW_EMIT, 0),
-                                     .terminate = use_link(vertex, TERMINATE_EMIT, 0),
-                                     .pass_end = use_link(fragment, event_at + PASS_END, 1),
-                                     .tile_out = {use_link(fragment, event_at + TILE_OUT, 1),
-                                                  use_link(fragment, TILE_OUT_RED, 1)},
-                                     .halt = sgx535_frame_pds_word(pds->gpu_va + HALT, 0)};
+    *s = (struct sgx_frame_state){.colours = colours,
+                                  .copy = use_link(vertex, DRAW_COPY, 0),
+                                  .draw_emit = use_link(vertex, DRAW_EMIT, 0),
+                                  .terminate = use_link(vertex, TERMINATE_EMIT, 0),
+                                  .pass_end = use_link(fragment, event_at + PASS_END, 1),
+                                  .tile_out = {use_link(fragment, event_at + TILE_OUT, 1),
+                                               use_link(fragment, TILE_OUT_RED, 1)},
+                                  .halt = sgx_frame_pds_word(pds->gpu_va + HALT, 0)};
     const uint32_t links[] = {s->copy,     s->draw_emit,   s->terminate,
                               s->pass_end, s->tile_out[0], s->tile_out[1],
                               quad_copy,   quad_emit,      clear_link};
@@ -246,8 +243,8 @@ static bool frame_state(const struct poulsback_frame_bo bo[SGX535_FRAME_MEMORIES
     memcpy(red, event->use_words + TILE_OUT / 4u, sizeof(red));
     red[3] |= 1u << 3; /* SRCSEL 8:6 of the sideband (sgx535_pixel_event.c) */
     poulsback_frame_put(fragment, TILE_OUT_RED, red, sizeof(red));
-    poulsback_frame_put(&bo[SGX535_FRAME_VERTICES], vertices_at, corners, sizeof(corners));
-    poulsback_frame_put(&bo[SGX535_FRAME_VERTICES], vertices_at + sizeof(corners), indices,
+    poulsback_frame_put(&bo[SGX_FRAME_VERTICES], vertices_at, corners, sizeof(corners));
+    poulsback_frame_put(&bo[SGX_FRAME_VERTICES], vertices_at + sizeof(corners), indices,
                         sizeof(indices));
     vertex_pds(4, vertices, quad_copy, program);
     poulsback_frame_put(pds, QUAD_VERTEX_PDS, program, sizeof(program));
@@ -258,19 +255,18 @@ static bool frame_state(const struct poulsback_frame_bo bo[SGX535_FRAME_MEMORIES
          (const uint32_t[QUAD_RECORD_WORDS]){QUAD_GROUPS, 0x07f00100u, 0x02000000u,
                                              [8] = 0x04001000u, 0x00010000u},
          quad_emit, vertices + sizeof(corners), s->mask);
-    sgx535_limm_compose(1, 0, UINT32_C(0xff00ff00), 1, clear);
+    sgx_limm_compose(1, 0, UINT32_C(0xff00ff00), 1, clear);
     poulsback_frame_put(fragment, CLEAR_PROGRAM, clear, sizeof(clear));
     put_pixel_pds(pds, CLEAR_PIXEL_PDS, clear_link, 0);
     quad(pds, CLEAR_TASK, CLEAR_RECORD,
          (const uint32_t[QUAD_RECORD_WORDS]){
              QUAD_GROUPS, 0x01e00100u, 0x0e000000u, s->halt, 3u << 16,
-             sgx535_frame_pds_word(pds->gpu_va + CLEAR_PIXEL_PDS, 12), 0, 0, 0x04001000u,
-             0x00010000u},
+             sgx_frame_pds_word(pds->gpu_va + CLEAR_PIXEL_PDS, 12), 0, 0, 0x04001000u, 0x00010000u},
          quad_emit, vertices + sizeof(corners), s->clear);
     terminate(s, width, height, 0, 0, pds, TERMINATE_TASK, TERMINATE_RECORD, s->end);
     return true;
 }
-static void open(const struct sgx535_frame_state *s, bool depth_clear, bool loaded,
+static void open(const struct sgx_frame_state *s, bool depth_clear, bool loaded,
                  const struct poulsback_frame_bo *pds, uint32_t pds_at,
                  uint32_t header[SGX_FRAME_HEADER_WORDS])
 {
@@ -289,19 +285,19 @@ static void open(const struct sgx535_frame_state *s, bool depth_clear, bool load
  * reserved, so an unread word goes before them. */
 #define KIND_UPLOAD 96u
 
-static uint64_t place_va(const struct sgx535_frame_place *p)
+static uint64_t place_va(const struct sgx_frame_place *p)
 {
     return p->bo->gpu_va + p->offset;
 }
 #if POULSBACK_SELFCHECK
 bool sgx_frame_kind_placed(const struct sgx_frame_core *core,
                            const struct poulsback_frame_shape *shape, bool own_copy,
-                           const struct sgx535_frame_place at[SGX535_FRAME_PARTS])
+                           const struct sgx_frame_place at[SGX_FRAME_PARTS])
 {
     const bool inputs = shape->shade != POULSBACK_FRAME_SOLID;
-    uint32_t bytes[SGX535_FRAME_PARTS], alignment;
-    for (unsigned i = 0; i < SGX535_FRAME_PARTS; i++) {
-        enum sgx535_frame_memory memory;
+    uint32_t bytes[SGX_FRAME_PARTS], alignment;
+    for (unsigned i = 0; i < SGX_FRAME_PARTS; i++) {
+        enum sgx_frame_memory memory;
         if (!sgx_frame_part(core, i, inputs, own_copy, &memory, &bytes[i], &alignment)) {
             bytes[i] = 0;
             continue;
@@ -317,17 +313,16 @@ bool sgx_frame_kind_placed(const struct sgx_frame_core *core,
 }
 #endif
 /* The colour of a shape with inputs passes as texture coordinate 0, four F32 components. */
-static bool frame_kind(const struct sgx535_frame_state *s,
-                       const struct poulsback_frame_shape *shape,
-                       const struct sgx535_frame_place at[SGX535_FRAME_PARTS],
-                       struct sgx535_frame_kind *kind)
+static bool frame_kind(const struct sgx_frame_state *s, const struct poulsback_frame_shape *shape,
+                       const struct sgx_frame_place at[SGX_FRAME_PARTS],
+                       struct sgx_frame_kind *kind)
 {
     const bool inputs = shape->shade != POULSBACK_FRAME_SOLID;
-    const struct sgx535_frame_place *copy = &at[SGX535_FRAME_COPY];
-    const struct sgx535_frame_place *program = &at[SGX535_FRAME_PROGRAM];
-    const struct sgx535_frame_place *pixel = &at[SGX535_FRAME_PIXEL_PDS];
-    const struct sgx535_frame_place *task = &at[SGX535_FRAME_TASK];
-    const struct sgx535_frame_place *record = &at[SGX535_FRAME_RECORD];
+    const struct sgx_frame_place *copy = &at[SGX_FRAME_COPY];
+    const struct sgx_frame_place *program = &at[SGX_FRAME_PROGRAM];
+    const struct sgx_frame_place *pixel = &at[SGX_FRAME_PIXEL_PDS];
+    const struct sgx_frame_place *task = &at[SGX_FRAME_TASK];
+    const struct sgx_frame_place *record = &at[SGX_FRAME_RECORD];
     uint32_t code[SGX535_WINDOW_PROGRAM_WORDS], words[SGX535_FRAME_TASK_BYTES / 4u];
     uint32_t secondary = s->halt, dms;
 
@@ -352,22 +347,22 @@ static bool frame_kind(const struct sgx535_frame_state *s,
     if (inputs) {
         /* DOUTI of texture coordinate 0, interpolated: a flat colour is the MTE's work */
         const uint32_t pds[15] = {1u << 19 | link, SGX535_WINDOW_PROGRAM_TEMPS << 27, [8] = 0x20u,
-                                  0x0fd0000fu,     [12] = sgx535_pds_task(0, 0),      0x070418a2u,
-                                  SGX535_PDS_HALT};
+                                  0x0fd0000fu,     [12] = sgx_pds_task(0, 0),         0x070418a2u,
+                                  SGX_PDS_HALT};
         poulsback_frame_put(pixel->bo, pixel->offset, pds, sizeof(pds));
     } else {
         /* the colour goes to the secondary attributes from SA1 on by a program of its own, which
          * starts a USE program that only ends */
-        const struct sgx535_frame_place *end = &at[SGX535_FRAME_NO_PROGRAM];
-        const struct sgx535_frame_place *constants = &at[SGX535_FRAME_CONSTANTS];
+        const struct sgx_frame_place *end = &at[SGX_FRAME_NO_PROGRAM];
+        const struct sgx_frame_place *constants = &at[SGX_FRAME_CONSTANTS];
         static const uint32_t nop_end[2] = {SGX535_VERTEX_NOP_END_LOW, SGX535_VERTEX_NOP_END_HIGH};
         const uint32_t end_link = use_link(end->bo, end->offset + KIND_END, 1);
         uint32_t upload[KIND_UPLOAD / 4u + 5u] = {(uint32_t)place_va(constants) + KIND_UPLOAD,
                                                   0x80000004u,
                                                   end_link,
-                                                  [16] = sgx535_pds_dma(0),
-                                                  sgx535_pds_task(1, 2),
-                                                  SGX535_PDS_HALT};
+                                                  [16] = sgx_pds_dma(0),
+                                                  sgx_pds_task(1, 2),
+                                                  SGX_PDS_HALT};
         if (end_link == SGX_FRAME_NO_LINK)
             return false;
         memcpy(upload + KIND_UPLOAD / 4u + 1u, shape->colour, sizeof(shape->colour));
@@ -375,15 +370,15 @@ static bool frame_kind(const struct sgx535_frame_state *s,
         put_pixel_pds(pixel->bo, pixel->offset, link, SGX535_WINDOW_PROGRAM_TEMPS);
         poulsback_frame_put(constants->bo, constants->offset, upload, sizeof(upload));
         vertex_pds(4, 0, copy_link, kind->vertex_pds);
-        secondary = sgx535_frame_pds_word(place_va(constants), 16);
+        secondary = sgx_frame_pds_word(place_va(constants), 16);
     }
     /* The groups in bit order; with inputs the last word is TEXFLOAT 0, else the transfer's
      * sixteenth, of no group. */
     uint32_t state[DRAW_RECORD_WORDS] = {
-        DRAW_GROUPS | (inputs ? 1u << SGX535_MTE_TEXFLOAT : 0u),
+        DRAW_GROUPS | (inputs ? 1u << SGX_MTE_TEXFLOAT : 0u),
         /* depth LESS and written, or ALWAYS and not (24:22, 20) */
         shape->no_depth ? 0x01d00000u : 0x00400000u, secondary, dms,
-        sgx535_frame_pds_word(place_va(pixel), 12),
+        sgx_frame_pds_word(place_va(pixel), 12),
         [VIEWPORT_AT + 6u] =
             /* a position, or a position and a texture coordinate */
         inputs ? 0x08001000u : 0x04001000u,
@@ -401,15 +396,15 @@ static bool frame_kind(const struct sgx535_frame_state *s,
     return true;
 }
 
-static void cpu_draw(const struct sgx535_frame_state *s, const struct sgx535_frame_kind *kind,
+static void cpu_draw(const struct sgx_frame_state *s, const struct sgx_frame_kind *kind,
                      uint32_t count, uint64_t vertices, uint64_t indices, uint64_t pds,
-                     uint32_t program[SGX535_FRAME_VERTEX_PDS_WORDS],
+                     uint32_t program[SGX_FRAME_VERTEX_PDS_WORDS],
                      uint32_t list[SGX_FRAME_CPU_LIST_WORDS])
 {
     (void)s; /* the vertex program reads no constants */
     /* A position is one 16-byte unit, 16 vertices to an output partition; with a colour beside it, as
      * GPU draws have, an output vertex is two units and a partition 8 vertices. */
-    const struct sgx535_frame_vertex_task v = {
+    const struct sgx_frame_vertex_task v = {
         .inputs = 8, .outputs = 4, .pds = pds, .data_words = 12};
     sgx_frame_vertex_pds(kind, vertices, program);
     index_list(SGX535_FRAME_TRIANGLES | count, 0, indices, &v, list);
@@ -448,7 +443,7 @@ static uint32_t gpu_outputs(const struct poulsback_frame_shape *s,
 }
 /* D's list, a SECONDARY STATE for each USE pipe first. */
 static uint32_t gpu_draw(const struct poulsback_frame_gpu_draw *d,
-                         const struct sgx535_frame_vertex_task *v,
+                         const struct sgx_frame_vertex_task *v,
                          const struct sgx_frame_constants *constants,
                          uint32_t words[SGX_FRAME_GPU_LIST_WORDS])
 {
@@ -462,14 +457,14 @@ static uint32_t gpu_draw(const struct poulsback_frame_gpu_draw *d,
                (d->index32 ? 1u << 24 : 0u) |
                    /* flat: vertex 2, a line's last vertex is 1 */
                    (d->flat ? (d->lines ? 1u : 2u) << 25 : 0u),
-               d->index_address, v, words + 2u * SGX535_FRAME_ENTRY_WORDS);
-    return 2u * SGX535_FRAME_ENTRY_WORDS + SGX535_FRAME_LIST_WORDS;
+               d->index_address, v, words + 2u * SGX_FRAME_ENTRY_WORDS);
+    return 2u * SGX_FRAME_ENTRY_WORDS + SGX_FRAME_LIST_WORDS;
 }
 
 /* ---- the pixel event and the target ---- */
 
 /* The pixel event's PDS program for a target of FORMAT, whose surface words lie at SURFACE. */
-static void event_program(const struct sgx535_frame_state *s, enum poulsback_frame_target format,
+static void event_program(const struct sgx_frame_state *s, enum poulsback_frame_target format,
                           uint64_t surface, uint32_t words[SGX535_FRAME_EVENT_WORDS])
 {
     const bool red = format == POULSBACK_FRAME_TARGET_R8 || format == POULSBACK_FRAME_TARGET_R8G8;
@@ -495,7 +490,7 @@ void sgx535_frame_target(const struct poulsback_frame_desc *d, uint32_t words[4]
     words[3] = (d->height - 1u) << 12 | (d->width - 1u);
 }
 
-static bool tile_end(const struct sgx535_frame_state *s, const struct poulsback_frame_desc *d,
+static bool tile_end(const struct sgx_frame_state *s, const struct poulsback_frame_desc *d,
                      const struct poulsback_frame_bo *pds, uint32_t event_at,
                      const struct poulsback_frame_bo *code)
 {
@@ -522,7 +517,7 @@ bool sgx_frame_background_placed(const struct poulsback_frame_bo *code, uint32_t
     /* The windows are apart, so no two of the buffers overlap. The object's begins behind the
      * parameter buffer. */
     return in_window(code, SGX_FRAME_CODE_VA, 0x50000000u) &&
-           in_window(pds, SGX535_FRAME_PDS_EXEC_BASE, 0x30000000u) &&
+           in_window(pds, SGX_FRAME_PDS_EXEC_BASE, 0x30000000u) &&
            in_window(object, 0x32000000u, 0x40000000u) && code->handle != pds->handle &&
            code->handle != object->handle && pds->handle != object->handle &&
            placed(code, code_at, code_bytes, 32) && placed(pds, pds_at, pds_bytes, 32) &&
@@ -539,13 +534,12 @@ static void background_rows(uint64_t va, uint32_t width, uint32_t height,
 /* A fullscreen object that the ISP draws before a tile's first: a constant colour, or the sample of
  * texture 0, issued by the primary PDS program without a USE iteration
  * (docs/internals/mesa/frames.md#raster-only-utility-frames). */
-static bool background(const struct sgx535_frame_state *s,
-                       const struct poulsback_frame_background *b, uint32_t width, uint32_t height,
-                       const struct poulsback_frame_bo *code, uint32_t code_at,
-                       const struct poulsback_frame_bo *pds, uint32_t pds_at,
+static bool background(const struct sgx_frame_state *s, const struct poulsback_frame_background *b,
+                       uint32_t width, uint32_t height, const struct poulsback_frame_bo *code,
+                       uint32_t code_at, const struct poulsback_frame_bo *pds, uint32_t pds_at,
                        const struct poulsback_frame_bo *object)
 {
-    static const uint32_t halt = SGX535_PDS_HALT;
+    static const uint32_t halt = SGX_PDS_HALT;
     const uint32_t link = use_link(code, code_at, 1), secondary_at = pds_at + 64u;
     uint32_t use[2], uv[4];
     (void)s; /* the constants' program lies here */
@@ -562,19 +556,19 @@ static bool background(const struct sgx535_frame_state *s,
         const uint32_t primary[16] = {0x00100000u | link, 0x08000000u,        b->texture.word[0],
                                       b->texture.word[1], [8] = 0x20u,        0x0c00f800u,
                                       b->texture.word[2], [12] = 0x07000365u, 0x070418a2u,
-                                      0x07042364u,        SGX535_PDS_HALT};
+                                      0x07042364u,        SGX_PDS_HALT};
         poulsback_frame_put(pds, pds_at, primary, sizeof(primary));
     } else {
-        sgx535_limm_compose(1, 0, b->colour, 1, use);
+        sgx_limm_compose(1, 0, b->colour, 1, use);
         put_pixel_pds(pds, pds_at, link, 0);
     }
     poulsback_frame_put(code, code_at, use, sizeof(use));
     poulsback_frame_put(pds, secondary_at, &halt, sizeof(halt));
     /* the state words, a U and V pair for the top-left, top-right and bottom-left corner, then the
      * corners' positions, (pixel + 1024) << 4 in halves, each with depth 1.0 */
-    const uint32_t words[17] = {sgx535_frame_pds_word(pds->gpu_va + secondary_at, 0),
+    const uint32_t words[17] = {sgx_frame_pds_word(pds->gpu_va + secondary_at, 0),
                                 b->sampled ? 0x22030001u : 0x00030000u,
-                                sgx535_frame_pds_word(pds->gpu_va + pds_at, 12),
+                                sgx_frame_pds_word(pds->gpu_va + pds_at, 12),
                                 uv[0],
                                 uv[2],
                                 uv[1],
@@ -631,7 +625,7 @@ static struct poulsback_submit_reg zls_base(const struct poulsback_frame_zs *zs,
 
 #define VALUE SGX_FRAME_VALUE
 #define ADDRESS SGX_FRAME_ADDRESS
-static bool registers(const struct poulsback_frame_desc *d, const struct sgx535_frame_places *at,
+static bool registers(const struct poulsback_frame_desc *d, const struct sgx_frame_places *at,
                       struct poulsback_frame_job *job)
 {
     const struct poulsback_frame_zs *zs = &d->zs;
@@ -678,7 +672,7 @@ static bool registers(const struct poulsback_frame_desc *d, const struct sgx535_
         zls_base(zs, 0x48c, zs->load_scratch, true),
         zls_base(zs, 0x490, zs->store_scratch, true),
         VALUE(0x494, 0xff),
-        {0x4c4, SGX535_FRAME_BACKGROUND_TAG, at->object, 0},
+        {0x4c4, SGX_FRAME_BACKGROUND_TAG, at->object, 0},
         /* BGOBJ: the object's tag enabled, and it sets the draw mask */
         VALUE(0x4bc, 0x300),
         VALUE(0x4b8, 0x3f800000),
@@ -701,14 +695,13 @@ static bool registers(const struct poulsback_frame_desc *d, const struct sgx535_
 
 static void emit_programs(uint32_t *words)
 {
-    sgx535_mte_emit_program(SGX535_MTE_EMIT_COUNT, words);
+    sgx535_mte_emit_program(SGX_MTE_EMIT_COUNT, words);
 }
 
 const struct sgx_frame_core sgx535_frame_core = {
     .use = SGX_USE_SGX535,
     .state_entry = SGX535_MTE_STATE_W1 & ~7u,
-    .output_groups =
-        1u << SGX535_MTE_OUTSELECTS | 1u << SGX535_MTE_TEXSIZE | 1u << SGX535_MTE_TEXFLOAT,
+    .output_groups = 1u << SGX_MTE_OUTSELECTS | 1u << SGX_MTE_TEXSIZE | 1u << SGX_MTE_TEXFLOAT,
     .emit_instructions = 2,
     .emit_programs = emit_programs,
     .end_instructions = 1,
@@ -722,14 +715,14 @@ const struct sgx_frame_core sgx535_frame_core = {
     .pixel_word = sgx535_pixel_pds_dms,
     .header_words = SGX535_FRAME_HEADER_WORDS,
     .end_words = SGX535_FRAME_END_WORDS,
-    .cpu_list_words = SGX535_FRAME_LIST_WORDS,
-    .part = {[SGX535_FRAME_COPY] = {SGX535_FRAME_VERTEX_CODE, {32, 32}, 32},
-             [SGX535_FRAME_PROGRAM] = {SGX535_FRAME_FRAGMENT_CODE, {16, 144}, 32},
-             [SGX535_FRAME_NO_PROGRAM] = {SGX535_FRAME_FRAGMENT_CODE, {KIND_END + 8u, 0}, 32},
-             [SGX535_FRAME_PIXEL_PDS] = {SGX535_FRAME_PDS, {56, 60}, 32},
-             [SGX535_FRAME_TASK] = {SGX535_FRAME_PDS, {KIND_TASK + 60u, KIND_TASK + 60u}, 32},
-             [SGX535_FRAME_RECORD] = {SGX535_FRAME_PDS, {108, 108}, 16},
-             [SGX535_FRAME_CONSTANTS] = {SGX535_FRAME_PDS, {KIND_UPLOAD + 20u, 0}, 32}},
+    .cpu_list_words = SGX_FRAME_LIST_WORDS,
+    .part = {[SGX_FRAME_COPY] = {SGX_FRAME_VERTEX_CODE, {32, 32}, 32},
+             [SGX_FRAME_PROGRAM] = {SGX_FRAME_FRAGMENT_CODE, {16, 144}, 32},
+             [SGX_FRAME_NO_PROGRAM] = {SGX_FRAME_FRAGMENT_CODE, {KIND_END + 8u, 0}, 32},
+             [SGX_FRAME_PIXEL_PDS] = {SGX_FRAME_PDS, {56, 60}, 32},
+             [SGX_FRAME_TASK] = {SGX_FRAME_PDS, {KIND_TASK + 60u, KIND_TASK + 60u}, 32},
+             [SGX_FRAME_RECORD] = {SGX_FRAME_PDS, {108, 108}, 16},
+             [SGX_FRAME_CONSTANTS] = {SGX_FRAME_PDS, {KIND_UPLOAD + 20u, 0}, 32}},
     .state = frame_state,
     .kind = frame_kind,
     .cpu_draw = cpu_draw,

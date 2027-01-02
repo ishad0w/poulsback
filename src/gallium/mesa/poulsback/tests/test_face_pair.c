@@ -35,7 +35,7 @@
 
 /* the context, the loops of its last pair's program, and the cap of its last vertex loops */
 static const struct poulsback_context *context;
-static struct sgx535_loop_draw pair_loops;
+static struct sgx_loop_draw pair_loops;
 static uint32_t vertex_cap;
 uint32_t __real_poulsback_vertex_shader_constants(const struct poulsback_vertex_shader *,
                                                   const void *, uint32_t, uint32_t, uint32_t *,
@@ -57,8 +57,8 @@ static uint32_t single, pair[2];
 static uint32_t single_isp[6], pair_isp[2][6];
 /* their fragment constants and program words */
 struct fragment_words {
-    uint32_t constant_count, instruction_count, constant[SGX535_FS_MAX_CONSTANTS];
-    uint32_t word[2u * SGX535_FS_MAX_WORDS];
+    uint32_t constant_count, instruction_count, constant[SGX_FS_MAX_CONSTANTS];
+    uint32_t word[2u * SGX_FS_MAX_WORDS];
 };
 static struct fragment_words single_words, pair_words[2];
 static void keep_words(struct fragment_words *k, const struct poulsback_frame_fragment *f)
@@ -99,9 +99,9 @@ int __wrap_poulsback_ws_render_draw_gpu_pair(struct poulsback_ws_render *r,
                                              const struct poulsback_frame_gpu_draw draw[2])
 {
     const struct state *fs = context->bound[FS];
-    const struct sgx535_loop_draw *loops =
+    const struct sgx_loop_draw *loops =
         poulsback_fragment_loops(fs->u.fs.fold_current ? fs->u.fs.fold_current : fs->u.fs.backend);
-    pair_loops = loops ? *loops : (struct sgx535_loop_draw){0};
+    pair_loops = loops ? *loops : (struct sgx_loop_draw){0};
     pairs++;
     for (unsigned i = 0; i < 2; i++) {
         pair[i] = shape[i]->cull;
@@ -199,10 +199,10 @@ static void loop_of_a_pair(struct pipe_context *p)
     CHECK(bound_drawn(p, FILL, 2) && singles == 1); /* the program's first value */
     CHECK(!bound_drawn(p, FILL, 3) && singles == 1);
     const uint32_t k = poulsback_fragment_loop_instructions(fs->u.fs.backend);
-    /* the tops that SGX535_LOOP_JOBS jobs hold of one side and of both */
-    const uint64_t jobs = (uint64_t)SGX535_LOOP_JOBS * SGX535_LOOP_JOB / (64u * 64u);
-    const uint32_t one = (uint32_t)(jobs / sgx535_loop_pixel_price(k, 0)),
-                   both = (uint32_t)(jobs / (2u * sgx535_loop_pixel_price(k, 0)));
+    /* the tops that SGX_LOOP_JOBS jobs hold of one side and of both */
+    const uint64_t jobs = (uint64_t)SGX_LOOP_JOBS * SGX_LOOP_JOB / (64u * 64u);
+    const uint32_t one = (uint32_t)(jobs / sgx_loop_pixel_price(k, 0)),
+                   both = (uint32_t)(jobs / (2u * sgx_loop_pixel_price(k, 0)));
     CHECK(k && both > 8u && one < 1u << 24);
     const int between = (int)((one + both) / 2u);
     /* in bands: several of either */
@@ -210,20 +210,20 @@ static void loop_of_a_pair(struct pipe_context *p)
     CHECK(!bound_drawn(p, LINE, (int)both / 2) && pairs);
     CHECK(bound_drawn(p, LINE, between + 1) && pairs);
     CHECK(bound_drawn(p, FILL, (int)one + 1) && singles);
-    /* two rows, which no band makes less: both faces' loops together end at SGX535_LOOP_LEAST */
+    /* two rows, which no band makes less: both faces' loops together end at SGX_LOOP_LEAST */
     struct pipe_viewport_state viewport = context->viewport;
     viewport.scale[1] = -1, viewport.translate[1] = 1;
     p->set_viewport_states(p, 0, 1, &viewport);
     bound_drawn(p, LINE, 8000000);
     CHECK(pairs == 1 && !singles && pair_loops.cut);
-    const uint64_t charge = sgx535_loop_charge(&pair_loops, 2u * 2u * 64u);
-    CHECK(charge <= SGX535_LOOP_LEAST && charge > SGX535_LOOP_LEAST / 10u * 9u);
+    const uint64_t charge = sgx_loop_charge(&pair_loops, 2u * 2u * 64u);
+    CHECK(charge <= SGX_LOOP_LEAST && charge > SGX_LOOP_LEAST / 10u * 9u);
     viewport.scale[1] = -32, viewport.translate[1] = 32;
     p->set_viewport_states(p, 0, 1, &viewport);
 }
 /* A pair draws a polygon whole, however many vertices it has: a loop of an unknown bound in its
  * vertex program gets the rounds that they may take, and the draw is not refused. They are half of
- * SGX535_LOOP_LEAST beside the fragment program's loops, which no slice makes less. */
+ * SGX_LOOP_LEAST beside the fragment program's loops, which no slice makes less. */
 static void vertex_loop_of_a_polygon(struct pipe_context *p)
 {
     const float constants[4] = {1000.0f};
@@ -250,8 +250,8 @@ static void vertex_loop_of_a_polygon(struct pipe_context *p)
     const uint32_t k = poulsback_vertex_shader_loop_instructions(vs->u.vs.gpu);
     CHECK(k >= 20u && pair_loops.passes);
     /* its 6 triangles, twice each */
-    const uint64_t charge = (vertex_cap + 1ull) * sgx535_loop_vertex_price(k) * 36u;
-    CHECK(charge <= SGX535_LOOP_LEAST / 2u && charge > SGX535_LOOP_LEAST / 20u * 9u);
+    const uint64_t charge = (vertex_cap + 1ull) * sgx_loop_vertex_price(k) * 36u;
+    CHECK(charge <= SGX_LOOP_LEAST / 2u && charge > SGX_LOOP_LEAST / 20u * 9u);
     corners = 3;
 }
 
@@ -495,18 +495,17 @@ static void loop_of_two_references(struct pipe_context *p)
         p->set_viewport_states(p, 0, 1, &viewport);
         bound_drawn(p, PIPE_POLYGON_MODE_FILL, 8000000);
         CHECK(pairs && !singles && pair_loops.cut);
-        const uint64_t charge = sgx535_loop_charge(&pair_loops, 2u * rows * 64u),
-                       most = rows > 2u ? (uint64_t)SGX535_LOOP_JOBS * SGX535_LOOP_JOB
-                                        : SGX535_LOOP_LEAST;
+        const uint64_t charge = sgx_loop_charge(&pair_loops, 2u * rows * 64u),
+                       most = rows > 2u ? (uint64_t)SGX_LOOP_JOBS * SGX_LOOP_JOB : SGX_LOOP_LEAST;
         CHECK(charge <= most && charge > most / 10u * 9u);
     }
     /* one face's loops are a part of a job, and both faces' are not: bands */
     viewport.scale[1] = -32, viewport.translate[1] = 32;
     p->set_viewport_states(p, 0, 1, &viewport);
     const uint64_t round = pair_loops.price * 64u * 64u;
-    bound_drawn(p, PIPE_POLYGON_MODE_FILL, (int)(SGX535_LOOP_PART / round / 5u));
+    bound_drawn(p, PIPE_POLYGON_MODE_FILL, (int)(SGX_LOOP_PART / round / 5u));
     CHECK(pairs == 1 && !singles && !pair_loops.cut);
-    bound_drawn(p, PIPE_POLYGON_MODE_FILL, (int)(SGX535_LOOP_PART / round / 5u * 4u));
+    bound_drawn(p, PIPE_POLYGON_MODE_FILL, (int)(SGX_LOOP_PART / round / 5u * 4u));
     CHECK(pairs > 1 && !singles && !pair_loops.cut);
 }
 

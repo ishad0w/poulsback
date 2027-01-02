@@ -40,7 +40,7 @@ void poulsback_display_window_fini(struct poulsback_display_window *w)
 
 int poulsback_display_exit(const struct poulsback_display_window *w, int idx, int ret)
 {
-	int end = sgx535_epoch_external_end(w->dev);
+	int end = poulsback_epoch_external_end(w->dev);
 
 	drm_dev_exit(idx);
 	return ret ?: end;
@@ -48,17 +48,17 @@ int poulsback_display_exit(const struct poulsback_display_window *w, int idx, in
 
 int poulsback_display_enter(const struct poulsback_display_window *w, int *idx)
 {
-	struct sgx535_epoch_snapshot epoch;
+	struct poulsback_epoch_snapshot epoch;
 	int ret;
 
 	if (!drm_dev_enter(w->dev, idx))
 		return POULSBACK_ERRSITE(-ENODEV);
-	ret = sgx535_epoch_external_begin(w->dev);
+	ret = poulsback_epoch_external_begin(w->dev);
 	if (ret) {
 		drm_dev_exit(*idx);
 		return ret;
 	}
-	sgx535_epoch_snapshot(&epoch);
+	poulsback_epoch_snapshot(&epoch);
 	if (!epoch.bound || epoch.loss || epoch.epoch != w->epoch)
 		return poulsback_display_exit(w, *idx, POULSBACK_ERRSITE(-ESTALE));
 	return 0;
@@ -79,7 +79,7 @@ int poulsback_display_gtt_store(struct drm_device *dev, u64 epoch, u32 tolerated
 	mutex_lock(&p->gtt_mutex);
 	while (i < n) {
 		end = min_t(u32, n, i + group);
-		if (!sgx535_epoch_store_begin(dev, epoch, tolerated, &flags)) {
+		if (!poulsback_epoch_store_begin(dev, epoch, tolerated, &flags)) {
 			ret = POULSBACK_ERRSITE(-ESTALE);
 			break;
 		}
@@ -88,7 +88,7 @@ int poulsback_display_gtt_store(struct drm_device *dev, u64 epoch, u32 tolerated
 							   PSB_MMU_CACHED_MEMORY)
 					: scratch,
 				  slot + i);
-		sgx535_epoch_store_end(flags);
+		poulsback_epoch_store_end(flags);
 	}
 	/* The posting read: every word stored is complete before the return (HW-DISP-002). */
 	if (i)

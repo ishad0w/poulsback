@@ -1378,8 +1378,8 @@ class Coverage(Tree):
                 bus_get_dev_root poulsback_i2c_class_ddc poulsback_plane_blend_modes
                 poulsback_set_pages poulsback_shrinker shrinker_free vm_flags_set""",
             "kernel/debug/poulsback_metrics.c": "metrics_open poulsback_engine_hang_open",
-            "kernel/debug/poulsback_debug.c": "__SCT__tp_func_sgx535_cached_lifecycle",
-            "kernel/debug/poulsback_trace.h": "trace_sgx535_cached_lifecycle",
+            "kernel/debug/poulsback_debug.c": "__SCT__tp_func_poulsback_cached_lifecycle",
+            "kernel/debug/poulsback_trace.h": "trace_poulsback_cached_lifecycle",
             "kernel/display/poulsback_hdmi.c": "hdmi_connector_destroy hdmi_ddc_functionality",
             "kernel/display/poulsback_overlay.c": "ovl_debugfs_open",
             "kernel/gma500/framebuffer.c": "psb_fbdev_clear",

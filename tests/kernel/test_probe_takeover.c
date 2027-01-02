@@ -323,7 +323,7 @@ __attribute__((format(printf, 2, 3))) static void dev_warn(struct device *dev, c
     assert(dev == &fx_pdev.dev && fmt);
     fx_hit(E_DEV_WARN, 0);
 }
-static bool sgx535_epoch_pci_bound(struct pci_dev *pdev)
+static bool poulsback_epoch_pci_bound(struct pci_dev *pdev)
 {
     assert(pdev == &fx_pdev);
     fx_hit(E_EPOCH_BOUND, 0);
@@ -1110,8 +1110,8 @@ static bool drm_firmware_drivers_only(void)
     return fx_firmware_drivers_only;
 }
 #define FX_START(event) (fx_hit(event, 0) ? fx_fail_ret : 0)
-#define sgx535_diag_start() FX_START(E_DIAG_START)
-#define sgx535_diag_stop() ((void)fx_hit(E_DIAG_STOP, 0))
+#define poulsback_diag_start() FX_START(E_DIAG_START)
+#define poulsback_diag_stop() ((void)fx_hit(E_DIAG_STOP, 0))
 #define poulsback_metrics_start() ((void)fx_hit(E_METRICS_START, 0))
 #define poulsback_metrics_stop() ((void)fx_hit(E_METRICS_STOP, 0))
 #define poulsback_cpu_power_control_start() ((void)fx_hit(E_CPU_START, 0))

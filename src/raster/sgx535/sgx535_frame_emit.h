@@ -15,5 +15,5 @@ void sgx535_frame_target(const struct poulsback_frame_desc *d, uint32_t words[4]
 #define SGX535_FRAME_TASK_BYTES 60u
 /* The value that names a background's object: BGOBJTAG's, whose address the kernel adds,
  * and SUBMIT's continuation with the object's BO in its low bits. */
-#define SGX535_FRAME_BACKGROUND_TAG UINT32_C(0x02000000)
+#define SGX_FRAME_BACKGROUND_TAG UINT32_C(0x02000000)
 #endif

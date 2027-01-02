@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-#ifndef SGX535_BYTES_H
-#define SGX535_BYTES_H
+#ifndef SGX_BYTES_H
+#define SGX_BYTES_H
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>

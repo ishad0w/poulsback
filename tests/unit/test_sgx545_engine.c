@@ -20,15 +20,11 @@ static unsigned checks, failures;
     } while (0)
 #define BASE 0x4c000000u
 
-enum {
-    W = SGX535_ENGINE121_WRITE,
-    SET = SGX535_ENGINE121_WAIT_SET,
-    CLR = SGX535_ENGINE121_WAIT_CLEAR
-};
+enum { W = SGX_ENGINE_WRITE, SET = SGX_ENGINE_WAIT_SET, CLR = SGX_ENGINE_WAIT_CLEAR };
 
 /* COUNT actions as wanted, and none past them. */
-static void same(const struct sgx535_engine121_action *got, size_t n,
-                 const struct sgx535_engine121_action *want, size_t count)
+static void same(const struct sgx_engine_action *got, size_t n,
+                 const struct sgx_engine_action *want, size_t count)
 {
     size_t i;
 
@@ -97,34 +93,34 @@ static const struct {
 
 static void test_scenes(void)
 {
-    struct sgx535_engine121_scene s, kept;
+    struct sgx_engine_scene s, kept;
     size_t i;
 
     for (i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
         CHECK(!sgx545_engine_scene_build(sizes[i].width, sizes[i].height, &s));
-        CHECK(sgx535_engine121_scene_bytes(&s, 2) == sizes[i].bytes);
+        CHECK(sgx_engine_scene_bytes(&s, 2) == sizes[i].bytes);
         CHECK(s.allocation_bytes == sizes[i].arrays[1] && !s.clear_page_count);
     }
     CHECK(!sgx545_engine_scene_build(640, 479, &s) && !(s.words[2] >> 31));
     CHECK(!sgx545_engine_scene_build(640, 480, &s) && s.words[2] >> 31 && !(s.words[3] >> 31));
     kept = s;
-    CHECK(sgx545_engine_scene_build(0, 1, &s) == SGX535_ENGINE121_INVALID &&
-          sgx545_engine_scene_build(1, 0, &s) == SGX535_ENGINE121_INVALID &&
-          sgx545_engine_scene_build(1, 1, NULL) == SGX535_ENGINE121_INVALID &&
-          sgx545_engine_scene_build(2049, 1, &s) == SGX535_ENGINE121_UNSUPPORTED &&
-          sgx545_engine_scene_build(1, 2049, &s) == SGX535_ENGINE121_UNSUPPORTED);
+    CHECK(sgx545_engine_scene_build(0, 1, &s) == SGX_ENGINE_INVALID &&
+          sgx545_engine_scene_build(1, 0, &s) == SGX_ENGINE_INVALID &&
+          sgx545_engine_scene_build(1, 1, NULL) == SGX_ENGINE_INVALID &&
+          sgx545_engine_scene_build(2049, 1, &s) == SGX_ENGINE_UNSUPPORTED &&
+          sgx545_engine_scene_build(1, 2049, &s) == SGX_ENGINE_UNSUPPORTED);
     CHECK(!memcmp(&s, &kept, sizeof(s)));
 }
 
 static void test_ta(void)
 {
-    struct sgx535_engine121_action a[SGX545_ENGINE_TA_ACTIONS + 1];
+    struct sgx_engine_action a[SGX545_ENGINE_TA_ACTIONS + 1];
     size_t i, n;
     uint32_t array;
 
     for (i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++)
         for (array = 0; array < 2; array++) {
-            const struct sgx535_engine121_scene_binding binding = {
+            const struct sgx_engine_scene_binding binding = {
                 .storage = 1,
                 .gpu_va_bytes = BASE,
                 .allocation_bytes = sizes[i].bytes,
@@ -133,7 +129,7 @@ static void test_ta(void)
                 .region_array = array,
             };
             const uint32_t state = BASE + sizes[i].state;
-            const struct sgx535_engine121_action want[] = {
+            const struct sgx_engine_action want[] = {
                 {W, 0x208, sizes[i].columns, 0},
                 {W, 0x20c, sizes[i].rows, 0},
                 {W, 0x210, sizes[i].last_tile, 0},
@@ -183,16 +179,16 @@ static void test_layout(void)
 {
     static const uint32_t edge[] = {1, 32, 33, 479, 480, 640, 1280, 2047, 2048};
     const size_t count = sizeof(edge) / sizeof(edge[0]);
-    struct sgx535_engine121_scene_binding binding = {
+    struct sgx_engine_scene_binding binding = {
         .storage = 1,
         .gpu_va_bytes = BASE,
         .allocation_bytes = 0x43000,
         .layout_width = 2048,
         .layout_height = 2048,
     };
-    struct sgx535_engine121_action a[SGX545_ENGINE_TA_ACTIONS + 1];
-    struct sgx535_engine121_raster r = {.regions = 7, .next_regions = 7};
-    struct sgx535_engine121_scene s;
+    struct sgx_engine_action a[SGX545_ENGINE_TA_ACTIONS + 1];
+    struct sgx_engine_raster r = {.regions = 7, .next_regions = 7};
+    struct sgx_engine_scene s;
     size_t i, n = 99;
 
     for (i = 0; i < count * count; i++) {
@@ -203,34 +199,31 @@ static void test_layout(void)
         CHECK(s.words[8] <= 0x10000 && s.words[9] - s.words[7] <= 0x18000);
         CHECK(!sgx545_engine_ta_build(&binding, a, SGX545_ENGINE_TA_ACTIONS, &n) &&
               a[18].value == BASE + 0x10000 && a[25].value == BASE + 0x12000);
-        CHECK(!sgx535_engine121_regions(sgx545_engine_scene_build, &binding, &r) &&
+        CHECK(!sgx_engine_regions(sgx545_engine_scene_build, &binding, &r) &&
               a[6].value == r.regions && r.regions == BASE + (i & 1 ? 0x2b000 : 0x13000) &&
               r.next_regions == BASE + (i & 1 ? 0x13000 : 0x2b000));
     }
     n = 99;
     r.regions = 7;
     binding.layout_width = 2047;
-    CHECK(sgx545_engine_ta_build(&binding, a, SGX545_ENGINE_TA_ACTIONS, &n) ==
-              SGX535_ENGINE121_RANGE &&
-          sgx535_engine121_regions(sgx545_engine_scene_build, &binding, &r) ==
-              SGX535_ENGINE121_RANGE &&
+    CHECK(sgx545_engine_ta_build(&binding, a, SGX545_ENGINE_TA_ACTIONS, &n) == SGX_ENGINE_RANGE &&
+          sgx_engine_regions(sgx545_engine_scene_build, &binding, &r) == SGX_ENGINE_RANGE &&
           r.regions == 7);
     binding.layout_width = 2048;
     CHECK(sgx545_engine_ta_build(&binding, a, SGX545_ENGINE_TA_ACTIONS - 1, &n) ==
-              SGX535_ENGINE121_NO_SPACE &&
+              SGX_ENGINE_NO_SPACE &&
           sgx545_engine_ta_build(&binding, NULL, SGX545_ENGINE_TA_ACTIONS, &n) ==
-              SGX535_ENGINE121_INVALID &&
-          sgx535_engine121_regions(sgx545_engine_scene_build, &binding, NULL) ==
-              SGX535_ENGINE121_INVALID);
+              SGX_ENGINE_INVALID &&
+          sgx_engine_regions(sgx545_engine_scene_build, &binding, NULL) == SGX_ENGINE_INVALID);
     binding.gpu_va_bytes += 16;
     CHECK(sgx545_engine_ta_build(&binding, a, SGX545_ENGINE_TA_ACTIONS, &n) ==
-              SGX535_ENGINE121_ALIGNMENT &&
+              SGX_ENGINE_ALIGNMENT &&
           n == 99);
 }
 
 static void test_raster(void)
 {
-    static const struct sgx535_engine121_action tail[] = {
+    static const struct sgx_engine_action tail[] = {
         {W, 0x804, 0x1000ffff, 0}, {SET, 0x12c, 0x04000000, 0x04000000},
         {W, 0x134, 0x04000000, 0}, {CLR, 0x12c, 0, 0x04000000},
         {W, 0xad4, 1, 0},          {W, 0xae0, 1, 0},
@@ -238,17 +231,17 @@ static void test_raster(void)
         {CLR, 0x138, 0, 0x4b},     {W, 0xa08, 1, 0},
         {W, 0x43c, 1, 0},          {W, 0x428, 1, 0},
     };
-    static const struct sgx535_engine121_action render[] = {
+    static const struct sgx_engine_action render[] = {
         {W, 0x404, 0, 0},          {W, 0x40c, 0, 0},          {W, 0x658, 0, 0}, {W, 0x410, 0, 0},
         {W, 0x408, 0x4c013000, 0}, {W, 0x50c, 0x4c02b000, 0}, {W, 0x63c, 3, 0},
     };
-    static const struct sgx535_engine121_action alone[] = {{W, 0x404, 3, 0},
-                                                           {W, 0x40c, 0, 0},
-                                                           {W, 0x658, 0, 0},
-                                                           {W, 0x410, 0x00270031, 0},
-                                                           {W, 0x63c, 0, 0}};
-    struct sgx535_engine121_action a[SGX545_ENGINE_RASTER_ACTIONS + 1], want[32];
-    struct sgx535_engine121_raster r = {.regions = 0x4c013000, .next_regions = 0x4c02b000};
+    static const struct sgx_engine_action alone[] = {{W, 0x404, 3, 0},
+                                                     {W, 0x40c, 0, 0},
+                                                     {W, 0x658, 0, 0},
+                                                     {W, 0x410, 0x00270031, 0},
+                                                     {W, 0x63c, 0, 0}};
+    struct sgx_engine_action a[SGX545_ENGINE_RASTER_ACTIONS + 1], want[32];
+    struct sgx_engine_raster r = {.regions = 0x4c013000, .next_regions = 0x4c02b000};
     size_t n;
 
     memset(a, 0xa5, sizeof(a));
@@ -259,7 +252,7 @@ static void test_raster(void)
     memset(a, 0xa5, sizeof(a));
     memcpy(want, alone, sizeof(alone));
     memcpy(want + 5, tail, sizeof(tail));
-    r = (struct sgx535_engine121_raster){.no_ta = true, .width = 1280, .height = 800};
+    r = (struct sgx_engine_raster){.no_ta = true, .width = 1280, .height = 800};
     n = sgx545_engine_raster_build(&r, a);
     same(a, n, want, 17);
 }
@@ -270,7 +263,7 @@ static void test_start_up(void)
     size_t i, j;
 
     for (i = 0; i < SGX545_ENGINE_START_UP_ACTIONS; i++) {
-        const struct sgx535_engine121_action *a = &sgx545_engine_start_up[i];
+        const struct sgx_engine_action *a = &sgx545_engine_start_up[i];
 
         CHECK(a->kind == W && !a->mask && a->offset && a->offset != 0x008 && a->offset != 0xca0 &&
               a->offset != 0x200 && a->offset != 0x428 && a->offset != 0xac8);

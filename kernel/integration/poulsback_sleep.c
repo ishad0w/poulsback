@@ -191,11 +191,11 @@ bool gma_sleep_supported(struct drm_device *dev)
 /* System sleep preserves a drained source; a failed one closes it permanently. */
 static int poulsback_sleep_source(struct drm_device *dev)
 {
-	struct sgx535_epoch_snapshot source;
+	struct poulsback_epoch_snapshot source;
 
 	if (!gma_sleep_supported(dev))
 		return -EOPNOTSUPP;
-	sgx535_epoch_snapshot(&source);
+	poulsback_epoch_snapshot(&source);
 	if (!source.bound || source.loss || psb_gem_retained(dev))
 		return -EIO;
 	return 0;
@@ -402,7 +402,7 @@ static int poulsback_sleep_hold(struct drm_device *dev, int ret, const char *sta
 
 	p->poulsback_sleep_error = ret;
 	pcim_pin_device(to_pci_dev(dev->dev));
-	sgx535_epoch_lost(dev, SGX535_EPOCH_PM);
+	poulsback_epoch_lost(dev, POULSBACK_EPOCH_PM);
 	drm_err(dev, "System %s failed (%d); resources retained until reboot\n", stage, ret);
 	return ret;
 }
@@ -885,7 +885,7 @@ static int poulsback_sleep_enter(struct device *device, pci_power_t state)
 		drm_crtc_vblank_off(crtc);
 	gma_irq_seal(dev);
 	/* The drain may have serviced an unowned SGX event that recorded a source
-	 * loss (sgx535_engine_irq_capture_locked): an unknown outcome, retained
+	 * loss (poulsback_engine_irq_capture_locked): an unknown outcome, retained
 	 * before any platform power transition. */
 	ret = poulsback_sleep_source(dev);
 	if (ret)

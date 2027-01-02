@@ -122,8 +122,8 @@ static struct drm_device device;
     } while (0)
 #define PAGE_SIZE 4096U
 #define PSB_MMU_CACHED_MEMORY 1
-#define SGX535_EPOCH_FAULT 8
-#define SGX535_EPOCH_REMOVE 4
+#define POULSBACK_EPOCH_FAULT 8
+#define POULSBACK_EPOCH_REMOVE 4
 #define THIS_MODULE ((void *)1)
 #define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
 #define PTR_ERR(p) ((int)(intptr_t)(p))
@@ -180,15 +180,15 @@ static bool kref_get_unless_zero(struct kref *k)
     k->refs++;
     return true;
 }
-static void sgx535_epoch_lost(struct drm_device *d, unsigned int reason)
+static void poulsback_epoch_lost(struct drm_device *d, unsigned int reason)
 {
     (void)d;
-    assert(reason == SGX535_EPOCH_FAULT);
+    assert(reason == POULSBACK_EPOCH_FAULT);
     model.losses++;
 }
 void poulsback_gem_hold(struct psb_gem_object *, int);
 void psb_gem_unpin(struct psb_gem_object *);
-static int sgx535_epoch_external_begin(struct drm_device *d)
+static int poulsback_epoch_external_begin(struct drm_device *d)
 {
     (void)d;
     model.begins++;
@@ -202,7 +202,7 @@ static int sgx535_epoch_external_begin(struct drm_device *d)
     }
     return 0;
 }
-static int sgx535_epoch_external_end(struct drm_device *d)
+static int poulsback_epoch_external_end(struct drm_device *d)
 {
     (void)d;
     assert(model.external);
@@ -288,7 +288,7 @@ static int poulsback_display_gtt_store(struct drm_device *d, u64 epoch, u32 tole
 {
     (void)d;
     assert(r->live && model.refs && model.external && !epoch && !stored);
-    assert(tolerated == (p ? 0 : SGX535_EPOCH_REMOVE));
+    assert(tolerated == (p ? 0 : POULSBACK_EPOCH_REMOVE));
     if (model.store_error)
         return model.store_error;
     if (p)

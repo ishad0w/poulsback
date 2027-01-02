@@ -86,9 +86,9 @@ void poulsback_bo_file_usage(struct drm_file *file, u64 *bytes, u32 *objects, u3
     *objects = 2;
     *pinned_pages = 1;
 }
-bool sgx535_debug_on(u32 categories)
+bool poulsback_debug_on(u32 categories)
 {
-    return debug_mmu && (categories & SGX535_DEBUG_MMU);
+    return debug_mmu && (categories & POULSBACK_DEBUG_MMU);
 }
 
 static struct drm_device dev;

@@ -11,9 +11,9 @@
  * - Per GPU-shaded draw: its vertex and SECONDARY PDS programs, its constant block in the
  * stream and a 44-byte TA entry; vertex and index buffers are read in place.
  *
- * sgx535_frame_emit.c writes the SGX535's words. The writer issues no ioctl: buffers come from the
- * caller's ops, and a frame ends in a SUBMIT description. Single-threaded, like the context that
- * owns it. */
+ * sgx535_frame_emit.c writes the SGX535's words, sgx545_frame_emit.c the SGX545's. The writer
+ * issues no ioctl: buffers come from the caller's ops, and a frame ends in a SUBMIT description.
+ * Single-threaded, like the context that owns it. */
 #ifndef POULSBACK_FRAME_H
 #define POULSBACK_FRAME_H
 #include <stdbool.h>
@@ -104,7 +104,7 @@ struct poulsback_frame_vertices {
     uint32_t isp_groups;
     const uint32_t *isp;
     /* the target pixels the draw can write, for the frame's use (poulsback_frame_use); NULL: any */
-    const struct sgx535_rect *cover;
+    const struct sgx_rect *cover;
 };
 
 /* A job of a split chain keeps its depth between jobs in a scratch buffer of F32Z planes, not in
@@ -325,7 +325,7 @@ struct poulsback_frame_gpu_element {
  * PRIMARY iterated dwords; the pixel SECONDARY block, sa0 first.
  * The writer sends the draw's pixel state in a TA state record after the group's, so the uniforms
  * are the draw's data, not its group's. */
-#define POULSBACK_FRAME_FRAGMENT_ITERATIONS SGX535_PIXEL_PDS_MAX_ITERATIONS
+#define POULSBACK_FRAME_FRAGMENT_ITERATIONS SGX_PIXEL_PDS_MAX_ITERATIONS
 #define POULSBACK_FRAME_FRAGMENT_TEXTURES 16u /* GL reports 8 (poulsback_screen.c) */
 #define POULSBACK_FRAME_TCS 10u
 struct poulsback_frame_fragment {
@@ -366,10 +366,10 @@ struct poulsback_frame_fragment {
     uint8_t base;
     uint8_t core; /* enum sgx_use_core, whose words these are; only with POULSBACK_SELFCHECK */
 };
-struct sgx535_fs_variant;
+struct sgx_fs_variant;
 /* The program's own fields. The caller supplies constants, iterations, textures and ISP state
  * before the preparation. */
-void poulsback_frame_fragment_init(const struct sgx535_fs_variant *, uint64_t id,
+void poulsback_frame_fragment_init(const struct sgx_fs_variant *, uint64_t id,
                                    const uint32_t *constants, struct poulsback_frame_fragment *);
 /* What a draw's pixels are when every one of them is the sample of one texture at the draw's
  * interpolated coordinates, written as sampled: the texture's words, and the coordinates at the
@@ -417,7 +417,7 @@ struct poulsback_frame_gpu_draw {
     /* The target pixels the frame's draw mask leaves the draw, for the frame's use
      * (poulsback_frame_use); NULL: any. It counts only for a draw with viewport words of its own
      * (FRAGMENT's HAS_VIEWPORT): a region frame replaces the group's viewport. */
-    const struct sgx535_rect *cover;
+    const struct sgx_rect *cover;
     /* Non-NULL: the draw covers the whole target with that sample (its texture among the
      * fragment's BOs). A frame of this one draw that began cleared, with no depth, a region or
      * a chain, ends as a raster-only job of the sampled background object
@@ -463,16 +463,16 @@ uint32_t poulsback_frame_draws(const struct poulsback_frame_writer *);
  * append; begin, discard and end leave the record alone. */
 struct poulsback_frame_use {
     /* the bounding box of the draws that named their cover, in target pixels; empty: none did */
-    struct sgx535_rect box;
+    struct sgx_rect box;
     /* the frame may write any pixel: a clear of the whole target, a draw without a cover, or a
      * GPU draw without viewport words of its own */
     bool whole;
-    /* the frame reads or writes depth or stencil: a draw's ISP words (sgx535_isp_uses_zs; the
+    /* the frame reads or writes depth or stencil: a draw's ISP words (sgx_isp_uses_zs; the
      * group's count as used) or a clear of either */
     bool zs;
     /* ZS was set when a caller asked for the uses until then (poulsback_ws_render_zs_taken) */
     bool zs_before;
-    /* the frame may write depth or stencil: a draw's ISP words (sgx535_isp_writes_zs; the
+    /* the frame may write depth or stencil: a draw's ISP words (sgx_isp_writes_zs; the
      * group's count as writing), a GPU draw without fragment words, or a clear of either
      * (docs/internals/mesa/frames.md#unchanged-depth) */
     bool zs_written;

@@ -78,7 +78,7 @@ def fields(op):
             operands(value)[0]
             if "(" in value
             else value
-            if value.startswith("SGX535")
+            if value.startswith("SGX")
             else int(value, 0)
         )
     return result
@@ -217,7 +217,7 @@ class EncodeCasesDecode(unittest.TestCase):
 
 
 class StoreWordDecodes(unittest.TestCase):
-    """sgx535_use_store_word's words (the sequence rows of test_sgx_use_encode.c) through the
+    """sgx_use_store_word's words (the sequence rows of test_sgx_use_encode.c) through the
     decoder: ST with the absolute address mode, an SA base and offset #0, no residue."""
 
     def test_store_words(self):

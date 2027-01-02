@@ -4,7 +4,7 @@
 /* The execution engine (kernel/engine/poulsback_engine.c) through its job
  * lifecycle, with the real address space and scene buffer
  * (kernel/memory/poulsback_vm.c, kernel/engine/poulsback_scene.c), overlap
- * rules, teardown library and engine121/SPM programs, on CPU stand-ins
+ * rules, teardown library and sgx_engine/SPM programs, on CPU stand-ins
  * (engine-mocks/ over gem-mocks/ and vm-mocks/). The suite plays the SGX: a
  * register model logs every MMIO access in order, answers the probe's
  * readbacks and completes the programs' event barriers; the suite raises
@@ -116,7 +116,7 @@ static int poulsback_mk_layout_valid(const poulsback_mk_u32 dir[1024],
 
 /* The other files' parts: run metrics, the scene budget and a job's release
  * (poulsback_submit.c's order) with its BO holds counted. */
-bool sgx535_metrics_active, sgx535_engine_active;
+bool poulsback_debug_metrics_active, poulsback_debug_engine_active;
 /* The engine's transition records (poulsback_metrics.c's ring), in order. */
 struct transition {
     u32 kind, job, aux;
@@ -835,11 +835,11 @@ static void pack(struct poulsback_job *job)
 /* A job of WIDTH x HEIGHT on the file's scene with the kernel's TA and raster programs. */
 static struct poulsback_job *job3d_size(struct file_parts *f, u32 bos, u32 width, u32 height)
 {
-    struct sgx535_engine121_raster tail = {0};
-    struct sgx535_engine121_scene sizes;
+    struct sgx_engine_raster tail = {0};
+    struct sgx_engine_scene sizes;
     struct poulsback_job *job;
     size_t built = 0;
-    struct sgx535_engine121_scene_binding binding = {
+    struct sgx_engine_scene_binding binding = {
         .storage = 1,
         .gpu_va_bytes = f->scene->node.start,
         .allocation_bytes = f->scene->node.size,
@@ -863,7 +863,7 @@ static struct poulsback_job *job3d_size(struct file_parts *f, u32 bos, u32 width
     job->raster = job->programs + POULSBACK_JOB_TA_ACTIONS;
     CHECK(!engine->gpu->programs->ta(&binding, job->ta, POULSBACK_JOB_TA_ACTIONS, &built));
     job->ta_count = (u32)built;
-    CHECK(!sgx535_engine121_regions(engine->gpu->programs->scene, &binding, &tail));
+    CHECK(!sgx_engine_regions(engine->gpu->programs->scene, &binding, &tail));
     job->raster_count = (u32)engine->gpu->programs->raster(&tail, job->raster);
     CHECK(!engine->gpu->programs->scene(width, height, &sizes));
     job->clear_start = sizes.clear_page_start;
@@ -1170,8 +1170,8 @@ static void test_job_3d(void)
     CHECK(e != NULL);
     if (!e)
         return;
-    sgx535_metrics_active = true;
-    sgx535_engine_active = true;
+    poulsback_debug_metrics_active = true;
+    poulsback_debug_engine_active = true;
     first = transitions_n;
     open_file(e, &f);
     a = job3d(&f, 2);
@@ -1295,8 +1295,8 @@ static void test_job_3d(void)
     }
     CHECK(transitions_of(first, POULSBACK_TRANSITION_IRQ, ~0U, ~0U) == 5 &&
           transitions_n == first + 15);
-    sgx535_engine_active = false;
-    sgx535_metrics_active = false;
+    poulsback_debug_engine_active = false;
+    poulsback_debug_metrics_active = false;
     close_file(&f);
     CHECK(scene_bytes == 0);
     unload_clean(pages, heap);
@@ -2010,7 +2010,7 @@ static void test_job_2d(void)
     CHECK(e != NULL);
     if (!e)
         return;
-    sgx535_engine_active = true;
+    poulsback_debug_engine_active = true;
     open_file(e, &f);
     a = job2d(&f, 0x70, 3);
     sa = a->serial;
@@ -2071,7 +2071,7 @@ static void test_job_2d(void)
           transitions_of(first, POULSBACK_TRANSITION_TWOD_END, ~0U, ~0U) == 2 &&
           transitions_of(first, POULSBACK_TRANSITION_RUN, sc, 0) == 1 &&
           transition_at(first, POULSBACK_TRANSITION_TWOD_END, sc) < 0);
-    sgx535_engine_active = false;
+    poulsback_debug_engine_active = false;
     close_file(&f);
     unload_clean(pages, heap);
 }
@@ -2157,19 +2157,19 @@ static void ta_to_host(struct poulsback_engine *e)
     unsigned long irq;
     if (!mk || !e->mk.ta3d_active)
         return;
-    irq = sgx535_engine_irq_lock();
+    irq = poulsback_engine_irq_lock();
     engine_mk_abort_ta3d_locked(e);
-    sgx535_engine_irq_unlock(irq);
+    poulsback_engine_irq_unlock(irq);
 }
 
 /* A partial render of the TA job has ended with no page left in use, as engine_spm_irq_locked sees
  * its last event. */
 static void spm_to_end(struct poulsback_engine *e)
 {
-    unsigned long irq = sgx535_engine_irq_lock();
+    unsigned long irq = poulsback_engine_irq_lock();
     e->spm_pages = 0;
     engine_spm_set_locked(e, SPM_END);
-    sgx535_engine_irq_unlock(irq);
+    poulsback_engine_irq_unlock(irq);
 }
 
 static void test_kill(void)
@@ -2400,14 +2400,14 @@ static void test_start_lost_slot(void)
     e->wait3d[0] = NULL; /* B as if popped for its start */
     warns = (unsigned)mock_warnings;
     held = e->held;
-    irq = sgx535_engine_irq_lock();
+    irq = poulsback_engine_irq_lock();
     engine_start_lost_locked(e, b, &e->ta_job, -EIO);
-    sgx535_engine_irq_unlock(irq);
+    poulsback_engine_irq_unlock(irq);
     CHECK(e->state == ENGINE_WEDGED && a->held && b->held && e->held == held + 2 &&
           (unsigned)mock_warnings == warns + 1 && !e->ta_job);
-    irq = sgx535_engine_irq_lock();
+    irq = poulsback_engine_irq_lock();
     engine_start_lost_locked(e, b, &slot, -EIO);
-    sgx535_engine_irq_unlock(irq);
+    poulsback_engine_irq_unlock(irq);
     CHECK(e->held == held + 2 && !slot);
     (void)engine_sched_done(&e->sched);
     close_file(&f);
@@ -2463,17 +2463,17 @@ static void test_spm_snapshot_flush(void)
     kunmap_local(want);
     spm_flush_at = NULL;
     mock_flush_hook = spm_flush_hook;
-    irq = sgx535_engine_irq_lock();
+    irq = poulsback_engine_irq_lock();
     CHECK(engine_spm_snapshot_locked(e));
-    sgx535_engine_irq_unlock(irq);
+    poulsback_engine_irq_unlock(irq);
     mock_flush_hook = NULL;
     CHECK(e->spm_snapped && spm_flush_at == (void *)want);
     CHECK(e->spm_snap[0] == 0x11U && e->spm_snap[ENGINE_SPM_SNAP_REGS] == 0x5eedU);
     REG(engine_spm_snap_regs[0]) = 0x22U;
     REG(engine_spm_snap_regs[3]) = 0;
-    irq = sgx535_engine_irq_lock();
+    irq = poulsback_engine_irq_lock();
     CHECK(engine_spm_snapshot_locked(e));
-    sgx535_engine_irq_unlock(irq);
+    poulsback_engine_irq_unlock(irq);
     CHECK(e->spm_snap[0] == 0x22U && !e->spm_snap[ENGINE_SPM_SNAP_REGS]);
     spm_hook_engine = e;
     memset(&seq, 0, sizeof(seq));
@@ -2659,7 +2659,7 @@ static void test_unload_stuck(void)
 
 /* Unload's idle readout refuses (an event pending, a busy USSE slot):
  * the SGX's idle state is unknown, so the engine is kept and so is its claim
- * (sgx535_epoch_close then refuses, and gma500's teardown and the shutdown's
+ * (poulsback_epoch_close then refuses, and gma500's teardown and the shutdown's
  * bus-master clear leave the SGX alone). Nothing is written after the readout
  * and no page is freed. */
 static void test_unload_refused(void)
@@ -2893,11 +2893,11 @@ static void test_find_end(void)
     REG(REG_DPM_ZLS_THRESHOLD) = 0;
     from = mmio_n;
     records = transitions_n;
-    sgx535_engine_active = true;
+    poulsback_debug_engine_active = true;
     raise(EV_TA_FINISHED);
     CHECK(e->spm == SPM_TA_END && e->ta_job == a && writes_to(from, REG_DPM_ZLS_THRESHOLD) == 0);
     engine_run_work(NULL);
-    sgx535_engine_active = false;
+    poulsback_debug_engine_active = false;
     CHECK(transitions_of(records, POULSBACK_TRANSITION_TA_END, ~0U, ~0U) == 1);
     CHECK(e->spm == SPM_NONE && !e->mte_find && e->ta_job == NULL && e->finds == 0);
     CHECK(REG(REG_DPM_ZLS_THRESHOLD) == ENGINE_ZLS_BASE && !(REG(REG_DMS_CTRL) & REG_DMS_VERTEX));
@@ -3049,14 +3049,11 @@ static int writes_in_order(int from, const u32 (*w)[2], size_t n)
 #define SPLIT_CONTINUATION 0x08045670U
 static struct poulsback_job *job_split(struct file_parts *f, u32 bos)
 {
-    static const struct sgx535_engine121_action client[] = {
-        {SGX535_ENGINE121_WRITE, 0x480, 0x004513d0U, 0},
-        {SGX535_ENGINE121_WRITE, 0x484, SPLIT_LOAD, 0},
-        {SGX535_ENGINE121_WRITE, 0x488, SPLIT_STORE, 0},
-        {SGX535_ENGINE121_WRITE, 0x48c, SPLIT_LOAD, 0},
-        {SGX535_ENGINE121_WRITE, 0x490, SPLIT_STORE, 0},
-        {SGX535_ENGINE121_WRITE, 0x414, 0x000f0000U, 0},
-        {SGX535_ENGINE121_WRITE, 0x4c4, SPLIT_BACKGROUND, 0},
+    static const struct sgx_engine_action client[] = {
+        {SGX_ENGINE_WRITE, 0x480, 0x004513d0U, 0},      {SGX_ENGINE_WRITE, 0x484, SPLIT_LOAD, 0},
+        {SGX_ENGINE_WRITE, 0x488, SPLIT_STORE, 0},      {SGX_ENGINE_WRITE, 0x48c, SPLIT_LOAD, 0},
+        {SGX_ENGINE_WRITE, 0x490, SPLIT_STORE, 0},      {SGX_ENGINE_WRITE, 0x414, 0x000f0000U, 0},
+        {SGX_ENGINE_WRITE, 0x4c4, SPLIT_BACKGROUND, 0},
     };
     struct poulsback_job *job = job3d(f, bos);
     memmove(job->raster + ARRAY_SIZE(client), job->raster,
@@ -3064,7 +3061,7 @@ static struct poulsback_job *job_split(struct file_parts *f, u32 bos)
     memcpy(job->raster, client, sizeof(client));
     job->raster_client = ARRAY_SIZE(client);
     job->raster_count += ARRAY_SIZE(client);
-    job->planes = SGX535_SPM_DEPTH | SGX535_SPM_STENCIL;
+    job->planes = SGX_SPM_DEPTH | SGX_SPM_STENCIL;
     job->continuation = SPLIT_CONTINUATION;
     job->splits = true;
     job->state_table = poulsback_scene_state_table(job->scene);
@@ -3195,7 +3192,7 @@ static void test_split_whole(void)
         released = jobs_released;
         serial = a->serial;
         records = transitions_n;
-        sgx535_engine_active = true;
+        poulsback_debug_engine_active = true;
 
         from = mmio_n;
         raise(EV_TA_FINISHED);
@@ -3227,7 +3224,7 @@ static void test_split_whole(void)
               transition_at(records, POULSBACK_TRANSITION_TA_END, serial) == (int)records + 1 &&
               transitions_of(records, POULSBACK_TRANSITION_RASTER_START, serial, ~0U) == 0 &&
               transitions_of(records, POULSBACK_TRANSITION_RASTER_END, serial, 0) == 1);
-        sgx535_engine_active = false;
+        poulsback_debug_engine_active = false;
         /* the next job's TA in the other context (DALLOC on this one's, as after a raster of its
          * own), from the base ZLS */
         CHECK(e->ta_job == b && (REG(REG_DPM_CONTEXT_ID) & 7U) == (c ? 2U : 5U) &&
@@ -3621,7 +3618,7 @@ static void test_spm_tails(void)
     infos = engine_drm_infos;
     engine_spm_tails(e, a, false, false);
     CHECK(engine_drm_infos == infos);
-    mock_debug_mask = SGX535_DEBUG_SPM;
+    mock_debug_mask = POULSBACK_DEBUG_SPM;
     engine_spm_tails(e, a, false, false);
     CHECK(engine_drm_infos == infos + 2);
     /* Both denied, page 40 alone in region 5: the move prints the render's state
@@ -3635,7 +3632,7 @@ static void test_spm_tails(void)
     CHECK(engine_mte_move(e, a, &found) == 0 && found);
     CHECK(engine_drm_infos == infos + 2 && table[10] == (1U << 16 | 40U) && table[11] == 40U);
     mock_debug_mask = 0;
-    e->mte_page = e->mte_rgn = SGX535_SPM_NO_PAGE;
+    e->mte_page = e->mte_rgn = SGX_SPM_NO_PAGE;
     page[100] = page[101] = 0;
     table[6] = table[7] = table[10] = table[11] = 0;
     raise(EV_TA_FINISHED);
@@ -3975,8 +3972,7 @@ static void test_show_means(void)
 }
 static void test_action_waits(void)
 {
-    static const struct sgx535_engine121_action wait = {SGX535_ENGINE121_WAIT_SET, ACTION_REG, 0x10,
-                                                        0x10};
+    static const struct sgx_engine_action wait = {SGX_ENGINE_WAIT_SET, ACTION_REG, 0x10, 0x10};
     unsigned sleeps, logged = mmio_n;
     u64 clock;
     REG(ACTION_REG) = 0x10;
@@ -4005,17 +4001,16 @@ static void test_action_waits(void)
     CHECK(!engine_actions(engine_mmio, &wait, 1) && engine_sleeps == sleeps);
     /* With no spin a clear wait still reads first: a set bit never passes it. */
     {
-        static const struct sgx535_engine121_action clear = {SGX535_ENGINE121_WAIT_CLEAR,
-                                                             ACTION_REG, 0, 0x10};
+        static const struct sgx_engine_action clear = {SGX_ENGINE_WAIT_CLEAR, ACTION_REG, 0, 0x10};
         CHECK(engine_actions(engine_mmio, &clear, 1) == -ETIMEDOUT);
         REG(ACTION_REG) = 0;
         CHECK(!engine_actions(engine_mmio, &clear, 1));
     }
     /* engine_ta_program's list spins: its wait late by a few reads costs no sleep. */
     {
-        static struct sgx535_engine121_action ta[2] = {
-            {SGX535_ENGINE121_WAIT_SET, ACTION_REG, 0x10, 0x10},
-            {SGX535_ENGINE121_WRITE, ACTION_REG + 4, 1, 0},
+        static struct sgx_engine_action ta[2] = {
+            {SGX_ENGINE_WAIT_SET, ACTION_REG, 0x10, 0x10},
+            {SGX_ENGINE_WRITE, ACTION_REG + 4, 1, 0},
         };
         static struct poulsback_engine e;
         static struct poulsback_job job;
@@ -4562,7 +4557,7 @@ static void test_cpu_hold(void)
     engine_sgx_power_hook = NULL;
 }
 
-/* The PDS control register (0xabc) has one writer, the engine121 bootstrap, with 0x4c (attribute
+/* The PDS control register (0xabc) has one writer, sgx535_engine_bootstrap, with 0x4c (attribute
  * chunk start 12, DOUT timeout off; EMGD's capture). Bring-up and an idle wake
  * each write it exactly once; under mk=1 the MK programming writes it no more. */
 static void test_pds_one_writer(void)
@@ -5426,9 +5421,9 @@ static void test_mk_resident(void)
                 const struct poulsback_engine_metrics was = e->metrics;
                 const u64 whole = ktime_to_ns(j3->done->timestamp) - j3->ta_start_ns;
                 CHECK(j3->ta_start_ns && whole > 0);
-                sgx535_metrics_active = true;
+                poulsback_debug_metrics_active = true;
                 CHECK(engine_sched_done(&e->sched) == 1);
-                sgx535_metrics_active = false;
+                poulsback_debug_metrics_active = false;
                 CHECK(e->metrics.core3d_busy_ns - was.core3d_busy_ns == whole &&
                       e->metrics.raster_busy_ns - was.raster_busy_ns < whole);
             }
@@ -5502,21 +5497,21 @@ static void test_mk_resident(void)
 
         /* Disjoint SPM handoff: entering SPM moves EV_DONE to host, leaving restores MK. */
         {
-            unsigned long irq = sgx535_engine_irq_lock();
+            unsigned long irq = poulsback_engine_irq_lock();
             engine_spm_set_locked(e, SPM_SETTLE);
             CHECK(REG(POULSBACK_MK_REG_EVENT_PDS_ENABLE) == 0U &&
                   REG(REG_HOST_ENABLE) == (ENGINE_HOST_ENABLE | EV_SW_EVENT));
             engine_spm_set_locked(e, SPM_NONE);
             CHECK(REG(POULSBACK_MK_REG_EVENT_PDS_ENABLE) == POULSBACK_MK_PDS_ENABLE_BASE &&
                   REG(REG_HOST_ENABLE) == ENGINE_HOST_ENABLE_MK);
-            sgx535_engine_irq_unlock(irq);
+            poulsback_engine_irq_unlock(irq);
         }
 
         /* In-GPU SPM set/clear bits + HWR progress signature sampling. */
         {
-            static const struct sgx535_engine121_action spm_seg[2] = {
-                {SGX535_SPM_SET_BITS, 0x0620U, 0x00000010U, 0U},
-                {SGX535_SPM_CLEAR_BITS, 0x0620U, 0x00000004U, 0U},
+            static const struct sgx_engine_action spm_seg[2] = {
+                {SGX_SPM_SET_BITS, 0x0620U, 0x00000010U, 0U},
+                {SGX_SPM_CLEAR_BITS, 0x0620U, 0x00000004U, 0U},
             };
             REG(0x0620U) = 0x00000005U;
             CHECK(poulsback_mk_exec_spm_segment(&e->mk, e->state == ENGINE_READY, spm_seg, 2U) ==
@@ -5528,7 +5523,7 @@ static void test_mk_resident(void)
          * and Order 3 (3D finishes first -> TA launches 3D(N+1) directly with 0 IRQ). */
         {
             struct poulsback_job *j3a = job3d(&f, 1), *j3b;
-            const struct sgx535_engine121_action *kick = &j3a->ta[j3a->ta_count - 1U];
+            const struct sgx_engine_action *kick = &j3a->ta[j3a->ta_count - 1U];
             u32 sw_before, ta_before, w = ctrl->ring.write_idx;
             unsigned n = mmio_n;
             int u, k;
@@ -5618,7 +5613,7 @@ static void test_mk_resident(void)
             u32 done_before = scratch->twod_done_seq, jobs_before = scratch->twod_jobs;
             u32 busy_before = scratch->twod_busy_waits, qs[4];
             unsigned first = transitions_n;
-            sgx535_engine_active = true;
+            poulsback_debug_engine_active = true;
             for (u32 i = 0; i < 4U; i++) {
                 q[i] = job2d(&f, 8, i == 1U ? 2U : 1U);
                 qs[i] = q[i]->serial;
@@ -5664,7 +5659,7 @@ static void test_mk_resident(void)
                       transition_at(first, POULSBACK_TRANSITION_TWOD_END, qs[i - 1U]) <
                           transition_at(first, POULSBACK_TRANSITION_TWOD_START, qs[i]));
             CHECK(transitions_of(first, POULSBACK_TRANSITION_TWOD_END, ~0U, ~0U) == 4);
-            sgx535_engine_active = false;
+            poulsback_debug_engine_active = false;
             /* Oversized 2D job (> 1024 words) uses host fallback then restores MK ownership. */
             big = job2d(&f, POULSBACK_MK_TWOD_MAX_WORDS + 4U, 1);
             CHECK(engine_sched_run(&e->sched2d) == 1 && engine_run_work(e->wq2d) == 1);
@@ -5874,7 +5869,7 @@ static void test_mk_resident(void)
     if (e) {
         struct poulsback_mk_scratch_page *ab_scratch = page_address(e->mk.pages[6]), counted;
         const struct poulsback_mk_ctrl_page *ab_ctrl = page_address(e->mk.pages[5]);
-        struct sgx535_engine121_action act = {SGX535_ENGINE121_WRITE, REG_SOFT_RESET, 0U, 0U};
+        struct sgx_engine_action act = {SGX_ENGINE_WRITE, REG_SOFT_RESET, 0U, 0U};
         unsigned writes_before;
         /* the segment's own poll times out: its command is retired, yet it failed */
         mk_mock_abort_command = mk_mock_kick_quiet = true;
@@ -5932,7 +5927,7 @@ static void test_mk_resident(void)
              * with zero MMIO (no host switch fallback). */
             e->spm_program.count = 1U;
             e->spm_program.actions[0] =
-                (struct sgx535_engine121_action){SGX535_SPM_SET_BITS, 0x0620U, 0x10U, 0U};
+                (struct sgx_engine_action){SGX_SPM_SET_BITS, 0x0620U, 0x10U, 0U};
             CHECK(engine_spm_run(e) == -EIO && mmio_writes == hold_writes_at);
             CHECK(engine_sched_done(&e->sched) == 2);
             close_file(&f);
@@ -6087,7 +6082,7 @@ static void test_mk_resident(void)
     if (e) {
         struct poulsback_mk_ctrl_page *wc = page_address(e->mk.pages[5]);
         struct poulsback_mk_scratch_page *ws = page_address(e->mk.pages[6]);
-        const struct sgx535_engine121_action *kick;
+        const struct sgx_engine_action *kick;
         struct file_parts f;
         struct poulsback_job *j3a, *j3b;
         u32 act, w;
@@ -6146,7 +6141,7 @@ static void test_mk_resident(void)
     e = boot();
     CHECK(e != NULL && e->mk.ready);
     if (e) {
-        struct sgx535_engine121_action act = {SGX535_ENGINE121_WRITE, REG_SOFT_RESET, 0U, 0U};
+        struct sgx_engine_action act = {SGX_ENGINE_WRITE, REG_SOFT_RESET, 0U, 0U};
         unsigned stall_pages;
         mk_mock_stall = true;
         CHECK(poulsback_mk_exec_spm_segment(&e->mk, true, &act, 1U) == -ETIMEDOUT &&
@@ -6314,7 +6309,7 @@ static void test_mk_chain_run(void)
     struct poulsback_mk_ctrl_page *ctrl;
     struct poulsback_engine *e = chain_boot();
     struct poulsback_job *j1, *j2, *j3, *j4;
-    const struct sgx535_engine121_action *kick;
+    const struct sgx_engine_action *kick;
     struct file_parts f;
     u32 sw, ta3d, serials[4];
     unsigned first = transitions_n;
@@ -6326,7 +6321,7 @@ static void test_mk_chain_run(void)
     }
     scratch = page_address(e->mk.pages[6]);
     ctrl = page_address(e->mk.pages[5]);
-    sgx535_engine_active = true;
+    poulsback_debug_engine_active = true;
     open_file(e, &f);
     chain_pair(e, &f, &j1, &j2);
     /* run_job arms up to the depth: id order, the completion each starts at. */
@@ -6415,7 +6410,7 @@ static void test_mk_chain_run(void)
               transition_at(first, POULSBACK_TRANSITION_TA_END, serials[i]) <
                   transition_at(first, POULSBACK_TRANSITION_RASTER_END, serials[i]));
     CHECK(transitions_of(first, POULSBACK_TRANSITION_RASTER_START, ~0U, ~0U) == 0);
-    sgx535_engine_active = false;
+    poulsback_debug_engine_active = false;
     /* Idle again: the power-down goes ahead. */
     mod_delayed_work(system_percpu_wq, &e->power_work, 0);
     CHECK(engine_fire(&e->power_work));
@@ -6817,15 +6812,15 @@ static void test_mk_chain_full(void)
     CHECK(engine_sched_run(&e->sched) == 2 && j2->chain_id == 1U && j3->chain_id == 2U);
     /* j1's hand-off frees its action slot: four for the chain. */
     chain_ta_end(e);
-    irq = sgx535_engine_irq_lock();
+    irq = poulsback_engine_irq_lock();
     engine_chain_cancel_locked(e);
-    sgx535_engine_irq_unlock(irq);
+    poulsback_engine_irq_unlock(irq);
     engine_chain_arm(e);
     CHECK(j2->chain_id == 3U && j3->chain_id == 4U && poulsback_mk_chain_full(&e->mk));
     full = e->mk.chain_no[POULSBACK_MK_CHAIN_NO_FULL];
-    irq = sgx535_engine_irq_lock();
+    irq = poulsback_engine_irq_lock();
     engine_chain_cancel_locked(e);
-    sgx535_engine_irq_unlock(irq);
+    poulsback_engine_irq_unlock(irq);
     engine_chain_arm(e);
     CHECK(!j2->chain_id && e->mk.chain_no[POULSBACK_MK_CHAIN_NO_FULL] == full + 1U &&
           e->mk.chain_cancels == 2U);
@@ -6834,9 +6829,9 @@ static void test_mk_chain_full(void)
     mk_mock_stall = false;
     mk_mock_kick();
     CHECK(scratch->chain_decl_cancel == 4U && !scratch->chain_started);
-    irq = sgx535_engine_irq_lock();
+    irq = poulsback_engine_irq_lock();
     poulsback_mk_chain_retire_locked(&e->mk);
-    sgx535_engine_irq_unlock(irq);
+    poulsback_engine_irq_unlock(irq);
     CHECK(e->mk.chain_retired == 4U && e->mk.act_canceled == canceled + 4U);
     chain_drain(e, 3);
     close_file(&f);
@@ -7620,8 +7615,7 @@ static struct poulsback_job *job_ro(struct file_parts *f)
     struct poulsback_job *job = job3d(f, 1);
     job->raster_only = true;
     job->ta_count = job->raster_count = job->clear_count = 0;
-    job->raster[0] =
-        (struct sgx535_engine121_action){SGX535_ENGINE121_WRITE, RO_CLIENT_REG, RO_CLIENT, 0};
+    job->raster[0] = (struct sgx_engine_action){SGX_ENGINE_WRITE, RO_CLIENT_REG, RO_CLIENT, 0};
     job->raster_client = 1;
     return job;
 }
@@ -8215,7 +8209,7 @@ static void test_split_final_beside_2d(void)
 }
 
 /* A program's host write actions (SET_BITS, CLEAR_BITS, an
- * engine121 WRITE) are ready-checked under the IRQ lock. A BIF fault at a
+ * SGX_ENGINE_WRITE) are ready-checked under the IRQ lock. A BIF fault at a
  * CLEAR_BITS action's read, after the loop's READY check: the action completes
  * before the HOLD commits, and nothing is written outside the lock once the
  * engine is not READY; the next action is refused. Without the MK (control first:
@@ -8223,10 +8217,10 @@ static void test_split_final_beside_2d(void)
  * ahead of its state write (the host fallback). */
 static void spm_action_program(struct poulsback_engine *e)
 {
-    static const struct sgx535_engine121_action acts[] = {
-        {SGX535_SPM_CLEAR_BITS, 0xc74, 0x200U, 0},
-        {SGX535_ENGINE121_WRITE, ACTION_REG, 5U, 0},
-        {SGX535_SPM_SET_BITS, 0xc74, 0x200U, 0},
+    static const struct sgx_engine_action acts[] = {
+        {SGX_SPM_CLEAR_BITS, 0xc74, 0x200U, 0},
+        {SGX_ENGINE_WRITE, ACTION_REG, 5U, 0},
+        {SGX_SPM_SET_BITS, 0xc74, 0x200U, 0},
     };
     memcpy(e->spm_program.actions, acts, sizeof(acts));
     e->spm_program.count = ARRAY_SIZE(acts);
@@ -8293,7 +8287,7 @@ static void test_te_step_after_hold(void)
     REG(0xc74) = 0x200U;
     e->spm_requesting = 1;
     e->mte_both = true;
-    e->mte_rgn = SGX535_SPM_NO_PAGE;
+    e->mte_rgn = SGX_SPM_NO_PAGE;
     from = mmio_n;
     lost = lost_writes;
     hold_read_reg = 0xc74;
@@ -8402,7 +8396,7 @@ static void test_spm_kick_after_hold(void)
             mock_irq_lock_hook = hold_lock_hook;
             mock_irq_lock_hook_at = 1;
         }
-        ret = engine_spm_kick(e, a, SGX535_SPM_RENDER_PARTIAL, SPM_HANDOFF);
+        ret = engine_spm_kick(e, a, SGX_SPM_RENDER_PARTIAL, SPM_HANDOFF);
         set = find_write((int)from, REG_BIF_CTRL, base | 8U);
         clear = set < 0 ? -1 : find_write(set, REG_BIF_CTRL, base & ~0xcU);
         vis = find_write((int)from, REG_ISP_VISTEST_CTRL, 1U);
@@ -8430,8 +8424,7 @@ static void test_spm_kick_after_hold(void)
  * raster-only job's behind the client's writes. */
 static void raster_waits(struct poulsback_job *job, u32 late)
 {
-    static const struct sgx535_engine121_action wait = {SGX535_ENGINE121_WAIT_SET, ACTION_REG, 0x10,
-                                                        0x10};
+    static const struct sgx_engine_action wait = {SGX_ENGINE_WAIT_SET, ACTION_REG, 0x10, 0x10};
     if (job->raster_only) {
         job->raster[job->raster_client++] = wait;
     } else {
@@ -8464,7 +8457,7 @@ static void test_raster_start_after_hold(void)
         a->query_mask = 1U;
         engine_sched_run(&e->sched);
         engine_run_work(NULL);
-        CHECK(e->ta_job == a && !a->partials && a->raster[0].kind == SGX535_ENGINE121_WRITE);
+        CHECK(e->ta_job == a && !a->partials && a->raster[0].kind == SGX_ENGINE_WRITE);
         if (pass)
             raster_waits(a, ENGINE_ACTION_SPIN_READS + 2);
         from = mmio_n;
@@ -8711,14 +8704,13 @@ static void test_raster_rest_recovered(void)
 
 /* The IRQ-lock sections engine_actions_ready takes for A[0..N): one per run of
  * actions between waits. */
-static unsigned action_runs(const struct sgx535_engine121_action *a, size_t n)
+static unsigned action_runs(const struct sgx_engine_action *a, size_t n)
 {
     unsigned runs = 0;
     for (size_t i = 0; i < n; i++) {
-        bool wait =
-            a[i].kind == SGX535_ENGINE121_WAIT_SET || a[i].kind == SGX535_ENGINE121_WAIT_CLEAR;
-        bool prev = i && a[i - 1].kind != SGX535_ENGINE121_WAIT_SET &&
-                    a[i - 1].kind != SGX535_ENGINE121_WAIT_CLEAR;
+        bool wait = a[i].kind == SGX_ENGINE_WAIT_SET || a[i].kind == SGX_ENGINE_WAIT_CLEAR;
+        bool prev =
+            i && a[i - 1].kind != SGX_ENGINE_WAIT_SET && a[i - 1].kind != SGX_ENGINE_WAIT_CLEAR;
         runs += !wait && !prev;
     }
     return runs;
@@ -8744,7 +8736,7 @@ static void test_ta_start_after_hold(void)
         struct poulsback_engine *e = boot();
         struct poulsback_job *a, *b = NULL, *t;
         struct file_parts f;
-        const struct sgx535_engine121_action *kick;
+        const struct sgx_engine_action *kick;
         int use, dis, rk;
         CHECK(e != NULL);
         if (!e)
@@ -9857,7 +9849,7 @@ static void test_recover_retain_slots(void)
             goto close;
         fake[i]->vm = f[i].vm;
     }
-    irq = sgx535_engine_irq_lock();
+    irq = poulsback_engine_irq_lock();
     e->wait2d[0] = fake[1];
     e->wait3d[1] = fake[2]; /* unchained */
     CHECK(engine_gpu_spaces_locked(e, vms) == 0);
@@ -9879,7 +9871,7 @@ static void test_recover_retain_slots(void)
     e->job2d = NULL;
     e->wait2d[0] = NULL;
     e->wait3d[1] = NULL;
-    sgx535_engine_irq_unlock(irq);
+    poulsback_engine_irq_unlock(irq);
     CHECK(poulsback_engine_vm_lost(e, f[0].vm) && !poulsback_engine_vm_lost(e, f[1].vm));
 close:
     for (i = 0; i < 3; i++) {
@@ -9918,9 +9910,9 @@ out:
 static void hold_instead(void)
 {
     struct poulsback_engine *e = READ_ONCE(engine);
-    unsigned long irq = sgx535_engine_irq_lock();
+    unsigned long irq = poulsback_engine_irq_lock();
     engine_hold_all_locked(e, -ETIMEDOUT);
-    sgx535_engine_irq_unlock(irq);
+    poulsback_engine_irq_unlock(irq);
 }
 static void test_recover_after_hold(void)
 {
@@ -10026,11 +10018,11 @@ static int sgx_power_late_loss(bool on)
     int ret = sgx_power(on);
     struct poulsback_engine *e = READ_ONCE(engine);
     if (on && e && e->recover_resetting) {
-        unsigned long irq = sgx535_engine_irq_lock();
+        unsigned long irq = poulsback_engine_irq_lock();
         e->in_irq = late_from_irq;
         engine_wedge_locked(e, -EIO);
         e->in_irq = false;
-        sgx535_engine_irq_unlock(irq);
+        poulsback_engine_irq_unlock(irq);
     }
     return ret;
 }
@@ -11428,7 +11420,7 @@ static void test_hang_slots(void)
             fake[n].chain_id = 1;
         }
         CHECK(n == ENGINE_HANG_JOBS);
-        irq = sgx535_engine_irq_lock();
+        irq = poulsback_engine_irq_lock();
         for (u32 i = 0; i < n; i++) {
             fake[i].vm = f.vm;
             fake[i].serial = 1000 + i;
@@ -11439,7 +11431,7 @@ static void test_hang_slots(void)
         engine_hang_note_locked(e, -ETIMEDOUT, ENGINE_HANG_HELD);
         for (u32 i = 0; i < n; i++)
             *slot[i] = NULL;
-        sgx535_engine_irq_unlock(irq);
+        poulsback_engine_irq_unlock(irq);
         CHECK(engine_hangs.record[0].job_count == n && engine_hangs.record[1].job_count == n - 1);
         hang();
         for (u32 i = 0; i < n; i++) {

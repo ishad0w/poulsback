@@ -128,10 +128,10 @@ __attribute__((format(printf, 2, 3))) static void dev_err(struct device *device,
     logged++;
 }
 #include "poulsback_source_epoch.h"
-void sgx535_epoch_lost(struct drm_device *dev, u32 reason)
+void poulsback_epoch_lost(struct drm_device *dev, u32 reason)
 {
     /* The source's loss takes its own locks: never under the holds mutex. */
-    CHECK(reason == SGX535_EPOCH_FAULT && !mutexes_held);
+    CHECK(reason == POULSBACK_EPOCH_FAULT && !mutexes_held);
     fault_dev = dev;
     faults++;
 }

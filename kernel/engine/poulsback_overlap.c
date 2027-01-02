@@ -7,9 +7,9 @@
 #define SLOT_2D 1U
 #define SLOT_KERNEL 15U
 
-sgx535_u32 poulsback_overlap_bank0(const struct poulsback_overlap *s)
+poulsback_u32 poulsback_overlap_bank0(const struct poulsback_overlap *s)
 {
-	sgx535_u32 ta = SLOT_KERNEL, d3 = SLOT_KERNEL, d2 = SLOT_KERNEL;
+	poulsback_u32 ta = SLOT_KERNEL, d3 = SLOT_KERNEL, d2 = SLOT_KERNEL;
 	if (s->ta || s->ready || s->raster)
 		ta = d3 = SLOT_3D;
 	if (s->run2d)
@@ -20,7 +20,7 @@ sgx535_u32 poulsback_overlap_bank0(const struct poulsback_overlap *s)
 /* No TA starts in the event that moved a raster-only job: the caller's JOINS was for the head
  * before it (a raster then runs, so an event follows). No TA starts while a queued job holds a
  * context, so at most two jobs hold one. */
-static void next(struct poulsback_overlap *s, bool joins, sgx535_u32 ro,
+static void next(struct poulsback_overlap *s, bool joins, poulsback_u32 ro,
 		 struct poulsback_overlap_start *out)
 {
 	out->raster = out->ta = out->twod = false;
@@ -52,7 +52,7 @@ static void next(struct poulsback_overlap *s, bool joins, sgx535_u32 ro,
 }
 
 bool poulsback_overlap_event(struct poulsback_overlap *s, enum poulsback_overlap_event event,
-			     bool joins, sgx535_u32 ro, struct poulsback_overlap_start *out)
+			     bool joins, poulsback_u32 ro, struct poulsback_overlap_start *out)
 {
 	switch (event) {
 	case POULSBACK_OVERLAP_ARRIVE3D:

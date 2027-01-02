@@ -20,21 +20,21 @@
 
 /* KEY's program with EPILOGUE, compiled and linked; false when it does not fit the frame writer
  * (constants) or needs a second phase or writes no colour. */
-bool poulsback_video_program(enum sgx_use_core core, const struct sgx535_render_key *key,
-                             const struct sgx535_fs_epilogue_key *epilogue,
-                             struct sgx535_fs_variant *out);
+bool poulsback_video_program(enum sgx_use_core core, const struct sgx_render_key *key,
+                             const struct sgx_fs_epilogue_key *epilogue,
+                             struct sgx_fs_variant *out);
 
 /* The same for a program built as IR (its key in IR). */
-bool poulsback_video_program_ir(enum sgx_use_core core, const struct sgx535_render_ir *ir,
-                                const struct sgx535_fs_epilogue_key *epilogue,
-                                struct sgx535_fs_variant *out);
+bool poulsback_video_program_ir(enum sgx_use_core core, const struct sgx_render_ir *ir,
+                                const struct sgx_fs_epilogue_key *epilogue,
+                                struct sgx_fs_variant *out);
 
 /* The window state of a WIDTH x HEIGHT target without depth. */
 void poulsback_video_shape(uint32_t width, uint32_t height, struct poulsback_frame_shape *);
 
 /* A constant the variant reads that is neither a literal nor a texture word: the caller's value
  * in *OUT, or false to refuse the draw. */
-typedef bool (*poulsback_video_constant_fn)(void *user, const struct sgx535_fs_constant *,
+typedef bool (*poulsback_video_constant_fn)(void *user, const struct sgx_fs_constant *,
                                             uint32_t *out);
 
 /* What a fragment samples: the texture words of each sampler (WORDS[sampler]), the BOs read, and
@@ -50,10 +50,10 @@ struct poulsback_video_sources {
 };
 
 /* V's pixel state into F: its ISP words, iterations, textures and BOs from SRC, and CONSTANTS
- * (SGX535_FS_MAX_CONSTANTS words, zeroed then filled; F reads them, so they must outlive F). ID
+ * (SGX_FS_MAX_CONSTANTS words, zeroed then filled; F reads them, so they must outlive F). ID
  * names the program, GENERATION the state. False when SRC lacks a sampler or constant or has too
  * many BOs; F is then incomplete. */
-bool poulsback_video_fragment(const struct sgx535_fs_variant *v, uint64_t id, uint32_t generation,
+bool poulsback_video_fragment(const struct sgx_fs_variant *v, uint64_t id, uint32_t generation,
                               const struct poulsback_video_sources *src, uint32_t *constants,
                               struct poulsback_frame_fragment *f);
 

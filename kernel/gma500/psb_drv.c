@@ -189,7 +189,7 @@ static int psb_do_init(struct drm_device *dev)
 	spin_lock_init(&dev_priv->poulsback_fifo_lock);
 	mutex_init(&dev_priv->poulsback_island_lock);
 	poulsback_sgx_reset(dev);
-	return sgx535_epoch_bind(dev);
+	return poulsback_epoch_bind(dev);
 }
 
 /* For what an unload leaves registered: the device's memory and the module's text stay until
@@ -223,7 +223,7 @@ static void psb_driver_unload(struct drm_device *dev)
 	 * kexec, bus mastering. The second PCI enable outlives the managed one, which
 	 * a detach's devres release ends: pcim_pin_device does nothing there before
 	 * 6.12. */
-	engine_kept = sgx535_epoch_close(dev) != 0;
+	engine_kept = poulsback_epoch_close(dev) != 0;
 	if (engine_kept || !video_released || psb_gem_retained(dev))
 		WARN_ON(pci_enable_device(to_pci_dev(dev->dev)));
 	if (dev_priv->poulsback_display_released)
@@ -556,7 +556,7 @@ static int psb_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 		return -ENODEV;
 	}
 	/* A retained prior owner still controls this function's hardware. */
-	if (sgx535_epoch_pci_bound(pdev))
+	if (poulsback_epoch_pci_bound(pdev))
 		return -EBUSY;
 
 	/* The firmware's framebuffer stays until psb_driver_load's checks passed. */
@@ -600,7 +600,7 @@ static void psb_pci_detach(struct pci_dev *pdev)
 	psb_lid_fini(p);
 	if (!READ_ONCE(p->poulsback_sleep_prepared))
 		psb_outputs_off(dev);
-	(void)sgx535_epoch_quiesce(dev, SGX535_EPOCH_REMOVE);
+	(void)poulsback_epoch_quiesce(dev, POULSBACK_EPOCH_REMOVE);
 	/* Retained owners (HOLD, the executor's claim, a display source) keep
 	 * PD/PT/cache/MMIO and module/device refs; unload decides. Unplug drains
 	 * any physical operation SRCU without source/engine locks. No callback
@@ -771,7 +771,7 @@ static int __init psb_init(void)
 	if (drm_firmware_drivers_only())
 		return -ENODEV;
 
-	ret = sgx535_diag_start();
+	ret = poulsback_diag_start();
 	if (ret)
 		return ret;
 	poulsback_metrics_start();
@@ -786,7 +786,7 @@ static int __init psb_init(void)
 stop:
 	poulsback_cpu_power_control_stop();
 	poulsback_metrics_stop();
-	sgx535_diag_stop();
+	poulsback_diag_stop();
 	return ret;
 }
 
@@ -809,7 +809,7 @@ static void __exit psb_exit(void)
 	poulsback_colour_fini();
 	poulsback_cpu_power_control_stop();
 	poulsback_metrics_stop();
-	sgx535_diag_stop();
+	poulsback_diag_stop();
 }
 
 late_initcall(psb_init);

@@ -99,8 +99,8 @@ uint32_t fake_draws(struct poulsback_ws_render *);
 uint32_t fake_vs_inputs(const struct poulsback_vertex_shader *);
 uint32_t fake_vs_zero(const struct poulsback_vertex_shader *);
 uint32_t fake_vs_loop(const struct poulsback_vertex_shader *);
-struct sgx535_loop_draw fake_vs_loops(const struct poulsback_vertex_shader *, const void *,
-                                      uint32_t, uint64_t, uint64_t, bool);
+struct sgx_loop_draw fake_vs_loops(const struct poulsback_vertex_shader *, const void *, uint32_t,
+                                   uint64_t, uint64_t, bool);
 const char *fake_vs_name(const struct poulsback_vertex_shader *);
 uint32_t fake_vs_constants(const struct poulsback_vertex_shader *, const void *, uint32_t, uint32_t,
                            uint32_t *, uint32_t *);
@@ -121,9 +121,9 @@ uint32_t fake_vs_flat_inputs(const struct poulsback_vertex_shader *);
 uint64_t fake_vs_passed(const struct poulsback_vertex_shader *, uint32_t);
 int fake_vs_position_input(const struct poulsback_vertex_shader *, float[2]);
 const struct poulsback_frame_gpu_program *
-fake_vs_program_biased(struct poulsback_vertex_shader *, const uint8_t[SGX535_VERTEX_INPUTS],
-                       const struct sgx535_vertex_tc *, uint32_t, uint8_t,
-                       const struct sgx535_vertex_sampler[SGX535_VERTEX_SAMPLERS],
+fake_vs_program_biased(struct poulsback_vertex_shader *, const uint8_t[SGX_VERTEX_INPUTS],
+                       const struct sgx_vertex_tc *, uint32_t, uint8_t,
+                       const struct sgx_vertex_sampler[SGX_VERTEX_SAMPLERS],
                        const struct poulsback_vertex_bias *);
 int fake_binding_peek(struct poulsback_sampler_bank *, mesa_shader_stage, unsigned,
                       struct poulsback_sampler_binding *);
@@ -299,7 +299,7 @@ static struct {
 /* the form that the last fragment bind took, and the coordinates that the last vertex program was
  * linked for */
 static const struct poulsback_fragment *bound_form;
-static struct sgx535_vertex_tc linked_tc[SGX535_VERTEX_LINK_TCS];
+static struct sgx_vertex_tc linked_tc[SGX_VERTEX_LINK_TCS];
 static uint32_t linked_tcs;
 static uint32_t want_word;
 /* job_split_rounded: the context whose loop-budget splits name each draw's job */
@@ -312,8 +312,8 @@ static int load_cover = -1;
  * (poulsback_context_bias_texture, captured with the USE map; 0: none), the vertex input each
  * TEXk copies */
 static struct {
-    uint32_t capture_box, biased_calls, size[SGX535_FS_MAX_SAMPLERS][2];
-    uint32_t stride[SGX535_FS_MAX_SAMPLERS][2], npot[SGX535_FS_MAX_SAMPLERS][2];
+    uint32_t capture_box, biased_calls, size[SGX_FS_MAX_SAMPLERS][2];
+    uint32_t stride[SGX_FS_MAX_SAMPLERS][2], npot[SGX_FS_MAX_SAMPLERS][2];
     uint32_t volume_mip; /* units the capture takes as mip-filtered padded volumes */
     /* period_draws: each unit's container (width 0: none); how often unit 0's was captured, the
      * first capture that finds another form in its place (0: none), and the operations that shared
@@ -537,20 +537,20 @@ int fake_textures_capture(struct poulsback_context *c, mesa_shader_stage stage, 
 {
     (void)c, (void)refusal, (void)capture;
     CHECK(!mask || stage == MESA_SHADER_FRAGMENT);
-    for (uint32_t u = 0; u < SGX535_FS_MAX_SAMPLERS; u++)
+    for (uint32_t u = 0; u < SGX_FS_MAX_SAMPLERS; u++)
         if (mask >> u & 1u) {
             t[u] = (struct poulsback_fragment_texture){.width = 64, .height = 64, .handle = 5};
             /* an NPOT bias texture's capture takes the USE map (texture()) */
             if (stage == MESA_SHADER_FRAGMENT && box.npot[u][0])
-                t[u].form.apron = SGX535_FS_APRON_BIAS;
+                t[u].form.apron = SGX_FS_APRON_BIAS;
             if (stage == MESA_SHADER_FRAGMENT && u < 8u && box.container[u].width) {
                 t[u] = box.container[u];
                 box.captures += u == 0;
                 if (box.lost_at && box.captures >= box.lost_at)
-                    t[u].form.apron = SGX535_FS_APRON_NONE;
+                    t[u].form.apron = SGX_FS_APRON_NONE;
             }
             if (stage == MESA_SHADER_FRAGMENT && box.volume_mip >> u & 1u)
-                t[u].form.padded_volume = SGX535_FS_VOLUME_MIP;
+                t[u].form.padded_volume = SGX_FS_VOLUME_MIP;
         }
     if (stage == MESA_SHADER_FRAGMENT)
         box.capture_box = box_units;
@@ -573,9 +573,9 @@ static uint32_t plain_instructions;
 static unsigned links_refused; /* the next vertex links that are refused */
 const struct poulsback_frame_gpu_program *
 fake_vs_program_biased(struct poulsback_vertex_shader *vs,
-                       const uint8_t components[SGX535_VERTEX_INPUTS],
-                       const struct sgx535_vertex_tc *tc, uint32_t tc_count, uint8_t clip_planes,
-                       const struct sgx535_vertex_sampler forms[SGX535_VERTEX_SAMPLERS],
+                       const uint8_t components[SGX_VERTEX_INPUTS], const struct sgx_vertex_tc *tc,
+                       uint32_t tc_count, uint8_t clip_planes,
+                       const struct sgx_vertex_sampler forms[SGX_VERTEX_SAMPLERS],
                        const struct poulsback_vertex_bias *bias)
 {
     static struct poulsback_frame_gpu_program plain = {.id = 1, .uniform = true};
@@ -606,7 +606,7 @@ uint64_t fake_vs_invariant(const struct poulsback_vertex_shader *vs)
 static uint64_t drawn_unorm;
 /* the words of the program that the last fragment draw gave, 0 instructions: refused */
 struct drawn_program {
-    uint32_t count, words[2u * SGX535_FS_MAX_INSTRUCTIONS];
+    uint32_t count, words[2u * SGX_FS_MAX_INSTRUCTIONS];
 };
 static struct drawn_program drawn;
 uint64_t fake_vs_passed(const struct poulsback_vertex_shader *vs, uint32_t inputs)
@@ -618,7 +618,7 @@ int fake_binding_peek(struct poulsback_sampler_bank *b, mesa_shader_stage stage,
                       struct poulsback_sampler_binding *out)
 {
     (void)b;
-    CHECK(stage == MESA_SHADER_FRAGMENT && unit < SGX535_FS_MAX_SAMPLERS);
+    CHECK(stage == MESA_SHADER_FRAGMENT && unit < SGX_FS_MAX_SAMPLERS);
     memset(out, 0, sizeof(*out));
     out->texture_slot = unit;
     return 0;
@@ -705,7 +705,7 @@ int fake_objects_prepare(struct poulsback_context *c, bool stencil, bool scissor
     (void)stencil, (void)scissor, (void)loaded;
     memset(p, 0, sizeof(*p));
     if (got.draws < ARRAY_SIZE(got.mask_y0)) {
-        struct sgx535_rect mask;
+        struct sgx_rect mask;
         poulsback_context_draw_mask(c, &mask);
         got.mask_y0[got.draws] = mask.y0, got.mask_y1[got.draws] = mask.y1;
         got.mask_x0[got.draws] = mask.x0, got.mask_x1[got.draws] = mask.x1;
@@ -763,20 +763,18 @@ uint32_t fake_vs_loop(const struct poulsback_vertex_shader *vs)
     (void)vs;
     return vertex_loop_k;
 }
-struct sgx535_loop_draw fake_vs_loops(const struct poulsback_vertex_shader *vs, const void *cb0,
-                                      uint32_t bytes, uint64_t vertices, uint64_t least,
-                                      bool pixel_loops)
+struct sgx_loop_draw fake_vs_loops(const struct poulsback_vertex_shader *vs, const void *cb0,
+                                   uint32_t bytes, uint64_t vertices, uint64_t least,
+                                   bool pixel_loops)
 {
     (void)vs;
-    const struct sgx535_loop_trips t = {
+    const struct sgx_loop_trips t = {
         .count = 1,
         .known = vertex_rounds != 0,
-        .loop[0] = {
-            .top = 1, .compare = SGX535_LOOP_GE, .step = 1.0f, .limit = (float)vertex_rounds}};
-    return sgx535_loop_draw(&t, cb0, bytes / 4u, vertices, least, SGX535_LOOP_N_OCC,
-                            sgx535_loop_vertex_price(vertex_loop_k),
-                            sgx535_loop_cap(vertices, vertex_loop_k),
-                            pixel_loops ? 0 : sgx535_loop_room(0), pixel_loops);
+        .loop[0] = {.top = 1, .compare = SGX_LOOP_GE, .step = 1.0f, .limit = (float)vertex_rounds}};
+    return sgx_loop_draw(
+        &t, cb0, bytes / 4u, vertices, least, SGX_LOOP_N_OCC, sgx_loop_vertex_price(vertex_loop_k),
+        sgx_loop_cap(vertices, vertex_loop_k), pixel_loops ? 0 : sgx_loop_room(0), pixel_loops);
 }
 const char *fake_vs_name(const struct poulsback_vertex_shader *vs)
 {
@@ -925,13 +923,13 @@ static void constant_names(struct poulsback_context *c)
     const struct pipe_constant_buffer b = {.user_buffer = words, .buffer_size = sizeof(words)};
     const struct pipe_draw_info info = {.mode = MESA_PRIM_TRIANGLES};
     const struct pipe_draw_start_count_bias triangle = {.count = 3};
-    static struct sgx535_vertex_nir_program p = {
-        .constant = {{SGX535_VERTEX_RESERVED}, {SGX535_VERTEX_WORD, 3}, {SGX535_VERTEX_LITERAL}},
+    static struct sgx_vertex_nir_program p = {
+        .constant = {{SGX_VERTEX_RESERVED}, {SGX_VERTEX_WORD, 3}, {SGX_VERTEX_LITERAL}},
         .constant_count = 3};
     CHECK(uniform_constants(&p));
-    p.constant[1].kind = SGX535_VERTEX_INTEGER;
+    p.constant[1].kind = SGX_VERTEX_INTEGER;
     CHECK(uniform_constants(&p));
-    for (uint32_t kind = SGX535_VERTEX_CB0_MASK; kind <= SGX535_VERTEX_STATE; kind++) {
+    for (uint32_t kind = SGX_VERTEX_CB0_MASK; kind <= SGX_VERTEX_STATE; kind++) {
         p.constant[1].kind = kind;
         CHECK(!uniform_constants(&p));
     }
@@ -3254,7 +3252,7 @@ static void split_run(struct poulsback_context *c, bool list_first, bool light, 
     const bool again = refused && refused <= (light ? 1u : 2u), skips = refused && !again;
     c->viewport =
         (struct pipe_viewport_state){.scale = {32, 32, 0.5f}, .translate = {32, 32, 0.5f}};
-    fragment_instructions = light ? 0 : SGX535_LOOP_SUMMED / (64u * 64u) + 1u;
+    fragment_instructions = light ? 0 : SGX_LOOP_SUMMED / (64u * 64u) + 1u;
     reset(c);
     c->loop_job = 0;
     states[FS].u.fs.skipped.count = 0;
@@ -3293,7 +3291,7 @@ static void split_after_refused(struct poulsback_context *c)
     const struct pipe_viewport_state viewport_was = c->viewport;
     c->viewport =
         (struct pipe_viewport_state){.scale = {32, 32, 0.5f}, .translate = {32, 32, 0.5f}};
-    fragment_instructions = SGX535_LOOP_SUMMED / (64u * 64u) + 1u;
+    fragment_instructions = SGX_LOOP_SUMMED / (64u * 64u) + 1u;
     stream_cap = 20, over_error = -E2BIG;
     reset(c);
     c->loop_job = 0;
@@ -3465,7 +3463,7 @@ static void box_draws(struct poulsback_context *c)
 
     /* in the box: both units, each coordinate biased by its own texture's size */
     CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 3u && box.biased_calls == 1);
-    struct sgx535_vertex_tc tc[SGX535_VERTEX_TCS];
+    struct sgx_vertex_tc tc[SGX_VERTEX_TCS];
     const uint32_t tcs = poulsback_fragment_tcs(draw_fragment(c, MESA_PRIM_TRIANGLES), tc);
     CHECK(tcs == 2);
     for (uint32_t t = 0; t < tcs; t++) {
@@ -3483,7 +3481,7 @@ static void box_draws(struct poulsback_context *c)
         box.size[0][0] = 296 + k, st[0][2][0] = st[0][5][0] = 295.5f / (296.0f + (float)k);
         CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 3u && box.biased_calls == 1);
         unsigned words = 0;
-        for (uint32_t t = 0; t < SGX535_VERTEX_TCS; t++)
+        for (uint32_t t = 0; t < SGX_VERTEX_TCS; t++)
             for (uint32_t w = 0; w < 4u; w++)
                 words += box.bias.word[t][w] != 0;
         CHECK(words == 4 && !box.bias.scaled);
@@ -3551,10 +3549,10 @@ static void box_draws(struct poulsback_context *c)
     box.stride[0][0] = box.stride[0][1] = box.stride[1][0] = box.stride[1][1] = 64;
     states[FS].u.fs.backend = packed;
     {
-        struct sgx535_vertex_tc ptc[SGX535_VERTEX_TCS];
+        struct sgx_vertex_tc ptc[SGX_VERTEX_TCS];
         CHECK(poulsback_fragment_tcs(packed, ptc) == 2 && ptc[0].components == 2 &&
               ptc[1].components == 2 && ptc[0].location == VARYING_SLOT_TEX0 &&
-              ptc[1].location == (VARYING_SLOT_TEX0 | SGX535_VERTEX_FROM_Z));
+              ptc[1].location == (VARYING_SLOT_TEX0 | SGX_VERTEX_FROM_Z));
         const uint32_t w64 = box_word(1.0f / (128.0f * 64.0f));
         CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 0 && box.biased_calls == 1);
         CHECK(box.bias.word[0][0] == w64 && box.bias.word[0][1] == w64 &&
@@ -3563,15 +3561,15 @@ static void box_draws(struct poulsback_context *c)
     }
     /* NPOT textures under CLAMP_TO_EDGE (poulsback_context_bias_texture) whose every read is the
      * direct read of a slot the route biases: the USE map's bias as vertex words,
-     * sgx535_fs_npot_bias_steps(n) / (1024 n) on each NPOT axis and 0 on a POT one, and their
+     * sgx_fs_npot_bias_steps(n) / (1024 n) on each NPOT axis and 0 on a POT one, and their
      * reads drop the map and stay the PDS's (wlroots' tex_rgbx on a 1280 x 800 surface) */
     memset(box.stride, 0, sizeof(box.stride));
     box.npot[0][0] = 1280, box.npot[0][1] = 800;
     box.npot[1][0] = 100, box.npot[1][1] = 64;
     states[FS].u.fs.backend = two;
     CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 0 && box.biased_calls == 1);
-    CHECK(sgx535_fs_npot_bias_steps(1280) == 15u && sgx535_fs_npot_bias_steps(800) == 14u &&
-          sgx535_fs_npot_bias_steps(100) == 14u);
+    CHECK(sgx_fs_npot_bias_steps(1280) == 15u && sgx_fs_npot_bias_steps(800) == 14u &&
+          sgx_fs_npot_bias_steps(100) == 14u);
     for (uint32_t t = 0; t < tcs; t++) {
         const bool tex1 = tc[t].location == VARYING_SLOT_TEX1;
         CHECK(box.bias.word[t][0] ==
@@ -3602,7 +3600,7 @@ static void box_draws(struct poulsback_context *c)
          * TEX1 still takes them and its read stays the PDS's */
         states[FS].u.fs.backend = computed;
         CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 0 && box.biased_calls == 1);
-        struct sgx535_vertex_tc ctc[SGX535_VERTEX_TCS];
+        struct sgx_vertex_tc ctc[SGX_VERTEX_TCS];
         const uint32_t ctcs = poulsback_fragment_tcs(computed, ctc);
         CHECK(ctcs == 2);
         for (uint32_t t = 0; t < ctcs; t++)
@@ -3621,8 +3619,8 @@ static void box_draws(struct poulsback_context *c)
     box.npot[0][0] = 1920, box.npot[0][1] = 1080;
     box.npot[1][0] = 960, box.npot[1][1] = 540;
     states[FS].u.fs.backend = packed;
-    CHECK(sgx535_fs_npot_bias_steps(1920) == 15u && sgx535_fs_npot_bias_steps(1080) == 15u &&
-          sgx535_fs_npot_bias_steps(960) == 16u && sgx535_fs_npot_bias_steps(540) == 14u);
+    CHECK(sgx_fs_npot_bias_steps(1920) == 15u && sgx_fs_npot_bias_steps(1080) == 15u &&
+          sgx_fs_npot_bias_steps(960) == 16u && sgx_fs_npot_bias_steps(540) == 14u);
     CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 0 && box.biased_calls == 1 &&
           util_bitcount(got.texture_mask[0]) == 2u);
     CHECK(box.bias.word[0][0] == box_word(15.0f / (1024.0f * 1920.0f)) &&
@@ -3675,9 +3673,9 @@ static void box_draws(struct poulsback_context *c)
      * fit one draw's 0.75 s, though the charges together pass it */
     fragment_instructions = 17800u;
     vertex_loop_k = 20u, vertex_rounds = 100000u;
-    const uint64_t vertex_charge = 100001u * sgx535_loop_vertex_price(20u) * SGX535_LOOP_N_OCC;
+    const uint64_t vertex_charge = 100001u * sgx_loop_vertex_price(20u) * SGX_LOOP_N_OCC;
     const uint64_t volume_charge = 64u * 64u * 17800u * 11u / 4u;
-    CHECK(vertex_charge + volume_charge > SGX535_LOOP_BUDGET);
+    CHECK(vertex_charge + volume_charge > SGX_LOOP_BUDGET);
     reset(c);
     c->loop_job = 0;
     CHECK(gpu_draw(c, &volume_info, NULL, &one_part, 1, false) == 1 && !c->refusal && !c->error);
@@ -3687,12 +3685,12 @@ static void box_draws(struct poulsback_context *c)
     reset(c);
     c->loop_job = 0;
     CHECK(gpu_draw(c, &volume_info, NULL, &one_part, 1, false) == 1 && !c->refusal && !c->error);
-    CHECK(got.draws == 1 && c->loop_job - volume_charge > 2u * (uint64_t)SGX535_LOOP_BUDGET);
+    CHECK(got.draws == 1 && c->loop_job - volume_charge > 2u * (uint64_t)SGX_LOOP_BUDGET);
     /* in two bands of 32 rows: the read is priced by a band's pixels, which fit where the whole
      * target's do not */
     vertex_loop_k = vertex_rounds = 0;
     fragment_instructions = 33000u;
-    CHECK(64u * 64u * 33000u / 4u * 11u > SGX535_LOOP_BUDGET);
+    CHECK(64u * 64u * 33000u / 4u * 11u > SGX_LOOP_BUDGET);
     reset(c);
     c->loop_job = 0;
     CHECK(gpu_draw(c, &volume_info, NULL, &one_part, 1, false) == 1 && !c->refusal && !c->error);
@@ -3739,10 +3737,10 @@ static struct poulsback_fragment_texture container_of_size(uint32_t w, uint32_t 
 {
     struct poulsback_fragment_texture t = {.width = w, .height = h, .handle = 5};
     t.stored_size[0] = period_pot(w), t.stored_size[1] = period_pot(h);
-    t.form.apron = SGX535_FS_APRON_CONTAINER;
+    t.form.apron = SGX_FS_APRON_CONTAINER;
     t.form.container_unit_lod = 3;
-    t.form.wrap[0] = w == period_pot(w) ? SGX535_FS_WRAP_HW : SGX535_FS_WRAP_REPEAT;
-    t.form.wrap[1] = h == period_pot(h) ? SGX535_FS_WRAP_HW : SGX535_FS_WRAP_REPEAT;
+    t.form.wrap[0] = w == period_pot(w) ? SGX_FS_WRAP_HW : SGX_FS_WRAP_REPEAT;
+    t.form.wrap[1] = h == period_pot(h) ? SGX_FS_WRAP_HW : SGX_FS_WRAP_REPEAT;
     return t;
 }
 
@@ -3945,7 +3943,7 @@ static void period_draws(struct poulsback_context *c)
     box.input[0] = 1, box.input[1] = 2;
     box.container[0] = container_of_size(128, 112);
     states[FS].u.fs.backend = two;
-    struct sgx535_vertex_tc tc[SGX535_VERTEX_TCS];
+    struct sgx_vertex_tc tc[SGX_VERTEX_TCS];
     CHECK(poulsback_fragment_tcs(draw_fragment(c, MESA_PRIM_TRIANGLES), tc) == 2);
     const unsigned t0 = tc[0].location == VARYING_SLOT_TEX0 ? 0u : 1u;
 #define FILL(low, high)                                                                            \
@@ -4035,7 +4033,7 @@ static void period_draws(struct poulsback_context *c)
     CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 0 && TAKEN() &&
           box.bias.word[t0][0] == box_word((float)(1.0 / (128.0 * 128.0) - 200.0 / 128.0)));
     /* an axis that clamps has neither period nor bias */
-    box.container[0].form.wrap[0] = box.container[0].form.wrap[1] = SGX535_FS_WRAP_HW;
+    box.container[0].form.wrap[0] = box.container[0].form.wrap[1] = SGX_FS_WRAP_HW;
     FILL(NAN, NAN);
     CHECK(box_call(c, MESA_PRIM_TRIANGLES) == 0 && KEPT());
     FILL(0.0f, 1.0f);
@@ -4119,7 +4117,7 @@ static void period_draws(struct poulsback_context *c)
             (struct pipe_viewport_state){.scale = {32, 32, 0.5f}, .translate = {32, 32, 0.5f}};
         over_error = -ENOSPC;
         stream_cap = k == 1u || k == 2u ? 24 : cap_was;
-        fragment_instructions = k == 3u ? SGX535_LOOP_BAND / (64u * 64u) * 3u / 2u : 0;
+        fragment_instructions = k == 3u ? SGX_LOOP_BAND / (64u * 64u) * 3u / 2u : 0;
         for (uint32_t lost_at = 0; lost_at < 5u; lost_at++) {
             reset(c);
             box.biased_calls = box.captures = box.shared = 0, box.lost_at = lost_at;
@@ -4402,7 +4400,7 @@ static void period_pixels(void)
  * twin_prepare and the real gpu_draw: Mesa's external-image lowering of an NV12 read (GstGL's
  * glimagesink on samplerExternalOES) reads TEX0 at unit 0 (the R8 1920 x 1080 luma plane) and
  * unit 1 (the R8G8 960 x 540 chroma plane). The program alone biases neither and both keep the
- * USE map; the variant gives unit 1 a slot of its own (TEX0, SGX535_VERTEX_TWIN), each slot its
+ * USE map; the variant gives unit 1 a slot of its own (TEX0, SGX_VERTEX_TWIN), each slot its
  * plane's words, and both reads stay the PDS's. GstGL's 2D convert (TEX0 times tex_scale0 at
  * unit 0, times tex_scale1 at unit 1): both reads move, the first into TEX0's place (no other
  * read keeps it), and the vertex program scales each by its uniforms. One size keeps the
@@ -4519,7 +4517,7 @@ static void twin_draws(struct poulsback_context *c)
                               box_word(15.0f / (1024.0f * 1080.0f))},
                    chroma[2] = {box_word(16.0f / (1024.0f * 960.0f)),
                                 box_word(14.0f / (1024.0f * 540.0f))};
-    struct sgx535_vertex_tc tc[SGX535_VERTEX_TCS];
+    struct sgx_vertex_tc tc[SGX_VERTEX_TCS];
 
     twin_reset(c);
     /* the external read: the program alone keeps both maps, the variant takes both PDS reads */
@@ -4531,7 +4529,7 @@ static void twin_draws(struct poulsback_context *c)
     CHECK(twin_call(c) == 2u && box.biased_calls == 1 && !box.bias.scaled);
     struct poulsback_fragment *twin = states[FS].u.fs.twin[0].fragment;
     CHECK(twin && poulsback_fragment_tcs(twin, tc) == 2u && tc[0].location == VARYING_SLOT_TEX0 &&
-          tc[1].location == (VARYING_SLOT_TEX0 | SGX535_VERTEX_TWIN));
+          tc[1].location == (VARYING_SLOT_TEX0 | SGX_VERTEX_TWIN));
     CHECK(box.bias.word[0][0] == luma[0] && box.bias.word[0][1] == luma[1] &&
           box.bias.word[1][0] == chroma[0] && box.bias.word[1][1] == chroma[1]);
     /* the next draw finds the variant; one size keeps the program */
@@ -4560,7 +4558,7 @@ static void twin_draws(struct poulsback_context *c)
     CHECK(twin_call(c) == 2u && box.biased_calls == 2 && box.bias.scaled == 3u);
     twin = states[FS].u.fs.twin[1].fragment;
     CHECK(twin && poulsback_fragment_tcs(twin, tc) == 2u && tc[0].location == VARYING_SLOT_VAR0 &&
-          tc[1].location == (VARYING_SLOT_VAR0 | SGX535_VERTEX_TWIN));
+          tc[1].location == (VARYING_SLOT_VAR0 | SGX_VERTEX_TWIN));
     CHECK(got.instructions[0] < program_instructions);
     for (unsigned t = 0; t < 2u; t++)
         CHECK(box.bias.scale[t][0] == box_word(scale[2u * t]) &&
@@ -4624,7 +4622,7 @@ static void twin_draws(struct poulsback_context *c)
         CHECK(tcs == 3u && util_bitcount(box.bias.scaled) == 2u);
         for (uint32_t t = 0; t < tcs; t++) {
             const bool boxed = tc[t].location == VARYING_SLOT_TEX1;
-            const unsigned u = tc[t].location & SGX535_VERTEX_TWIN ? 1u : 0u;
+            const unsigned u = tc[t].location & SGX_VERTEX_TWIN ? 1u : 0u;
             CHECK(boxed == !(box.bias.scaled >> t & 1u));
             CHECK(box.bias.word[t][0] == (boxed ? box_word(1.0f / (128.0f * 296.0f)) : 0u) &&
                   box.bias.word[t][1] == (boxed ? box_word(1.0f / (128.0f * 194.0f)) : 0u));
@@ -4684,7 +4682,7 @@ static void twin_draws(struct poulsback_context *c)
         if (k < 2u)
             stream_cap = 24;
         else
-            fragment_instructions = SGX535_LOOP_BAND / (64u * 64u) * 3u / 2u;
+            fragment_instructions = SGX_LOOP_BAND / (64u * 64u) * 3u / 2u;
         const int refused =
             gpu_draw(c, &info, NULL, k == 1u ? half : &whole, k == 1u ? 2 : 1, false);
         CHECK(refused < 0 && c->refusal && !c->error);
@@ -5261,7 +5259,7 @@ static void fold_world_draws(struct poulsback_context *c)
     states[FS] = saved;
 }
 
-/* A call's straight-line vertex code is charged to its job at SGX535_LOOP_JOB's rate, once per
+/* A call's straight-line vertex code is charged to its job at SGX_LOOP_JOB's rate, once per
  * vertex invocation (gpu_draw): with the job SLACK short of full, a 6-vertex call of a program
  * at the code cap passes it and starts another job; a short program's does not. */
 static void straight_line_split(struct poulsback_context *c)
@@ -5272,15 +5270,15 @@ static void straight_line_split(struct poulsback_context *c)
     for (unsigned long_program = 0; long_program < 2u; long_program++) {
         reset(c);
         frame_draws = 1; /* the job holds a draw */
-        plain_instructions = long_program ? SGX535_VERTEX_MAX_CODE : 16u;
-        c->loop_job = SGX535_LOOP_JOB - slack;
+        plain_instructions = long_program ? SGX_VERTEX_MAX_CODE : 16u;
+        c->loop_job = SGX_LOOP_JOB - slack;
         const uint32_t splits = c->capacity[CAPACITY_LOOP], waited = idle_waits;
         CHECK(gpu_draw(c, &info, NULL, &d, 1, false) == 1 && !c->refusal && !c->error);
         /* without a loop it does not wait for the job before it */
         CHECK(c->capacity[CAPACITY_LOOP] == splits + long_program && idle_waits == waited);
         /* the call's charge, 6 x the program's instructions, joins the job (this fixture's frame
          * boundary keeps the sum; the real frame start clears it) */
-        CHECK(c->loop_job == SGX535_LOOP_JOB - slack + 6u * plain_instructions);
+        CHECK(c->loop_job == SGX_LOOP_JOB - slack + 6u * plain_instructions);
     }
     plain_instructions = 0;
     c->loop_job = 0;
@@ -5288,7 +5286,7 @@ static void straight_line_split(struct poulsback_context *c)
 /* A gradient after a loop of at most 20 rounds with a per-pixel exit: per-pixel flow refuses it, so
  * it is unrolled (poulsback_fragment_unrolled). Its draw charges its whole program per target
  * pixel to the job's loop sum (no loop cap stops it), its sub-draws never merge into one run, and
- * a target where it passes SGX535_LOOP_BAND draws in bands of its rows. */
+ * a target where it passes SGX_LOOP_BAND draws in bands of its rows. */
 static void unrolled_charge(struct poulsback_context *c)
 {
     static const nir_shader_compiler_options options = {0};
@@ -5338,7 +5336,7 @@ static void unrolled_charge(struct poulsback_context *c)
     c->loop_job = 0;
     CHECK(gpu_draw(c, &info, NULL, three, 3, false) == 1 && !c->refusal && !c->error);
     CHECK(got.draws == 3 && c->loop_job == 3u * one);
-    /* a 4096 x 4096 target, where the program passes SGX535_LOOP_BAND: drawn in bands of
+    /* a 4096 x 4096 target, where the program passes SGX_LOOP_BAND: drawn in bands of
      * even rows */
     reset(c);
     c->loop_job = 0;
@@ -5350,7 +5348,7 @@ static void unrolled_charge(struct poulsback_context *c)
     for (uint32_t k = 0; k < got.draws; k++)
         CHECK(!(got.mask_y1[k] & 1) && (!k || got.mask_y0[k] == got.mask_y1[k - 1]) &&
               (uint64_t)(got.mask_y1[k] - got.mask_y0[k]) * 4096u * got.instructions[k] <=
-                  SGX535_LOOP_BAND);
+                  SGX_LOOP_BAND);
     c->fb.width = c->fb.height = 64;
     c->viewport =
         (struct pipe_viewport_state){.scale = {32, 32, 0.5f}, .translate = {32, 32, 0.5f}};
@@ -5416,11 +5414,11 @@ static struct poulsback_fragment *budget_program(unsigned rounds, unsigned loop,
     return f;
 }
 /* A straight-line fragment program's code is charged per pixel of the draw mask; past
- * SGX535_LOOP_BAND a full-target draw goes in bands of whole tiles, each its own operation within
+ * SGX_LOOP_BAND a full-target draw goes in bands of whole tiles, each its own operation within
  * the band, which together cover the target once (as one uncharged operation it would run past
  * 2 s at 1280 x 800 from about 933 instructions). A scissored draw's loop cap counts the
- * scissor's pixels, not the target's, at least SGX535_LOOP_N_OCC, and keeps the narrowest band
- * within SGX535_LOOP_LEAST. A loop's draw past its cap is reported
+ * scissor's pixels, not the target's, at least SGX_LOOP_N_OCC, and keeps the narrowest band
+ * within SGX_LOOP_LEAST. A loop's draw past its cap is reported
  * (docs/internals/compiler/index.md#truncation-reports): a known bound by the context, an unknown
  * one through the witness dword. */
 static uint32_t cap_word(uint64_t cap)
@@ -5457,8 +5455,8 @@ static void fragment_budget(struct poulsback_context *c)
     c->loop_job = 0;
     CHECK(gpu_draw(c, &info, NULL, &d, 1, false) == 1 && !c->refusal && !c->error);
     const uint32_t s = got.instructions[0];
-    CHECK(s >= 400u && (uint64_t)s * 1280u * 800u > SGX535_LOOP_BAND);
-    const uint32_t rows = (uint32_t)(SGX535_LOOP_BAND / ((uint64_t)s * 1280u) / 16u * 16u);
+    CHECK(s >= 400u && (uint64_t)s * 1280u * 800u > SGX_LOOP_BAND);
+    const uint32_t rows = (uint32_t)(SGX_LOOP_BAND / ((uint64_t)s * 1280u) / 16u * 16u);
     CHECK(got.draws == (800u + rows - 1u) / rows && got.mask_y0[0] == 0 &&
           got.mask_y1[got.draws - 1] == 800);
     uint64_t charged = 0;
@@ -5467,7 +5465,7 @@ static void fragment_budget(struct poulsback_context *c)
               (k + 1 == got.draws || got.mask_y1[k] == (int32_t)((k + 1) * rows)));
         charged += (uint64_t)(got.mask_y1[k] - got.mask_y0[k]) * 1280u * s;
     }
-    /* each band past SGX535_LOOP_SUMMED joins the sum (no split in this one-job fixture) */
+    /* each band past SGX_LOOP_SUMMED joins the sum (no split in this one-job fixture) */
     CHECK(c->loop_job == charged);
     poulsback_fragment_destroy(heavy);
     ralloc_free(nir);
@@ -5480,14 +5478,14 @@ static void fragment_budget(struct poulsback_context *c)
     CHECK(k);
     states[RASTER].u.raster.scissor = 1;
     c->scissor = (struct pipe_scissor_state){.minx = 100, .miny = 200, .maxx = 164, .maxy = 264};
-    const uint32_t scissored = sgx535_loop_cap(64u * 64u, k);
+    const uint32_t scissored = sgx_loop_cap(64u * 64u, k);
     want_word = cap_word(scissored);
-    CHECK(scissored != sgx535_loop_cap(1280u * 800u, k));
+    CHECK(scissored != sgx_loop_cap(1280u * 800u, k));
     reset(c);
     c->loop_job = 0;
     CHECK(gpu_draw(c, &info, NULL, &d, 1, false) == 1 && !c->refusal && !c->error);
     /* what its cap lets it take is one job of a loop of unknown rounds: no bands */
-    loop_bands_cover(200, 264, (scissored + 1u) * sgx535_loop_pixel_price(k, 0), SGX535_LOOP_LEAST);
+    loop_bands_cover(200, 264, (scissored + 1u) * sgx_loop_pixel_price(k, 0), SGX_LOOP_LEAST);
     CHECK(got.draws == 1u && got.want[0]);
     want_word = 0;
     states[RASTER].u.raster.scissor = 0;
@@ -5502,14 +5500,13 @@ static void fragment_budget(struct poulsback_context *c)
     CHECK(gpu_draw(c, &info, NULL, &d, 1, false) == 1 && !c->refusal && !c->error);
     const uint32_t beside_k = poulsback_fragment_loop_instructions(looped);
     const uint32_t beside =
-        sgx535_loop_pixel_cap(1280u * 800u, 2560u, got.instructions[0] - beside_k, beside_k);
-    CHECK(beside >= 3u * sgx535_loop_cap(1280u * 800u, beside_k));
+        sgx_loop_pixel_cap(1280u * 800u, 2560u, got.instructions[0] - beside_k, beside_k);
+    CHECK(beside >= 3u * sgx_loop_cap(1280u * 800u, beside_k));
     want_word = cap_word(beside);
     reset(c);
     c->loop_job = 0;
     CHECK(gpu_draw(c, &info, NULL, &d, 1, false) == 1 && !c->refusal && !c->error);
-    loop_bands_cover(0, 800, (beside + 1u) * sgx535_loop_pixel_price(beside_k, 0),
-                     SGX535_LOOP_LEAST);
+    loop_bands_cover(0, 800, (beside + 1u) * sgx_loop_pixel_price(beside_k, 0), SGX_LOOP_LEAST);
     for (uint32_t i = 0; i < got.draws; i++)
         CHECK(got.want[i]);
     want_word = 0;
@@ -5517,7 +5514,7 @@ static void fragment_budget(struct poulsback_context *c)
     ralloc_free(nir);
 
     /* A 2 x 2 scissor cannot be split. The cap of its 1400-instruction loop body is what
-     * SGX535_LOOP_LEAST holds of SGX535_LOOP_PRICE_OCC = 32 instances, not of its 4 pixels: so few
+     * SGX_LOOP_LEAST holds of SGX_LOOP_PRICE_OCC = 32 instances, not of its 4 pixels: so few
      * instances run each round slower than a full USE
      * (docs/internals/compiler/index.md#loop-budget). The count is asserted, not a model of the
      * job's time. */
@@ -5527,8 +5524,8 @@ static void fragment_budget(struct poulsback_context *c)
     CHECK(gpu_draw(c, &info, NULL, &d, 1, false) == 1 && !c->refusal && !c->error);
     const uint32_t body_k = poulsback_fragment_loop_instructions(looped);
     const uint64_t held =
-        SGX535_LOOP_LEAST / (SGX535_LOOP_PRICE_OCC * sgx535_loop_pixel_price(body_k, 0)) - 1u;
-    CHECK(body_k >= 1400u && held < sgx535_loop_cap(16u, body_k));
+        SGX_LOOP_LEAST / (SGX_LOOP_PRICE_OCC * sgx_loop_pixel_price(body_k, 0)) - 1u;
+    CHECK(body_k >= 1400u && held < sgx_loop_cap(16u, body_k));
     want_word = cap_word(held);
     states[RASTER].u.raster.scissor = 1;
     c->scissor = (struct pipe_scissor_state){.minx = 100, .miny = 200, .maxx = 102, .maxy = 202};
@@ -5571,12 +5568,11 @@ static void fragment_budget(struct poulsback_context *c)
     for (unsigned k = 0; k < 16; k++)
         CHECK(gpu_draw(c, &info, NULL, &d, 1, false) == 1 && !c->refusal && !c->error);
     CHECK(got.draws == 16 && c->capacity[CAPACITY_LOOP] - begun == 15 && idle_waits == idle);
-    /* small ones share a job, as many as SGX535_LOOP_JOB holds of their time, half their price */
+    /* small ones share a job, as many as SGX_LOOP_JOB holds of their time, half their price */
     const uint32_t looped_k = poulsback_fragment_loop_instructions(looped);
-    const uint32_t shared =
-        (uint32_t)(SGX535_LOOP_JOB / ((SGX535_LOOP_ROUNDS_MAX + 1u) * 64u *
-                                      sgx535_loop_pixel_price(looped_k, 0) / 2u));
-    CHECK(shared > 2u && sgx535_loop_cap(64u, looped_k) == SGX535_LOOP_ROUNDS_MAX);
+    const uint32_t shared = (uint32_t)(SGX_LOOP_JOB / ((SGX_LOOP_ROUNDS_MAX + 1u) * 64u *
+                                                       sgx_loop_pixel_price(looped_k, 0) / 2u));
+    CHECK(shared > 2u && sgx_loop_cap(64u, looped_k) == SGX_LOOP_ROUNDS_MAX);
     states[RASTER].u.raster.scissor = 1;
     c->scissor = (struct pipe_scissor_state){.minx = 96, .miny = 200, .maxx = 104, .maxy = 208};
     reset(c);
@@ -5593,7 +5589,7 @@ static void fragment_budget(struct poulsback_context *c)
     ralloc_free(nir);
 
     /* a known bound: a loop that never runs is one operation; a bound past the cap of an unknown
-     * one that SGX535_LOOP_JOBS jobs hold runs whole, in bands; 1000 rounds pass those jobs, and
+     * one that SGX_LOOP_JOBS jobs hold runs whole, in bands; 1000 rounds pass those jobs, and
      * each call is reported truncated once, whatever its bands, under the program's name (the
      * counter's stderr line comes once, test_metrics). No draw takes a witness dword. */
     struct poulsback_fragment *bounded = budget_program(0, BUDGET_UNIFORM, 0, &nir);
@@ -5603,22 +5599,22 @@ static void fragment_budget(struct poulsback_context *c)
     witness_draws = 0;
     CHECK(gpu_draw(c, &info, NULL, &d, 1, false) == 1 && !c->refusal && !c->error);
     const uint32_t bounded_k = poulsback_fragment_loop_instructions(bounded);
-    const uint64_t pass = sgx535_loop_pixel_price(bounded_k, 0);
+    const uint64_t pass = sgx_loop_pixel_price(bounded_k, 0);
     CHECK(bounded_k && got.draws == 1 && !truncated_reports);
     CHECK(c->loop_job >= pass * 1280u * 800u);
     const uint32_t whole =
-        (uint32_t)((uint64_t)SGX535_LOOP_JOBS * SGX535_LOOP_JOB / (pass * 1280u * 800u));
-    CHECK(whole > sgx535_loop_cap(1280u * 800u, bounded_k) && whole < 1000u);
+        (uint32_t)((uint64_t)SGX_LOOP_JOBS * SGX_LOOP_JOB / (pass * 1280u * 800u));
+    CHECK(whole > sgx_loop_cap(1280u * 800u, bounded_k) && whole < 1000u);
     limit[0] = (float)(whole - 1u);
     want_word = cap_word(whole);
     reset(c);
     c->loop_job = 0;
     const uint32_t started = c->capacity[CAPACITY_LOOP], waited = idle_waits;
     CHECK(gpu_draw(c, &info, NULL, &d, 1, false) == 1 && !c->refusal && !c->error);
-    loop_bands_cover(0, 800, whole * pass, SGX535_LOOP_PART);
-    CHECK(got.draws >= SGX535_LOOP_JOBS && got.want[0] && !truncated_reports);
+    loop_bands_cover(0, 800, whole * pass, SGX_LOOP_PART);
+    CHECK(got.draws >= SGX_LOOP_JOBS && got.want[0] && !truncated_reports);
     /* each job but the first is submitted when the one before it has ended */
-    CHECK(c->capacity[CAPACITY_LOOP] - started >= SGX535_LOOP_JOBS &&
+    CHECK(c->capacity[CAPACITY_LOOP] - started >= SGX_LOOP_JOBS &&
           idle_waits - waited == c->capacity[CAPACITY_LOOP] - started);
     want_word = 0;
     limit[0] = 1000.0f;
@@ -5640,10 +5636,9 @@ static void fragment_budget(struct poulsback_context *c)
     CHECK(gpu_draw(c, &info, NULL, &many, 1, false) == 1 && !c->refusal && !c->error);
     uint64_t vertex_passes = 0;
     for (uint32_t i = 0; i < got.draws; i++)
-        vertex_passes += (uint64_t)MAX2(got.count[i], SGX535_LOOP_N_OCC) * (vertex_cap + 1u);
+        vertex_passes += (uint64_t)MAX2(got.count[i], SGX_LOOP_N_OCC) * (vertex_cap + 1u);
     CHECK(got.draws > 1 && got.draws < ARRAY_SIZE(got.count) && truncated_reports);
-    CHECK(vertex_passes * sgx535_loop_vertex_price(10u) <=
-          (uint64_t)SGX535_LOOP_JOBS * SGX535_LOOP_JOB);
+    CHECK(vertex_passes * sgx_loop_vertex_price(10u) <= (uint64_t)SGX_LOOP_JOBS * SGX_LOOP_JOB);
 
     /* beside short ones the fragment loops run whole */
     truncated_reports = 0;
@@ -5651,15 +5646,15 @@ static void fragment_budget(struct poulsback_context *c)
     want_word = cap_word(whole);
     reset(c);
     CHECK(gpu_draw(c, &info, NULL, &many, 1, false) == 1 && !c->refusal && !c->error);
-    CHECK(got.draws >= SGX535_LOOP_JOBS && got.want[0] && !truncated_reports);
+    CHECK(got.draws >= SGX_LOOP_JOBS && got.want[0] && !truncated_reports);
     /* in bands of whole jobs, as each one runs the vertex loops again */
-    CHECK((uint64_t)(got.mask_y1[0] - got.mask_y0[0]) * 1280u * whole * pass > SGX535_LOOP_PART);
+    CHECK((uint64_t)(got.mask_y1[0] - got.mask_y0[0]) * 1280u * whole * pass > SGX_LOOP_PART);
 
     /* and beside 1.2 jobs of them they get the rounds that the bands leave */
     vertex_rounds = 2999u;
-    const uint64_t vertex_jobs = 3000u * sgx535_loop_vertex_price(10u) * many.count;
-    const uint32_t left = (uint32_t)(sgx535_loop_room(vertex_jobs) / (pass * 1280u * 800u));
-    CHECK(left > sgx535_loop_cap(1280u * 800u, bounded_k) && left < whole / 2u);
+    const uint64_t vertex_jobs = 3000u * sgx_loop_vertex_price(10u) * many.count;
+    const uint32_t left = (uint32_t)(sgx_loop_room(vertex_jobs) / (pass * 1280u * 800u));
+    CHECK(left > sgx_loop_cap(1280u * 800u, bounded_k) && left < whole / 2u);
     want_word = cap_word(left - 1u);
     reset(c);
     CHECK(gpu_draw(c, &info, NULL, &many, 1, false) == 1 && !c->refusal && !c->error);
@@ -5671,13 +5666,12 @@ static void fragment_budget(struct poulsback_context *c)
     reset(c);
     c->loop_job = 0;
     CHECK(gpu_draw(c, &info, NULL, &d, 1, false) == 1 && !c->refusal && !c->error);
-    CHECK((vertex_cap + 1ull) * sgx535_loop_vertex_price(100u) * SGX535_LOOP_N_OCC >
-          SGX535_LOOP_JOB);
+    CHECK((vertex_cap + 1ull) * sgx_loop_vertex_price(100u) * SGX_LOOP_N_OCC > SGX_LOOP_JOB);
     CHECK(got.draws > 1);
     truncated_reports = 0;
 
     /* A short vertex loop of unknown rounds beside much fragment code outside loops: that code
-     * counts once, so no job's sum passes SGX535_LOOP_JOB, whatever the loops may hold. */
+     * counts once, so no job's sum passes SGX_LOOP_JOB, whatever the loops may hold. */
     nir_shader *heavy_nir;
     heavy = budget_program(80, BUDGET_STRAIGHT, 0, &heavy_nir);
     states[FS].u.fs.backend = heavy;
@@ -5693,9 +5687,9 @@ static void fragment_budget(struct poulsback_context *c)
         sum = c->loop_job - held;
         if (c->capacity[CAPACITY_LOOP] != split) /* the fixture's split keeps the sum */
             c->loop_job = sum;
-        CHECK(c->loop_job <= SGX535_LOOP_JOB);
+        CHECK(c->loop_job <= SGX_LOOP_JOB);
     }
-    CHECK(sum >= SGX535_LOOP_SUMMED && c->capacity[CAPACITY_LOOP] > mixed);
+    CHECK(sum >= SGX_LOOP_SUMMED && c->capacity[CAPACITY_LOOP] > mixed);
     poulsback_fragment_destroy(heavy);
     ralloc_free(heavy_nir);
     states[FS].u.fs.backend = bounded;
@@ -5711,7 +5705,7 @@ static void fragment_budget(struct poulsback_context *c)
     CHECK(gpu_draw(c, &info, NULL, &d, 1, false) == 1 && !c->refusal && !c->error);
     CHECK(got.draws == 1);
     states[FS].u.fs.backend = bounded;
-    limit[0] = (float)(SGX535_LOOP_PART / 2u / (pass * 1280u * 800u));
+    limit[0] = (float)(SGX_LOOP_PART / 2u / (pass * 1280u * 800u));
     begun = c->capacity[CAPACITY_LOOP], idle = idle_waits;
     CHECK(gpu_draw(c, &info, NULL, &d, 1, false) == 1 && !c->refusal && !c->error);
     CHECK(got.draws == 2 && c->capacity[CAPACITY_LOOP] == begun + 1u && idle_waits == idle + 1u);
@@ -5722,9 +5716,9 @@ static void fragment_budget(struct poulsback_context *c)
      * that on: one just below it waits for none, one above does. */
     vertex_loop_k = 10u, vertex_rounds = 1u;
     for (unsigned above = 0; above < 2; above++) {
-        limit[0] = (float)(SGX535_LOOP_JOB / 4u / (pass * 1280u * 800u) + above * 2u - 1u);
+        limit[0] = (float)(SGX_LOOP_JOB / 4u / (pass * 1280u * 800u) + above * 2u - 1u);
         reset(c);
-        c->loop_job = SGX535_LOOP_JOB;
+        c->loop_job = SGX_LOOP_JOB;
         idle = idle_waits;
         CHECK(gpu_draw(c, &info, NULL, &d, 1, false) == 1 && !c->refusal && !c->error);
         CHECK(got.draws == 1 && idle_waits == idle + above);
@@ -5733,23 +5727,23 @@ static void fragment_budget(struct poulsback_context *c)
     /* Vertex and fragment loops that each fit a job and pass it together: bands, each of which has
      * the part of a job that the vertex loops leave, as they run in it again. */
     vertex_loop_k = 100u;
-    vertex_rounds = (uint32_t)(SGX535_LOOP_JOB / 20u * 11u /
-                               (sgx535_loop_vertex_price(100u) * SGX535_LOOP_N_OCC));
-    limit[0] = (float)(SGX535_LOOP_JOB / 20u * 11u / (pass * 1280u * 800u));
+    vertex_rounds =
+        (uint32_t)(SGX_LOOP_JOB / 20u * 11u / (sgx_loop_vertex_price(100u) * SGX_LOOP_N_OCC));
+    limit[0] = (float)(SGX_LOOP_JOB / 20u * 11u / (pass * 1280u * 800u));
     const uint64_t vertex_part =
-        (vertex_rounds + 1ull) * sgx535_loop_vertex_price(100u) * SGX535_LOOP_N_OCC;
+        (vertex_rounds + 1ull) * sgx_loop_vertex_price(100u) * SGX_LOOP_N_OCC;
     const uint64_t pixel_rounds = (uint64_t)limit[0] + 1u;
-    CHECK(vertex_part < SGX535_LOOP_JOB && pixel_rounds * pass * 1280u * 800u < SGX535_LOOP_JOB &&
-          vertex_part + pixel_rounds * pass * 1280u * 800u > SGX535_LOOP_JOB);
+    CHECK(vertex_part < SGX_LOOP_JOB && pixel_rounds * pass * 1280u * 800u < SGX_LOOP_JOB &&
+          vertex_part + pixel_rounds * pass * 1280u * 800u > SGX_LOOP_JOB);
     reset(c);
     c->loop_job = 0;
     CHECK(gpu_draw(c, &info, NULL, &d, 1, false) == 1 && !c->refusal && !c->error);
     CHECK(got.draws > 1 && poulsback_fragment_loops(bounded)->passes == pixel_rounds &&
           !truncated_reports);
-    loop_bands_cover(0, 800, pixel_rounds * pass, SGX535_LOOP_JOB - vertex_part);
+    loop_bands_cover(0, 800, pixel_rounds * pass, SGX_LOOP_JOB - vertex_part);
 
     /* Three vertices and two rows, which nothing makes smaller: endless loops of both programs
-     * together end at SGX535_LOOP_LEAST. */
+     * together end at SGX_LOOP_LEAST. */
     vertex_rounds = 8000000u, limit[0] = 8000000.0f;
     states[RASTER].u.raster.scissor = 1;
     c->scissor = (struct pipe_scissor_state){.minx = 0, .miny = 200, .maxx = 1280, .maxy = 202};
@@ -5757,7 +5751,7 @@ static void fragment_budget(struct poulsback_context *c)
     c->loop_job = 0;
     CHECK(gpu_draw(c, &info, NULL, &d, 1, false) == 1 && !c->refusal && !c->error);
     CHECK(got.draws == 1 && truncated_reports == 2);
-    CHECK(c->loop_job <= SGX535_LOOP_LEAST && c->loop_job > SGX535_LOOP_LEAST / 10u * 9u);
+    CHECK(c->loop_job <= SGX_LOOP_LEAST && c->loop_job > SGX_LOOP_LEAST / 10u * 9u);
     truncated_reports = 0;
     vertex_loop_k = vertex_rounds = 0;
 
@@ -5774,7 +5768,7 @@ static void fragment_budget(struct poulsback_context *c)
           c->loop_job == 6u * 9u * pass * 64u * 64u);
     /* more of them fill a part, and the next job waits for none: no draw of them is long */
     const uint32_t before = idle_waits;
-    const uint32_t fill = (uint32_t)(SGX535_LOOP_PART / (9u * pass * 64u * 64u));
+    const uint32_t fill = (uint32_t)(SGX_LOOP_PART / (9u * pass * 64u * 64u));
     for (unsigned draws = 6; draws <= fill; draws++)
         CHECK(gpu_draw(c, &info, NULL, &d, 1, false) == 1 && !c->refusal && !c->error);
     CHECK(fill > 6u && c->capacity[CAPACITY_LOOP] == jobs + 1u && idle_waits == before);
@@ -5867,16 +5861,16 @@ static void guarded_bands(struct poulsback_context *c)
         CHECK(gpu_draw(c, &info, NULL, &d, 1, false) == 1 && !c->refusal && !c->error);
         const struct poulsback_fragment *form = write ? fs->u.fs.unguarded : f;
         CHECK(form && got.draws > 1);
-        struct sgx535_vertex_tc tc[SGX535_VERTEX_LINK_TCS];
+        struct sgx_vertex_tc tc[SGX_VERTEX_LINK_TCS];
         CHECK(poulsback_fragment_tcs(form, tc) == linked_tcs);
         for (uint32_t t = 0; t < linked_tcs; t++)
             CHECK(tc[t].location == linked_tc[t].location &&
                   tc[t].components == linked_tc[t].components);
         for (uint32_t i = 0; i < got.draws; i++)
             CHECK(got.form[i] == form && (got.pass[i] == 4u) == write);
-        const struct sgx535_loop_draw *loops = poulsback_fragment_loops(form);
+        const struct sgx_loop_draw *loops = poulsback_fragment_loops(form);
         CHECK(loops && loops->passes == 12u && !loops->cut);
-        loop_bands_cover(0, 800, loops->passes * loops->price, SGX535_LOOP_PART);
+        loop_bands_cover(0, 800, loops->passes * loops->price, SGX_LOOP_PART);
     }
     poulsback_fragment_destroy(fs->u.fs.unguarded);
     poulsback_fragment_destroy(value);
@@ -5892,7 +5886,7 @@ static void guarded_bands(struct poulsback_context *c)
     reset(c);
     c->loop_job = 0;
 }
-/* A call's vertex code outside the loops past SGX535_LOOP_VERTEX (1000 instructions times
+/* A call's vertex code outside the loops past SGX_LOOP_VERTEX (1000 instructions times
  * 70,002 or 60,000 vertices) goes in smaller slices, each below it; so do loops past a
  * part. */
 static void vertex_budget(struct poulsback_context *c)
@@ -5907,7 +5901,7 @@ static void vertex_budget(struct poulsback_context *c)
     CHECK(gpu_draw(c, &info, NULL, &d, 1, false) == 1 && !c->refusal && !c->error);
     uint32_t total = 0;
     for (uint32_t k = 0; k < got.draws; k++) {
-        CHECK((uint64_t)got.count[k] * 1000u <= SGX535_LOOP_VERTEX);
+        CHECK((uint64_t)got.count[k] * 1000u <= SGX_LOOP_VERTEX);
         total += got.count[k];
     }
     CHECK(got.draws == 3 && got.count[0] == 32766u && total == 70002u &&
@@ -5933,7 +5927,7 @@ static void vertex_budget(struct poulsback_context *c)
     CHECK(got.draws == 1 && got.count[0] == 600u && c->capacity[CAPACITY_SPLIT] == splits &&
           c->capacity[CAPACITY_RECLAIM] == reclaims);
     /* charged its 21 passes and its 30 other instructions per vertex */
-    CHECK(c->loop_job == 600u * 30u + 21u * sgx535_loop_vertex_price(10u) * 600u);
+    CHECK(c->loop_job == 600u * 30u + 21u * sgx_loop_vertex_price(10u) * 600u);
     /* 60,000 vertices of 400 rounds pass a part, not the jobs of a draw: slices, all of them
      * drawn, none cut */
     vertex_rounds = 400u;
@@ -5942,11 +5936,11 @@ static void vertex_budget(struct poulsback_context *c)
     CHECK(gpu_draw(c, &info, NULL, &sixty, 1, false) == 1 && !c->refusal && !c->error);
     total = 0;
     for (uint32_t k = 0; k < got.draws; k++) {
-        CHECK(401u * sgx535_loop_vertex_price(10u) * got.count[k] <= SGX535_LOOP_PART);
+        CHECK(401u * sgx_loop_vertex_price(10u) * got.count[k] <= SGX_LOOP_PART);
         total += got.count[k];
     }
     CHECK(got.draws > 1 && total == 60000u && !truncated_reports);
-    /* unknown rounds: slices whose caps hold SGX535_LOOP_JOB, a job each, and none waits */
+    /* unknown rounds: slices whose caps hold SGX_LOOP_JOB, a job each, and none waits */
     vertex_rounds = 0;
     reset(c);
     c->loop_job = 0;
@@ -5955,12 +5949,12 @@ static void vertex_budget(struct poulsback_context *c)
     total = 0;
     uint64_t most = 0;
     for (uint32_t k = 0; k < got.draws; k++) {
-        const uint64_t charge = (vertex_cap + 1ull) * sgx535_loop_vertex_price(10u) * got.count[k];
-        CHECK(charge <= SGX535_LOOP_JOB);
+        const uint64_t charge = (vertex_cap + 1ull) * sgx_loop_vertex_price(10u) * got.count[k];
+        CHECK(charge <= SGX_LOOP_JOB);
         most = MAX2(most, charge);
         total += got.count[k];
     }
-    CHECK(total == 60000u && most > SGX535_LOOP_JOB / 2u && idle_waits == idle);
+    CHECK(total == 60000u && most > SGX_LOOP_JOB / 2u && idle_waits == idle);
     CHECK(c->capacity[CAPACITY_LOOP] - alone == got.draws - 1u);
     /* a loop of 101 rounds in the vertex program of a grid whose 4225 vertices 24576 indices share:
      * whole, though each index counts as a vertex */
@@ -5980,7 +5974,7 @@ static void vertex_budget(struct poulsback_context *c)
     reset(c);
     c->loop_job = 0;
     CHECK(gpu_draw(c, &info, NULL, &few, 1, false) == 1 && !c->refusal && !c->error);
-    CHECK(got.draws == 1 && c->loop_job > SGX535_LOOP_JOB / 2u && !truncated_reports);
+    CHECK(got.draws == 1 && c->loop_job > SGX_LOOP_JOB / 2u && !truncated_reports);
     CHECK(vertex_cap >= 16386u);
     vertex_loop_k = 10u;
     /* 4000 rounds pass them: cut, reported once */
@@ -5998,7 +5992,7 @@ static void vertex_budget(struct poulsback_context *c)
 
 /* A frame with a depth and stencil attachment whose F32Z split scratch the engine cannot make
  * (about 1620 x 1620 and over with stencil) still splits at the job budget, through the
- * attachment's own store (one D24 rounding per split), so no job's shading passes SGX535_LOOP_JOB.
+ * attachment's own store (one D24 rounding per split), so no job's shading passes SGX_LOOP_JOB.
  * The draws are blended full-target quads of a summed program (each charged); the reference counts
  * the pixel centres each triangle covers inside its draw mask (top-left rule), times the program's
  * instructions, per job. The fixture has no scene depth target, so depth_split_ready() is false, as
@@ -6109,17 +6103,17 @@ static void job_split_rounded(struct poulsback_context *c)
     c->viewport =
         (struct pipe_viewport_state){.scale = {640, 400, 0.5f}, .translate = {640, 400, 0.5f}};
     blend_add(c, true);
-    /* a straight program whose one full-target layer passes SGX535_LOOP_SUMMED (charged) but not
-     * SGX535_LOOP_BAND (one operation) */
+    /* a straight program whose one full-target layer passes SGX_LOOP_SUMMED (charged) but not
+     * SGX_LOOP_BAND (one operation) */
     struct poulsback_fragment *heavy = budget_program(57, BUDGET_STRAIGHT, 0, &nir);
     states[FS].u.fs.backend = heavy;
     reset(c);
     CHECK(gpu_draw(c, &info, NULL, &quad, 1, false) == 1 && !c->refusal && !c->error);
     const uint32_t h = got.instructions[0];
     CHECK(got.pass[0] == 1u && job_events(c, 0) == pixels); /* translucent; the reference */
-    CHECK((uint64_t)h * pixels >= SGX535_LOOP_SUMMED && (uint64_t)h * pixels <= SGX535_LOOP_BAND);
+    CHECK((uint64_t)h * pixels >= SGX_LOOP_SUMMED && (uint64_t)h * pixels <= SGX_LOOP_BAND);
     /* enough layers for 2 s of shading in one job */
-    const uint32_t layers = (uint32_t)(2u * SGX535_LOOP_RATE / ((uint64_t)h * pixels)) + 1u;
+    const uint32_t layers = (uint32_t)(2u * SGX_LOOP_RATE / ((uint64_t)h * pixels)) + 1u;
     CHECK(layers <= JOB_QUADS && layers <= ARRAY_SIZE(got.job));
     static struct pipe_resource zs = {
         .format = PIPE_FORMAT_Z24_UNORM_S8_UINT, .width0 = 1280, .height0 = 800};
@@ -6137,7 +6131,7 @@ static void job_split_rounded(struct poulsback_context *c)
         CHECK(got.draws == layers && c->capacity[CAPACITY_LOOP] > first);
         const uint64_t alone = job_worst(c, 0);
         const uint32_t splits = c->capacity[CAPACITY_LOOP] - first;
-        CHECK(alone <= SGX535_LOOP_JOB);
+        CHECK(alone <= SGX_LOOP_JOB);
         /* the same lists as open calls: each keeps its charge, and the jobs are the same */
         static struct poulsback_open_draw open;
         struct pipe_draw_start_count_bias d[JOB_QUADS];

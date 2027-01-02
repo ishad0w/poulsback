@@ -200,7 +200,7 @@ static void psb_flips_record(struct drm_device *dev, u32 kind, u32 pipe,
 	struct poulsback_display_flip_record *r;
 	unsigned long flags;
 	u64 ns;
-	if (!sgx535_debug_on(SGX535_DEBUG_DISPLAY))
+	if (!poulsback_debug_on(POULSBACK_DEBUG_DISPLAY))
 		return;
 	ns = ktime_get_ns();
 	spin_lock_irqsave(&dev->event_lock, flags);
@@ -337,7 +337,7 @@ static bool psb_plane_lost(struct drm_crtc *crtc, const struct drm_plane_state *
 	    !psb_legacy_layout(fb) || !gma_power_begin(dev, false))
 		return false;
 	map = &p->regmap[pipe];
-	if (!sgx535_epoch_external_begin(dev)) {
+	if (!poulsback_epoch_external_begin(dev)) {
 		if (REGISTER_READ(dev, map->conf) & PIPEACONF_ENABLE) {
 			u32 pan = (ps->src_y >> 16) * fb->pitches[0] +
 				  (ps->src_x >> 16) * fb->format->cpp[0];
@@ -353,7 +353,7 @@ static bool psb_plane_lost(struct drm_crtc *crtc, const struct drm_plane_state *
 					pipe, words[1], words[2], words[3], fb->pitches[0],
 					words[4], words[5], mode->hdisplay, mode->vdisplay);
 		}
-		WARN_ON(sgx535_epoch_external_end(dev));
+		WARN_ON(poulsback_epoch_external_end(dev));
 	}
 	gma_power_end(dev);
 	return lost;
@@ -386,10 +386,10 @@ bool poulsback_display_psb_pipe_running(struct drm_crtc *crtc)
 	bool on = false;
 	if (pipe < 0 || pipe > 1 || !gma_power_begin(dev, false))
 		return false;
-	if (!sgx535_epoch_external_begin(dev)) {
+	if (!poulsback_epoch_external_begin(dev)) {
 		on = !!(REGISTER_READ(dev, to_drm_psb_private(dev)->regmap[pipe].conf) &
 			PIPEACONF_ENABLE);
-		WARN_ON(sgx535_epoch_external_end(dev));
+		WARN_ON(poulsback_epoch_external_end(dev));
 	}
 	gma_power_end(dev);
 	return on;
@@ -402,10 +402,10 @@ static int psb_owner_create(struct drm_crtc *crtc, struct drm_framebuffer *legac
 {
 	struct drm_device *dev = crtc->dev;
 	struct drm_psb_private *p = to_drm_psb_private(dev);
-	struct sgx535_epoch_snapshot epoch;
+	struct poulsback_epoch_snapshot epoch;
 	struct poulsback_display_owner *o;
 	int ret;
-	sgx535_epoch_snapshot(&epoch);
+	poulsback_epoch_snapshot(&epoch);
 	if (!epoch.bound || epoch.loss)
 		return POULSBACK_ERRSITE(-ESTALE);
 	o = kzalloc(sizeof(*o), GFP_KERNEL);
@@ -1868,7 +1868,8 @@ bool poulsback_display_psb_commit_plane(struct poulsback_display_psb_commit *c,
 		gma_pipe_set_base_prepared(crtc, crtc->x, crtc->y);
 		e->release->unpin = gma_crtc_scanout_swap(crtc, e->pinned);
 		e->pinned = NULL;
-		if (sgx535_debug_on(SGX535_DEBUG_DISPLAY) && gma_power_begin(crtc->dev, false)) {
+		if (poulsback_debug_on(POULSBACK_DEBUG_DISPLAY) &&
+		    gma_power_begin(crtc->dev, false)) {
 			struct psb_pipe_position at;
 			if (!psb_pipe_position(crtc->dev, pipe, &at) && at.enabled)
 				psb_flips_record(crtc->dev, POULSBACK_DISPLAY_FLIP_STORE, pipe,
@@ -2049,7 +2050,7 @@ static bool psb_display_show_pipe(struct seq_file *f, struct drm_device *dev, u3
 		seq_printf(f, "pipe%u power off\n", pipe);
 		goto unlock;
 	}
-	ret = sgx535_epoch_external_begin(dev);
+	ret = poulsback_epoch_external_begin(dev);
 	if (ret) {
 		seq_printf(f, "pipe%u error %d\n", pipe, ret);
 		goto power;
@@ -2115,7 +2116,7 @@ static bool psb_display_show_pipe(struct seq_file *f, struct drm_device *dev, u3
 		}
 	}
 	mutex_unlock(&p->gtt_mutex);
-	WARN_ON(sgx535_epoch_external_end(dev));
+	WARN_ON(poulsback_epoch_external_end(dev));
 	seq_printf(f, "pipe%u PIPECONF 0x%08x\npipe%u DSPCNTR 0x%08x\npipe%u DSPSTRIDE %u\n", pipe,
 		   conf, pipe, cntr, pipe, stride);
 	seq_printf(f, "pipe%u PIPESRC 0x%08x\npipe%u DSPBASE 0x%08x\n", pipe, src, pipe, base);
@@ -2225,11 +2226,11 @@ static void psb_display_show_fifo(struct seq_file *f, struct drm_device *dev)
 		seq_puts(f, "fifo power off\n");
 		return;
 	}
-	ret = sgx535_epoch_external_begin(dev);
+	ret = poulsback_epoch_external_begin(dev);
 	if (!ret) {
 		for (i = 0; i < ARRAY_SIZE(regs); i++)
 			v[i] = REGISTER_READ(dev, regs[i]);
-		WARN_ON(sgx535_epoch_external_end(dev));
+		WARN_ON(poulsback_epoch_external_end(dev));
 	}
 	gma_power_end(dev);
 	if (ret) {
@@ -2342,7 +2343,7 @@ void poulsback_display_psb_vblank(struct drm_device *dev, u32 pipe)
 	unsigned long flags;
 	if (READ_ONCE(p->poulsback_sleep_prepared))
 		return;
-	if (sgx535_debug_on(SGX535_DEBUG_DISPLAY) && !psb_pipe_position(dev, pipe, &at) &&
+	if (poulsback_debug_on(POULSBACK_DEBUG_DISPLAY) && !psb_pipe_position(dev, pipe, &at) &&
 	    at.enabled)
 		psb_flips_record(dev, POULSBACK_DISPLAY_FLIP_VBLANK, pipe, &at);
 	if (!crtc || pipe >= ARRAY_SIZE(flips->pending))
@@ -2406,11 +2407,11 @@ static u32 psb_scanout_frame(struct drm_device *dev, u32 pipe, u32 *base)
 	struct psb_pipe_position at = {};
 	if (!gma_power_begin(dev, false))
 		return 0;
-	if (!sgx535_epoch_external_begin(dev)) {
+	if (!poulsback_epoch_external_begin(dev)) {
 		(void)psb_pipe_position(dev, pipe, &at);
 		if (at.enabled && base)
 			*base = REGISTER_READ(dev, to_drm_psb_private(dev)->regmap[pipe].base);
-		WARN_ON(sgx535_epoch_external_end(dev));
+		WARN_ON(poulsback_epoch_external_end(dev));
 	}
 	gma_power_end(dev);
 	return at.frame;
@@ -2516,7 +2517,7 @@ static void psb_scanout_take(struct drm_crtc *crtc, struct psb_scanout *s)
 		note = "power-off";
 		goto unlock;
 	}
-	ret = sgx535_epoch_external_begin(dev);
+	ret = poulsback_epoch_external_begin(dev);
 	if (!ret) {
 		/* A disabled pipe's other registers must not be read (HW-DISP-001). */
 		conf = REGISTER_READ(dev, map->conf);
@@ -2526,7 +2527,7 @@ static void psb_scanout_take(struct drm_crtc *crtc, struct psb_scanout *s)
 			src = REGISTER_READ(dev, map->src);
 			base = REGISTER_READ(dev, map->base);
 		}
-		WARN_ON(sgx535_epoch_external_end(dev));
+		WARN_ON(poulsback_epoch_external_end(dev));
 	}
 	gma_power_end(dev);
 	if (ret) {

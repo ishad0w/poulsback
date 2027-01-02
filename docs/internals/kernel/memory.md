@@ -746,7 +746,7 @@ off, so the console redraws text when it scrolls.
 
 The [source epoch](../../reference/glossary.md#source-epoch)
 (`kernel/source/poulsback_source_epoch.c`) binds the SGX at probe.
-`sgx535_epoch_external_begin` and `_end` serialize foreign transactions by task and
+`poulsback_epoch_external_begin` and `_end` serialize foreign transactions by task and
 device; they do not by themselves reject a loss at finalization.
 
 Each display GTT store group checks the source binding and loss under the source lock:

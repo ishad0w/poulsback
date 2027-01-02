@@ -22,8 +22,7 @@ void poulsback_video_layout(enum poulsback_video_format format, unsigned width, 
         out->size = out->pitch[0] * (int)h;
         out->planes = (struct poulsback_video_planes){
             .count = 1, .depth = 32, .width = {w / 2}, .height = {h}};
-        out->source =
-            format == POULSBACK_VIDEO_YUY2 ? SGX535_RENDER_YUV_YUY2 : SGX535_RENDER_YUV_UYVY;
+        out->source = format == POULSBACK_VIDEO_YUY2 ? SGX_RENDER_YUV_YUY2 : SGX_RENDER_YUV_UYVY;
         return;
     }
     /* Rows are padded to four bytes. NV12's chroma rows hold a U, V pair per two pixels, so they
@@ -36,7 +35,7 @@ void poulsback_video_layout(enum poulsback_video_format format, unsigned width, 
         out->from[1] = 1;
         out->planes = (struct poulsback_video_planes){
             .count = 2, .depth = 8, .width = {w, w}, .height = {h, h / 2}};
-        out->source = SGX535_RENDER_YUV_NV12;
+        out->source = SGX_RENDER_YUV_NV12;
         return;
     }
     out->pitch[1] = out->pitch[2] = (int)((w / 2 + 3) & ~3u);
@@ -47,7 +46,7 @@ void poulsback_video_layout(enum poulsback_video_format format, unsigned width, 
     out->from[2] = format == POULSBACK_VIDEO_YV12 ? 1 : 2;
     out->planes = (struct poulsback_video_planes){
         .count = 3, .depth = 8, .width = {w, w / 2, w / 2}, .height = {h, h / 2, h / 2}};
-    out->source = SGX535_RENDER_YUV_PLANAR;
+    out->source = SGX_RENDER_YUV_PLANAR;
 }
 
 bool poulsback_video_put_valid(const struct poulsback_video_put *put,

@@ -30,18 +30,18 @@ struct texture {
 struct expected {
     const char *name;
     struct texture texture;
-    struct sgx535_texture_sampler sampler;
-    struct sgx535_texture_view view;
+    struct sgx_texture_sampler sampler;
+    struct sgx_texture_view view;
     uint32_t words[2], offset;
 };
 
-#define T2D(f, w, h, last) {SGX535_TEXTURE_2D, SGX535_TEXEL_##f, w, h, 1, last, 0}
-#define W(s, t, r) {SGX535_WRAP_##s, SGX535_WRAP_##t, SGX535_WRAP_##r}
+#define T2D(f, w, h, last) {SGX_TEXTURE_2D, SGX_TEXEL_##f, w, h, 1, last, 0}
+#define W(s, t, r) {SGX_WRAP_##s, SGX_WRAP_##t, SGX_WRAP_##r}
 #define EDGE W(CLAMP_TO_EDGE, CLAMP_TO_EDGE, REPEAT)
 #define REP W(REPEAT, REPEAT, REPEAT)
-#define N SGX535_FILTER_NEAREST
-#define L SGX535_FILTER_LINEAR
-#define MIP(m) SGX535_MIP_##m
+#define N SGX_FILTER_NEAREST
+#define L SGX_FILTER_LINEAR
+#define MIP(m) SGX_MIP_##m
 /* A sampler: wraps, min and mag filters, mip filter, then one more field. */
 #define S(w, mn, mg, mp) {.wrap = w, .min_filter = mn, .mag_filter = mg, .mip_filter = mp}
 #define SX(w, mn, mg, mp, field, value)                                                            \
@@ -111,13 +111,13 @@ static const struct expected cases[] = {
      {0x03fe0090, 0x16050005},
      0},
     {"dxt1-cube-16",
-     {SGX535_TEXTURE_CUBE, SGX535_TEXEL_DXT1, 16, 16, 1, 4, 0},
+     {SGX_TEXTURE_CUBE, SGX_TEXEL_DXT1, 16, 16, 1, 4, 0},
      S(EDGE, N, N, MIP(NEAREST)),
      {0, 4, 0},
      {0x03ea0090, 0x54040004},
      0},
     {"dxt5-cube-16",
-     {SGX535_TEXTURE_CUBE, SGX535_TEXEL_DXT5, 16, 16, 1, 4, 0},
+     {SGX_TEXTURE_CUBE, SGX_TEXEL_DXT5, 16, 16, 1, 4, 0},
      S(EDGE, N, N, MIP(NEAREST)),
      {0, 4, 0},
      {0x03ea0090, 0x56040004},
@@ -226,41 +226,41 @@ static const struct expected cases[] = {
      0},
     /* cube, volume */
     {"cube",
-     {SGX535_TEXTURE_CUBE, SGX535_TEXEL_R8G8B8A8_UNORM, 16, 16, 1, 0, 0},
+     {SGX_TEXTURE_CUBE, SGX_TEXEL_R8G8B8A8_UNORM, 16, 16, 1, 0, 0},
      S(EDGE, N, L, MIP(NONE)),
      {0, 0, 0},
      {0x03fe1090, 0x4c040004},
      0},
     /* a cube of side 15 is stored as the 16x16 one: its size field is log2 */
     {"cube-npot",
-     {SGX535_TEXTURE_CUBE, SGX535_TEXEL_R8G8B8A8_UNORM, 15, 15, 1, 0, 0},
+     {SGX_TEXTURE_CUBE, SGX_TEXEL_R8G8B8A8_UNORM, 15, 15, 1, 0, 0},
      S(EDGE, N, L, MIP(NONE)),
      {0, 0, 0},
      {0x03fe1090, 0x4c040004},
      0},
     {"volume",
-     {SGX535_TEXTURE_3D, SGX535_TEXEL_R8G8B8A8_UNORM, 16, 16, 16, 4, 0},
+     {SGX_TEXTURE_3D, SGX_TEXEL_R8G8B8A8_UNORM, 16, 16, 16, 4, 0},
      S(REP, N, N, MIP(NEAREST)),
      {0, 4, 0},
      {0x03ea0000, 0x2c044004},
      0},
     {"volume-clamp-r",
-     {SGX535_TEXTURE_3D, SGX535_TEXEL_R8G8B8A8_UNORM, 16, 16, 16, 4, 0},
+     {SGX_TEXTURE_3D, SGX_TEXEL_R8G8B8A8_UNORM, 16, 16, 16, 4, 0},
      S(W(CLAMP_TO_EDGE, CLAMP_TO_EDGE, CLAMP_TO_EDGE), N, N, MIP(NEAREST)),
      {0, 4, 0},
      {0x03ea0092, 0x2c044004},
      0},
 };
 
-static enum sgx535_texture_status words_of(const struct texture *t,
-                                           const struct sgx535_texture_sampler *s,
-                                           const struct sgx535_texture_view *v,
-                                           struct sgx_texture_words *w)
+static enum sgx_texture_status words_of(const struct texture *t,
+                                        const struct sgx_texture_sampler *s,
+                                        const struct sgx_texture_view *v,
+                                        struct sgx_texture_words *w)
 {
-    struct sgx535_texture_layout layout;
-    CHECK(sgx535_texture_layout_init(&layout, (enum sgx535_texture_target)t->target,
-                                     (enum sgx535_texel_format)t->format, t->width, t->height,
-                                     t->depth, t->last, t->stride) == SGX535_TEXTURE_OK);
+    struct sgx_texture_layout layout;
+    CHECK(sgx535_texture_layout_init(&layout, (enum sgx_texture_target)t->target,
+                                     (enum sgx_texel_format)t->format, t->width, t->height,
+                                     t->depth, t->last, t->stride) == SGX_TEXTURE_OK);
     return sgx535_texture_words(&layout, s, v, BASE, w);
 }
 
@@ -269,7 +269,7 @@ static void check_vectors(const struct expected *list, size_t n)
     for (size_t i = 0; i < n; i++) {
         const struct expected *c = &list[i];
         struct sgx_texture_words w = {.word = {[3] = 1}};
-        CHECK(words_of(&c->texture, &c->sampler, &c->view, &w) == SGX535_TEXTURE_OK);
+        CHECK(words_of(&c->texture, &c->sampler, &c->view, &w) == SGX_TEXTURE_OK);
         if (w.word[0] != c->words[0] || w.word[1] != c->words[1] || w.word[2] != BASE + c->offset)
             fprintf(stderr, "%s: %08x %08x %08x\n", c->name, w.word[0], w.word[1], w.word[2]);
         CHECK(w.word[0] == c->words[0] && w.word[1] == c->words[1] &&
@@ -284,37 +284,33 @@ static void emgd_words(void)
 
 static void refusals(void)
 {
-    static const struct texture
-        chain = T2D(R8G8B8A8_UNORM, 64, 64, 6),
-        one = T2D(R8G8B8A8_UNORM, 32, 32, 0), npot = T2D(R8G8B8A8_UNORM, 100, 60, 6),
-        cube = {SGX535_TEXTURE_CUBE, SGX535_TEXEL_R8G8B8A8_UNORM, 16, 16, 1, 4, 0},
-        planes = T2D(R16G16B16A16_FLOAT, 32, 32, 0);
-    const struct sgx535_texture_sampler plain = S(EDGE, N, N, MIP(NONE)),
-                                        no_mode = {.wrap = {SGX535_WRAP_CLAMP_TO_EDGE + 1}},
-                                        aniso = SX(EDGE, L, L, MIP(LINEAR), max_anisotropy, 32);
-    struct sgx535_texture_layout layout;
+    static const struct texture chain = T2D(R8G8B8A8_UNORM, 64, 64, 6),
+                                one = T2D(R8G8B8A8_UNORM, 32, 32, 0),
+                                npot = T2D(R8G8B8A8_UNORM, 100, 60, 6),
+                                cube =
+                                    {SGX_TEXTURE_CUBE, SGX_TEXEL_R8G8B8A8_UNORM, 16, 16, 1, 4, 0},
+                                planes = T2D(R16G16B16A16_FLOAT, 32, 32, 0);
+    const struct sgx_texture_sampler plain = S(EDGE, N, N, MIP(NONE)),
+                                     no_mode = {.wrap = {SGX_WRAP_CLAMP_TO_EDGE + 1}},
+                                     aniso = SX(EDGE, L, L, MIP(LINEAR), max_anisotropy, 32);
+    struct sgx_texture_layout layout;
     struct sgx_texture_words w;
-    CHECK(words_of(&chain, &plain, &(struct sgx535_texture_view){3, 2, 0}, &w) !=
-          SGX535_TEXTURE_OK);
-    CHECK(words_of(&planes, &plain, &(struct sgx535_texture_view){0, 0, 2}, &w) !=
-          SGX535_TEXTURE_OK);
-    CHECK(words_of(&cube, &plain, &(struct sgx535_texture_view){1, 4, 0}, &w) != SGX535_TEXTURE_OK);
-    CHECK(words_of(&npot, &plain, &(struct sgx535_texture_view){0, 6, 0}, &w) != SGX535_TEXTURE_OK);
-    CHECK(words_of(&chain, &aniso, &(struct sgx535_texture_view){0, 6, 0}, &w) !=
-          SGX535_TEXTURE_OK);
+    CHECK(words_of(&chain, &plain, &(struct sgx_texture_view){3, 2, 0}, &w) != SGX_TEXTURE_OK);
+    CHECK(words_of(&planes, &plain, &(struct sgx_texture_view){0, 0, 2}, &w) != SGX_TEXTURE_OK);
+    CHECK(words_of(&cube, &plain, &(struct sgx_texture_view){1, 4, 0}, &w) != SGX_TEXTURE_OK);
+    CHECK(words_of(&npot, &plain, &(struct sgx_texture_view){0, 6, 0}, &w) != SGX_TEXTURE_OK);
+    CHECK(words_of(&chain, &aniso, &(struct sgx_texture_view){0, 6, 0}, &w) != SGX_TEXTURE_OK);
     /* a wrap that has no address mode */
-    CHECK(words_of(&one, &no_mode, &(struct sgx535_texture_view){0, 0, 0}, &w) ==
-          SGX535_TEXTURE_INVALID);
+    CHECK(words_of(&one, &no_mode, &(struct sgx_texture_view){0, 0, 0}, &w) == SGX_TEXTURE_INVALID);
     /* one level of a stride chain is a surface */
-    CHECK(words_of(&npot, &plain, &(struct sgx535_texture_view){2, 2, 0}, &w) ==
-              SGX535_TEXTURE_OK &&
+    CHECK(words_of(&npot, &plain, &(struct sgx_texture_view){2, 2, 0}, &w) == SGX_TEXTURE_OK &&
           w.word[0] == 0x03fe0090 && w.word[1] == (0x6c000000u | 24u << 12 | 14u));
-    CHECK(sgx535_texture_layout_init(&layout, SGX535_TEXTURE_2D, SGX535_TEXEL_R8G8B8A8_UNORM, 32,
-                                     32, 1, 0, false) == SGX535_TEXTURE_OK);
-    CHECK(sgx535_texture_words(&layout, &plain, &(struct sgx535_texture_view){0, 0, 0}, 2, &w) !=
-          SGX535_TEXTURE_OK);
-    CHECK(sgx535_texture_words(NULL, &plain, &(struct sgx535_texture_view){0, 0, 0}, 0, &w) !=
-          SGX535_TEXTURE_OK);
+    CHECK(sgx535_texture_layout_init(&layout, SGX_TEXTURE_2D, SGX_TEXEL_R8G8B8A8_UNORM, 32, 32, 1,
+                                     0, false) == SGX_TEXTURE_OK);
+    CHECK(sgx535_texture_words(&layout, &plain, &(struct sgx_texture_view){0, 0, 0}, 2, &w) !=
+          SGX_TEXTURE_OK);
+    CHECK(sgx535_texture_words(NULL, &plain, &(struct sgx_texture_view){0, 0, 0}, 0, &w) !=
+          SGX_TEXTURE_OK);
 }
 
 /* The words of a cube of a side N that is not a power of two are those of the cube of the next
@@ -326,28 +322,28 @@ static void padded_cube_words(void)
         uint8_t last;
     } cubes[] = {{15, 16, 0}, {15, 16, 3}, {21, 32, 0}, {21, 32, 4},
                  {50, 64, 0}, {50, 64, 5}, {63, 64, 5}};
-    const struct sgx535_texture_sampler one = S(EDGE, N, L, MIP(NONE)),
-                                        chain = S(EDGE, L, L, MIP(NEAREST));
+    const struct sgx_texture_sampler one = S(EDGE, N, L, MIP(NONE)),
+                                     chain = S(EDGE, L, L, MIP(NEAREST));
     for (unsigned i = 0; i < sizeof(cubes) / sizeof(cubes[0]); i++) {
-        const struct texture padded = {SGX535_TEXTURE_CUBE,
-                                       SGX535_TEXEL_R8G8B8A8_UNORM,
+        const struct texture padded = {SGX_TEXTURE_CUBE,
+                                       SGX_TEXEL_R8G8B8A8_UNORM,
                                        cubes[i].n,
                                        cubes[i].n,
                                        1,
                                        cubes[i].last,
                                        0},
-                             pot = {SGX535_TEXTURE_CUBE,
-                                    SGX535_TEXEL_R8G8B8A8_UNORM,
+                             pot = {SGX_TEXTURE_CUBE,
+                                    SGX_TEXEL_R8G8B8A8_UNORM,
                                     cubes[i].p,
                                     cubes[i].p,
                                     1,
                                     cubes[i].last,
                                     0};
-        const struct sgx535_texture_sampler *s = cubes[i].last ? &chain : &one;
-        const struct sgx535_texture_view v = {0, cubes[i].last, 0};
+        const struct sgx_texture_sampler *s = cubes[i].last ? &chain : &one;
+        const struct sgx_texture_view v = {0, cubes[i].last, 0};
         struct sgx_texture_words a, b;
-        CHECK(words_of(&padded, s, &v, &a) == SGX535_TEXTURE_OK);
-        CHECK(words_of(&pot, s, &v, &b) == SGX535_TEXTURE_OK);
+        CHECK(words_of(&padded, s, &v, &a) == SGX_TEXTURE_OK);
+        CHECK(words_of(&pot, s, &v, &b) == SGX_TEXTURE_OK);
         CHECK(!memcmp(&a, &b, sizeof(a)) && a.word[2] == BASE);
         CHECK((a.word[1] >> 16 & 15u) == (a.word[1] & 15u) &&
               1u << (a.word[1] & 15u) == cubes[i].p);
@@ -359,27 +355,27 @@ static void padded_cube_words(void)
 static void lod_bounds(void)
 {
     static const struct texture chain = T2D(R8G8B8A8_UNORM, 64, 64, 6);
-    struct sgx535_texture_sampler far = S(EDGE, N, N, MIP(NEAREST)), near = far;
+    struct sgx_texture_sampler far = S(EDGE, N, N, MIP(NEAREST)), near = far;
     struct sgx_texture_words w, v;
     far.min_lod = 1.0e30f, near.min_lod = 6.0f;
-    CHECK(words_of(&chain, &far, &(struct sgx535_texture_view){0, 6, 0}, &w) == SGX535_TEXTURE_OK);
-    CHECK(words_of(&chain, &near, &(struct sgx535_texture_view){0, 6, 0}, &v) == SGX535_TEXTURE_OK);
+    CHECK(words_of(&chain, &far, &(struct sgx_texture_view){0, 6, 0}, &w) == SGX_TEXTURE_OK);
+    CHECK(words_of(&chain, &near, &(struct sgx_texture_view){0, 6, 0}, &v) == SGX_TEXTURE_OK);
     CHECK(!memcmp(&w, &v, sizeof(w)));
     /* a first level near the integer's end with a rebase: refused, no wrap */
-    CHECK(words_of(&chain, &near, &(struct sgx535_texture_view){UINT32_MAX - 2u, 6, 0}, &w) !=
-          SGX535_TEXTURE_OK);
+    CHECK(words_of(&chain, &near, &(struct sgx_texture_view){UINT32_MAX - 2u, 6, 0}, &w) !=
+          SGX_TEXTURE_OK);
     far.min_lod = near.min_lod = 0.0f;
     far.lod_bias = 1.0e30f, near.lod_bias = 4.0f;
-    CHECK(words_of(&chain, &far, &(struct sgx535_texture_view){0, 6, 0}, &w) == SGX535_TEXTURE_OK);
-    CHECK(words_of(&chain, &near, &(struct sgx535_texture_view){0, 6, 0}, &v) == SGX535_TEXTURE_OK);
+    CHECK(words_of(&chain, &far, &(struct sgx_texture_view){0, 6, 0}, &w) == SGX_TEXTURE_OK);
+    CHECK(words_of(&chain, &near, &(struct sgx_texture_view){0, 6, 0}, &v) == SGX_TEXTURE_OK);
     CHECK(!memcmp(&w, &v, sizeof(w)) && (w.word[0] >> 21 & 63u) == 63u);
     far.lod_bias = -1.0e30f, near.lod_bias = -3.875f;
-    CHECK(words_of(&chain, &far, &(struct sgx535_texture_view){0, 6, 0}, &w) == SGX535_TEXTURE_OK);
-    CHECK(words_of(&chain, &near, &(struct sgx535_texture_view){0, 6, 0}, &v) == SGX535_TEXTURE_OK);
+    CHECK(words_of(&chain, &far, &(struct sgx_texture_view){0, 6, 0}, &w) == SGX_TEXTURE_OK);
+    CHECK(words_of(&chain, &near, &(struct sgx_texture_view){0, 6, 0}, &v) == SGX_TEXTURE_OK);
     CHECK(!memcmp(&w, &v, sizeof(w)) && !(w.word[0] >> 21 & 63u));
     far.lod_bias = NAN, near.lod_bias = 0.0f;
-    CHECK(words_of(&chain, &far, &(struct sgx535_texture_view){0, 6, 0}, &w) == SGX535_TEXTURE_OK);
-    CHECK(words_of(&chain, &near, &(struct sgx535_texture_view){0, 6, 0}, &v) == SGX535_TEXTURE_OK);
+    CHECK(words_of(&chain, &far, &(struct sgx_texture_view){0, 6, 0}, &w) == SGX_TEXTURE_OK);
+    CHECK(words_of(&chain, &near, &(struct sgx_texture_view){0, 6, 0}, &v) == SGX_TEXTURE_OK);
     CHECK(!memcmp(&w, &v, sizeof(w)));
 }
 
@@ -393,40 +389,34 @@ static void lod_bounds(void)
 static void fractional_lod_caps(void)
 {
     static const struct texture chain = T2D(B5G6R5_UNORM, 32, 32, 5);
-    const struct sgx535_texture_sampler linear = S(EDGE, N, N, MIP(LINEAR)),
-                                        nearest = S(EDGE, N, N, MIP(NEAREST));
-    struct sgx535_texture_sampler rebased = nearest;
+    const struct sgx_texture_sampler linear = S(EDGE, N, N, MIP(LINEAR)),
+                                     nearest = S(EDGE, N, N, MIP(NEAREST));
+    struct sgx_texture_sampler rebased = nearest;
     struct sgx_texture_words w;
     rebased.min_lod = 1.6f;
-    CHECK(words_of(&chain, &linear, &(struct sgx535_texture_view){0, 1, 0}, &w) ==
-          SGX535_TEXTURE_OK);
+    CHECK(words_of(&chain, &linear, &(struct sgx_texture_view){0, 1, 0}, &w) == SGX_TEXTURE_OK);
     CHECK((w.word[0] >> 17 & 15u) == 1u && (w.word[0] >> 9 & 1u) && (w.word[1] >> 24 & 31u) == 5u &&
           w.word[2] == BASE);
-    CHECK(words_of(&chain, &linear, &(struct sgx535_texture_view){0, 5, 0}, &w) ==
-          SGX535_TEXTURE_OK);
+    CHECK(words_of(&chain, &linear, &(struct sgx_texture_view){0, 5, 0}, &w) == SGX_TEXTURE_OK);
     CHECK((w.word[0] >> 17 & 15u) == 6u && (w.word[0] >> 9 & 1u) && w.word[2] == BASE);
-    CHECK(words_of(&chain, &nearest, &(struct sgx535_texture_view){0, 2, 0}, &w) ==
-          SGX535_TEXTURE_OK);
+    CHECK(words_of(&chain, &nearest, &(struct sgx_texture_view){0, 2, 0}, &w) == SGX_TEXTURE_OK);
     CHECK((w.word[0] >> 17 & 15u) == 2u && !(w.word[0] >> 9 & 1u) && w.word[2] == BASE);
-    CHECK(words_of(&chain, &nearest, &(struct sgx535_texture_view){0, 1, 0}, &w) ==
-          SGX535_TEXTURE_OK);
+    CHECK(words_of(&chain, &nearest, &(struct sgx_texture_view){0, 1, 0}, &w) == SGX_TEXTURE_OK);
     CHECK((w.word[0] >> 17 & 15u) == 1u);
-    CHECK(words_of(&chain, &nearest, &(struct sgx535_texture_view){1, 2, 0}, &w) ==
-          SGX535_TEXTURE_OK);
+    CHECK(words_of(&chain, &nearest, &(struct sgx_texture_view){1, 2, 0}, &w) == SGX_TEXTURE_OK);
     CHECK((w.word[0] >> 17 & 15u) == 1u && w.word[2] != BASE);
-    CHECK(words_of(&chain, &rebased, &(struct sgx535_texture_view){0, 2, 0}, &w) ==
-          SGX535_TEXTURE_OK);
+    CHECK(words_of(&chain, &rebased, &(struct sgx_texture_view){0, 2, 0}, &w) == SGX_TEXTURE_OK);
     CHECK((w.word[0] >> 17 & 15u) == 1u && w.word[2] != BASE);
 }
 
 /* The level (its fraction under LINEAR mip filtering) that the unit reads at LOD by words W of a
  * chain of LAST + 1 levels at BASE: it adds the bias, takes 0 for less and MIPMAPCLAMP for more,
  * and counts from the words' first level. */
-static float unit_level(const struct sgx535_texture_layout *layout,
-                        const struct sgx_texture_words *w, float lod, uint32_t last)
+static float unit_level(const struct sgx_texture_layout *layout, const struct sgx_texture_words *w,
+                        float lod, uint32_t last)
 {
     uint32_t first = 0;
-    while (first < last && BASE + sgx535_texture_offset(layout, 0, 0, first) != w->word[2])
+    while (first < last && BASE + sgx_texture_offset(layout, 0, 0, first) != w->word[2])
         first++;
     float level = lod + ((float)(w->word[0] >> 21 & 63u) - 31.0f) / 8.0f;
     level = fmaxf(level, 0.0f), level = fminf(level, (float)(w->word[0] >> 17 & 15u));
@@ -442,28 +432,28 @@ static float unit_level(const struct sgx535_texture_layout *layout,
 static void explicit_words(void)
 {
     static const struct texture chain = T2D(R8G8B8A8_UNORM, 32, 32, 5);
-    struct sgx535_texture_layout layout;
+    struct sgx_texture_layout layout;
     unsigned read = 0, refused = 0;
-    CHECK(sgx535_texture_layout_init(&layout, SGX535_TEXTURE_2D, chain.format, 32, 32, 1, 5,
-                                     false) == SGX535_TEXTURE_OK);
+    CHECK(sgx535_texture_layout_init(&layout, SGX_TEXTURE_2D, chain.format, 32, 32, 1, 5, false) ==
+          SGX_TEXTURE_OK);
     for (uint32_t base = 0; base < 6; base++)
         for (uint32_t max_level = base; max_level < 6; max_level++)
             for (uint32_t min = 0; min < 6; min++)
                 for (uint32_t max = min; max < 6; max++)
                     for (int bias = -31; bias <= 31; bias++)
                         for (unsigned linear = 0; linear < 2; linear++) {
-                            struct sgx535_texture_sampler s = S(EDGE, N, L, MIP(NEAREST));
-                            const struct sgx535_texture_view view = {
+                            struct sgx_texture_sampler s = S(EDGE, N, L, MIP(NEAREST));
+                            const struct sgx_texture_view view = {
                                 base, base + max < max_level ? base + max : max_level, 0};
                             const uint32_t left =
                                 base + min < view.last_level ? view.last_level - base - min : 0u;
                             struct sgx_texture_words w;
                             s.min_lod = (float)min, s.lod_bias = (float)bias / 8.0f;
-                            s.mip_filter = linear ? SGX535_MIP_LINEAR : SGX535_MIP_NEAREST;
-                            CHECK(words_of(&chain, &s, &view, &w) == SGX535_TEXTURE_OK);
-                            const uint32_t rebase = sgx535_texture_rebase(&layout, &s, &view);
+                            s.mip_filter = linear ? SGX_MIP_LINEAR : SGX_MIP_NEAREST;
+                            CHECK(words_of(&chain, &s, &view, &w) == SGX_TEXTURE_OK);
+                            const uint32_t rebase = sgx_texture_rebase(&layout, &s, &view);
                             CHECK(rebase == (left ? min : 0u));
-                            const bool taken = sgx535_texture_word0_explicit(&w.word[0], rebase, 0);
+                            const bool taken = sgx_texture_word0_explicit(&w.word[0], rebase, 0);
                             CHECK(taken == (!left || bias - 8 * (int)min >= -31));
                             CHECK((w.word[0] >> 10 & 3u) == 0u &&
                                   (w.word[0] >> 12 & 3u) == (min ? 0u : 1u));
@@ -506,20 +496,20 @@ static void rows_bias(void)
                                      256,  480,  600,  768,  800,  899,  900,  1023, 1024,
                                      1025, 1080, 1280, 1366, 1600, 1920, 2047, 2048};
     const unsigned count = sizeof(sides) / sizeof(sides[0]);
-    const struct sgx535_texture_view one = {0, 0, 0};
+    const struct sgx_texture_view one = {0, 0, 0};
     unsigned moved = 0, ended = 0;
     for (unsigned i = 0; i < count * count; i++)
         for (unsigned filters = 0; filters < 4; filters++)
             for (int bias = -31; bias <= 31; bias += 31) {
                 struct texture t = T2D(B8G8R8A8_UNORM, sides[i / count], sides[i % count], 0);
-                struct sgx535_texture_sampler s = S(EDGE, N, N, MIP(NONE));
+                struct sgx_texture_sampler s = S(EDGE, N, N, MIP(NONE));
                 struct sgx_texture_words w, given;
                 t.stride = 1;
                 s.min_filter = filters & 1u ? L : N, s.mag_filter = filters & 2u ? L : N;
                 s.lod_bias = (float)bias / 8.0f;
-                CHECK(words_of(&t, &s, &one, &w) == SGX535_TEXTURE_OK);
+                CHECK(words_of(&t, &s, &one, &w) == SGX_TEXTURE_OK);
                 given = w;
-                const uint32_t taken = sgx535_texture_rows_bias(&w);
+                const uint32_t taken = sgx_texture_rows_bias(&w);
                 CHECK(taken <= 8u &&
                       (given.word[0] >> 21 & 63u) - (w.word[0] >> 21 & 63u) == taken);
                 CHECK(!((given.word[0] ^ w.word[0]) & ~(UINT32_C(63) << 21)) &&
@@ -534,14 +524,14 @@ static void rows_bias(void)
                     moved += taken != 0;
                 }
                 ended += bias == -31 && s.min_filter != s.mag_filter && !taken;
-                CHECK(sgx535_texture_word0_explicit(&w.word[0], 0, taken) &&
+                CHECK(sgx_texture_word0_explicit(&w.word[0], 0, taken) &&
                       w.word[0] == given.word[0]);
             }
     CHECK(moved && ended);
     const struct texture twiddled = T2D(B8G8R8A8_UNORM, 64, 64, 0);
-    const struct sgx535_texture_sampler s = S(EDGE, L, N, MIP(NONE));
+    const struct sgx_texture_sampler s = S(EDGE, L, N, MIP(NONE));
     struct sgx_texture_words w;
-    CHECK(words_of(&twiddled, &s, &one, &w) == SGX535_TEXTURE_OK && !sgx535_texture_rows_bias(&w));
+    CHECK(words_of(&twiddled, &s, &one, &w) == SGX_TEXTURE_OK && !sgx_texture_rows_bias(&w));
     printf("two filters over rows: %u biases moved, %u at the field's end\n", moved, ended);
 }
 
@@ -550,18 +540,18 @@ static void rows_bias(void)
 static void level0_words(void)
 {
     const struct texture chain = T2D(DXT1, 256, 256, 8);
-    const struct sgx535_texture_sampler s = {
-        .wrap = {SGX535_WRAP_REPEAT, SGX535_WRAP_REPEAT, SGX535_WRAP_REPEAT},
-        .min_filter = SGX535_FILTER_NEAREST,
-        .mag_filter = SGX535_FILTER_LINEAR,
-        .mip_filter = SGX535_MIP_NEAREST,
+    const struct sgx_texture_sampler s = {
+        .wrap = {SGX_WRAP_REPEAT, SGX_WRAP_REPEAT, SGX_WRAP_REPEAT},
+        .min_filter = SGX_FILTER_NEAREST,
+        .mag_filter = SGX_FILTER_LINEAR,
+        .mip_filter = SGX_MIP_NEAREST,
         .srgb = 1};
     struct sgx_texture_words w;
     uint32_t word0;
-    CHECK(words_of(&chain, &s, &(struct sgx535_texture_view){0, 8, 0}, &w) == SGX535_TEXTURE_OK);
+    CHECK(words_of(&chain, &s, &(struct sgx_texture_view){0, 8, 0}, &w) == SGX_TEXTURE_OK);
     /* the implicit read's: nine levels, GAMMA and mag LINEAR until USE clears them */
     CHECK((w.word[0] >> 17 & 15u) == 9u && (w.word[0] >> 27 & 1u) && (w.word[0] >> 12 & 3u) == 1u);
-    word0 = sgx535_texture_word0_level0(&w);
+    word0 = sgx_texture_word0_level0(&w);
     CHECK(!(word0 >> 27 & 1u) && !(word0 >> 9 & 31u) && !(word0 >> 17 & 15u));
     CHECK((word0 >> 21 & 63u) == 31u && (word0 & 511u) == (w.word[0] & 511u));
     /* nothing else moves: only the bits the prediction lists */
@@ -578,23 +568,23 @@ static void level0_words(void)
  * STRIDE with the level's sizes; word 2 at the level's offset, its rows inside. */
 static void stride_level_words(void)
 {
-    struct sgx535_texture_layout l;
-    const struct sgx535_texture_sampler s = {
-        .wrap = {SGX535_WRAP_CLAMP_TO_EDGE, SGX535_WRAP_CLAMP_TO_EDGE, SGX535_WRAP_CLAMP_TO_EDGE},
-        .min_filter = SGX535_FILTER_NEAREST,
-        .mag_filter = SGX535_FILTER_NEAREST,
-        .mip_filter = SGX535_MIP_NONE};
+    struct sgx_texture_layout l;
+    const struct sgx_texture_sampler s = {
+        .wrap = {SGX_WRAP_CLAMP_TO_EDGE, SGX_WRAP_CLAMP_TO_EDGE, SGX_WRAP_CLAMP_TO_EDGE},
+        .min_filter = SGX_FILTER_NEAREST,
+        .mag_filter = SGX_FILTER_NEAREST,
+        .mip_filter = SGX_MIP_NONE};
     struct sgx_texture_words w;
-    CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_2D, SGX535_TEXEL_B8G8R8A8_UNORM, 257, 277,
-                                     1, 8, true) == SGX535_TEXTURE_OK);
-    CHECK(l.levels == 9 && l.type == SGX535_TEXTYPE_STRIDE);
+    CHECK(sgx535_texture_layout_init(&l, SGX_TEXTURE_2D, SGX_TEXEL_B8G8R8A8_UNORM, 257, 277, 1, 8,
+                                     true) == SGX_TEXTURE_OK);
+    CHECK(l.levels == 9 && l.type == SGX_TEXTYPE_STRIDE);
     for (uint32_t k = 0; k < l.levels; k++) {
         const uint32_t lw = 257u >> k ? 257u >> k : 1u, lh = 277u >> k ? 277u >> k : 1u;
         const uint32_t offset = l.level_offset[k];
-        CHECK(sgx535_texture_words(&l, &s, &(struct sgx535_texture_view){k, k, 0}, BASE, &w) ==
-              SGX535_TEXTURE_OK);
+        CHECK(sgx535_texture_words(&l, &s, &(struct sgx_texture_view){k, k, 0}, BASE, &w) ==
+              SGX_TEXTURE_OK);
         CHECK((w.word[0] >> 17 & 15u) == 15u && !(w.word[0] >> 27 & 1u) && !(w.word[0] >> 9 & 31u));
-        CHECK(w.word[1] >> 29 == SGX535_TEXTYPE_STRIDE && (w.word[1] >> 12 & 0xfffu) == lw - 1u &&
+        CHECK(w.word[1] >> 29 == SGX_TEXTYPE_STRIDE && (w.word[1] >> 12 & 0xfffu) == lw - 1u &&
               (w.word[1] & 0xfffu) == lh - 1u);
         CHECK(w.word[2] == BASE + offset && !(offset & 3u));
         CHECK(l.level_pitch[k] == ((lw + 31u) & ~31u) * 4u);
@@ -603,8 +593,8 @@ static void stride_level_words(void)
                w.word[2]);
     }
     /* across levels stays refused: the type has no chain */
-    CHECK(sgx535_texture_words(&l, &s, &(struct sgx535_texture_view){0, 8, 0}, BASE, &w) ==
-          SGX535_TEXTURE_INVALID);
+    CHECK(sgx535_texture_words(&l, &s, &(struct sgx_texture_view){0, 8, 0}, BASE, &w) ==
+          SGX_TEXTURE_INVALID);
 }
 
 /* The 1x1 last level of a U8 chain whose largest side is its own lies two bytes past a boundary,
@@ -613,7 +603,7 @@ static void stride_level_words(void)
  * sRGB view (GAMMA) of it is refused (SL8 is not covered). An L8 64x16 chain stores 1024, 256,
  * 64, 16, 4, 2 and 1 bytes: level 5 (2x1) at 1364 is aligned, level 6 at 1366 is not. The offset
  * of a vector is that of DOUTT2: two bytes below the level. */
-#define T3D(f, w, h, d, last) {SGX535_TEXTURE_3D, SGX535_TEXEL_##f, w, h, d, last, 0}
+#define T3D(f, w, h, d, last) {SGX_TEXTURE_3D, SGX_TEXEL_##f, w, h, d, last, 0}
 static const struct expected u8_cases[] = {
     {"l8-64x16-base-6",
      T2D(U8, 64, 16, 6),
@@ -684,26 +674,26 @@ static const struct expected u8_cases[] = {
  * a layout whose level lies elsewhere is refused, never read at the wrong place. */
 static void u8_last_level_refusals(void)
 {
-    struct sgx535_texture_layout l, m;
-    const struct sgx535_texture_sampler s = S(EDGE, N, N, MIP(NEAREST));
-    const struct sgx535_texture_view last = {6, 6, 0};
+    struct sgx_texture_layout l, m;
+    const struct sgx_texture_sampler s = S(EDGE, N, N, MIP(NEAREST));
+    const struct sgx_texture_view last = {6, 6, 0};
     struct sgx_texture_words w;
-    CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_2D, SGX535_TEXEL_U8, 64, 16, 1, 6, false) ==
-          SGX535_TEXTURE_OK);
+    CHECK(sgx535_texture_layout_init(&l, SGX_TEXTURE_2D, SGX_TEXEL_U8, 64, 16, 1, 6, false) ==
+          SGX_TEXTURE_OK);
     CHECK(l.level_offset[6] == 1366 && l.level_offset[5] == 1364);
-    CHECK(sgx535_texture_words(&l, &s, &last, BASE, &w) == SGX535_TEXTURE_OK);
+    CHECK(sgx535_texture_words(&l, &s, &last, BASE, &w) == SGX_TEXTURE_OK);
     m = l;
-    m.hw_format = SGX535_TEXFORMAT_U88;
-    CHECK(sgx535_texture_words(&m, &s, &last, BASE, &w) == SGX535_TEXTURE_INVALID);
+    m.hw_format = SGX_TEXFORMAT_U88;
+    CHECK(sgx535_texture_words(&m, &s, &last, BASE, &w) == SGX_TEXTURE_INVALID);
     m = l;
     m.level_offset[6] = 1367;
-    CHECK(sgx535_texture_words(&m, &s, &last, BASE, &w) == SGX535_TEXTURE_INVALID);
+    CHECK(sgx535_texture_words(&m, &s, &last, BASE, &w) == SGX_TEXTURE_INVALID);
     m.level_offset[6] = 1365;
-    CHECK(sgx535_texture_words(&m, &s, &last, BASE, &w) == SGX535_TEXTURE_INVALID);
+    CHECK(sgx535_texture_words(&m, &s, &last, BASE, &w) == SGX_TEXTURE_INVALID);
     m = l;
     m.level_offset[5] = 1366; /* a 2x1 level there */
-    CHECK(sgx535_texture_words(&m, &s, &(struct sgx535_texture_view){5, 5, 0}, BASE, &w) ==
-          SGX535_TEXTURE_INVALID);
+    CHECK(sgx535_texture_words(&m, &s, &(struct sgx_texture_view){5, 5, 0}, BASE, &w) ==
+          SGX_TEXTURE_INVALID);
 }
 
 /* An sRGB view (GAMMA, bit 27) of the 1x1 last level is refused, SL8 not being covered: by
@@ -714,30 +704,30 @@ static void u8_last_level_srgb_refused(void)
 {
     static const struct {
         struct texture texture;
-        struct sgx535_texture_view view;
+        struct sgx_texture_view view;
     } chains[] = {{T2D(U8, 64, 16, 6), {6, 6, 0}},
                   {T2D(U8, 2, 1, 1), {1, 1, 0}},
                   {T2D(U8, 1, 2, 1), {1, 1, 0}},
                   {T3D(U8, 8, 2, 2, 3), {3, 3, 0}}};
-    static const struct sgx535_texture_sampler samplers[] = {
+    static const struct sgx_texture_sampler samplers[] = {
         SX(EDGE, N, N, MIP(NEAREST), srgb, 1), SX(REP, L, L, MIP(LINEAR), srgb, 1),
         SX(EDGE, N, N, MIP(NEAREST), srgb, 2), SX(EDGE, N, N, MIP(NEAREST), lod_bias, 1)};
     unsigned refused = 0;
     for (unsigned c = 0; c < sizeof(chains) / sizeof(chains[0]); c++)
         for (unsigned si = 0; si < sizeof(samplers) / sizeof(samplers[0]); si++) {
-            struct sgx535_texture_sampler s = samplers[si];
-            struct sgx535_texture_view view = chains[c].view;
+            struct sgx_texture_sampler s = samplers[si];
+            struct sgx_texture_view view = chains[c].view;
             const bool srgb = s.srgb != 0;
             struct sgx_texture_words w;
             /* the bias sampler is no sRGB one: the control that the refusal is GAMMA's */
             CHECK(words_of(&chains[c].texture, &s, &view, &w) ==
-                  (srgb ? SGX535_TEXTURE_INVALID : SGX535_TEXTURE_OK));
+                  (srgb ? SGX_TEXTURE_INVALID : SGX_TEXTURE_OK));
             refused += srgb;
             /* MIN_LOD rebases the first level to the last */
             s.min_lod = (float)view.last_level;
             view.first_level = 0;
             CHECK(words_of(&chains[c].texture, &s, &view, &w) ==
-                  (srgb ? SGX535_TEXTURE_INVALID : SGX535_TEXTURE_OK));
+                  (srgb ? SGX_TEXTURE_INVALID : SGX_TEXTURE_OK));
             refused += srgb;
         }
     CHECK(refused == 24u);
@@ -762,31 +752,31 @@ static bool unique_largest(uint32_t w, uint32_t h, uint32_t d)
 /* One shape and format, every single-level view and the MIN_LOD rebase to that level, under two
  * samplers: DOUTT2 is on a boundary; a U8 chain's 1x1 last level off one has the words above,
  * every other view its ordinary words (format, sizes, offset). Returns the views rewritten. */
-static unsigned aligned_views(enum sgx535_texture_target target, enum sgx535_texel_format format,
+static unsigned aligned_views(enum sgx_texture_target target, enum sgx_texel_format format,
                               uint32_t w, uint32_t h, uint32_t d)
 {
-    static const struct sgx535_texture_sampler samplers[] = {S(REP, N, N, MIP(NEAREST)),
-                                                             S(REP, L, L, MIP(LINEAR))};
-    const uint32_t type = target == SGX535_TEXTURE_3D ? 1u : 0u;
+    static const struct sgx_texture_sampler samplers[] = {S(REP, N, N, MIP(NEAREST)),
+                                                          S(REP, L, L, MIP(LINEAR))};
+    const uint32_t type = target == SGX_TEXTURE_3D ? 1u : 0u;
     const uint32_t largest = w > h ? (w > d ? w : d) : (h > d ? h : d);
-    const bool replicate = format == SGX535_TEXEL_U8 || format == SGX535_TEXEL_U8U8;
+    const bool replicate = format == SGX_TEXEL_U8 || format == SGX_TEXEL_U8U8;
     unsigned rewritten = 0;
-    struct sgx535_texture_layout l;
+    struct sgx_texture_layout l;
     CHECK(sgx535_texture_layout_init(&l, target, format, w, h, d, log2_of(largest), false) ==
-          SGX535_TEXTURE_OK);
+          SGX_TEXTURE_OK);
     for (unsigned si = 0; si < 2; si++) {
         const uint32_t filters = si ? UINT32_C(0x1400) : 0u, mip = si ? UINT32_C(0x200) : 0u;
-        struct sgx535_texture_sampler rebase = samplers[si];
+        struct sgx_texture_sampler rebase = samplers[si];
         for (uint32_t k = 0; k < l.levels; k++) {
             const uint32_t lw = w >> k ? w >> k : 1u, lh = h >> k ? h >> k : 1u,
                            ld = d >> k ? d >> k : 1u;
             const uint32_t clamp = l.levels == 1 ? 15u : k == l.levels - 1 ? 1u : 0u;
             const bool wide =
-                format == SGX535_TEXEL_U8 && k == l.levels - 1 && unique_largest(w, h, d);
-            struct sgx535_texture_sampler srgb_view = samplers[si];
+                format == SGX_TEXEL_U8 && k == l.levels - 1 && unique_largest(w, h, d);
+            struct sgx_texture_sampler srgb_view = samplers[si];
             struct sgx_texture_words words, again;
-            CHECK(sgx535_texture_words(&l, &samplers[si], &(struct sgx535_texture_view){k, k, 0},
-                                       BASE, &words) == SGX535_TEXTURE_OK);
+            CHECK(sgx535_texture_words(&l, &samplers[si], &(struct sgx_texture_view){k, k, 0}, BASE,
+                                       &words) == SGX_TEXTURE_OK);
             CHECK(!(words.word[2] & 3u));
             if (wide) {
                 /* the 1x1 B8G8R8A8 texel two bytes below, inside the plane */
@@ -804,18 +794,17 @@ static unsigned aligned_views(enum sgx535_texture_target target, enum sgx535_tex
             }
             /* MIN_LOD rebases the first level to this one */
             rebase.min_lod = (float)k + 0.5f;
-            CHECK(sgx535_texture_words(&l, &rebase, &(struct sgx535_texture_view){0, k, 0}, BASE,
-                                       &again) == SGX535_TEXTURE_OK);
+            CHECK(sgx535_texture_words(&l, &rebase, &(struct sgx_texture_view){0, k, 0}, BASE,
+                                       &again) == SGX_TEXTURE_OK);
             CHECK(!memcmp(&words, &again, sizeof(words)));
             /* the sRGB view: the same words with GAMMA, but the rewritten read is refused */
             srgb_view.srgb = 1;
-            CHECK(sgx535_texture_words(&l, &srgb_view, &(struct sgx535_texture_view){k, k, 0}, BASE,
-                                       &again) ==
-                  (wide ? SGX535_TEXTURE_INVALID : SGX535_TEXTURE_OK));
+            CHECK(sgx535_texture_words(&l, &srgb_view, &(struct sgx_texture_view){k, k, 0}, BASE,
+                                       &again) == (wide ? SGX_TEXTURE_INVALID : SGX_TEXTURE_OK));
             if (wide) {
                 srgb_view.min_lod = rebase.min_lod;
-                CHECK(sgx535_texture_words(&l, &srgb_view, &(struct sgx535_texture_view){0, k, 0},
-                                           BASE, &again) == SGX535_TEXTURE_INVALID);
+                CHECK(sgx535_texture_words(&l, &srgb_view, &(struct sgx_texture_view){0, k, 0},
+                                           BASE, &again) == SGX_TEXTURE_INVALID);
             } else {
                 CHECK(again.word[0] == (words.word[0] | UINT32_C(1) << 27) &&
                       again.word[1] == words.word[1] && again.word[2] == words.word[2]);
@@ -830,19 +819,19 @@ static unsigned aligned_views(enum sgx535_texture_target target, enum sgx535_tex
  * rewritten: 132 of 2D and 612 of 3D, each under both samplers. */
 static void texaddr_aligned_sweep(void)
 {
-    static const enum sgx535_texel_format formats[] = {
-        SGX535_TEXEL_U8, SGX535_TEXEL_U8U8, SGX535_TEXEL_R8G8B8A8_UNORM, SGX535_TEXEL_DXT1};
+    static const enum sgx_texel_format formats[] = {SGX_TEXEL_U8, SGX_TEXEL_U8U8,
+                                                    SGX_TEXEL_R8G8B8A8_UNORM, SGX_TEXEL_DXT1};
     unsigned two_d = 0, three_d = 0;
     for (unsigned f = 0; f < 4; f++) {
         for (uint32_t w = 1; w <= 2048; w <<= 1)
             for (uint32_t h = 1; h <= 2048; h <<= 1)
-                two_d += aligned_views(SGX535_TEXTURE_2D, formats[f], w, h, 1);
+                two_d += aligned_views(SGX_TEXTURE_2D, formats[f], w, h, 1);
         if (f == 3)
             continue; /* no volume of blocks */
         for (uint32_t w = 1; w <= 256; w <<= 1)
             for (uint32_t h = 1; h <= 256; h <<= 1)
                 for (uint32_t d = 1; d <= 256; d <<= 1)
-                    three_d += aligned_views(SGX535_TEXTURE_3D, formats[f], w, h, d);
+                    three_d += aligned_views(SGX_TEXTURE_3D, formats[f], w, h, d);
     }
     CHECK(two_d == 2u * 132u && three_d == 2u * 612u);
     printf("texaddr sweep: %u 2D and %u 3D U8 views rewritten\n", two_d, three_d);
@@ -853,20 +842,19 @@ static void texaddr_aligned_sweep(void)
 static void raw_volume_views(void)
 {
     unsigned padded = 0;
-    const struct sgx535_texture_sampler sampler = S(EDGE, N, N, MIP(NONE));
-    const struct sgx535_texture_view view = {0, 0, 0};
+    const struct sgx_texture_sampler sampler = S(EDGE, N, N, MIP(NONE));
+    const struct sgx_texture_view view = {0, 0, 0};
     for (unsigned xb = 0; xb <= 7; ++xb)
         for (unsigned yb = 0; yb <= 7; ++yb)
             for (unsigned zb = 0; zb <= 7; ++zb) {
                 uint32_t n = 1u << (xb + yb + zb);
                 uint32_t w = n < 2048 ? n : 2048, h = n / w;
                 struct sgx_texture_words words;
-                struct sgx535_texture_layout layout;
-                CHECK(sgx535_texture_layout_init(&layout, SGX535_TEXTURE_2D,
-                                                 SGX535_TEXEL_B8G8R8A8_UNORM, w, h, 1, 0,
-                                                 true) == SGX535_TEXTURE_OK);
+                struct sgx_texture_layout layout;
+                CHECK(sgx535_texture_layout_init(&layout, SGX_TEXTURE_2D, SGX_TEXEL_B8G8R8A8_UNORM,
+                                                 w, h, 1, 0, true) == SGX_TEXTURE_OK);
                 CHECK(sgx535_texture_words(&layout, &sampler, &view, BASE, &words) ==
-                      SGX535_TEXTURE_OK);
+                      SGX_TEXTURE_OK);
                 CHECK((words.word[1] >> 12 & 0x7ffu) + 1 == w);
                 CHECK((words.word[1] & 0x7ffu) + 1 == h);
                 CHECK(words.word[2] == BASE);
@@ -885,8 +873,8 @@ static void raw_volume_views(void)
 /* Physical one-level 3D views rebase to the existing level's address. */
 static void physical_volume_views(void)
 {
-    const struct sgx535_texture_sampler sampler = S(EDGE, N, N, MIP(NONE));
-    const struct sgx535_texture_view view = {0, 0, 0};
+    const struct sgx_texture_sampler sampler = S(EDGE, N, N, MIP(NONE));
+    const struct sgx_texture_view view = {0, 0, 0};
     unsigned view_count = 0;
     for (unsigned xb = 0; xb <= 7; ++xb)
         for (unsigned yb = 0; yb <= 7; ++yb)
@@ -894,27 +882,26 @@ static void physical_volume_views(void)
                 unsigned last = xb > yb ? xb : yb;
                 if (zb > last)
                     last = zb;
-                struct sgx535_texture_layout full;
-                CHECK(sgx535_texture_layout_init(&full, SGX535_TEXTURE_3D,
-                                                 SGX535_TEXEL_B8G8R8A8_UNORM, 1u << xb, 1u << yb,
-                                                 1u << zb, last, false) == SGX535_TEXTURE_OK);
+                struct sgx_texture_layout full;
+                CHECK(sgx535_texture_layout_init(&full, SGX_TEXTURE_3D, SGX_TEXEL_B8G8R8A8_UNORM,
+                                                 1u << xb, 1u << yb, 1u << zb, last,
+                                                 false) == SGX_TEXTURE_OK);
                 for (unsigned level = 0; level <= last; ++level) {
-                    struct sgx535_texture_layout one;
+                    struct sgx_texture_layout one;
                     struct sgx_texture_words words, original;
                     unsigned w = (1u << xb) >> level, h = (1u << yb) >> level,
                              d = (1u << zb) >> level;
                     w = w ? w : 1;
                     h = h ? h : 1;
                     d = d ? d : 1;
-                    CHECK(sgx535_texture_layout_init(&one, SGX535_TEXTURE_3D,
-                                                     SGX535_TEXEL_B8G8R8A8_UNORM, w, h, d, 0,
-                                                     false) == SGX535_TEXTURE_OK);
+                    CHECK(sgx535_texture_layout_init(&one, SGX_TEXTURE_3D, SGX_TEXEL_B8G8R8A8_UNORM,
+                                                     w, h, d, 0, false) == SGX_TEXTURE_OK);
                     CHECK(sgx535_texture_words(&one, &sampler, &view,
                                                BASE + full.level_offset[level],
-                                               &words) == SGX535_TEXTURE_OK);
-                    const struct sgx535_texture_view ov = {level, level, 0};
+                                               &words) == SGX_TEXTURE_OK);
+                    const struct sgx_texture_view ov = {level, level, 0};
                     CHECK(sgx535_texture_words(&full, &sampler, &ov, BASE, &original) ==
-                          SGX535_TEXTURE_OK);
+                          SGX_TEXTURE_OK);
                     CHECK(words.word[1] == original.word[1] && words.word[2] == original.word[2]);
                     CHECK(one.level_bytes[0] == full.level_bytes[level]);
                     ++view_count;
@@ -934,45 +921,43 @@ static void explicit_pitch_words(void)
         uint32_t pitch;
         int explicit_units; /* -1: the implicit form */
     } pitched[] = {
-        {SGX535_TEXEL_U8, 1920, 1088, 2048, 511}, /* 1080p luma */
-        {SGX535_TEXEL_U8U8, 960, 544, 2048, 511}, /* its chroma */
-        {SGX535_TEXEL_U8, 1920, 544, 4096, 1023}, /* one field of it */
+        {SGX_TEXEL_U8, 1920, 1088, 2048, 511}, /* 1080p luma */
+        {SGX_TEXEL_U8U8, 960, 544, 2048, 511}, /* its chroma */
+        {SGX_TEXEL_U8, 1920, 544, 4096, 1023}, /* one field of it */
         /* VA bob's field views (src/va/va_bob.c): 576i at pitch 2048 (the bits devices ran),
          * 1080i at 4096 (8:0 0x1ff and 20:18 1) */
-        {SGX535_TEXEL_U8, 720, 288, 2048, 511},
-        {SGX535_TEXEL_U8U8, 360, 144, 2048, 511},
-        {SGX535_TEXEL_U8, 1920, 540, 4096, 1023},
-        {SGX535_TEXEL_U8U8, 960, 270, 4096, 1023},
-        {SGX535_TEXEL_U8, 720, 576, 1024, 255}, /* 576 SD luma */
-        {SGX535_TEXEL_U8U8, 360, 288, 1024, 255},
-        {SGX535_TEXEL_U8, 1280, 720, 1280, -1}, /* Lincroft 1280: round32(1280) */
-        {SGX535_TEXEL_U8, 2048, 8, 2048, -1},
-        {SGX535_TEXEL_U8U8, 1024, 8, 2048, -1},
-        {SGX535_TEXEL_U8U8, 4, 1, 16384, 4095}, /* the largest pitch: 8192 texels */
-        {SGX535_TEXEL_U8, 4, 1, 8192, 2047},    /* the largest U8 pitch: 8192 texels */
-        {SGX535_TEXEL_U8, 1900, 4, 1904, 475},  /* below the implicit 1920 */
-        {SGX535_TEXEL_B8G8R8A8_UNORM, 300, 4, 1536, 383},
+        {SGX_TEXEL_U8, 720, 288, 2048, 511},
+        {SGX_TEXEL_U8U8, 360, 144, 2048, 511},
+        {SGX_TEXEL_U8, 1920, 540, 4096, 1023},
+        {SGX_TEXEL_U8U8, 960, 270, 4096, 1023},
+        {SGX_TEXEL_U8, 720, 576, 1024, 255}, /* 576 SD luma */
+        {SGX_TEXEL_U8U8, 360, 288, 1024, 255},
+        {SGX_TEXEL_U8, 1280, 720, 1280, -1}, /* Lincroft 1280: round32(1280) */
+        {SGX_TEXEL_U8, 2048, 8, 2048, -1},
+        {SGX_TEXEL_U8U8, 1024, 8, 2048, -1},
+        {SGX_TEXEL_U8U8, 4, 1, 16384, 4095}, /* the largest pitch: 8192 texels */
+        {SGX_TEXEL_U8, 4, 1, 8192, 2047},    /* the largest U8 pitch: 8192 texels */
+        {SGX_TEXEL_U8, 1900, 4, 1904, 475},  /* below the implicit 1920 */
+        {SGX_TEXEL_B8G8R8A8_UNORM, 300, 4, 1536, 383},
     };
-    const struct sgx535_texture_sampler sampler = {
-        .wrap = EDGE, .min_filter = SGX535_FILTER_LINEAR, .mag_filter = SGX535_FILTER_LINEAR};
-    const struct sgx535_texture_view view = {0};
+    const struct sgx_texture_sampler sampler = {
+        .wrap = EDGE, .min_filter = SGX_FILTER_LINEAR, .mag_filter = SGX_FILTER_LINEAR};
+    const struct sgx_texture_view view = {0};
     for (size_t i = 0; i < sizeof(pitched) / sizeof(pitched[0]); i++) {
-        struct sgx535_texture_layout l, implicit;
+        struct sgx_texture_layout l, implicit;
         struct sgx_texture_words words, reference;
         CHECK(sgx535_texture_layout_pitched(&l, pitched[i].format, pitched[i].width,
-                                            pitched[i].height,
-                                            pitched[i].pitch) == SGX535_TEXTURE_OK);
-        CHECK(l.type == SGX535_TEXTYPE_STRIDE && l.levels == 1u &&
+                                            pitched[i].height, pitched[i].pitch) == SGX_TEXTURE_OK);
+        CHECK(l.type == SGX_TEXTYPE_STRIDE && l.levels == 1u &&
               l.level_pitch[0] == pitched[i].pitch &&
               l.size == pitched[i].pitch * pitched[i].height);
         CHECK(l.explicit_pitch == (pitched[i].explicit_units >= 0));
-        CHECK(sgx535_texture_words(&l, &sampler, &view, BASE, &words) == SGX535_TEXTURE_OK);
+        CHECK(sgx535_texture_words(&l, &sampler, &view, BASE, &words) == SGX_TEXTURE_OK);
         /* the same texture at its implicit pitch: the words differ only in the pitch bits */
-        CHECK(sgx535_texture_layout_init(&implicit, SGX535_TEXTURE_2D, pitched[i].format,
+        CHECK(sgx535_texture_layout_init(&implicit, SGX_TEXTURE_2D, pitched[i].format,
                                          pitched[i].width, pitched[i].height, 1, 0,
-                                         true) == SGX535_TEXTURE_OK);
-        CHECK(sgx535_texture_words(&implicit, &sampler, &view, BASE, &reference) ==
-              SGX535_TEXTURE_OK);
+                                         true) == SGX_TEXTURE_OK);
+        CHECK(sgx535_texture_words(&implicit, &sampler, &view, BASE, &reference) == SGX_TEXTURE_OK);
         CHECK(words.word[1] == reference.word[1] && words.word[2] == BASE);
         if (pitched[i].explicit_units < 0) {
             CHECK(words.word[0] == reference.word[0] && !(words.word[0] >> 31));
@@ -987,34 +972,31 @@ static void explicit_pitch_words(void)
     /* refused: a pitch not a multiple of 4, shorter than a row, over 16 KiB; several planes or
      * blocks */
     {
-        struct sgx535_texture_layout l;
+        struct sgx_texture_layout l;
         struct sgx_texture_words words;
-        const struct sgx535_texture_view view0 = {0};
-        CHECK(sgx535_texture_layout_pitched(&l, SGX535_TEXEL_U8, 1920, 16, 2050) ==
-              SGX535_TEXTURE_INVALID);
-        CHECK(sgx535_texture_layout_pitched(&l, SGX535_TEXEL_U8U8, 960, 16, 1916) ==
-              SGX535_TEXTURE_INVALID);
-        CHECK(sgx535_texture_layout_pitched(&l, SGX535_TEXEL_U8, 4, 4, 16388) ==
-              SGX535_TEXTURE_INVALID);
-        CHECK(sgx535_texture_layout_pitched(&l, SGX535_TEXEL_U8, 4, 4, 8196) ==
-              SGX535_TEXTURE_INVALID); /* 16 KiB fits the field; the TAG takes 8192 texels */
-        CHECK(sgx535_texture_layout_pitched(&l, SGX535_TEXEL_U8, 4, 4, 0) ==
-              SGX535_TEXTURE_INVALID);
-        CHECK(sgx535_texture_layout_pitched(&l, SGX535_TEXEL_R16G16B16A16_FLOAT, 16, 16, 512) ==
-              SGX535_TEXTURE_INVALID);
-        CHECK(sgx535_texture_layout_pitched(&l, SGX535_TEXEL_DXT1, 16, 16, 512) ==
-              SGX535_TEXTURE_INVALID);
-        CHECK(sgx535_texture_layout_pitched(&l, SGX535_TEXEL_U8, 1920, 16, 2048) ==
-              SGX535_TEXTURE_OK);
+        const struct sgx_texture_view view0 = {0};
+        CHECK(sgx535_texture_layout_pitched(&l, SGX_TEXEL_U8, 1920, 16, 2050) ==
+              SGX_TEXTURE_INVALID);
+        CHECK(sgx535_texture_layout_pitched(&l, SGX_TEXEL_U8U8, 960, 16, 1916) ==
+              SGX_TEXTURE_INVALID);
+        CHECK(sgx535_texture_layout_pitched(&l, SGX_TEXEL_U8, 4, 4, 16388) == SGX_TEXTURE_INVALID);
+        CHECK(sgx535_texture_layout_pitched(&l, SGX_TEXEL_U8, 4, 4, 8196) ==
+              SGX_TEXTURE_INVALID); /* 16 KiB fits the field; the TAG takes 8192 texels */
+        CHECK(sgx535_texture_layout_pitched(&l, SGX_TEXEL_U8, 4, 4, 0) == SGX_TEXTURE_INVALID);
+        CHECK(sgx535_texture_layout_pitched(&l, SGX_TEXEL_R16G16B16A16_FLOAT, 16, 16, 512) ==
+              SGX_TEXTURE_INVALID);
+        CHECK(sgx535_texture_layout_pitched(&l, SGX_TEXEL_DXT1, 16, 16, 512) ==
+              SGX_TEXTURE_INVALID);
+        CHECK(sgx535_texture_layout_pitched(&l, SGX_TEXEL_U8, 1920, 16, 2048) == SGX_TEXTURE_OK);
         /* repeat and mirrored repeat are refused, not dropped */
         for (unsigned axis = 0; axis < 2; axis++) {
-            struct sgx535_texture_sampler s = {.wrap = EDGE};
-            s.wrap[axis] = SGX535_WRAP_REPEAT;
-            CHECK(sgx535_texture_words(&l, &s, &view0, BASE, &words) == SGX535_TEXTURE_INVALID);
-            s.wrap[axis] = SGX535_WRAP_MIRRORED_REPEAT;
-            CHECK(sgx535_texture_words(&l, &s, &view0, BASE, &words) == SGX535_TEXTURE_INVALID);
-            s.wrap[axis] = SGX535_WRAP_CLAMP_TO_EDGE;
-            CHECK(sgx535_texture_words(&l, &s, &view0, BASE, &words) == SGX535_TEXTURE_OK);
+            struct sgx_texture_sampler s = {.wrap = EDGE};
+            s.wrap[axis] = SGX_WRAP_REPEAT;
+            CHECK(sgx535_texture_words(&l, &s, &view0, BASE, &words) == SGX_TEXTURE_INVALID);
+            s.wrap[axis] = SGX_WRAP_MIRRORED_REPEAT;
+            CHECK(sgx535_texture_words(&l, &s, &view0, BASE, &words) == SGX_TEXTURE_INVALID);
+            s.wrap[axis] = SGX_WRAP_CLAMP_TO_EDGE;
+            CHECK(sgx535_texture_words(&l, &s, &view0, BASE, &words) == SGX_TEXTURE_OK);
         }
     }
 }

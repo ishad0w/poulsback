@@ -402,16 +402,16 @@ struct sampled {
 static void sample(const struct texture *t, struct sampled *s)
 {
     const struct poulsback_texture_unit *unit = &context->texture_unit[0];
-    struct sgx535_texture_layout l;
+    struct sgx_texture_layout l;
     static uint32_t texels[SIDE * SIDE * 2], got[ARRAY_SIZE(s->words)];
     const unsigned w = t->width, h = t->height;
     const bool pot = !(w & (w - 1)) && !(h & (h - 1));
     CHECK(unit->resource == t->resource);
     s->handle = unit->kept.t.handle, s->copy = unit->kept.shadow;
     const unsigned border = s->copy && !pot;
-    CHECK(sgx535_texture_layout_init(&l, SGX535_TEXTURE_2D, SGX535_TEXEL_B8G8R8A8_UNORM,
-                                     w + 2 * border, h + 2 * border, 1, t->last,
-                                     !t->last && (!s->copy || border)) == SGX535_TEXTURE_OK);
+    CHECK(sgx535_texture_layout_init(&l, SGX_TEXTURE_2D, SGX_TEXEL_B8G8R8A8_UNORM, w + 2 * border,
+                                     h + 2 * border, 1, t->last,
+                                     !t->last && (!s->copy || border)) == SGX_TEXTURE_OK);
     s->bytes = l.size;
     CHECK(l.size <= sizeof(s->words) && l.width * l.height <= ARRAY_SIZE(texels));
     for (unsigned y = 0; y < l.height; y++)
@@ -419,12 +419,12 @@ static void sample(const struct texture *t, struct sampled *s)
             texels[y * l.width + x] = t->texels[(y + h - border) % h * w + (x + w - border) % w];
     memset(s->words, 0, l.size);
     for (unsigned level = 0; level <= t->last; level++) {
-        const struct sgx535_texture_box whole = {
+        const struct sgx_texture_box whole = {
             0, 0, 0, u_minify(l.width, level), u_minify(l.height, level), 1};
         if (level)
             memset(texels, (int)level, sizeof(texels));
-        CHECK(sgx535_texture_upload(&l, s->words, level, &whole, l.format, texels, whole.width * 4,
-                                    0) == SGX535_TEXTURE_OK);
+        CHECK(sgx_texture_upload(&l, s->words, level, &whole, l.format, texels, whole.width * 4,
+                                 0) == SGX_TEXTURE_OK);
     }
     s->combined = captable_bo(s->handle, got, l.size) & POULSBACK_BO_CPU_WC;
     CHECK(!memcmp(got, s->words, l.size));
@@ -931,7 +931,7 @@ static void square_drawn(GLenum format, unsigned side, bool draws)
     struct pipe_context *p = &context->base;
     const struct pipe_box all = {.width = (int)side, .height = (int16_t)side, .depth = 1};
     struct pipe_transfer *transfer;
-    struct sgx535_texture_layout layout;
+    struct sgx_texture_layout layout;
     GLuint name, fb;
     struct pipe_resource *r = levels_new(&name, format, side, side, 0);
     CHECK(texels && before);
@@ -951,7 +951,7 @@ static void square_drawn(GLenum format, unsigned side, bool draws)
                   !memcmp(before + y * side * texel, map + y * transfer->stride, side * texel));
         }
         p->texture_unmap(p, transfer);
-        CHECK((!poulsback_resource_texture(r, &layout) && layout.type == SGX535_TEXTYPE_2D) ==
+        CHECK((!poulsback_resource_texture(r, &layout) && layout.type == SGX_TEXTYPE_2D) ==
               (turn > 0));
         if (!turn) {
             if (draws)
@@ -1004,7 +1004,7 @@ static void square_reused(GLenum format, unsigned side)
  * it leaves the rows, over a quarter or more it twiddles them. */
 static void square_blits(GLenum format, unsigned side)
 {
-    struct sgx535_texture_layout layout;
+    struct sgx_texture_layout layout;
     GLuint name[2], fb[2];
     GLint bound;
     (void)levels_new(&name[0], format, 2 * side, side, 0);
@@ -1021,7 +1021,7 @@ static void square_blits(GLenum format, unsigned side)
         GL(BlitFramebuffer)(0, 0, box, box, 0, box, box, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
         GL(Flush)();
         CHECK(context->skipped == skipped);
-        CHECK((!poulsback_resource_texture(r, &layout) && layout.type == SGX535_TEXTYPE_2D) ==
+        CHECK((!poulsback_resource_texture(r, &layout) && layout.type == SGX_TEXTYPE_2D) ==
               (part == 2));
     }
     GL(BindFramebuffer)(GL_FRAMEBUFFER, (GLuint)bound);

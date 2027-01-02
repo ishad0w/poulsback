@@ -10,7 +10,7 @@
 /* Three places that the TA keeps its state in, one page each, in front of the region arrays. They
  * hold zeros when the storage is new, and only the core writes them. */
 #define STATE_BYTES (3u * PAGE)
-/* struct sgx535_engine121_scene: words 7 and 9 as there */
+/* struct sgx_engine_scene: words 7 and 9 as there */
 #define WORD_TAILS 8
 static const struct {
     uint16_t reg;
@@ -18,8 +18,8 @@ static const struct {
 } scene_registers[] = {{0x208, 2}, {0x20c, 3}, {0x210, 5},
                        {0x214, 4}, {0x248, 6}, {0x2a8, WORD_TAILS}};
 
-enum { W = SGX535_ENGINE121_WRITE };
-const struct sgx535_engine121_action sgx545_engine_start_up[] = {
+enum { W = SGX_ENGINE_WRITE };
+const struct sgx_engine_action sgx545_engine_start_up[] = {
     /* which sources the second group of events has */
     {W, 0x818, 0x7ff, 0},
     {W, 0x810, 1, 0},
@@ -80,16 +80,16 @@ static uint32_t macrotile_word(uint32_t step, uint32_t macrotiles)
                             : step << 22 | 2u * step << 12 | 3u * step;
 }
 
-enum sgx535_engine121_status sgx545_engine_scene_build(uint32_t width, uint32_t height,
-                                                       struct sgx535_engine121_scene *out)
+enum sgx_engine_status sgx545_engine_scene_build(uint32_t width, uint32_t height,
+                                                 struct sgx_engine_scene *out)
 {
-    struct sgx535_engine121_scene s = {0};
+    struct sgx_engine_scene s = {0};
     uint32_t tiles_x, tiles_y, step_x, step_y, macrotiles, span, side = 1;
 
     if (!out || !width || !height)
-        return SGX535_ENGINE121_INVALID;
+        return SGX_ENGINE_INVALID;
     if (width > 2048u || height > 2048u)
-        return SGX535_ENGINE121_UNSUPPORTED;
+        return SGX_ENGINE_UNSUPPORTED;
     tiles_x = (width + TILE_WIDTH - 1u) / TILE_WIDTH;
     tiles_y = (height + TILE_HEIGHT - 1u) / TILE_HEIGHT;
     macrotiles = width * height < 640u * 480u ? 2u : 4u;
@@ -111,17 +111,16 @@ enum sgx535_engine121_status sgx545_engine_scene_build(uint32_t width, uint32_t 
     s.words[9] = s.words[7] + 12u * macrotiles * macrotiles * s.words[4];
     s.allocation_bytes = s.words[9];
     *out = s;
-    return SGX535_ENGINE121_OK;
+    return SGX_ENGINE_OK;
 }
 
-static void wait_event(struct sgx535_engine121_action *a, size_t *n, uint32_t events)
+static void wait_event(struct sgx_engine_action *a, size_t *n, uint32_t events)
 {
     event_barrier(a, n, 0x12c, 0x134, events);
 }
 
 /* The code, then the PDS data for PDS_INV's side and the PDS code: one wait for both. */
-static void cache_kicks(struct sgx535_engine121_action *a, size_t *n, uint32_t pds_inv,
-                        uint32_t status)
+static void cache_kicks(struct sgx_engine_action *a, size_t *n, uint32_t pds_inv, uint32_t status)
 {
     write_action(a, n, 0x804, 0x1000ffffu);
     wait_event(a, n, 0x04000000u);
@@ -130,26 +129,25 @@ static void cache_kicks(struct sgx535_engine121_action *a, size_t *n, uint32_t p
     event_barrier(a, n, 0x138, 0x140, status);
 }
 
-enum sgx535_engine121_status
-sgx545_engine_ta_build(const struct sgx535_engine121_scene_binding *binding,
-                       struct sgx535_engine121_action *out, size_t capacity, size_t *written)
+enum sgx_engine_status sgx545_engine_ta_build(const struct sgx_engine_scene_binding *binding,
+                                              struct sgx_engine_action *out, size_t capacity,
+                                              size_t *written)
 {
-    struct sgx535_engine121_scene scene, layout;
-    enum sgx535_engine121_status r;
+    struct sgx_engine_scene scene, layout;
+    enum sgx_engine_status r;
     uint32_t base, state;
     size_t n = 0, i;
 
     if (!out || !written || capacity < SGX545_ENGINE_TA_ACTIONS)
-        return out && written ? SGX535_ENGINE121_NO_SPACE : SGX535_ENGINE121_INVALID;
-    r = sgx535_engine121_bound_scene(sgx545_engine_scene_build, binding, &scene, &layout);
-    if (r != SGX535_ENGINE121_OK)
+        return out && written ? SGX_ENGINE_NO_SPACE : SGX_ENGINE_INVALID;
+    r = sgx_engine_bound_scene(sgx545_engine_scene_build, binding, &scene, &layout);
+    if (r != SGX_ENGINE_OK)
         return r;
     base = (uint32_t)binding->gpu_va_bytes;
     state = base + layout.words[7] - STATE_BYTES;
     for (i = 0; i < sizeof(scene_registers) / sizeof(scene_registers[0]); i++)
         write_action(out, &n, scene_registers[i].reg, scene.words[scene_registers[i].word]);
-    write_action(out, &n, 0x21c,
-                 base + sgx535_engine121_region_offset(&layout, binding->region_array));
+    write_action(out, &n, 0x21c, base + sgx_engine_region_offset(&layout, binding->region_array));
     write_action(out, &n, 0x220, base);
     write_action(out, &n, 0xc90, 0x30000000u);
     cache_kicks(out, &n, 0xad0, 0x27);
@@ -167,11 +165,10 @@ sgx545_engine_ta_build(const struct sgx535_engine121_scene_binding *binding,
     write_action(out, &n, 0x274, 0);
     write_action(out, &n, 0x200, 1);
     *written = n;
-    return SGX535_ENGINE121_OK;
+    return SGX_ENGINE_OK;
 }
 
-size_t sgx545_engine_raster_build(const struct sgx535_engine121_raster *r,
-                                  struct sgx535_engine121_action *out)
+size_t sgx545_engine_raster_build(const struct sgx_engine_raster *r, struct sgx_engine_action *out)
 {
     /* the USE's caches first, the raster's start last */
     static const uint16_t raster_start[] = {0xa08, 0x43c, 0x428};

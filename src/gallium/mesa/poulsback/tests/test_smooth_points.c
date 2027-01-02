@@ -65,26 +65,25 @@ nir_shader *__wrap_nir_shader_clone(void *owner, const nir_shader *s)
     clones++;
     return __real_nir_shader_clone(owner, s);
 }
-__typeof__(sgx535_fs_from_nir_reserved) __real_sgx535_fs_from_nir_reserved,
-    __wrap_sgx535_fs_from_nir_reserved;
-enum sgx535_fs_status __wrap_sgx535_fs_from_nir_reserved(uint8_t core, const nir_shader *s,
-                                                         uint32_t reserved,
-                                                         struct sgx535_fs_nir *out)
+__typeof__(sgx_fs_from_nir_reserved) __real_sgx_fs_from_nir_reserved,
+    __wrap_sgx_fs_from_nir_reserved;
+enum sgx_fs_status __wrap_sgx_fs_from_nir_reserved(uint8_t core, const nir_shader *s,
+                                                   uint32_t reserved, struct sgx_fs_nir *out)
 {
     compiles++;
-    return __real_sgx535_fs_from_nir_reserved(core, s, reserved, out);
+    return __real_sgx_fs_from_nir_reserved(core, s, reserved, out);
 }
 /* no vertex program for a point one pixel larger, while set */
 static bool no_larger;
 __typeof__(poulsback_vertex_shader_program_biased) __real_poulsback_vertex_shader_program_biased,
     __wrap_poulsback_vertex_shader_program_biased;
 const struct poulsback_frame_gpu_program *__wrap_poulsback_vertex_shader_program_biased(
-    struct poulsback_vertex_shader *v, const uint8_t components[SGX535_VERTEX_INPUTS],
-    const struct sgx535_vertex_tc *tc, uint32_t n, uint8_t planes,
-    const struct sgx535_vertex_sampler forms[SGX535_VERTEX_SAMPLERS],
+    struct poulsback_vertex_shader *v, const uint8_t components[SGX_VERTEX_INPUTS],
+    const struct sgx_vertex_tc *tc, uint32_t n, uint8_t planes,
+    const struct sgx_vertex_sampler forms[SGX_VERTEX_SAMPLERS],
     const struct poulsback_vertex_bias *bias)
 {
-    if (no_larger && n && tc[n - 1].location & SGX535_VERTEX_LARGER)
+    if (no_larger && n && tc[n - 1].location & SGX_VERTEX_LARGER)
         return NULL;
     return __real_poulsback_vertex_shader_program_biased(v, components, tc, n, planes, forms, bias);
 }
@@ -108,7 +107,7 @@ static void expect(const char *what, GLenum mode, unsigned want)
 static void smooth(const char *what)
 {
     draw(what, GL_POINTS);
-    CHECK((object == SGX535_ISP_SPRITE01UV || object == SGX535_ISP_SPRITE10UV) &&
+    CHECK((object == SGX_ISP_SPRITE01UV || object == SGX_ISP_SPRITE10UV) &&
           driver->bound[FS]->u.fs.sprite &&
           driver->bound[FS]->u.fs.sprite_mask == POULSBACK_SMOOTH_POINT);
 }
@@ -195,7 +194,7 @@ int main(void)
     GL(GetFloatv)(GL_SMOOTH_LINE_WIDTH_RANGE, range);
     CHECK(range[0] == 1.0f && range[1] == 16.0f);
 
-    expect("an aliased point", GL_POINTS, SGX535_ISP_SPRITES);
+    expect("an aliased point", GL_POINTS, SGX_ISP_SPRITES);
     CHECK(!driver->bound[FS]->u.fs.sprite);
     GL(Enable)(GL_POINT_SMOOTH);
     smooth("a smooth point of size 1");
@@ -207,13 +206,13 @@ int main(void)
     GL(PointParameterfv)(GL_POINT_DISTANCE_ATTENUATION, (const float[]){1, 0.5f, 0});
     smooth("smaller with the distance");
     GL(PointParameterfv)(GL_POINT_DISTANCE_ATTENUATION, (const float[]){1, 0, 0});
-    expect("a triangle", GL_TRIANGLES, SGX535_ISP_TRIANGLES);
+    expect("a triangle", GL_TRIANGLES, SGX_ISP_TRIANGLES);
     GL(Enable)(GL_POINT_SPRITE);
-    expect("a sprite is not smooth", GL_POINTS, SGX535_ISP_SPRITES);
+    expect("a sprite is not smooth", GL_POINTS, SGX_ISP_SPRITES);
     GL(Disable)(GL_POINT_SPRITE);
     GL(PointSize)(4.0f);
     GL(PolygonMode)(GL_FRONT_AND_BACK, GL_POINT);
-    expect("a polygon's points", GL_TRIANGLES, SGX535_ISP_POINTTRI);
+    expect("a polygon's points", GL_TRIANGLES, SGX_ISP_POINTTRI);
     CHECK(width == 4);
     GL(PolygonMode)(GL_FRONT_AND_BACK, GL_FILL);
 
@@ -227,7 +226,7 @@ int main(void)
         "    gl_FragColor = c;\n"
         "}\n");
     for (unsigned again = 0; again < 2; again++) {
-        expect("a program without a smooth form", GL_POINTS, SGX535_ISP_SPRITES);
+        expect("a program without a smooth form", GL_POINTS, SGX_ISP_SPRITES);
         CHECK(!driver->bound[FS]->u.fs.sprite && !driver->bound[FS]->u.fs.refused);
         CHECK(driver->bound[RASTER]->u.raster.point_smooth);
     }
@@ -242,7 +241,7 @@ int main(void)
                               "    gl_FragColor = vec4(sum);\n"
                               "}\n");
     GL(Uniform1i)(GL(GetUniformLocation)(valued, "value"), 4);
-    expect("a program drawn by its uniforms' values", GL_POINTS, SGX535_ISP_SPRITES);
+    expect("a program drawn by its uniforms' values", GL_POINTS, SGX_ISP_SPRITES);
     CHECK(driver->bound[FS]->u.fs.refused);
     /* nor one whose variant is out of temporaries, which only the draw's link finds: the program
      * with the most live values that draws at all */
@@ -259,7 +258,7 @@ int main(void)
     CHECK(live > 64 && live < 259);
     GL(Enable)(GL_POINT_SMOOTH);
     for (unsigned again = 0; again < 2; again++) {
-        expect("a program with many live values", GL_POINTS, SGX535_ISP_SPRITES);
+        expect("a program with many live values", GL_POINTS, SGX_ISP_SPRITES);
         CHECK(driver->bound[FS]->u.fs.sprite && driver->bound[RASTER]->u.raster.point_smooth);
     }
     /* the same after tries with more constants: once these are made, a draw makes none */
@@ -274,7 +273,7 @@ int main(void)
     free(constants);
     for (unsigned again = 0; again < 10; again++) {
         clones = compiles = 0;
-        expect("a program out of constants, then of temporaries", GL_POINTS, SGX535_ISP_SPRITES);
+        expect("a program out of constants, then of temporaries", GL_POINTS, SGX_ISP_SPRITES);
         CHECK(driver->bound[FS]->u.fs.room[ROOM_SPRITE].tries);
         CHECK(again ? again < 9 || (!clones && !compiles) : clones && compiles);
     }
@@ -296,19 +295,19 @@ int main(void)
         GL(Enable)(GL_POINT_SMOOTH);
         no_larger = true;
         expect(skip ? "no larger point after a skipped call" : "no larger point after a drawn call",
-               GL_POINTS, SGX535_ISP_SPRITES);
+               GL_POINTS, SGX_ISP_SPRITES);
         no_larger = false;
     }
     smooth("a larger point again");
     GL(Disable)(GL_POINT_SMOOTH);
-    expect("an aliased point again", GL_POINTS, SGX535_ISP_SPRITES);
+    expect("an aliased point again", GL_POINTS, SGX_ISP_SPRITES);
 
     GL(Enable)(GL_LINE_SMOOTH);
     GL(LineWidth)(5.0f);
-    expect("a smooth line", GL_LINES, SGX535_ISP_LINES);
+    expect("a smooth line", GL_LINES, SGX_ISP_LINES);
     CHECK(width == 5);
     GL(LineWidth)(40.0f);
-    expect("a line of the greatest width", GL_LINES, SGX535_ISP_LINES);
+    expect("a line of the greatest width", GL_LINES, SGX_ISP_LINES);
     CHECK(width == 16);
     st_destroy_context(st);
     st_screen_destroy(&frontend);

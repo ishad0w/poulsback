@@ -31,29 +31,29 @@ int main(void)
                     {256, 1, 0x81e000ffu, 0, 0}};
     struct {
         uint32_t before;
-        struct sgx535_vertex_dma_plan plan;
+        struct sgx_vertex_dma_plan plan;
         uint32_t after;
     } guarded = {0};
-    struct sgx535_vertex_dma_plan sentinel, saved;
+    struct sgx_vertex_dma_plan sentinel, saved;
     uint32_t n, i;
     guarded.before = 0x13792648u;
     guarded.after = 0x98765432u;
     for (i = 0; i < sizeof(literals) / sizeof(literals[0]); i++) {
-        CHECK(sgx535_vertex_dma_build(SGX_USE_SGX535, literals[i].count, SGX535_VERTEX_DMA_PACKET,
-                                      &guarded.plan) == SGX535_VERTEX_DMA_OK);
+        CHECK(sgx_vertex_dma_build(SGX_USE_SGX535, literals[i].count, SGX_VERTEX_DMA_PACKET,
+                                   &guarded.plan) == SGX_VERTEX_DMA_OK);
         CHECK(guarded.plan.transfer_count == literals[i].transfers);
         CHECK(guarded.plan.transfers[0].descriptor_word == literals[i].first);
         CHECK(guarded.plan.transfers[1].descriptor_word == literals[i].second);
         CHECK(guarded.plan.transfers[1].source_byte_offset == literals[i].offset);
     }
-    for (n = 1; n <= SGX535_VERTEX_DMA_MAX_WORDS; n++) {
+    for (n = 1; n <= SGX_VERTEX_DMA_MAX_WORDS; n++) {
         uint32_t total = 0;
-        CHECK(sgx535_vertex_dma_build(SGX_USE_SGX535, n, SGX535_VERTEX_DMA_PACKET, &guarded.plan) ==
-              SGX535_VERTEX_DMA_OK);
+        CHECK(sgx_vertex_dma_build(SGX_USE_SGX535, n, SGX_VERTEX_DMA_PACKET, &guarded.plan) ==
+              SGX_VERTEX_DMA_OK);
         CHECK(guarded.plan.input_words == n);
         CHECK(guarded.plan.transfer_count == 1u || guarded.plan.transfer_count == 2u);
         for (i = 0; i < guarded.plan.transfer_count; i++) {
-            const struct sgx535_vertex_dma_transfer *t = &guarded.plan.transfers[i];
+            const struct sgx_vertex_dma_transfer *t = &guarded.plan.transfers[i];
             uint32_t columns = (t->descriptor_word & 15u) + 1u;
             uint32_t rows = ((t->descriptor_word >> 4) & 15u) + 1u;
             CHECK(((t->descriptor_word >> 21) & 15u) + 1u == columns);
@@ -67,7 +67,7 @@ int main(void)
         }
         CHECK(total == n);
         if (guarded.plan.transfer_count == 1u) {
-            static const struct sgx535_vertex_dma_transfer zero = {0};
+            static const struct sgx_vertex_dma_transfer zero = {0};
             CHECK(!memcmp(&guarded.plan.transfers[1], &zero, sizeof(zero)));
         } else {
             CHECK(guarded.plan.transfers[0].word_count % 16u == 0u);
@@ -77,17 +77,17 @@ int main(void)
     }
     memset(&sentinel, 0xa5, sizeof(sentinel));
     saved = sentinel;
-    CHECK(sgx535_vertex_dma_build(SGX_USE_SGX535, 0, SGX535_VERTEX_DMA_PACKET, &sentinel) ==
-          SGX535_VERTEX_DMA_RANGE);
+    CHECK(sgx_vertex_dma_build(SGX_USE_SGX535, 0, SGX_VERTEX_DMA_PACKET, &sentinel) ==
+          SGX_VERTEX_DMA_RANGE);
     CHECK(!memcmp(&sentinel, &saved, sizeof(saved)));
-    CHECK(sgx535_vertex_dma_build(SGX_USE_SGX535, 257, SGX535_VERTEX_DMA_PACKET, &sentinel) ==
-          SGX535_VERTEX_DMA_RANGE);
+    CHECK(sgx_vertex_dma_build(SGX_USE_SGX535, 257, SGX_VERTEX_DMA_PACKET, &sentinel) ==
+          SGX_VERTEX_DMA_RANGE);
     CHECK(!memcmp(&sentinel, &saved, sizeof(saved)));
-    CHECK(sgx535_vertex_dma_build(SGX_USE_SGX535, UINT32_MAX, SGX535_VERTEX_DMA_PACKET,
-                                  &sentinel) == SGX535_VERTEX_DMA_RANGE);
+    CHECK(sgx_vertex_dma_build(SGX_USE_SGX535, UINT32_MAX, SGX_VERTEX_DMA_PACKET, &sentinel) ==
+          SGX_VERTEX_DMA_RANGE);
     CHECK(!memcmp(&sentinel, &saved, sizeof(saved)));
-    CHECK(sgx535_vertex_dma_build(SGX_USE_SGX535, 4, SGX535_VERTEX_DMA_PACKET, NULL) ==
-          SGX535_VERTEX_DMA_INVALID);
+    CHECK(sgx_vertex_dma_build(SGX_USE_SGX535, 4, SGX_VERTEX_DMA_PACKET, NULL) ==
+          SGX_VERTEX_DMA_INVALID);
     printf("PASS %u static vertex DMA checks; no GPU execution\n", checks);
     return 0;
 }

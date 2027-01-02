@@ -49,8 +49,8 @@ TIMEOUT = 600
 EXCLUDED = {
     "tracepoint glue (the event's inline call and its static-call trampoline): no host fixture "
     "reaches it and the project has no kernel gcov producer": {
-        "kernel/debug/poulsback_debug.c": "__SCT__tp_func_sgx535_cached_lifecycle",
-        "kernel/debug/poulsback_trace.h": "trace_sgx535_cached_lifecycle",
+        "kernel/debug/poulsback_debug.c": "__SCT__tp_func_poulsback_cached_lifecycle",
+        "kernel/debug/poulsback_trace.h": "trace_poulsback_cached_lifecycle",
     },
     "run as the kernel series compile them by tests/project/test_compat.py, outside gcov": {
         "kernel/compat/poulsback_compat.h": "poulsback_set_pages poulsback_shrinker shrinker_free",

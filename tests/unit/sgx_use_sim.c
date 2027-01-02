@@ -13,15 +13,15 @@
 
 #define BITS(w, hi, lo) (((w) >> (lo)) & ((1u << ((hi) - (lo) + 1u)) - 1u))
 
-unsigned sgx535_sim_core = 535;
+unsigned sgx_sim_core = 535;
 
-float sgx535_sim_f32(uint32_t bits)
+float sgx_sim_f32(uint32_t bits)
 {
     float f;
     memcpy(&f, &bits, sizeof(f));
     return f;
 }
-uint32_t sgx535_sim_bits(float value)
+uint32_t sgx_sim_bits(float value)
 {
     uint32_t u;
     memcpy(&u, &value, sizeof(u));
@@ -142,7 +142,7 @@ static void flags(struct buffer *b, uint32_t w1, bool skipinv, bool syncs, bool 
 static unsigned iterations(uint32_t w1)
 {
     const unsigned op = w1 >> 27, count = BITS(w1, 13, 12) + 1u;
-    if (sgx535_sim_core == 535 || op == 1)
+    if (sgx_sim_core == 535 || op == 1)
         return (w1 >> 21 & 1) ? BITS(w1, 15, 12) + 1u : 0u;
     if (w1 & 0x0040c100u) /* a format, or a step of one source */
         return 0;
@@ -154,7 +154,7 @@ static unsigned iterations(uint32_t w1)
 static struct operand float_src0(uint32_t w0, uint32_t w1)
 {
     struct operand o = src0(w0, w1, 99);
-    o.mod = sgx535_sim_core == 535 ? BITS(w1, 8, 7) : BITS(w1, 7, 7) << 1;
+    o.mod = sgx_sim_core == 535 ? BITS(w1, 8, 7) : BITS(w1, 7, 7) << 1;
     return o;
 }
 static void repeat(struct buffer *b, uint32_t w1)
@@ -183,7 +183,7 @@ static bool text_float(struct buffer *b, uint32_t w0, uint32_t w1)
     else
         name = op2 == 0 ? "fdsx" : op2 == 1 ? "fdsy" : NULL;
     const unsigned count = iterations(w1);
-    const bool clamp = op == 3 && sgx535_sim_core == 545;
+    const bool clamp = op == 3 && sgx_sim_core == 545;
     if (!name || !count)
         return false;
     if (clamp)
@@ -330,7 +330,7 @@ static bool text_pack(struct buffer *b, uint32_t w0, uint32_t w1)
 static uint32_t memory_word(uint32_t w1)
 {
     const uint32_t fill = w1 >> 19 & 1u, bypass = w1 >> 1 & 1u;
-    return sgx535_sim_core == 545 ? (w1 & ~(LD_BPCACHE | 2u)) | bypass << 19 | fill << 1 : w1;
+    return sgx_sim_core == 545 ? (w1 & ~(LD_BPCACHE | 2u)) | bypass << 19 | fill << 1 : w1;
 }
 static bool absolute_store_word(uint32_t w0, uint32_t w1)
 {
@@ -352,7 +352,7 @@ static bool local_word(uint32_t w0, uint32_t w1)
     const bool load = w1 >> 27 == 29;
     /* a store's bypass is SGX545's */
     const uint32_t vary = UINT32_C(7) << 24 | SKIPINV | 0x40000u | 0x20000u | 4u |
-                          (load || sgx535_sim_core == 545 ? LD_BPCACHE : 0u);
+                          (load || sgx_sim_core == 545 ? LD_BPCACHE : 0u);
     w1 = memory_word(w1);
     /* LD: src2 the #0 range form; ST: src2 the data temporary */
     return (w1 & ~vary) == ((load ? LDLD : STLD) & ~vary) &&
@@ -421,7 +421,7 @@ static bool text_smp(struct buffer *b, uint32_t w0, uint32_t w1)
     unsigned cdim = BITS(w1, 11, 10), mode = BITS(w1, 9, 8);
     if (cdim > 2 || BITS(w1, 15, 12) != 1 || (w1 >> 21 & 1) || BITS(w1, 4, 3))
         return false;
-    if (sgx535_sim_core == 545 &&
+    if (sgx_sim_core == 545 &&
         ((w1 & 2u) || (!mode && (src2(w0, w1).kind != K_IMM || src2(w0, w1).number))))
         return false;
     out(b, "%ssmp%ud%s", epred[BITS(w1, 26, 24)], cdim + 1u, lodm[mode]);
@@ -535,12 +535,12 @@ static bool text_sopwm(struct buffer *b, uint32_t w0, uint32_t w1)
  * none of them: no phase behind the first has a branch), and the vertex emits of its two parts. */
 static bool phase_word(uint32_t w1)
 {
-    return sgx535_sim_core == 545 && (w1 & 0xfff7f800u) == 0xfa440000u;
+    return sgx_sim_core == 545 && (w1 & 0xfff7f800u) == 0xfa440000u;
 }
 static bool vertex_emit(uint32_t w0, uint32_t w1)
 {
-    return sgx535_sim_core == 545 && ((w0 == 0xa0000000u && (w1 & 0xfffbffffu) == 0xfb23d400u) ||
-                                      (w0 == 0xa0200000u && (w1 & 0xfffbffffu) == 0xfb235400u));
+    return sgx_sim_core == 545 && ((w0 == 0xa0000000u && (w1 & 0xfffbffffu) == 0xfb23d400u) ||
+                                   (w0 == 0xa0200000u && (w1 & 0xfffbffffu) == 0xfb235400u));
 }
 static bool text_special(struct buffer *b, uint32_t w0, uint32_t w1)
 {
@@ -560,7 +560,7 @@ static bool text_special(struct buffer *b, uint32_t w0, uint32_t w1)
             return false;
         out(b, "%s%s%s", epred[BITS(w1, 26, 24)], op2 ? "br" : "ba",
             (w1 >> 23 & 1) ? ".synce" : "");
-        const uint32_t pc = sgx535_sim_core == 535 ? 0xfffu : 0x3ffffu;
+        const uint32_t pc = sgx_sim_core == 535 ? 0xfffu : 0x3ffffu;
         if (op2 && (w0 & pc) > pc / 2u)
             out(b, " -#0x%08X", pc + 1u - (w0 & pc));
         else
@@ -628,7 +628,7 @@ static bool text_special(struct buffer *b, uint32_t w0, uint32_t w1)
     return false;
 }
 
-bool sgx535_sim_text(uint32_t w0, uint32_t w1, char *text, size_t size)
+bool sgx_sim_text(uint32_t w0, uint32_t w1, char *text, size_t size)
 {
     struct buffer b = {text, size, 0};
     bool ok;
@@ -746,11 +746,11 @@ static float blend_op(unsigned op, float x, float fx, float y, float fy)
 /* ---- execution ---------------------------------------------------------------- */
 
 struct machine {
-    struct sgx535_sim *sim;
+    struct sgx_sim *sim;
     bool ok;
 };
 
-static void error(struct sgx535_sim *sim, const char *format, ...)
+static void error(struct sgx_sim *sim, const char *format, ...)
 {
     va_list args;
     if (sim->error[0])
@@ -762,7 +762,7 @@ static void error(struct sgx535_sim *sim, const char *format, ...)
 
 /* Between a sample's issue and the wdf nothing else reads or writes its result: when the texel
  * lands is not known. */
-static void not_landing(struct sgx535_sim *sim, unsigned pixel, struct operand o)
+static void not_landing(struct sgx_sim *sim, unsigned pixel, struct operand o)
 {
     for (unsigned k = 0; k < sim->samples; k++)
         if (sim->landing[k].active[pixel] && o.kind == (sim->landing[k].pa ? K_PA : K_R) &&
@@ -771,9 +771,9 @@ static void not_landing(struct sgx535_sim *sim, unsigned pixel, struct operand o
                   o.number);
 }
 
-static uint32_t *location(struct sgx535_sim *sim, unsigned pixel, struct operand o)
+static uint32_t *location(struct sgx_sim *sim, unsigned pixel, struct operand o)
 {
-    struct sgx535_sim_pixel *p = &sim->pixel[pixel];
+    struct sgx_sim_pixel *p = &sim->pixel[pixel];
     not_landing(sim, pixel, o);
     switch (o.kind) {
     case K_R:
@@ -791,7 +791,7 @@ static uint32_t *location(struct sgx535_sim *sim, unsigned pixel, struct operand
     }
 }
 
-static uint32_t read(struct sgx535_sim *sim, unsigned pixel, struct operand o)
+static uint32_t read(struct sgx_sim *sim, unsigned pixel, struct operand o)
 {
     uint32_t *at, v;
     if (o.kind == K_IMM)
@@ -831,11 +831,11 @@ static float flush(float f)
 {
     return fpclassify(f) == FP_SUBNORMAL ? copysignf(0.0f, f) : f;
 }
-static float readf(struct sgx535_sim *sim, unsigned pixel, struct operand o)
+static float readf(struct sgx_sim *sim, unsigned pixel, struct operand o)
 {
-    return flush(sgx535_sim_f32(read(sim, pixel, o)));
+    return flush(sgx_sim_f32(read(sim, pixel, o)));
 }
-static void write(struct sgx535_sim *sim, unsigned pixel, struct operand o, uint32_t v)
+static void write(struct sgx_sim *sim, unsigned pixel, struct operand o, uint32_t v)
 {
     uint32_t *at = location(sim, pixel, o);
     if (!at) {
@@ -846,12 +846,12 @@ static void write(struct sgx535_sim *sim, unsigned pixel, struct operand o, uint
         error(sim, "r%u is written while a sample reads it", o.number);
     *at = v;
 }
-static void writef(struct sgx535_sim *sim, unsigned pixel, struct operand o, float v)
+static void writef(struct sgx_sim *sim, unsigned pixel, struct operand o, float v)
 {
-    write(sim, pixel, o, sgx535_sim_bits(v));
+    write(sim, pixel, o, sgx_sim_bits(v));
 }
 
-static bool predicate(struct sgx535_sim *sim, unsigned pixel, unsigned pred, bool short_form)
+static bool predicate(struct sgx_sim *sim, unsigned pixel, unsigned pred, bool short_form)
 {
     const bool *p = sim->pixel[pixel].p;
     if (sim->skip && sim->invalid[pixel])
@@ -907,7 +907,7 @@ static bool test_result(uint32_t result, unsigned stst, unsigned ztst, bool and_
 /* One gradient per quad (coarse): fdsx = top right - top left, fdsy = bottom left - top
  * left, for all four pixels (the comparison compiler's gradient definition; a Dell
  * run wrote the left column's fdsy to both columns). */
-static float gradient(struct sgx535_sim *sim, unsigned pixel, struct operand o, bool y)
+static float gradient(struct sgx_sim *sim, unsigned pixel, struct operand o, bool y)
 {
     (void)pixel;
     return readf(sim, y ? 2u : 1u, o) - readf(sim, 0u, o);
@@ -923,12 +923,12 @@ static uint32_t f16_word(uint32_t h)
         return (h & 0x8000u) << 16 | 0x7f800000u | mantissa << 13;
     v = exponent == 0 ? ldexpf((float)mantissa, -24)
                       : ldexpf((float)(mantissa | 1024u), (int)exponent - 25);
-    return sgx535_sim_bits(h & 0x8000u ? -v : v);
+    return sgx_sim_bits(h & 0x8000u ? -v : v);
 }
 
 static float f16_float(uint32_t h)
 {
-    return sgx535_sim_f32(f16_word(h & 0xffffu));
+    return sgx_sim_f32(f16_word(h & 0xffffu));
 }
 /* Binary32 to binary16, nearest even: the model's choice for FMAD16 and UNPCKF16U8 (no source
  * states their rounding; PCK's scaled conversions are nearest). */
@@ -962,17 +962,16 @@ static float f16_mod(float v, unsigned mod)
  * default NaN is 0xffc00000. MIN and MAX select an operand and are not arithmetic. */
 static uint32_t arithmetic_bits(float r)
 {
-    return r != r ? 0x7fffffffu : sgx535_sim_bits(flush(r));
+    return r != r ? 0x7fffffffu : sgx_sim_bits(flush(r));
 }
-float sgx535_sim_multiply_add(float a, float b, float c)
+float sgx_sim_multiply_add(float a, float b, float c)
 {
     a = flush(a), b = flush(b), c = flush(c);
-    const uint32_t x = sgx535_sim_bits(a), y = sgx535_sim_bits(b), z = sgx535_sim_bits(c);
-    if (!sgx535_f32_plain(x) || !sgx535_f32_plain(y) || !sgx535_f32_plain(z))
+    const uint32_t x = sgx_sim_bits(a), y = sgx_sim_bits(b), z = sgx_sim_bits(c);
+    if (!sgx_f32_plain(x) || !sgx_f32_plain(y) || !sgx_f32_plain(z))
         return (float)(a * b) + c;
-    const float product = flush(sgx535_sim_f32(sgx535_f32_product(x, y)));
-    return isinf(product) ? product
-                          : flush(sgx535_sim_f32(sgx535_f32_sum(sgx535_sim_bits(product), z)));
+    const float product = flush(sgx_sim_f32(sgx_f32_product(x, y)));
+    return isinf(product) ? product : flush(sgx_sim_f32(sgx_f32_sum(sgx_sim_bits(product), z)));
 }
 /* MIN and MAX select an operand: a NaN one yields the other, two NaNs the second (src2)
  * unchanged; denormals read as signed zeros. Measured on GMA 500 and GMA 600, in both orders. */
@@ -991,7 +990,7 @@ static float select_min_max(float a, float b, bool max)
  * A load is never predicated (an erratum of the core) and bypasses the cache; the offset is
  * a register (an immediate one is another); the stores of earlier instructions are fenced
  * first (idf, then wdf). */
-static void local_access(struct sgx535_sim *sim, uint32_t w0, uint32_t w1)
+static void local_access(struct sgx_sim *sim, uint32_t w0, uint32_t w1)
 {
     const bool load = w1 >> 27 == 29;
     const struct operand base = src0(w0, w1, 18), offset = src1(w0, w1);
@@ -1001,7 +1000,7 @@ static void local_access(struct sgx535_sim *sim, uint32_t w0, uint32_t w1)
         error(sim, "predicated ldld");
         return;
     }
-    if ((load || sgx535_sim_core == 545) && !(memory_word(w1) & LD_BPCACHE)) {
+    if ((load || sgx_sim_core == 545) && !(memory_word(w1) & LD_BPCACHE)) {
         error(sim, "%s without bpcache", load ? "ldld" : "stld");
         return;
     }
@@ -1040,7 +1039,7 @@ static void local_access(struct sgx535_sim *sim, uint32_t w0, uint32_t w1)
             sim->load[sim->loads].value[pixel] = staged[pixel];
             if (active[pixel])
                 write(sim, pixel, (struct operand){K_R, BITS(w0, 27, 21), 0},
-                      SGX535_SIM_LOCAL_LOAD_MARKER);
+                      SGX_SIM_LOCAL_LOAD_MARKER);
         }
         sim->loads++;
         return;
@@ -1052,7 +1051,7 @@ static void local_access(struct sgx535_sim *sim, uint32_t w0, uint32_t w1)
 }
 /* stad: one dword at the base's address, every active pixel's to the same one (the witness);
  * fenced before the end like a local store. */
-static void absolute_store(struct sgx535_sim *sim, uint32_t w0, uint32_t w1)
+static void absolute_store(struct sgx_sim *sim, uint32_t w0, uint32_t w1)
 {
     for (unsigned pixel = 0; pixel < 4; pixel++) {
         if (!predicate(sim, pixel, BITS(w1, 26, 24), false))
@@ -1069,7 +1068,7 @@ static void absolute_store(struct sgx535_sim *sim, uint32_t w0, uint32_t w1)
     sim->store_state = 1;
 }
 /* wdf: the local loads in flight have returned. */
-static void loads_arrive(struct sgx535_sim *sim)
+static void loads_arrive(struct sgx_sim *sim)
 {
     for (unsigned k = 0; k < sim->loads; k++)
         for (unsigned pixel = 0; pixel < 4; pixel++)
@@ -1079,7 +1078,7 @@ static void loads_arrive(struct sgx535_sim *sim)
     sim->loads = 0;
 }
 /* wdf: the fetches in flight have returned. */
-static void fetches_arrive(struct sgx535_sim *sim)
+static void fetches_arrive(struct sgx_sim *sim)
 {
     for (unsigned k = 0; k < sim->fetches; k++)
         for (unsigned pixel = 0; pixel < 4; pixel++)
@@ -1090,7 +1089,7 @@ static void fetches_arrive(struct sgx535_sim *sim)
     sim->fetches = 0;
 }
 /* wdf: the samples in flight have landed. */
-static void samples_arrive(struct sgx535_sim *sim)
+static void samples_arrive(struct sgx_sim *sim)
 {
     memset(sim->late, 0, sizeof(sim->late));
     const unsigned samples = sim->samples;
@@ -1103,7 +1102,7 @@ static void samples_arrive(struct sgx535_sim *sim)
                       sim->landing[k].value[pixel]);
 }
 
-static void execute(struct sgx535_sim *sim, uint32_t w0, uint32_t w1, int32_t *branch)
+static void execute(struct sgx_sim *sim, uint32_t w0, uint32_t w1, int32_t *branch)
 {
     unsigned op = w1 >> 27, pixel;
     uint32_t staged[4][16];
@@ -1134,17 +1133,17 @@ static void execute(struct sgx535_sim *sim, uint32_t w0, uint32_t w1, int32_t *b
                 float x = readf(sim, pixel, step(b, k)),
                       y = unary ? 0.0f : readf(sim, pixel, step(c, k)), r;
                 if (op == 0 && op2 == 0)
-                    r = sgx535_sim_multiply_add(readf(sim, pixel, step(a, k)), x, y);
+                    r = sgx_sim_multiply_add(readf(sim, pixel, step(a, k)), x, y);
                 else if (op == 0 && op2 == 3)
                     /* x - floor(y) rounded as FMAD rounds a sum: it gives all 564 fractions read on
                      * GMA 500 and GMA 600, not as the only rule; the nearest F32 does not */
-                    r = sgx535_sim_multiply_add(x, 1.0f, -floorf(y));
+                    r = sgx_sim_multiply_add(x, 1.0f, -floorf(y));
                 else if (op == 1)
                     r = op2 == 0   ? 1.0f / x
                         : op2 == 1 ? 1.0f / sqrtf(x)
                         : op2 == 2 ? log2f(x)
                                    : exp2f(x);
-                else if (op == 3 && sgx535_sim_core == 545) {
+                else if (op == 3 && sgx_sim_core == 545) {
                     /* fmaxmin: max(min(a, y), x); fminmax: min(max(a, x), y) */
                     const float z = readf(sim, pixel, step(a, k));
                     r = op2 ? select_min_max(select_min_max(z, x, true), y, false)
@@ -1153,7 +1152,7 @@ static void execute(struct sgx535_sim *sim, uint32_t w0, uint32_t w1, int32_t *b
                     r = select_min_max(x, y, op2 != 0);
                 else
                     r = gradient(sim, pixel, step(b, k), op2 == 1);
-                staged[pixel][k] = op == 3 ? sgx535_sim_bits(r) : arithmetic_bits(r);
+                staged[pixel][k] = op == 3 ? sgx_sim_bits(r) : arithmetic_bits(r);
             }
         }
         for (pixel = 0; pixel < 4; pixel++)
@@ -1287,8 +1286,8 @@ static void execute(struct sgx535_sim *sim, uint32_t w0, uint32_t w1, int32_t *b
                 const uint32_t w[2] = {read(sim, pixel, src1(w0, w1)),
                                        two ? read(sim, pixel, src2(w0, w1)) : 0u};
                 const float in[2] = {
-                    f16 ? f16_float(w[0] >> (8u * lane)) : flush(sgx535_sim_f32(w[0])),
-                    f16 ? f16_float(w[1] >> (8u * lane2)) : flush(sgx535_sim_f32(w[1]))};
+                    f16 ? f16_float(w[0] >> (8u * lane)) : flush(sgx_sim_f32(w[0])),
+                    f16 ? f16_float(w[1] >> (8u * lane2)) : flush(sgx_sim_f32(w[1]))};
                 unsigned n = 0;
                 if (!at || mask == 0 || mask == 7 || mask == 11 || mask == 13 || mask == 14) {
                     error(sim, "pack mask %u not modelled", mask);
@@ -1317,11 +1316,11 @@ static void execute(struct sgx535_sim *sim, uint32_t w0, uint32_t w1, int32_t *b
             if (!predicate(sim, pixel, BITS(w1, 26, 24), false))
                 continue;
             if (sel == 0) {
-                float a = flush(sgx535_sim_f32(x)), b = flush(sgx535_sim_f32(y));
+                float a = flush(sgx_sim_f32(x)), b = flush(sgx_sim_f32(y));
                 r = alu == 0    ? arithmetic_bits(a + b)
                     : alu == 14 ? arithmetic_bits(a - b)
                     : alu == 13 ? arithmetic_bits(a * b + 0.0f) /* a zero product is +0 */
-                                : sgx535_sim_bits(select_min_max(a, b, alu != 9));
+                                : sgx_sim_bits(select_min_max(a, b, alu != 9));
             } else
                 r = alu == 0 ? x & y : alu == 1 ? x | y : x ^ y;
             sim->pixel[pixel].p[BITS(w1, 3, 2)] =
@@ -1436,7 +1435,7 @@ static void execute(struct sgx535_sim *sim, uint32_t w0, uint32_t w1, int32_t *b
             sim->fetch[sim->fetches].active[pixel] = true;
             for (unsigned k = 0; k < 4; k++) {
                 sim->fetch[sim->fetches].value[pixel][k] = sim->memory[at + k];
-                write(sim, pixel, step(d, k), SGX535_SIM_FETCH_MARKER);
+                write(sim, pixel, step(d, k), SGX_SIM_FETCH_MARKER);
             }
         }
         sim->fetches++;
@@ -1467,7 +1466,7 @@ static void execute(struct sgx535_sim *sim, uint32_t w0, uint32_t w1, int32_t *b
             /* The host tests mark texture state words as 0x7e000000 | sampler << 4 |
              * plane << 2 | word, with bit 16 for a gamma read's two result words. */
             word = read(sim, pixel, state);
-            for (unsigned k = 1; k < (sgx535_sim_core == 535 ? 3u : 4u); k++)
+            for (unsigned k = 1; k < (sgx_sim_core == 535 ? 3u : 4u); k++)
                 if (read(sim, pixel, step(state, k)) != (word | k)) {
                     error(sim, "smp state is not one texture's words in order");
                     return;
@@ -1478,7 +1477,7 @@ static void execute(struct sgx535_sim *sim, uint32_t w0, uint32_t w1, int32_t *b
             }
             for (unsigned k = 1; k < 3; k++)
                 not_landing(sim, pixel, step(state, k));
-            if (sgx535_sim_core == 545 && dim == 3 && BITS(w1, 9, 8) && w1 >> 16 & 1u) {
+            if (sgx_sim_core == 545 && dim == 3 && BITS(w1, 9, 8) && w1 >> 16 & 1u) {
                 error(sim, "a LOD beside three coordinates that is in no register");
                 return;
             }
@@ -1489,7 +1488,7 @@ static void execute(struct sgx535_sim *sim, uint32_t w0, uint32_t w1, int32_t *b
             for (unsigned k = 0; k <= (word >> 16 & 1u); k++) {
                 write(sim, pixel,
                       (struct operand){w1 >> 7 & 1 ? K_PA : K_R, BITS(w0, 27, 21) + k, 0},
-                      SGX535_SIM_SAMPLE_MARKER);
+                      SGX_SIM_SAMPLE_MARKER);
                 sim->landing[first + k].reg = (uint8_t)(BITS(w0, 27, 21) + k);
                 sim->landing[first + k].pa = w1 >> 7 & 1;
                 sim->landing[first + k].active[pixel] = true;
@@ -1499,7 +1498,7 @@ static void execute(struct sgx535_sim *sim, uint32_t w0, uint32_t w1, int32_t *b
                     sim->samples = first + k + 1u;
             }
         }
-        for (unsigned k = 0; sgx535_sim_core == 545 && k < 8; k++) {
+        for (unsigned k = 0; sgx_sim_core == 545 && k < 8; k++) {
             const unsigned lodm = BITS(w1, 9, 8);
             const struct operand from = step(k < 4 ? state : src2(w0, w1), k % 4u);
             if (from.kind != K_R || (k >= 4 && lodm != 3 && (k > 4 || !lodm || dim < 3)))
@@ -1532,7 +1531,7 @@ static void execute(struct sgx535_sim *sim, uint32_t w0, uint32_t w1, int32_t *b
                 error(sim, "branch predicate differs between pixels");
                 return;
             }
-            const uint32_t pc = sgx535_sim_core == 535 ? 0xfffu : 0x3ffffu;
+            const uint32_t pc = sgx_sim_core == 535 ? 0xfffu : 0x3ffffu;
             if (op2 == 1 && taken[0])
                 *branch = (int32_t)(w0 & pc) - ((w0 & pc) > pc / 2u ? (int32_t)pc + 1 : 0);
             else if (op2 != 1) {
@@ -1564,7 +1563,7 @@ static void execute(struct sgx535_sim *sim, uint32_t w0, uint32_t w1, int32_t *b
         if (opcat == 3) { /* pcoeff: nothing modelled; atst8: alpha test; depthf: depth */
             unsigned op2 = BITS(w1, 26, 24);
             for (pixel = 0; pixel < 4 && op2; pixel++) {
-                struct sgx535_sim_pixel *px = &sim->pixel[pixel];
+                struct sgx_sim_pixel *px = &sim->pixel[pixel];
                 uint32_t colour = read(sim, pixel, src0(w0, w1, 19));
                 uint32_t state1 = read(sim, pixel, src2(w0, w1));
                 if (!predicate(sim, pixel, BITS(w1, 10, 9), true)) {
@@ -1572,7 +1571,7 @@ static void execute(struct sgx535_sim *sim, uint32_t w0, uint32_t w1, int32_t *b
                     continue;
                 }
                 if (op2 == 3) {
-                    px->depth = sgx535_sim_f32(colour);
+                    px->depth = sgx_sim_f32(colour);
                     continue;
                 }
                 {
@@ -1610,7 +1609,7 @@ static void execute(struct sgx535_sim *sim, uint32_t w0, uint32_t w1, int32_t *b
     }
 }
 
-bool sgx535_sim_run(struct sgx535_sim *sim, const uint32_t *words, uint32_t count)
+bool sgx_sim_run(struct sgx_sim *sim, const uint32_t *words, uint32_t count)
 {
     uint32_t pc = 0;
     unsigned limit = sim->max_steps ? sim->max_steps : 100000u;
@@ -1628,7 +1627,7 @@ bool sgx535_sim_run(struct sgx535_sim *sim, const uint32_t *words, uint32_t coun
             error(sim, "more than %u steps", limit);
             return false;
         }
-        if (!sgx535_sim_text(w0, w1, text, sizeof(text))) {
+        if (!sgx_sim_text(w0, w1, text, sizeof(text))) {
             error(sim, "word %u (%08x %08x) not decoded", pc, w0, w1);
             return false;
         }
@@ -1667,8 +1666,8 @@ bool sgx535_sim_run(struct sgx535_sim *sim, const uint32_t *words, uint32_t coun
     return false;
 }
 
-bool sgx535_sim_run_phases(struct sgx535_sim *sim, const uint32_t *words, uint32_t count,
-                           uint32_t temps, unsigned *phases)
+bool sgx_sim_run_phases(struct sgx_sim *sim, const uint32_t *words, uint32_t count, uint32_t temps,
+                        unsigned *phases)
 {
     uint32_t at = 0;
     unsigned n = 0, steps = 0;
@@ -1684,8 +1683,7 @@ bool sgx535_sim_run_phases(struct sgx535_sim *sim, const uint32_t *words, uint32
     }
     for (;;) {
         char text[160] = "";
-        if (n == 3 || at >= count ||
-            !sgx535_sim_text(words[2 * at], words[2 * at + 1], text, 160) ||
+        if (n == 3 || at >= count || !sgx_sim_text(words[2 * at], words[2 * at + 1], text, 160) ||
             strncmp(text, "phase", 5)) {
             sim->error[0] = 0;
             error(sim, "no phase opens at %u", at);
@@ -1693,11 +1691,11 @@ bool sgx535_sim_run_phases(struct sgx535_sim *sim, const uint32_t *words, uint32
         }
         for (unsigned p = 0; p < 4 && n; p++) {
             for (unsigned r = 0; r < 128; r++)
-                sim->pixel[p].r[r] = SGX535_SIM_SAMPLE_MARKER;
+                sim->pixel[p].r[r] = SGX_SIM_SAMPLE_MARKER;
             memset(sim->pixel[p].p, 0, sizeof(sim->pixel[p].p));
         }
         for (uint32_t i = at; i < count; i++) {
-            const char *r = sgx535_sim_text(words[2 * i], words[2 * i + 1], text, 160) ? text : "";
+            const char *r = sgx_sim_text(words[2 * i], words[2 * i + 1], text, 160) ? text : "";
             const char *pa = r;
             bool wrong = n && strstr(r, "br ");
             if (i > at && !strncmp(text, "phase", 5))
@@ -1712,7 +1710,7 @@ bool sgx535_sim_run_phases(struct sgx535_sim *sim, const uint32_t *words, uint32
                 return false;
             }
         }
-        const bool run = sgx535_sim_run(sim, words + 2 * at, count - at);
+        const bool run = sgx_sim_run(sim, words + 2 * at, count - at);
         sim->steps = steps += sim->steps;
         if (!run)
             return false;

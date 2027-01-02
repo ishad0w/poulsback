@@ -30,13 +30,13 @@ void poulsback_context_swapped_depth(struct pipe_context *p, bool keep, bool dro
     s->drop = drop;
 }
 enum { DEPTH_PLANE, STENCIL_PLANE };
-static bool empty(const struct sgx535_rect *r)
+static bool empty(const struct sgx_rect *r)
 {
     return r->x1 <= r->x0 || r->y1 <= r->y0;
 }
 /* What this frame has cleared: of depth, and of stencil. */
-static struct sgx535_rect *cleared(const struct poulsback_context *c,
-                                   struct poulsback_depth_history *history)
+static struct sgx_rect *cleared(const struct poulsback_context *c,
+                                struct poulsback_depth_history *history)
 {
     if (history->frame != c->swap_depth.frame) {
         memset(history->cleared, 0, sizeof(history->cleared));
@@ -47,7 +47,7 @@ static struct sgx535_rect *cleared(const struct poulsback_context *c,
 /* A use of PLANE in R needs what an earlier frame left there, unless this one has cleared all of
  * R or the program's tests are known to come out the same against anything. */
 static void use(const struct poulsback_context *c, struct poulsback_depth_history *history,
-                unsigned plane, const struct sgx535_rect *r)
+                unsigned plane, const struct sgx_rect *r)
 {
     if (empty(r))
         return;
@@ -56,7 +56,7 @@ static void use(const struct poulsback_context *c, struct poulsback_depth_histor
 }
 /* One rectangle is known: R joins it where both together are one, too. Of two apart from each other
  * the first stays, since a box round both would hold pixels that nobody cleared. */
-static void add(struct sgx535_rect *to, const struct sgx535_rect *r)
+static void add(struct sgx_rect *to, const struct sgx_rect *r)
 {
     const bool column = r->x0 == to->x0 && r->x1 == to->x1 && r->y0 <= to->y1 && r->y1 >= to->y0;
     const bool row = r->y0 == to->y0 && r->y1 == to->y1 && r->x0 <= to->x1 && r->x1 >= to->x0;
@@ -77,7 +77,7 @@ void poulsback_context_swap_depth_used(struct poulsback_context *c)
         return;
     struct poulsback_depth_history *history =
         poulsback_resource_depth_history(c->scene_depth_target);
-    const struct sgx535_rect all = poulsback_scissor_rect(NULL, c->fb.width, c->fb.height);
+    const struct sgx_rect all = poulsback_scissor_rect(NULL, c->fb.width, c->fb.height);
     if (poulsback_ws_render_zs_taken(c->render))
         use(c, history, DEPTH_PLANE, c->swap_depth.partial && c->mask_cut ? &c->mask : &all);
     if (c->swap_depth.stencil_used)
@@ -87,7 +87,7 @@ void poulsback_context_swap_depth_used(struct poulsback_context *c)
 /* A draw that tests or writes stencil in a frame that left a plane PARTIAL. */
 void poulsback_context_swap_depth_stencil(struct poulsback_context *c)
 {
-    struct sgx535_rect r;
+    struct sgx_rect r;
     poulsback_context_draw_mask(c, &r);
     if (c->scene_depth_target)
         use(c, poulsback_resource_depth_history(c->scene_depth_target), STENCIL_PLANE, &r);
@@ -98,8 +98,8 @@ void poulsback_context_swap_depth_cleared(struct poulsback_context *c,
                                           const struct pipe_scissor_state *s, unsigned buffers,
                                           uint8_t stencil_mask)
 {
-    const struct sgx535_rect all = poulsback_scissor_rect(NULL, c->fb.width, c->fb.height),
-                             r = poulsback_scissor_rect(s, c->fb.width, c->fb.height);
+    const struct sgx_rect all = poulsback_scissor_rect(NULL, c->fb.width, c->fb.height),
+                          r = poulsback_scissor_rect(s, c->fb.width, c->fb.height);
     if (!c->scene_depth_target || poulsback_surface_mixed(&c->fb))
         return;
     /* the clear's own use of depth or stencil */
@@ -108,7 +108,7 @@ void poulsback_context_swap_depth_cleared(struct poulsback_context *c,
         return;
     struct poulsback_depth_history *history =
         poulsback_resource_depth_history(c->scene_depth_target);
-    struct sgx535_rect *planes = cleared(c, history);
+    struct sgx_rect *planes = cleared(c, history);
     if (buffers & PIPE_CLEAR_DEPTH)
         add(&planes[DEPTH_PLANE], &r);
     if ((buffers & PIPE_CLEAR_STENCIL) && poulsback_context_stencil_target(c)) {
@@ -154,7 +154,7 @@ bool poulsback_context_swap_depth_unneeded(struct poulsback_context *c, bool win
         s->depth_frames = s->stencil_frames = 0;
     s->drawable = drawable;
     s->last = now;
-    const struct sgx535_rect *planes = cleared(c, history);
+    const struct sgx_rect *planes = cleared(c, history);
     /* a frame without depth neither counts nor ends the count, and stores what it has */
     if (empty(&planes[DEPTH_PLANE]))
         return false;

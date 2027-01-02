@@ -6,26 +6,26 @@
  * encoder, prints each instruction as text and runs programs on one 2×2
  * quad. A model, not the hardware: transcendentals are the host's, FMAD's rounding
  * is the USSE's, any other F32 is a C float, no pipeline timing. */
-#ifndef POULSBACK_SGX535_USE_SIM_H
-#define POULSBACK_SGX535_USE_SIM_H
+#ifndef POULSBACK_SGX_USE_SIM_H
+#define POULSBACK_SGX_USE_SIM_H
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
 /* One texel lookup: sampler, plane and coordinates in, the dword the
  * texture unit returns out (B8G8R8A8 for most formats). */
-typedef uint32_t (*sgx535_sim_sample)(void *data, unsigned sampler, unsigned plane,
-                                      const float coord[3], unsigned dim);
+typedef uint32_t (*sgx_sim_sample)(void *data, unsigned sampler, unsigned plane,
+                                   const float coord[3], unsigned dim);
 
-struct sgx535_sim_pixel {
+struct sgx_sim_pixel {
     uint32_t r[128], o[128], pa[128]; /* bit patterns */
     bool p[4];
     uint32_t g16;   /* bit 0: back face */
     bool discarded; /* atst8's verdict */
     float depth;    /* depthf's input */
 };
-struct sgx535_sim {
-    struct sgx535_sim_pixel pixel[4]; /* (0,0) (1,0) (0,1) (1,1), y down */
+struct sgx_sim {
+    struct sgx_sim_pixel pixel[4]; /* (0,0) (1,0) (0,1) (1,1), y down */
     uint32_t sa[128];
     /* What ldad reads: dwords from GPU address memory_base. */
     const uint32_t *memory;
@@ -44,7 +44,7 @@ struct sgx535_sim {
      * family but the flow controls) does not run there; one without it does. Zero: all valid. */
     bool invalid[4];
     bool skip; /* the running instruction carries .skipinv (internal) */
-    sgx535_sim_sample sample;
+    sgx_sim_sample sample;
     void *sample_data;
     /* The smp being sampled, for the callback: its pixel (0-3), mode (0 none, 1 bias, 2
      * replace, 3 gradients) and, for a mode other than 0, the LOD register as F32. */
@@ -91,9 +91,9 @@ struct sgx535_sim {
 
 /* The core whose words the model reads: 535, unless a test sets 545. The two differ in the float
  * classes, a sample's DRC and unused source, a store's cache bit and the width of a branch. */
-extern unsigned sgx535_sim_core;
+extern unsigned sgx_sim_core;
 /* The text of one instruction; false for words the model does not know. */
-bool sgx535_sim_text(uint32_t w0, uint32_t w1, char *text, size_t size);
+bool sgx_sim_text(uint32_t w0, uint32_t w1, char *text, size_t size);
 /* Runs to the instruction with END; false and sim->error on a word the model
  * does not know, a branch whose predicate differs between pixels, or
  * max_steps. Registers are 32-bit; F32 values are bit patterns in floats.
@@ -107,22 +107,22 @@ bool sgx535_sim_text(uint32_t w0, uint32_t w1, char *text, size_t size);
  * sample's result words hold SAMPLE_MARKER until the wdf. DRC numbers are not modelled: every
  * read counts toward the eight whatever its DRC, local loads are counted apart, and a wdf of
  * any DRC lands all reads (the emitters use DRC 0 only). */
-#define SGX535_SIM_LOCAL_LOAD_MARKER UINT32_C(0x7fc0dead)
-#define SGX535_SIM_FETCH_MARKER UINT32_C(0x7fc0fe7c)
-#define SGX535_SIM_SAMPLE_MARKER UINT32_C(0x7fc0beef)
-bool sgx535_sim_run(struct sgx535_sim *, const uint32_t *words, uint32_t instruction_count);
+#define SGX_SIM_LOCAL_LOAD_MARKER UINT32_C(0x7fc0dead)
+#define SGX_SIM_FETCH_MARKER UINT32_C(0x7fc0fe7c)
+#define SGX_SIM_SAMPLE_MARKER UINT32_C(0x7fc0beef)
+bool sgx_sim_run(struct sgx_sim *, const uint32_t *words, uint32_t instruction_count);
 /* The whole program: on 545 the chain of phases from instruction 0, each opened by a PHASE. No
  * temporary or predicate goes from one to the next, and none has more than its PHASE says; the
  * first one has TEMPS. No phase behind the first has a branch, none reads past pa95, and the second
  * waits for the vertices' culling or the visibility test. *PHASES (or NULL) counts them. The first PHASE alone may name a place in the
  * program, and no BA does: whoever places the program changes that one word. */
-bool sgx535_sim_run_phases(struct sgx535_sim *, const uint32_t *words, uint32_t instruction_count,
-                           uint32_t temps, unsigned *phases);
+bool sgx_sim_run_phases(struct sgx_sim *, const uint32_t *words, uint32_t instruction_count,
+                        uint32_t temps, unsigned *phases);
 /* An SA word as F32. */
-float sgx535_sim_f32(uint32_t bits);
-uint32_t sgx535_sim_bits(float value);
+float sgx_sim_f32(uint32_t bits);
+uint32_t sgx_sim_bits(float value);
 /* FMAD: the product rounded before the sum, each by the USSE's rule (sgx_f32.h) where the
  * operands are zeros or normal numbers; an infinity's or a NaN's result is the host's. A denormal
  * is a zero. */
-float sgx535_sim_multiply_add(float a, float b, float c);
+float sgx_sim_multiply_add(float a, float b, float c);
 #endif

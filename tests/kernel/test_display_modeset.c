@@ -60,9 +60,9 @@ typedef unsigned long long u64; /* int-ll64.h, as the kernel on both arches */
 
 typedef int32_t s32;
 typedef long long s64;
-typedef s64 ktime_t;    /* ktime.h */
-typedef u32 sgx535_u32; /* poulsback_types.h */
-typedef u64 sgx535_u64;
+typedef s64 ktime_t;       /* ktime.h */
+typedef u32 poulsback_u32; /* poulsback_types.h */
+typedef u64 poulsback_u64;
 typedef unsigned long long __u64;
 typedef u32 __u32;
 typedef s32 __s32;
@@ -953,7 +953,7 @@ static void gtt_word(u32 index, u32 value, bool read)
         gtt_run.read = read;
     }
 }
-/* Every GTT word inside a source gate (sgx535_epoch_store_begin). */
+/* Every GTT word inside a source gate (poulsback_epoch_store_begin). */
 static unsigned int store_gate_open;
 static void gtt_write(u32 index, u32 value)
 {
@@ -1815,9 +1815,9 @@ static ktime_t ktime_get(void)
 /* The display debug category is off, so no timing record is taken, except where
  * the debugfs scenario turns it on. */
 static bool debug_display;
-static bool sgx535_debug_on(u32 categories)
+static bool poulsback_debug_on(u32 categories)
 {
-    return debug_display && (categories & SGX535_DEBUG_DISPLAY);
+    return debug_display && (categories & POULSBACK_DEBUG_DISPLAY);
 }
 static void *memchr_inv(const void *start, int c, size_t bytes)
 {
@@ -1863,14 +1863,15 @@ static void mutex_unlock(struct mutex *lock)
 
 /* The SGX source is bound with its first epoch and nothing lost. */
 #define MODEL_EPOCH 1
-void sgx535_epoch_snapshot(struct sgx535_epoch_snapshot *out)
+void poulsback_epoch_snapshot(struct poulsback_epoch_snapshot *out)
 {
-    *out = (struct sgx535_epoch_snapshot){.epoch = MODEL_EPOCH, .bound = true};
+    *out = (struct poulsback_epoch_snapshot){.epoch = MODEL_EPOCH, .bound = true};
 }
 /* A store group's gate: the groups admitted before a loss commits (-1: no
  * loss); a typed store needs the model's epoch. */
 static int store_groups_left = -1;
-bool sgx535_epoch_store_begin(struct drm_device *dev, u64 want, u32 tolerated, unsigned long *flags)
+bool poulsback_epoch_store_begin(struct drm_device *dev, u64 want, u32 tolerated,
+                                 unsigned long *flags)
 {
     (void)dev, (void)tolerated;
     *flags = 0;
@@ -1881,7 +1882,7 @@ bool sgx535_epoch_store_begin(struct drm_device *dev, u64 want, u32 tolerated, u
     store_gate_open++;
     return true;
 }
-void sgx535_epoch_store_end(unsigned long flags)
+void poulsback_epoch_store_end(unsigned long flags)
 {
     (void)flags;
     if (!store_gate_open--)
@@ -1889,7 +1890,7 @@ void sgx535_epoch_store_end(unsigned long flags)
 }
 static int admission_refused;   /* the next admission's answer (0: admitted) */
 static unsigned int admissions; /* every admission granted */
-int sgx535_epoch_external_begin(struct drm_device *dev)
+int poulsback_epoch_external_begin(struct drm_device *dev)
 {
     int ret = admission_refused;
     admissions += !ret;
@@ -1898,7 +1899,7 @@ int sgx535_epoch_external_begin(struct drm_device *dev)
         admitted++;
     return ret;
 }
-int sgx535_epoch_external_end(struct drm_device *dev)
+int poulsback_epoch_external_end(struct drm_device *dev)
 {
     if (admitted-- <= 0)
         fail("an admission ended twice");

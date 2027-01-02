@@ -9,25 +9,24 @@
 #include <errno.h>
 #include <string.h>
 
-bool poulsback_video_program(enum sgx_use_core core, const struct sgx535_render_key *key,
-                             const struct sgx535_fs_epilogue_key *epilogue,
-                             struct sgx535_fs_variant *out)
+bool poulsback_video_program(enum sgx_use_core core, const struct sgx_render_key *key,
+                             const struct sgx_fs_epilogue_key *epilogue, struct sgx_fs_variant *out)
 {
-    struct sgx535_render_ir ir;
-    return sgx535_render_ir(key, &ir) == SGX535_FS_OK &&
+    struct sgx_render_ir ir;
+    return sgx_render_ir(key, &ir) == SGX_FS_OK &&
            poulsback_video_program_ir(core, &ir, epilogue, out);
 }
 
-bool poulsback_video_program_ir(enum sgx_use_core core, const struct sgx535_render_ir *ir,
-                                const struct sgx535_fs_epilogue_key *epilogue,
-                                struct sgx535_fs_variant *out)
+bool poulsback_video_program_ir(enum sgx_use_core core, const struct sgx_render_ir *ir,
+                                const struct sgx_fs_epilogue_key *epilogue,
+                                struct sgx_fs_variant *out)
 {
-    struct sgx535_fs_program body;
-    struct sgx535_fs_key key = ir->key;
+    struct sgx_fs_program body;
+    struct sgx_fs_key key = ir->key;
     key.core = core;
-    return sgx535_fs_compile(ir->instruction, ir->count, &key, &body) == SGX535_FS_OK &&
-           sgx535_fs_link(&body, epilogue, out) == SGX535_FS_OK &&
-           out->constant_count <= SGX535_FS_MAX_CONSTANTS && !out->phase2 && !out->no_color;
+    return sgx_fs_compile(ir->instruction, ir->count, &key, &body) == SGX_FS_OK &&
+           sgx_fs_link(&body, epilogue, out) == SGX_FS_OK &&
+           out->constant_count <= SGX_FS_MAX_CONSTANTS && !out->phase2 && !out->no_color;
 }
 
 void poulsback_video_shape(uint32_t width, uint32_t height, struct poulsback_frame_shape *s)
@@ -36,14 +35,13 @@ void poulsback_video_shape(uint32_t width, uint32_t height, struct poulsback_fra
         .width = width, .height = height, .no_depth = true, .colour = {0, 0, 0, 0x3f800000}};
 }
 
-bool poulsback_video_fragment(const struct sgx535_fs_variant *v, uint64_t id, uint32_t generation,
+bool poulsback_video_fragment(const struct sgx_fs_variant *v, uint64_t id, uint32_t generation,
                               const struct poulsback_video_sources *src, uint32_t *constants,
                               struct poulsback_frame_fragment *f)
 {
-    struct sgx535_isp_words isp;
-    const struct sgx535_isp_state state = {
-        .front_ccw = 1, .colormask = 15, .pass_type = v->pass_type};
-    (void)sgx535_isp_words(v->core, &state, &isp);
+    struct sgx_isp_words isp;
+    const struct sgx_isp_state state = {.front_ccw = 1, .colormask = 15, .pass_type = v->pass_type};
+    (void)sgx_isp_words(v->core, &state, &isp);
     poulsback_frame_fragment_init(v, id, constants, f);
     f->isp_groups = isp.has_ispc ? 7 : 3;
     f->isp[0] = isp.ispa, f->isp[1] = isp.ispb, f->isp[2] = isp.ispc;
@@ -53,7 +51,7 @@ bool poulsback_video_fragment(const struct sgx535_fs_variant *v, uint64_t id, ui
     for (uint32_t i = 0; i < src->bo_count; i++)
         f->texture_bo[f->texture_bo_count++] = src->bos[i];
     for (uint32_t i = 0; i < v->iteration_count; i++) {
-        const struct sgx535_fs_iteration *it = &v->iteration[i];
+        const struct sgx_fs_iteration *it = &v->iteration[i];
         f->iteration[i] = sgx_frame_core_of(v->core)->iterate(it, false);
         if (it->texture) {
             if (it->sampler >= src->samplers)
@@ -62,12 +60,12 @@ bool poulsback_video_fragment(const struct sgx535_fs_variant *v, uint64_t id, ui
             f->texture[i] = src->words[it->sampler];
         }
     }
-    memset(constants, 0, SGX535_FS_MAX_CONSTANTS * sizeof(*constants));
+    memset(constants, 0, SGX_FS_MAX_CONSTANTS * sizeof(*constants));
     for (uint32_t i = 1; i < v->constant_count; i++) {
-        const struct sgx535_fs_constant *c = &v->constant[i];
-        if (c->kind == SGX535_FS_CONSTANT_LITERAL) {
+        const struct sgx_fs_constant *c = &v->constant[i];
+        if (c->kind == SGX_FS_CONSTANT_LITERAL) {
             constants[i] = c->value;
-        } else if (c->kind == SGX535_FS_CONSTANT_TEXTURE) {
+        } else if (c->kind == SGX_FS_CONSTANT_TEXTURE) {
             if (c->value >> 4 >= src->samplers)
                 return false;
             constants[i] = src->words[c->value >> 4].word[c->value & 3u];

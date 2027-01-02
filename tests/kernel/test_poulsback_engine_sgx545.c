@@ -173,13 +173,13 @@ static bool works(struct poulsback_engine *e, struct file_parts *f)
 
 /* Puts every register that a client sets in PHASE, through the core's table, in front of the job's
  * program LIST, as SUBMIT does: how many. */
-static u32 client_registers(enum poulsback_reg_phase phase, struct sgx535_engine121_action *list,
+static u32 client_registers(enum poulsback_reg_phase phase, struct sgx_engine_action *list,
                             u32 count)
 {
     static const u32 values[] = {0,          0x80,  0xa2, 0x100000, 0x358637bd, 0xf0000,
                                  0x01400000, 0x300, 1,    4}; /* one of them is right */
     const struct poulsback_reg_table *table = &engine->gpu->registers[phase];
-    struct sgx535_engine121_action own[POULSBACK_REG_RASTER_SLOTS];
+    struct sgx_engine_action own[POULSBACK_REG_RASTER_SLOTS];
     u32 seen = 0, n = 0, offset, value, i;
 
     for (offset = 0; offset < 0x1000; offset += 4)
@@ -190,7 +190,7 @@ static u32 client_registers(enum poulsback_reg_phase phase, struct sgx535_engine
 
             if (poulsback_reg_resolve(table, &r, &seen, &value))
                 continue;
-            own[n++] = (struct sgx535_engine121_action){SGX535_ENGINE121_WRITE, offset, value, 0};
+            own[n++] = (struct sgx_engine_action){SGX_ENGINE_WRITE, offset, value, 0};
             break;
         }
     CHECK(poulsback_reg_complete(table, seen));
@@ -200,7 +200,7 @@ static u32 client_registers(enum poulsback_reg_phase phase, struct sgx535_engine
 }
 
 /* Those COUNT writes stand in the log from FROM on, before the START, and no program changes them. */
-static void client_wrote(unsigned from, const struct sgx535_engine121_action *own, u32 count,
+static void client_wrote(unsigned from, const struct sgx_engine_action *own, u32 count,
                          u32 start_offset)
 {
     const int kick = find_write((int)from, start_offset, 1);
@@ -288,7 +288,7 @@ static void test_core_jobs(void)
     /* and one that names the order of its tiles, which the kernel's own word keeps */
     a = job_ro(&g);
     a->raster[a->raster_client++] =
-        (struct sgx535_engine121_action){SGX535_ENGINE121_WRITE, REG_ISP_RENDER, 0x33, 0};
+        (struct sgx_engine_action){SGX_ENGINE_WRITE, REG_ISP_RENDER, 0x33, 0};
     from = mmio_n;
     CHECK(engine_sched_run(&e->sched) == 1 && !engine_run_work(NULL));
     CHECK(e->raster_job == a && find_write((int)from, REG_ISP_RENDER, 0x33) >= 0 &&
@@ -505,12 +505,10 @@ static void test_core_loss(enum loss loss)
 #define PART_CONTINUATION 0x08045670U
 static struct poulsback_job *job_parts(struct file_parts *f, bool depth)
 {
-    const struct sgx535_engine121_action client[] = {
-        {SGX535_ENGINE121_WRITE, 0x480, depth ? 0x138U : 0, 0},
-        {SGX535_ENGINE121_WRITE, 0x484, 0x1000000U, 0},
-        {SGX535_ENGINE121_WRITE, 0x488, 0x2000000U, 0},
-        {SGX535_ENGINE121_WRITE, 0x414, 0x000f0000U, 0},
-        {SGX535_ENGINE121_WRITE, 0x4c4, PART_BACKGROUND, 0},
+    const struct sgx_engine_action client[] = {
+        {SGX_ENGINE_WRITE, 0x480, depth ? 0x138U : 0, 0}, {SGX_ENGINE_WRITE, 0x484, 0x1000000U, 0},
+        {SGX_ENGINE_WRITE, 0x488, 0x2000000U, 0},         {SGX_ENGINE_WRITE, 0x414, 0x000f0000U, 0},
+        {SGX_ENGINE_WRITE, 0x4c4, PART_BACKGROUND, 0},
     };
     struct poulsback_job *job = job3d(f, 1);
 
@@ -519,7 +517,7 @@ static struct poulsback_job *job_parts(struct file_parts *f, bool depth)
     memcpy(job->raster, client, sizeof(client));
     job->raster_client = ARRAY_SIZE(client);
     job->raster_count += ARRAY_SIZE(client);
-    job->planes = depth ? SGX535_SPM_DEPTH : 0;
+    job->planes = depth ? SGX_SPM_DEPTH : 0;
     job->continuation = PART_CONTINUATION;
     job->splits = true;
     job->state_table = poulsback_scene_state_table(job->scene);

@@ -26,20 +26,20 @@ static unsigned checks, failures;
 #define FRAME (WIDTH * 823u)
 #define THRESHOLD (799u * WIDTH)
 
-static sgx535_u32 count_at(sgx535_u64 t)
+static poulsback_u32 count_at(poulsback_u64 t)
 {
-    return poulsback_display_vblank_count((sgx535_u32)(t / FRAME) & 0xffffff,
-                                          (sgx535_u32)(t % FRAME), HTOTAL, VBLANK, 0);
+    return poulsback_display_vblank_count((poulsback_u32)(t / FRAME) & 0xffffff,
+                                          (poulsback_u32)(t % FRAME), HTOTAL, VBLANK, 0);
 }
 
 /* Index of the vblank at which an interrupt delivers a flip stored at ts whose
  * count was read at tr; the interrupt of vblank k runs latency clocks after
  * the vblank start at k * FRAME + latch. */
-static sgx535_u64 delivered(sgx535_u64 tr, sgx535_u32 latch, sgx535_u32 latency)
+static poulsback_u64 delivered(poulsback_u64 tr, poulsback_u32 latch, poulsback_u32 latency)
 {
-    sgx535_u32 target = (count_at(tr) + 1) & 0xffffff;
-    for (sgx535_u64 k = tr / FRAME - 1;; k++) {
-        sgx535_u64 ti = k * FRAME + latch + latency;
+    poulsback_u32 target = (count_at(tr) + 1) & 0xffffff;
+    for (poulsback_u64 k = tr / FRAME - 1;; k++) {
+        poulsback_u64 ti = k * FRAME + latch + latency;
         if (ti > tr && ((count_at(ti) - target) & 0xffffff) < 0x800000)
             return k;
     }
@@ -56,10 +56,10 @@ static sgx535_u64 delivered(sgx535_u64 tr, sgx535_u32 latch, sgx535_u32 latency)
 #define B_FRAME 3343400u
 #define B_PARK (767u * B_WIDTH + 1047u)
 #define B_LATENCY 10400u
-static sgx535_u32 parked_count(sgx535_u64 t, sgx535_u32 past)
+static poulsback_u32 parked_count(poulsback_u64 t, poulsback_u32 past)
 {
-    sgx535_u32 vblank = (sgx535_u32)(t / B_FRAME), clock = (sgx535_u32)(t % B_FRAME);
-    sgx535_u32 pixel = B_PARK + 1 + clock, total = B_WIDTH * B_LINES;
+    poulsback_u32 vblank = (poulsback_u32)(t / B_FRAME), clock = (poulsback_u32)(t % B_FRAME);
+    poulsback_u32 pixel = B_PARK + 1 + clock, total = B_WIDTH * B_LINES;
 
     if (pixel < total) /* the frame before's lines of vblank */
         return poulsback_display_vblank_count(vblank, pixel, B_HTOTAL, B_VBLANK, past);
@@ -67,20 +67,20 @@ static sgx535_u32 parked_count(sgx535_u64 t, sgx535_u32 past)
     return poulsback_display_vblank_count(vblank + 1, pixel, B_HTOTAL, B_VBLANK, past);
 }
 /* A flip stored T clocks after vblank 5: the first interrupt whose count has reached the target. */
-static sgx535_u64 parked_delivery(sgx535_u64 t, sgx535_u32 past)
+static poulsback_u64 parked_delivery(poulsback_u64 t, poulsback_u32 past)
 {
-    sgx535_u32 target = parked_count(5ull * B_FRAME + t, past) + 1;
+    poulsback_u32 target = parked_count(5ull * B_FRAME + t, past) + 1;
 
-    for (sgx535_u64 k = 5;; k++)
+    for (poulsback_u64 k = 5;; k++)
         if ((k * B_FRAME + B_LATENCY > 5ull * B_FRAME + t) &&
             parked_count(k * B_FRAME + B_LATENCY, past) >= target)
             return k;
 }
 static void parked(void)
 {
-    sgx535_u32 past = (B_HSYNC & 0x1fff) + 1, late = 0;
+    poulsback_u32 past = (B_HSYNC & 0x1fff) + 1, late = 0;
 
-    for (sgx535_u32 t = 0; t < B_FRAME; t += 97) {
+    for (poulsback_u32 t = 0; t < B_FRAME; t += 97) {
         CHECK(parked_delivery(t, past) == 6);
         late += parked_delivery(t, 0) != 6;
     }
@@ -90,10 +90,10 @@ static void parked(void)
 
 int main(void)
 {
-    static const sgx535_u32 latches[] = {THRESHOLD, 799u * WIDTH + 1328u, 800u * WIDTH};
-    static const sgx535_u32 latencies[] = {0, 2318, 30000, 500000};
-    static const sgx535_u32 delays[] = {0, 60, 2500};
-    static const sgx535_u64 starts[] = {5, 0xfffffe};
+    static const poulsback_u32 latches[] = {THRESHOLD, 799u * WIDTH + 1328u, 800u * WIDTH};
+    static const poulsback_u32 latencies[] = {0, 2318, 30000, 500000};
+    static const poulsback_u32 delays[] = {0, 60, 2500};
+    static const poulsback_u64 starts[] = {5, 0xfffffe};
     unsigned exact = 0, late = 0;
 
     CHECK(poulsback_display_vblank_count(10, 0, HTOTAL, VBLANK, 0) == 10);
@@ -108,11 +108,11 @@ int main(void)
         for (unsigned l = 0; l < sizeof(latches) / sizeof(latches[0]); l++)
             for (unsigned i = 0; i < sizeof(latencies) / sizeof(latencies[0]); i++)
                 for (unsigned d = 0; d < sizeof(delays) / sizeof(delays[0]); d++)
-                    for (sgx535_u64 p = 0; p < 2 * FRAME; p += 97) {
-                        sgx535_u64 ts = starts[s] * FRAME + p, tr = ts + delays[d];
+                    for (poulsback_u64 p = 0; p < 2 * FRAME; p += 97) {
+                        poulsback_u64 ts = starts[s] * FRAME + p, tr = ts + delays[d];
                         /* The store latches at the first vblank start after it. */
-                        sgx535_u64 k_latch = ts / FRAME + (ts % FRAME >= latches[l]);
-                        sgx535_u64 k = delivered(tr, latches[l], latencies[i]);
+                        poulsback_u64 k_latch = ts / FRAME + (ts % FRAME >= latches[l]);
+                        poulsback_u64 k = delivered(tr, latches[l], latencies[i]);
                         CHECK(k >= k_latch);
                         CHECK(k <= k_latch + 1);
                         if (k == k_latch)

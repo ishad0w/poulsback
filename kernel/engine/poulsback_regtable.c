@@ -38,7 +38,7 @@ enum rule {
 #define ONLY(offset, value) {(offset), EXACT, (value)}
 
 struct poulsback_reg_entry {
-	sgx535_u32 offset, rule, limit;
+	poulsback_u32 offset, rule, limit;
 };
 
 #define TABLE(entries, depth) {entries, sizeof(entries) / sizeof((entries)[0]), depth}
@@ -176,11 +176,11 @@ static int value_allowed(const struct poulsback_reg_entry *e, const struct pouls
 
 enum poulsback_reg_status poulsback_reg_resolve(const struct poulsback_reg_table *table,
 						const struct poulsback_reg_request *r,
-						sgx535_u32 *seen, sgx535_u32 *value)
+						poulsback_u32 *seen, poulsback_u32 *value)
 {
 	const struct poulsback_reg_entry *e = table->entries;
-	sgx535_u64 start, end;
-	sgx535_u32 slot = 0;
+	poulsback_u64 start, end;
+	poulsback_u32 slot = 0;
 	while (slot < table->slots && e->offset != r->offset) {
 		slot++;
 		e++;
@@ -207,7 +207,7 @@ enum poulsback_reg_status poulsback_reg_resolve(const struct poulsback_reg_table
 			return POULSBACK_REG_NEEDS_BO;
 		if (r->value || r->va >> 32 || (r->va & (e->limit - 1)))
 			return POULSBACK_REG_BAD_ADDRESS;
-		*value = (sgx535_u32)r->va;
+		*value = (poulsback_u32)r->va;
 		break;
 	case VA_LOW28:
 	case PLANE:
@@ -221,7 +221,7 @@ enum poulsback_reg_status poulsback_reg_resolve(const struct poulsback_reg_table
 		if ((r->value & ~(e->rule == VA_HIGH ? 0 : e->limit)) || r->va >> 32 ||
 		    (e->rule == PLANE && (r->value != e->limit || r->va & 15)))
 			return POULSBACK_REG_BAD_ADDRESS;
-		*value = ((sgx535_u32)r->va & (e->rule == VA_HIGH ? e->limit : 0x0fffffffU)) |
+		*value = ((poulsback_u32)r->va & (e->rule == VA_HIGH ? e->limit : 0x0fffffffU)) |
 			 r->value;
 		break;
 	default: /* BGOBJ, BGOBJ_SETS */
@@ -237,16 +237,16 @@ enum poulsback_reg_status poulsback_reg_resolve(const struct poulsback_reg_table
 		if (poulsback_vm_class_range(POULSBACK_VM_PARAMETER, &start, &end) ||
 		    r->va < start || r->va >= end || (r->va & 15))
 			return POULSBACK_REG_BAD_ADDRESS;
-		*value = r->value | (sgx535_u32)((r->va - POULSBACK_VM_3D_REQ_BASE) >> 4);
+		*value = r->value | (poulsback_u32)((r->va - POULSBACK_VM_3D_REQ_BASE) >> 4);
 		break;
 	}
 	*seen |= 1U << slot;
 	return POULSBACK_REG_OK;
 }
 
-sgx535_u32 poulsback_reg_complete(const struct poulsback_reg_table *table, sgx535_u32 seen)
+poulsback_u32 poulsback_reg_complete(const struct poulsback_reg_table *table, poulsback_u32 seen)
 {
-	sgx535_u32 slot, left = ~seen & (~0U >> (32U - table->slots));
+	poulsback_u32 slot, left = ~seen & (~0U >> (32U - table->slots));
 	for (slot = 0; left; slot++, left >>= 1)
 		if ((left & 1U) && table->entries[slot].rule != ORDER)
 			return 0;
@@ -254,25 +254,27 @@ sgx535_u32 poulsback_reg_complete(const struct poulsback_reg_table *table, sgx53
 }
 
 /* The rows' length in pixels. */
-static sgx535_u32 zls_pitch(const struct poulsback_reg_depth_word *depth, sgx535_u32 zlsctl)
+static poulsback_u32 zls_pitch(const struct poulsback_reg_depth_word *depth, poulsback_u32 zlsctl)
 {
 	return ((zlsctl >> depth->pitch_shift & depth->pitch_mask) + 1U) << depth->unit_shift;
 }
 
-sgx535_u64 poulsback_reg_zls_bytes(const struct poulsback_reg_depth_word *depth, sgx535_u32 zlsctl,
-				   sgx535_u32 width, sgx535_u32 height)
+poulsback_u64 poulsback_reg_zls_bytes(const struct poulsback_reg_depth_word *depth,
+				      poulsback_u32 zlsctl, poulsback_u32 width,
+				      poulsback_u32 height)
 {
-	const sgx535_u64 pitch = zls_pitch(depth, zlsctl);
-	const sgx535_u64 frame = ((sgx535_u64)width + 31U) & ~(sgx535_u64)31U;
-	const sgx535_u64 rows = ((sgx535_u64)height + 31U) & ~(sgx535_u64)31U;
-	const sgx535_u64 element = (zlsctl & depth->formats) == 0xa0000U ? 2U : 4U;
+	const poulsback_u64 pitch = zls_pitch(depth, zlsctl);
+	const poulsback_u64 frame = ((poulsback_u64)width + 31U) & ~(poulsback_u64)31U;
+	const poulsback_u64 rows = ((poulsback_u64)height + 31U) & ~(poulsback_u64)31U;
+	const poulsback_u64 element = (zlsctl & depth->formats) == 0xa0000U ? 2U : 4U;
 	return (pitch > frame ? pitch : frame) * element * rows;
 }
 
-sgx535_u32 poulsback_reg_planes(const struct poulsback_reg_depth_word *depth, sgx535_u32 zlsctl,
-				sgx535_u32 stencil_store, sgx535_u32 width)
+poulsback_u32 poulsback_reg_planes(const struct poulsback_reg_depth_word *depth,
+				   poulsback_u32 zlsctl, poulsback_u32 stencil_store,
+				   poulsback_u32 width)
 {
-	const sgx535_u32 formats = (zlsctl & depth->formats) >> 16, store = formats >> 2;
+	const poulsback_u32 formats = (zlsctl & depth->formats) >> 16, store = formats >> 2;
 	if ((formats & 3U) == 3U)
 		return 0;
 	/* Rows shorter than the frame lie over each other, and each part would load a stencil that is

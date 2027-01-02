@@ -21,32 +21,31 @@
 
 struct program {
     bool ready;
-    struct sgx535_fs_variant variant;
+    struct sgx_fs_variant variant;
 };
 
 struct pb_va_draw_state {
     struct poulsback_engine *engine;
-    struct sgx535_vertex_code vertex_code;
+    struct sgx_vertex_code vertex_code;
     struct poulsback_frame_gpu_program vertex;
     struct program program[2]; /* by matrix: BT.601, BT.709 */
     struct program bob[2];     /* VA bob's passes: luma, chroma */
     /* Their completions, kept for pb_va_draw_bob_check. */
     struct pipe_fence_handle *bob_done[2];
-    uint32_t constants[SGX535_FS_MAX_CONSTANTS];
+    uint32_t constants[SGX_FS_MAX_CONSTANTS];
     struct poulsback_frame_fragment fragment;
     uint32_t generation;
     bool held; /* the GPU was lost under a job: no more 3D work */
 };
 
-static const struct sgx535_fs_variant *program(struct pb_va_draw_state *st, bool bt709)
+static const struct sgx_fs_variant *program(struct pb_va_draw_state *st, bool bt709)
 {
     struct program *p = &st->program[bt709];
-    const struct sgx535_render_key key = {.op = SGX535_RENDER_SRC,
-                                          .source = SGX535_RENDER_YUV_NV12,
-                                          .source_repeat = SGX535_RENDER_PAD,
-                                          .target_opaque = 1,
-                                          .matrix =
-                                              bt709 ? SGX535_RENDER_BT709 : SGX535_RENDER_BT601};
+    const struct sgx_render_key key = {.op = SGX_RENDER_SRC,
+                                       .source = SGX_RENDER_YUV_NV12,
+                                       .source_repeat = SGX_RENDER_PAD,
+                                       .target_opaque = 1,
+                                       .matrix = bt709 ? SGX_RENDER_BT709 : SGX_RENDER_BT601};
     if (!p->ready)
         p->ready = poulsback_video_program(poulsback_engine_core(st->engine), &key, &pb_va_epilogue,
                                            &p->variant);
@@ -63,18 +62,17 @@ static bool view_words(const struct sgx_frame_core *core, bool chroma, uint32_t 
                        uint32_t height, uint32_t pitch, uint64_t base, bool linear,
                        struct sgx_texture_words *words)
 {
-    struct sgx535_texture_layout layout;
-    const uint8_t filter = linear ? SGX535_FILTER_LINEAR : SGX535_FILTER_NEAREST;
-    const struct sgx535_texture_sampler sampler = {
-        .wrap = {SGX535_WRAP_CLAMP_TO_EDGE, SGX535_WRAP_CLAMP_TO_EDGE, SGX535_WRAP_CLAMP_TO_EDGE},
+    struct sgx_texture_layout layout;
+    const uint8_t filter = linear ? SGX_FILTER_LINEAR : SGX_FILTER_NEAREST;
+    const struct sgx_texture_sampler sampler = {
+        .wrap = {SGX_WRAP_CLAMP_TO_EDGE, SGX_WRAP_CLAMP_TO_EDGE, SGX_WRAP_CLAMP_TO_EDGE},
         .min_filter = filter,
         .mag_filter = filter};
-    const struct sgx535_texture_view view = {0};
+    const struct sgx_texture_view view = {0};
     return base <= UINT32_MAX &&
-           core->texture_rows(&layout, chroma ? SGX535_TEXEL_U8U8 : SGX535_TEXEL_U8, width, height,
-                              pitch) == SGX535_TEXTURE_OK &&
-           core->texture_words(&layout, &sampler, &view, (uint32_t)base, words) ==
-               SGX535_TEXTURE_OK;
+           core->texture_rows(&layout, chroma ? SGX_TEXEL_U8U8 : SGX_TEXEL_U8, width, height,
+                              pitch) == SGX_TEXTURE_OK &&
+           core->texture_words(&layout, &sampler, &view, (uint32_t)base, words) == SGX_TEXTURE_OK;
 }
 
 static bool plane_words(const struct pb_va_draw_state *st, const struct pb_va_draw *d, bool chroma,
@@ -191,8 +189,8 @@ static int state_ready(int drm_fd, void **state)
     if (st->vertex.id)
         return 0;
     const enum sgx_use_core core = poulsback_engine_core(st->engine);
-    if (sgx535_vertex_passthrough(core, POULSBACK_VIDEO_DRAW_FLOATS, &st->vertex_code) !=
-        SGX535_VERTEX_OK)
+    if (sgx_vertex_passthrough(core, POULSBACK_VIDEO_DRAW_FLOATS, &st->vertex_code) !=
+        SGX_VERTEX_OK)
         return -EINVAL;
     st->vertex =
         (struct poulsback_frame_gpu_program){.id = (uintptr_t)st,
@@ -203,7 +201,7 @@ static int state_ready(int drm_fd, void **state)
     return 0;
 }
 
-static int fragment_run(struct pb_va_draw_state *st, const struct sgx535_fs_variant *v,
+static int fragment_run(struct pb_va_draw_state *st, const struct sgx_fs_variant *v,
                         const struct sgx_texture_words texture[2], const uint32_t *handle,
                         job_fn fn, const void *arg)
 {
@@ -226,7 +224,7 @@ int pb_va_draw_nv12(void *user, int drm_fd, void **state, const struct pb_va_dra
     if (ready)
         return ready;
     st = *state;
-    const struct sgx535_fs_variant *v = program(st, d->bt709);
+    const struct sgx_fs_variant *v = program(st, d->bt709);
     if (!v || !plane_words(st, d, false, &texture[0]) || !plane_words(st, d, true, &texture[1]))
         return -EINVAL;
     return fragment_run(st, v, texture, &d->src_handle, job, d);
@@ -244,12 +242,12 @@ static void bob_quad(void *user, uint32_t i, float out[6][POULSBACK_VIDEO_DRAW_F
     pb_va_bob_vertices(&p->plane, i, out);
 }
 
-static const struct sgx535_fs_variant *bob_program(struct pb_va_draw_state *st, bool chroma)
+static const struct sgx_fs_variant *bob_program(struct pb_va_draw_state *st, bool chroma)
 {
     struct program *p = &st->bob[chroma];
     if (!p->ready) {
-        struct sgx535_render_ir ir;
-        p->ready = pb_va_bob_ir(chroma, &ir) == SGX535_FS_OK &&
+        struct sgx_render_ir ir;
+        p->ready = pb_va_bob_ir(chroma, &ir) == SGX_FS_OK &&
                    poulsback_video_program_ir(poulsback_engine_core(st->engine), &ir,
                                               &pb_va_epilogue, &p->variant);
     }
@@ -294,7 +292,7 @@ static void bob_drop(struct pb_va_draw_state *st)
 int pb_va_draw_bob(void *user, int drm_fd, void **state, const struct pb_va_bob_draw *d)
 {
     struct bob_pass p[2];
-    const struct sgx535_fs_variant *v[2];
+    const struct sgx_fs_variant *v[2];
     struct sgx_texture_words texture[2][2];
     (void)user;
     if (d->src_handle == d->dst_handle)

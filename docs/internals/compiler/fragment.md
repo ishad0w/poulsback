@@ -86,7 +86,7 @@ no longer give. Where the LOD changes nothing, the read needs none: without a mi
 view of one level, each LOD reads level 0, and with the same minification and magnification filter it
 reads it in one way. The draw's sampler and view decide that (`poulsback_fragment_texture.level0`), for
 each unit that an implicit 2D read of the program names. The key's `level0` holds those units, and
-the read becomes an `smp2d` at LOD 0 (`SGX535_FS_TEX_LEVEL0`) through the words of the implicit read.
+the read becomes an `smp2d` at LOD 0 (`SGX_FS_TEX_LEVEL0`) through the words of the implicit read.
 
 A change of the sampler that changes this gives another body. A draw with any other sampler is
 refused as "varying loop effect or flow". The adapter knows no sampler, so it unrolls a bounded loop
@@ -152,7 +152,7 @@ How the byte-colour searches read an FMAD:
 
 - A colour's byte forms read an FMAD of byte sources as its product plus
   the source.
-- The uniform colour's search (`sgx535_fs_color_uniform`) reads its
+- The uniform colour's search (`sgx_fs_color_uniform`) reads its
   factors and source as a sum's.
 - An FMAD with a factor of 1.0, as a [folded uniform](#products-with-uniforms-of-0-and-1)
   leaves it, is to both the sum of its other factor and the source.
@@ -250,7 +250,7 @@ loop or in a branch condition. The unrolled form replaces a refused one, and als
 - one whose loops compile, when the unrolled form needs no spill and its price is so far below the
   price with the loops that it is likely the shorter way (`straight_pays`, below).
 
-A program's price (`sgx535_fs_program.price`) is what a pixel runs that stays in each loop up to
+A program's price (`sgx_fs_program.price`) is what a pixel runs that stays in each loop up to
 that loop's own static bound: a nested loop's rounds count for each round of the one round it, a
 loop without a static bound counts for 16, and an instruction that waits for memory (a local
 access's, or a fetch's from the draw's copy) counts as four.
@@ -327,7 +327,7 @@ An if whose sides write something else, or jump, stays, and then so does the ref
 that every pixel runs what stands beside the loops on both sides.
 
 A program that keeps its outer guard is adapted this way too for the draws that test alpha or write
-stencil (`sgx535_fs_from_nir_unguarded`); the others keep the shorter guard
+stencil (`sgx_fs_from_nir_unguarded`); the others keep the shorter guard
 ([draws under a cut mask](../mesa/draw-state.md#stencil-writes-under-a-cut-draw-mask)).
 
 How to check: [fs-guard-loop-in-loop.frag](../../../tests/compiler/fs-guard-loop-in-loop.frag),
@@ -866,7 +866,7 @@ A draw's epilogue can want more words: four where a stencil update tells two
 faces apart, and one for a constant blend colour. So can its textures. Such a
 draw has the program made again with a number of words reserved
 ([more room for constants](../mesa/draw-state.md#more-room-for-constants),
-`sgx535_fs_from_nir_reserved`): the room of the second step is smaller by
+`sgx_fs_from_nir_reserved`): the room of the second step is smaller by
 them, and so is the half of SA that the uniforms must take. The body's key
 (`reserved`) then asks the same of the literals.
 
@@ -880,7 +880,7 @@ read of the same vec4, right after it, shares the `FETCH`. A component nothing r
 temporaries.
 
 The copy holds the value of a dword that is read there as an integer or a Boolean as a float, as
-its SA word would (`cb_int`, `cb_bool`, converted at the draw by `sgx535_fs_nir_integers`). A
+its SA word would (`cb_int`, `cb_bool`, converted at the draw by `sgx_fs_nir_integers`). A
 dword read as two types stays an SA register for each.
 
 Integers and Booleans leave the registers only when the floats alone do not make room, also after
@@ -966,7 +966,7 @@ draw whose bound buffer ends before them is refused as `constants`.
 #### Uniform range limits
 
 - The adapter takes the uniform dwords below 8,192
-  (`SGX535_FS_UNIFORM_DWORDS`), and as many words in a draw's copy, the
+  (`SGX_FS_UNIFORM_DWORDS`), and as many words in a draw's copy, the
   array words among them: at most 32,784 bytes. A read past either is
   refused, named (`uniform words`).
 - The screen reports half of that for the fragment stage: 4,096
@@ -985,7 +985,7 @@ The three IR operations `LOCAL_INDEX`, `LOCAL_LOAD` and `LOCAL_STORE`
 
 - The stride is in every access (`stride << 16 | byte offset`, equal in
   all of them, a multiple of four, at most
-  `SGX535_USE_LOCAL_MAX_STRIDE`, 1020).
+  `SGX_USE_LOCAL_MAX_STRIDE`, 1020).
 - The area's SA word is a `LOCAL` constant the draw fills with the
   area's address (never sa0, one at most).
 
@@ -1060,7 +1060,7 @@ do not.
 Whether an implicit-LOD read at a smooth varying's x and y is direct (any other coordinates never
 are) depends on the draw's sampler form: the
 adapter's key has none, so there the read is direct, while a form the texture
-unit cannot read directly (`sgx535_fs_direct`: a wrap, an apron map or a filter
+unit cannot read directly (`sgx_fs_direct`: a wrap, an apron map or a filter
 in USE, more than one plane, a decoded or stride chain) makes the same program a
 quad program. Both spill, the second usually more: its filter and wrap hold temporaries of their
 own.
@@ -1182,7 +1182,7 @@ and no occlusion query counts it: ISPA NO_TAG_WRITE, which the omitted
 task takes, is not counted.
 
 While a query counter is active the draw sets the epilogue key's
-`keep_tag` for such a key (`sgx535_fs_epilogue_no_color`: a zero colour
+`keep_tag` for such a key (`sgx_fs_epilogue_no_color`: a zero colour
 mask, logic NOOP, blend ZERO and ONE). The link then emits an opaque
 pass type 0 object with its tag kept:
 
@@ -1213,7 +1213,7 @@ face takes the operation of the first face in the words, the same under a discar
 a written depth. With it each face takes its own, by `atst8` and by `depthf`.
 
 - The first face is GL's counter-clockwise one in a texture target and its clockwise one in a window,
-  whichever of them is front (`sgx535_isp_main_face`).
+  whichever of them is front (`sgx_isp_main_face`).
 - Points and lines have no face to choose by. The draw gives them the front face's state for both, so
   they never have the bit.
 - The option changes this one bit: no instruction, constant or temporary more, and equal faces keep
@@ -1245,7 +1245,7 @@ what the pass loaded). This `atst8` has the [two-sided option](#stencil-operatio
 every draw, also of equal faces.
 
 A body with a discard, an alpha test or a depth output ignores the bit and keeps its link;
-`sgx535_fs_variant.stencil_pt` says whether it applied. The GPU draw
+`sgx_fs_variant.stencil_pt` says whether it applied. The GPU draw
 sets the bit for a stencil write under a cut draw mask
 ([fragment state](../mesa/draw-state.md#fragment-state-and-blits)).
 
@@ -1258,7 +1258,7 @@ temporaries.
 A link without room for the workaround is refused, never made without it. For a program that uses
 all twelve iterations the draw takes the body that keeps one free.
 
-`sgx535_fs_variant.two_face` says whether it applied; the bit means
+`sgx_fs_variant.two_face` says whether it applied; the bit means
 nothing without an applied `stencil_pt`.
 
 Not measured: whether a clipped two-sided draw updates only covered pixels and
@@ -1268,7 +1268,7 @@ alone and never set `two_face`.
 #### Blend rounding
 
 The epilogue key's zero-valued rounding policy retains the GL blend
-path. `SGX535_FS_ROUND_TERMS` rounds each scaled UNORM8 product before
+path. `SGX_FS_ROUND_TERMS` rounds each scaled UNORM8 product before
 the equation.
 
 - When both contributions are fractional, the existing SOPWM form stores
@@ -1305,12 +1305,12 @@ beside the colour's bytes ([byte sources](#byte-sources)).
 
 `color_word` gives one `sop2` (or `mov`) that the epilogue completes
 with its destination, `o0`, or `pa0` before a blend, mask or `atst8`
-(`sgx535_fs_color_form`).
+(`sgx_fs_color_form`).
 
 | Shape | Form | Exactness |
 | --- | --- | --- |
 | scale 2 | that `sop2` adding the product (or a lone source) to itself, rounded once | exact (`color_word_combine`, every byte pair) |
-| a third source or a scale of 4 | a second `sop2` (`SGX535_FS_COLOR_CHAINED_WORD`): the first writes a temporary with the other factors, the second multiplies the third source in, scaled, or adds the temporary to itself | a half where both round is within one step of the F32 program |
+| a third source or a scale of 4 | a second `sop2` (`SGX_FS_COLOR_CHAINED_WORD`): the first writes a temporary with the other factors, the second multiplies the third source in, scaled, or adds the temporary to itself | a half where both round is within one step of the F32 program |
 | scale 8, where those two forms fail | adds `sop2`s between them that double the first's temporary into another | within two steps of the F32 program and of GL |
 
 The table's bounds are for exact bytes: texels, and a flat packed COL0 of a byte array. A uniform,
@@ -1340,7 +1340,7 @@ A colour that has no byte form only because of its alpha (a fourth
 source, for example texel x lightmap x 8 plus a second texel with a uniform
 alpha) compiles F32 and marks `alpha_dead_bytes`.
 
-A draw whose epilogue never reads the alpha (`sgx535_fs_alpha_dead`: no
+A draw whose epilogue never reads the alpha (`sgx_fs_alpha_dead`: no
 alpha test, logic op, stencil-erratum object or blend whose colour factors take
 the source's alpha, and an RGB8 target or a colour mask without alpha) then
 takes a second body under key `alpha_dead`. There the alpha is R's term, its
@@ -1349,7 +1349,7 @@ half never doubled.
 A straight-line program marks `alpha_values` when only COLOR0's alpha reads
 some of its arithmetic or texel lanes, or when its byte colour is two `sop2` or
 fogged, where the alpha may cost one of its own. A draw of it that writes colour takes that body
-too where the body and its colour (`sgx535_fs_color_instructions`) have fewer
+too where the body and its colour (`sgx_fs_color_instructions`) have fewer
 instructions. For example, a texel x lightmap whose alpha is the current colour's takes one `sop2`
 in place of two.
 
@@ -1428,7 +1428,7 @@ Sources are:
   a source only under fog, whose blend needs its bytes (smooth shading: 6 instructions with LINEAR
   fog);
 - a vec4 uniform the key's `unorm_uniform` names
-  (`sgx535_fs_color_uniform`; Mesa's fixed-function colour without a
+  (`sgx_fs_color_uniform`; Mesa's fixed-function colour without a
   colour array is one);
 - one scalar uniform, where no vec4 fits (below).
 
@@ -1439,15 +1439,15 @@ names those channels. So a byte source of any other channel compiles F32
 bools, whose Mesa true ~0 is a NaN).
 
 The draw uploads all four as one packed SA word
-(`SGX535_FS_CONSTANT_UNIFORM_U8X4`; an unread channel's byte is never
+(`SGX_FS_CONSTANT_UNIFORM_U8X4`; an unread channel's byte is never
 read).
 
 Where no vec4 fits, one scalar uniform every reading channel takes (a
 compositor's global alpha: wlroots' `texture2D(tex, uv) * alpha`, and
 `vec4(texel.rgb, 1.0) * alpha`) is a source too
-(`SGX535_FS_UNIFORM_SCALAR` in `unorm_channels`). The draw checks its
+(`SGX_FS_UNIFORM_SCALAR` in `unorm_channels`). The draw checks its
 one dword and uploads its byte four times
-(`SGX535_FS_CONSTANT_UNIFORM_U8X1`). It is the same `sop2` as the
+(`SGX_FS_CONSTANT_UNIFORM_U8X1`). It is the same `sop2` as the
 vec4's, pixel for pixel the F32 program's on every alpha and texel byte.
 
 A discard or a read in USE needs F32 statements. `color_bytes` closes the set of those they read
@@ -1521,7 +1521,7 @@ Gallium marks `unorm`:
   from an attribute of four normalized bytes, RGBA or BGRA
   (`poulsback_vertex_shader_passed`), where COLOR0 reads it through sums,
   products and clamps alone, each channel its own component or the alpha
-  (`sgx535_fs_color_varyings`). GL gives such a varying no reduced
+  (`sgx_fs_color_varyings`). GL gives such a varying no reduced
   precision, but its values lie in [0, 1], so the program's result keeps the
   bounds above: one step for an unscaled product with exact bytes, two at most for every
   product, sum and blend before the epilogue, and more where the epilogue
@@ -1538,11 +1538,11 @@ keeps, and the least recently drawn one gives way; each has its own
 
 #### Packed COL0
 
-A packed colour (`sgx535_fs_varying.packed` 10 or 11) iterates V0/V1 as
+A packed colour (`sgx_fs_varying.packed` 10 or 11) iterates V0/V1 as
 one PA dword. F32 reads of it unpack its bytes in the texel's lane
 order, which the read-backs of the packed forms below agree with. It
 takes no TC slot: later varyings iterate from one TC lower
-(`sgx535_fs_tc`).
+(`sgx_fs_tc`).
 
 The draw packs a smooth COL0 when all of these hold:
 
@@ -1618,7 +1618,7 @@ an f outside [0, 1] `mix()` extrapolates, which bytes cannot, so that program
 is F32.
 
 It is matched in the IR (`fs_emit.c fog_shape`) when the key's
-`unorm_fog` names the fog colour's dword (`sgx535_fs_fog_uniform`; the
+`unorm_fog` names the fog colour's dword (`sgx_fs_fog_uniform`; the
 draw keys it on its three values lying in [0, 1]). The dword after them may
 hold anything: in GLSL a vec3's is the next uniform.
 
@@ -1649,7 +1649,7 @@ need not clamp.
   trade their complements.
 
 There is no new instruction form, PDS word or iteration. A body that
-does not fit compiles the F32 program (`sgx535_fs_compile` drops
+does not fit compiles the F32 program (`sgx_fs_compile` drops
 `unorm_fog`), never a refused draw.
 
 #### Exactness
@@ -1684,7 +1684,7 @@ every pixel.
 
 #### Fold candidates
 
-`sgx535_fs_fold_candidates` names at most eight (`SGX535_FS_FOLDS`)
+`sgx_fs_fold_candidates` names at most eight (`SGX_FS_FOLDS`)
 constant-buffer dwords on the program's IR:
 
 1. first those a KILL's condition is computed from;
@@ -1721,7 +1721,7 @@ Any other indexed read names none: an index that changes with each object would 
 from the discards and the fog, as every candidate is part of one key.
 
 A program that the adapter or the derivative check refuses has no IR to read them from.
-`sgx535_fs_nir_fold_candidates` makes one for this alone: the adapter runs once more, takes per-pixel
+`sgx_fs_nir_fold_candidates` makes one for this alone: the adapter runs once more, takes per-pixel
 branches and loops and the fetches in their conditions as if they had a form, and stops at the first
 construct that has none in this mode either. The candidates are the ints and bools among those of the
 IR up to there. A float is none here: a gradient's transform and stops fill all eight places before
@@ -1745,7 +1745,7 @@ A draw keys a variant on their values:
 
 #### Folding
 
-`sgx535_fs_nir_fold` replaces the reads of those dwords at constant
+`sgx_fs_nir_fold` replaces the reads of those dwords at constant
 offsets (`uniform_first`'s dword rule) in a clone of the program's NIR
 by the key: a bool's bool reads by NIR's true or false, every read of an
 int by its bits, every read of a float by +0.0 or 1.0.
@@ -1774,12 +1774,12 @@ math makes `x * 0` zero. The draw's side is in
 What a program computes from uniforms, literals and texture sizes alone is the same in every pixel:
 a product of two matrices, 1 minus an opacity, a colour times a brightness. Under the key `compute`
 the backend leaves it to the draw, which does it once on the CPU and supplies the results as SA
-words (`SGX535_FS_CONSTANT_COMPUTED`). A pixel gets the same bits as from the program that does it
+words (`SGX_FS_CONSTANT_COMPUTED`). A pixel gets the same bits as from the program that does it
 all.
 
 #### What leaves the program
 
-`plan_work` in `fs_emit.c` writes the steps into the program's `struct sgx535_fs_work`: at most 128,
+`plan_work` in `fs_emit.c` writes the steps into the program's `struct sgx_fs_work`: at most 128,
 of at most 128 different inputs. A step is a MOV, ADD, MUL, MAD, MIN, MAX, a compare or a SEL whose
 sources are all inputs or earlier steps. It may stand anywhere, in a branch or a loop too, since it
 has no effect but its result.
@@ -1816,7 +1816,7 @@ forms and refuses none.
 Many results differ from the nearest F32 in the last place, so the draw's are not the host's float
 arithmetic.
 
-`sgx535_fs_compute` runs the steps and gives up at any value whose bits these rules do not settle:
+`sgx_fs_compute` runs the steps and gives up at any value whose bits these rules do not settle:
 an operand or a result that is a denormal, an infinity or a NaN. MIN and MAX take -0 as below +0, in
 either order ([HW-SHADER-019](../../re/register.md#hw-shader-019--min-and-max), measured on GMA 500
 and GMA 600).
@@ -1825,7 +1825,7 @@ and GMA 600).
 
 `poulsback_fragment.c` compiles its bodies with the key. `work_done` reads the inputs and runs the
 steps only when an input or the body has changed; a program without steps pays one test. Where
-`sgx535_fs_compute` gives up, or the draw cannot supply an input, the draw takes the body's form
+`sgx_fs_compute` gives up, or the draw cannot supply an input, the draw takes the body's form
 without the key: it draws, or is refused, as if there were no steps. That form is compiled once in
 the body's life and takes none of the program's four places (`body_form`), so such draws push out no
 body. The steps run before the body is linked for the draw's output state, so a draw that gives them
@@ -1856,7 +1856,7 @@ as the whole program where the program's inputs are finite. At a coordinate that
 as behind a division by 0, a filter in USE gives a NaN, whose product with 0 the whole program
 stores as 0 and the folded one leaves out.
 
-`sgx535_fs_products` names at most 32 float uniform dwords of a program without control flow that
+`sgx_fs_products` names at most 32 float uniform dwords of a program without control flow that
 multiply, in a MUL or a MAD, a finite factor, or that a sum adds to such a product. Every use of the
 result reaches COLOR0 only through MOV, ADD, MUL, MAD, MIN, MAX and a SEL's values. A finite factor
 is a constant, a texel channel, or products and sums of those with uniforms (`bound`). A dword that
@@ -1865,20 +1865,20 @@ blur's kernel is. Else it is not named: that is an opacity or a brightness, whic
 while it changes, and each time would ask for a program of its own.
 
 A draw sets bit k of the key `zero_uniforms` where dword k holds +0.0 and of `one_uniforms` where it
-holds 1.0 (by its bits: not -0.0, not NaN). It sets none (`sgx535_fs_product_bits`,
-`sgx535_fs_sampler_finite`) where
+holds 1.0 (by its bits: not -0.0, not NaN). It sets none (`sgx_fs_product_bits`,
+`sgx_fs_sampler_finite`) where
 
 - a uniform in a finite factor passes 2^16 or is NaN, or
 - a texture in one stores floats or is read with a border colour.
 
-Under the keys `sgx535_fs_fold_products`, once and on the program as written (one that
+Under the keys `sgx_fs_fold_products`, once and on the program as written (one that
 [spills](#temporaries-by-spill) has other products), writes the constants in place of those reads and drops a
 product with 0, a factor of 1 in a product alone and a term of 0. A finite value times +0.0 is a
 zero, so the folded values differ at most in a zero's sign or a NaN's payload, which those uses pass
 on as such and COLOR0's byte pack removes (+-0.0 and every NaN pack to 0). A 1.0 before a sum stays
 in its MAD, which costs what the ADD would; the byte forms of a colour read it as the ADD.
 
-`sgx535_fs_compile` keeps the folded program only when it links no longer and no wider than the
+`sgx_fs_compile` keeps the folded program only when it links no longer and no wider than the
 unfolded one for a plain colour write.
 
 #### Reductions
@@ -1905,7 +1905,7 @@ compile again.
   fades pass 1.0. Only the channels that the colour reads are meant: a light colour whose fourth
   dword is another uniform, the alpha, is no part of it. The driver must see that bytes can take
   the whole colour: each channel is sums and products of that uniform, texels and varyings alone, or
-  a constant as the alpha of an opaque colour (`bytes` of `sgx535_fs_color_uniform`), which a target
+  a constant as the alpha of an opaque colour (`bytes` of `sgx_fs_color_uniform`), which a target
   without alpha does not read. Bytes take more than that, as (1.0 - texel) x colour, whose 1.0s are
   folded all the same, at the price of their pairs. Video's fill colour behind its matrix is none,
   so its 1.0 is folded. A fade there asks for one pair more where all channels leave 1.0 together,
@@ -1919,7 +1919,7 @@ compile again.
   the program computes in F32, where each 1.0 alone saves its product;
 - a uniform colour in [0, 1] whose 1.0 leaves every instruction, though bytes cannot take it: it is
   only added, or the factor of a product that is one FMAD with its sum (`idle_ones` of
-  `sgx535_fs_products`). A column of video's matrix that leaves 1.0 then compiles nothing. The
+  `sgx_fs_products`). A column of video's matrix that leaves 1.0 then compiles nothing. The
   uniforms beside it in its four dwords count too, but not where a sum of products is a factor
   itself (`lit`): bytes may take that sum once each 1.0 is folded;
 - a matrix that the whole program computes in F16x2 needs its coefficients of 1.0.
@@ -1941,12 +1941,12 @@ half-precision (F16) pairs.
 
 #### Recognition
 
-`sgx535_fs_color_matrix` recognises COLOR0 whose R, G and B are each an
+`sgx_fs_color_matrix` recognises COLOR0 whose R, G and B are each an
 affine map (MOV, ADD, MUL, MAD without modifiers, saturation) of at most
 three channels of implicit 2D reads, with a constant alpha, every
 coefficient and constant a float uniform or a finite literal.
 
-A draw sets key `color_matrix_f16` where `sgx535_fs_color_matrix_f16`
+A draw sets key `color_matrix_f16` where `sgx_fs_color_matrix_f16`
 accepts the matrix with its constant buffer, keyed in the body cache and
 the last-draw check.
 
@@ -1976,10 +1976,10 @@ that are all the PDS's (direct):
 - then `fmad16`s into (G, R) and (B, A) halves, or, where two rows each
   skip a different channel, five `fmad16`s two rows at a time;
 - the epilogue packs the halves with two `pcku8f16.scale`
-  (`SGX535_FS_COLOR_F16`, `color_lane`).
+  (`SGX_FS_COLOR_F16`, `color_lane`).
 
-Uniform pairs are `SGX535_FS_CONSTANT_UNIFORM_F16X2` words converted at
-draw time (`sgx535_fs_f32_to_f16`, nearest even), literal pairs plain
+Uniform pairs are `SGX_FS_CONSTANT_UNIFORM_F16X2` words converted at
+draw time (`sgx_fs_f32_to_f16`, nearest even), literal pairs plain
 words.
 
 These keep the F32 program: float or sRGB reads, a fourth channel, a
@@ -2149,7 +2149,7 @@ Implicit derivatives or explicit LOD produce a view-relative lambda.
 The texture unit reads max(LOD + bias, 0) levels above the first level that
 its words name, and MIN_LOD, as a whole level m, moves that first level. An implicit
 LOD is then less by m, since the first level is smaller. An explicit one is
-not: such a read has state words of its own (`SGX535_FS_TEXTURE_EXPLICIT`),
+not: such a read has state words of its own (`SGX_FS_TEXTURE_EXPLICIT`),
 whose bias the draw lowers by m, so that the level is
 max(LOD + bias, m). For one level in rows under two filters the draw gives back
 what it took off the bias for implicit LODs
@@ -2203,7 +2203,7 @@ gradients of zero would make it minus infinity. That costs one instruction for e
 where the gradients are the constant zero. The size is that of the view's first level (`TEXSIZE`),
 also where the words name a cube's chain from level 0 (`POT_BASE`). The state tracker divides a
 rectangle texture's coordinates by its size, but not its gradients: their LOD is made without the
-size (`sgx535_nir_gradient_level`).
+size (`sgx_nir_gradient_level`).
 
 An explicit LOD still takes object/unit bias, but not the part of the words' bias that makes up for
 the larger levels of a
@@ -2250,13 +2250,13 @@ logical axis in USE, scales each nearest tap to the stored extent, and
 bounds it to logical texel centres. Linear weights and border flags use
 logical coordinates before that mapping.
 
-Under mixed filters (`SGX535_FS_VOLUME_MIN_LINEAR`, `_MAG_LINEAR`) the
+Under mixed filters (`SGX_FS_VOLUME_MIN_LINEAR`, `_MAG_LINEAR`) the
 read first takes rho squared from the coarse gradients of all three
 coordinates at the logical size; at most 1 magnifies, as a LOD of the read's own does up to 0. A
 NEAREST choice
 runs the linear read with its fractions zeroed (tap 0 at floor(u N)).
 
-Under a mip filter (`SGX535_FS_VOLUME_MIP`, `volume_levels`,
+Under a mip filter (`SGX_FS_VOLUME_MIP`, `volume_levels`,
 `volume_filter`):
 
 - lambda is 0.5 log2 of that rho squared, or the read's own LOD, plus the sampler's bias and a

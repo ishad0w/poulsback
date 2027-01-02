@@ -19,9 +19,9 @@
  * levels start off a word boundary, from a level above 0; several levels in rows; two
  * filters over rows, as their pitch takes the place of the second one; anisotropy above 16; sRGB,
  * whose result has another form. */
-enum sgx535_texture_status sgx545_texture_words(const struct sgx535_texture_layout *layout,
-                                                const struct sgx535_texture_sampler *sampler,
-                                                const struct sgx535_texture_view *view,
-                                                uint32_t address, struct sgx_texture_words *words);
+enum sgx_texture_status sgx545_texture_words(const struct sgx_texture_layout *layout,
+                                             const struct sgx_texture_sampler *sampler,
+                                             const struct sgx_texture_view *view, uint32_t address,
+                                             struct sgx_texture_words *words);
 
 #endif

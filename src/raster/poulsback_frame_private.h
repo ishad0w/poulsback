@@ -19,11 +19,11 @@
 /* The TA stream: its header, the draws' entries and the scene's end. An entry is the kind's STATE,
  * the draw's own STATEs and its list; a CPU draw's list is one INDEXLIST. */
 #define TA_HEADER (4u * SGX535_FRAME_HEADER_WORDS)
-#define TA_STATE (4u * SGX535_FRAME_ENTRY_WORDS)
-#define TA_ENTRY (TA_STATE + 4u * SGX535_FRAME_LIST_WORDS)
+#define TA_STATE (4u * SGX_FRAME_ENTRY_WORDS)
+#define TA_ENTRY (TA_STATE + 4u * SGX_FRAME_LIST_WORDS)
 #define TA_TRAILER (4u * SGX535_FRAME_END_WORDS)
 #define TA_GPU_ENTRY (TA_STATE + 4u * SGX_FRAME_GPU_LIST_WORDS)
-#define VERTEX_PDS_DRAW (4u * SGX535_FRAME_VERTEX_PDS_WORDS)
+#define VERTEX_PDS_DRAW (4u * SGX_FRAME_VERTEX_PDS_WORDS)
 /* The TA window: from offset 0 of the frame's PDS buffer the vertex PDS programs of the CPU draws,
  * then the program of a tile's end with the core's words for the target, then the TA stream. A
  * draw's charge holds its part at its largest, the fixed part the rest. */
@@ -41,7 +41,7 @@ _Static_assert(SGX_FRAME_EVENT_BYTES +
 
 /* Arenas of the kinds' parts, one of each memory but the vertices'. A code chunk is one 32 KiB
  * block: a PDS links to a USE program in the block its owner starts in (sgx535_pds_use_link.c). */
-#define ARENAS SGX535_FRAME_VERTICES
+#define ARENAS SGX_FRAME_VERTICES
 #define ARENA_CHUNKS 5u /* a code arena's: a first page (CODE_FIRST_CHUNK), then four code pages */
 #define ARENA_PDS_CHUNKS 4u
 #define ARENA_CODE_CHUNK 32768u
@@ -78,7 +78,7 @@ enum {
     JOB_SLOT_PDS,
     JOB_SLOT_VERTICES,
     JOB_FS,
-    JOB_INDICES = JOB_FS + SGX535_FRAME_MEMORIES,
+    JOB_INDICES = JOB_FS + SGX_FRAME_MEMORIES,
     JOB_ARENAS
 };
 /* Only the kinds' arenas share places with extra BOs. Keep every program chunk, depth,
@@ -106,7 +106,7 @@ struct group {
     /* INPUTS: a colour, four F32 components in TC0, which a backend program iterates (V0 exchanges
      * R and B; docs/internals/compiler/fragment.md#window-integration). */
     bool inputs, built;
-    struct sgx535_frame_kind kind;
+    struct sgx_frame_kind kind;
 };
 struct arena {
     struct poulsback_frame_bo bo[ARENA_CHUNKS];
@@ -119,9 +119,9 @@ struct state {
     struct group *last_group;
     uint32_t group_count;
     bool built;
-    struct poulsback_frame_bo bo[SGX535_FRAME_MEMORIES];
+    struct poulsback_frame_bo bo[SGX_FRAME_MEMORIES];
     struct arena arena[ARENAS];
-    struct sgx535_frame_state words;
+    struct sgx_frame_state words;
     uint64_t last_use;
 };
 /* A draw's own TA STATE entries: one, or two when its record does not fit one
@@ -129,7 +129,7 @@ struct state {
 #define DRAW_STATES 2u
 struct draw_state {
     uint32_t word[DRAW_STATES * TA_STATE / 4u];
-    uint16_t count, groups; /* GROUPS: that the record has, sgx535_mte_group's bits */
+    uint16_t count, groups; /* GROUPS: that the record has, sgx_mte_group's bits */
 };
 /* The state that the stream leaves out of a GPU draw because the core still has it from the draw
  * before (sgx_frame_core.keeps_draw). */
@@ -230,8 +230,8 @@ struct poulsback_frame_writer {
 #define VPDS_MEMOS 16u
     struct {
         bool valid;
-        struct sgx535_vertex_pds_layout layout;
-        struct sgx535_vertex_pds vpds;
+        struct sgx_vertex_pds_layout layout;
+        struct sgx_vertex_pds vpds;
     } vpds_memo[VPDS_MEMOS];
     /* What the last prepare resolved for its operation's draws: each draw takes its item's group
      * instead of finding it again. Valid while the frame is prepared. Every entry before
@@ -286,9 +286,9 @@ static inline bool within_plan(const struct poulsback_frame_writer *w, uint32_t 
 /* An appended draw in the frame's use: its ISP words use (ZS) or may write (WRITTEN) depth or
  * stencil, and COVER is the target pixels it can write (NULL: any). */
 static inline void use_draw(struct poulsback_frame_writer *w, bool zs, bool written,
-                            const struct sgx535_rect *cover)
+                            const struct sgx_rect *cover)
 {
-    struct sgx535_rect *b = &w->use.box;
+    struct sgx_rect *b = &w->use.box;
     w->use.zs |= zs;
     w->use.zs_written |= written;
     if (!cover)
@@ -297,7 +297,7 @@ static inline void use_draw(struct poulsback_frame_writer *w, bool zs, bool writ
         if (b->x0 >= b->x1 || b->y0 >= b->y1)
             *b = *cover;
         else
-            *b = (struct sgx535_rect){
+            *b = (struct sgx_rect){
                 cover->x0 < b->x0 ? cover->x0 : b->x0, cover->y0 < b->y0 ? cover->y0 : b->y0,
                 cover->x1 > b->x1 ? cover->x1 : b->x1, cover->y1 > b->y1 ? cover->y1 : b->y1};
     }

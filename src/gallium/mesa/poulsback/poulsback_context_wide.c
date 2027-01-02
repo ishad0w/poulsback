@@ -21,9 +21,9 @@ bool poulsback_wide_view_init(uint32_t width, uint32_t height, struct poulsback_
 }
 
 /* The draw mask's pixel rule (draw_mask_rect): half-integer centres. */
-struct sgx535_rect poulsback_wide_mask(const struct poulsback_wide_view *v,
-                                       const struct pipe_viewport_state *vp,
-                                       const struct pipe_scissor_state *scissor)
+struct sgx_rect poulsback_wide_mask(const struct poulsback_wide_view *v,
+                                    const struct pipe_viewport_state *vp,
+                                    const struct pipe_scissor_state *scissor)
 {
     int32_t edge[4];
     for (unsigned axis = 0; axis < 2; axis++) {
@@ -41,13 +41,13 @@ struct sgx535_rect poulsback_wide_mask(const struct poulsback_wide_view *v,
             edge[axis + 2u] = MIN2(edge[axis + 2u], (int32_t)MIN2(end, pixels));
         }
     }
-    struct sgx535_rect r = {edge[0], edge[1], edge[2], edge[3]};
+    struct sgx_rect r = {edge[0], edge[1], edge[2], edge[3]};
     if (r.x1 <= r.x0 || r.y1 <= r.y0)
-        r = (struct sgx535_rect){0};
+        r = (struct sgx_rect){0};
     return r;
 }
 
-bool poulsback_wide_inside(const struct poulsback_wide_view *v, const struct sgx535_rect *r)
+bool poulsback_wide_inside(const struct poulsback_wide_view *v, const struct sgx_rect *r)
 {
     return r->x1 <= r->x0 || r->y1 <= r->y0 ||
            (r->x0 >= (int32_t)v->x && r->y0 >= (int32_t)v->y &&
@@ -77,8 +77,8 @@ static uint32_t origin(int32_t lo, int32_t hi, int32_t reach_lo, int32_t reach_h
                ? (uint32_t)CLAMP((int32_t)o, first, last)
                : o;
 }
-void poulsback_wide_place(struct poulsback_wide_view *v, const struct sgx535_rect *r,
-                          const struct sgx535_rect *reach)
+void poulsback_wide_place(struct poulsback_wide_view *v, const struct sgx_rect *r,
+                          const struct sgx_rect *reach)
 {
     if (r->x1 <= r->x0 || r->y1 <= r->y0)
         return;
@@ -87,8 +87,8 @@ void poulsback_wide_place(struct poulsback_wide_view *v, const struct sgx535_rec
 }
 /* Whether some origin over R keeps REACH in the vertex range on both axes. AT_ORIGIN: the stage's
  * own does, or none. */
-static bool reach_axes(const struct poulsback_wide_view *v, const struct sgx535_rect *r,
-                       const struct sgx535_rect *reach, bool at_origin)
+static bool reach_axes(const struct poulsback_wide_view *v, const struct sgx_rect *r,
+                       const struct sgx_rect *reach, bool at_origin)
 {
     const int32_t lo[2] = {r->x0, r->y0}, hi[2] = {r->x1, r->y1}, near[2] = {reach->x0, reach->y0},
                   far[2] = {reach->x1, reach->y1};
@@ -103,30 +103,30 @@ static bool reach_axes(const struct poulsback_wide_view *v, const struct sgx535_
     }
     return true;
 }
-bool poulsback_wide_reachable(const struct poulsback_wide_view *v, const struct sgx535_rect *r,
-                              const struct sgx535_rect *reach)
+bool poulsback_wide_reachable(const struct poulsback_wide_view *v, const struct sgx_rect *r,
+                              const struct sgx_rect *reach)
 {
     return r->x1 <= r->x0 || r->y1 <= r->y0 || reach_axes(v, r, reach, false);
 }
-bool poulsback_wide_settled(const struct poulsback_wide_view *v, const struct sgx535_rect *r,
-                            const struct sgx535_rect *reach)
+bool poulsback_wide_settled(const struct poulsback_wide_view *v, const struct sgx_rect *r,
+                            const struct sgx_rect *reach)
 {
     return poulsback_wide_inside(v, r) &&
            (r->x1 <= r->x0 || r->y1 <= r->y0 || reach_axes(v, r, reach, true));
 }
 /* Rounded outward, inside +-2^20. */
-static struct sgx535_rect bounds_rect(const float low[2], const float high[2])
+static struct sgx_rect bounds_rect(const float low[2], const float high[2])
 {
     const float limit = 1048576.0f;
-    return (struct sgx535_rect){(int32_t)floorf(CLAMP(low[0], -limit, limit)),
-                                (int32_t)floorf(CLAMP(low[1], -limit, limit)),
-                                (int32_t)ceilf(CLAMP(high[0], -limit, limit)),
-                                (int32_t)ceilf(CLAMP(high[1], -limit, limit))};
+    return (struct sgx_rect){(int32_t)floorf(CLAMP(low[0], -limit, limit)),
+                             (int32_t)floorf(CLAMP(low[1], -limit, limit)),
+                             (int32_t)ceilf(CLAMP(high[0], -limit, limit)),
+                             (int32_t)ceilf(CLAMP(high[1], -limit, limit))};
 }
 /* What the vertex range must hold for viewport VP: clipped to -1024 and the drawable's far edge,
  * where the last stage ends. */
-static struct sgx535_rect viewport_reach(const struct poulsback_wide_view *v,
-                                         const struct pipe_viewport_state *vp)
+static struct sgx_rect viewport_reach(const struct poulsback_wide_view *v,
+                                      const struct pipe_viewport_state *vp)
 {
     float low[2], high[2];
     for (unsigned a = 0; a < 2u; a++) {
@@ -136,18 +136,18 @@ static struct sgx535_rect viewport_reach(const struct poulsback_wide_view *v,
     return bounds_rect(low, high);
 }
 
-unsigned poulsback_wide_outside(const struct poulsback_wide_view *v, const struct sgx535_rect *in,
-                                struct sgx535_rect out[4])
+unsigned poulsback_wide_outside(const struct poulsback_wide_view *v, const struct sgx_rect *in,
+                                struct sgx_rect out[4])
 {
-    const struct sgx535_rect r = {MAX2(in->x0, 0), MAX2(in->y0, 0), MIN2(in->x1, (int32_t)v->width),
-                                  MIN2(in->y1, (int32_t)v->height)};
+    const struct sgx_rect r = {MAX2(in->x0, 0), MAX2(in->y0, 0), MIN2(in->x1, (int32_t)v->width),
+                               MIN2(in->y1, (int32_t)v->height)};
     const int32_t sx0 = (int32_t)v->x, sy0 = (int32_t)v->y;
     const int32_t sx1 = sx0 + (int32_t)v->stage_width, sy1 = sy0 + (int32_t)v->stage_height;
     const int32_t my0 = MAX2(r.y0, sy0), my1 = MIN2(r.y1, sy1);
-    const struct sgx535_rect parts[4] = {{r.x0, r.y0, r.x1, MIN2(r.y1, sy0)}, /* above the stage */
-                                         {r.x0, MAX2(r.y0, sy1), r.x1, r.y1}, /* below */
-                                         {r.x0, my0, MIN2(r.x1, sx0), my1},   /* left, beside it */
-                                         {MAX2(r.x0, sx1), my0, r.x1, my1}};  /* right */
+    const struct sgx_rect parts[4] = {{r.x0, r.y0, r.x1, MIN2(r.y1, sy0)}, /* above the stage */
+                                      {r.x0, MAX2(r.y0, sy1), r.x1, r.y1}, /* below */
+                                      {r.x0, my0, MIN2(r.x1, sx0), my1},   /* left, beside it */
+                                      {MAX2(r.x0, sx1), my0, r.x1, my1}};  /* right */
     unsigned n = 0;
     if (r.x1 <= r.x0 || r.y1 <= r.y0)
         return 0;
@@ -189,13 +189,13 @@ unsigned poulsback_wide_plane_slot(const struct poulsback_wide *w, uint32_t x, u
     return w->next_plane;
 }
 
-static bool rect_meets(const struct sgx535_rect *a, const struct sgx535_rect *b)
+static bool rect_meets(const struct sgx_rect *a, const struct sgx_rect *b)
 {
     return a->x0 < a->x1 && a->y0 < a->y1 && b->x0 < b->x1 && b->y0 < b->y1 &&
            MAX2(a->x0, b->x0) < MIN2(a->x1, b->x1) && MAX2(a->y0, b->y0) < MIN2(a->y1, b->y1);
 }
 
-static void rect_join(struct sgx535_rect *a, const struct sgx535_rect *b)
+static void rect_join(struct sgx_rect *a, const struct sgx_rect *b)
 {
     if (b->x0 >= b->x1 || b->y0 >= b->y1)
         return;
@@ -203,12 +203,12 @@ static void rect_join(struct sgx535_rect *a, const struct sgx535_rect *b)
         *a = *b;
         return;
     }
-    *a = (struct sgx535_rect){MIN2(a->x0, b->x0), MIN2(a->y0, b->y0), MAX2(a->x1, b->x1),
-                              MAX2(a->y1, b->y1)};
+    *a = (struct sgx_rect){MIN2(a->x0, b->x0), MIN2(a->y0, b->y0), MAX2(a->x1, b->x1),
+                           MAX2(a->y1, b->y1)};
 }
 
 const char *poulsback_wide_plane_shadowed(const struct poulsback_wide *w,
-                                          const struct sgx535_rect *mask, bool depth, bool stencil)
+                                          const struct sgx_rect *mask, bool depth, bool stencil)
 {
     for (unsigned i = 0; i < POULSBACK_WIDE_PLANES; i++) {
         const struct poulsback_wide_plane *q = &w->planes[i];
@@ -230,7 +230,7 @@ void poulsback_wide_plane_take(struct poulsback_wide *w, unsigned slot, bool ste
     p->x = w->view.x, p->y = w->view.y;
     p->clear_z = w->has_clear_z;
     p->clear_s = stencil && w->has_clear_s;
-    p->z_drawn = p->s_drawn = (struct sgx535_rect){0};
+    p->z_drawn = p->s_drawn = (struct sgx_rect){0};
     w->next_plane = (slot + 1u) % POULSBACK_WIDE_PLANES;
 }
 
@@ -240,8 +240,8 @@ unsigned poulsback_wide_plane_pending(const struct poulsback_wide *w, unsigned s
     return ((p->clear_z ? PIPE_CLEAR_DEPTH : 0u) | (p->clear_s ? PIPE_CLEAR_STENCIL : 0u)) & ~skip;
 }
 
-void poulsback_wide_plane_drawn(struct poulsback_wide *w, const struct sgx535_rect *mask,
-                                bool depth, bool stencil)
+void poulsback_wide_plane_drawn(struct poulsback_wide *w, const struct sgx_rect *mask, bool depth,
+                                bool stencil)
 {
     struct poulsback_wide_plane *p = &w->planes[w->plane];
     if (depth)
@@ -257,7 +257,7 @@ void poulsback_wide_depth_sync(struct poulsback_wide *w, uint32_t writes)
     w->depth_seen = writes;
     w->has_clear_z = w->has_clear_s = false;
     w->z_lost = w->s_lost =
-        (struct sgx535_rect){0, 0, (int32_t)w->view.width, (int32_t)w->view.height};
+        (struct sgx_rect){0, 0, (int32_t)w->view.width, (int32_t)w->view.height};
 }
 
 void poulsback_wide_depth_written(struct poulsback_wide *w, uint32_t *writes)
@@ -275,22 +275,22 @@ void poulsback_wide_plane_cleared(struct poulsback_wide *w, const struct poulsba
     if (plan->depth) {
         w->has_clear_z = true;
         w->clear_depth = plan->depth_value;
-        w->z_lost = (struct sgx535_rect){0};
+        w->z_lost = (struct sgx_rect){0};
     }
     if (plan->stencil_whole) {
         w->has_clear_s = true;
         w->clear_stencil = plan->stencil;
-        w->s_lost = (struct sgx535_rect){0};
+        w->s_lost = (struct sgx_rect){0};
     }
     for (unsigned i = 0; i < POULSBACK_WIDE_PLANES; i++) {
         struct poulsback_wide_plane *q = &w->planes[i];
         if (plan->depth) {
             q->clear_z = q->plane && i != w->plane;
-            q->z_drawn = (struct sgx535_rect){0};
+            q->z_drawn = (struct sgx_rect){0};
         }
         if (plan->stencil_whole) {
             q->clear_s = q->plane && i != w->plane;
-            q->s_drawn = (struct sgx535_rect){0};
+            q->s_drawn = (struct sgx_rect){0};
         }
     }
 }
@@ -442,7 +442,7 @@ int poulsback_context_wide_bind(struct poulsback_context *c,
         /* The planes are this context's own: whatever was drawn or cleared before this binding is
          * lost until the next whole clear. */
         w->has_clear_z = w->has_clear_s = false;
-        w->z_lost = w->s_lost = (struct sgx535_rect){0};
+        w->z_lost = w->s_lost = (struct sgx_rect){0};
         w->depth_seen = 0;
         poulsback_wide_depth_sync(w, p_atomic_read(poulsback_resource_depth_writes(z)));
     }
@@ -488,8 +488,8 @@ void poulsback_context_wide_states(struct poulsback_context *c)
     }
     const int32_t width = (int32_t)c->fb.width, height = (int32_t)c->fb.height;
     c->mask_reach = 2 * (edge[2] - edge[0]) * (edge[3] - edge[1]) <= width * height
-                        ? (struct sgx535_rect){edge[0], edge[1], edge[2], edge[3]}
-                        : (struct sgx535_rect){0, 0, width, height};
+                        ? (struct sgx_rect){edge[0], edge[1], edge[2], edge[3]}
+                        : (struct sgx_rect){0, 0, width, height};
     c->viewport_apart = c->viewport_past || (inside && !w->active);
     c->state_serial++;
 }
@@ -519,7 +519,7 @@ static int plane_ready(struct poulsback_context *c, unsigned skip)
     return e;
 }
 
-int poulsback_context_wide_plane_use(struct poulsback_context *c, const struct sgx535_rect *mask,
+int poulsback_context_wide_plane_use(struct poulsback_context *c, const struct sgx_rect *mask,
                                      bool use_z, bool use_s, bool write_z, bool write_s)
 {
     struct poulsback_wide *w = &c->wide;
@@ -541,8 +541,7 @@ int poulsback_context_wide_plane_use(struct poulsback_context *c, const struct s
 }
 
 /* Submits the open frame, stores the stage and moves it over R. */
-static int move(struct poulsback_context *c, const struct sgx535_rect *r,
-                const struct sgx535_rect *reach)
+static int move(struct poulsback_context *c, const struct sgx_rect *r, const struct sgx_rect *reach)
 {
     struct poulsback_wide *w = &c->wide;
     int e = poulsback_context_flush_frame(c);
@@ -563,8 +562,8 @@ static int move(struct poulsback_context *c, const struct sgx535_rect *r,
     return 0;
 }
 
-bool poulsback_wide_vertex_rect(const struct poulsback_wide_view *v, const struct sgx535_rect *mask,
-                                const float low[2], const float high[2], struct sgx535_rect *out)
+bool poulsback_wide_vertex_rect(const struct poulsback_wide_view *v, const struct sgx_rect *mask,
+                                const float low[2], const float high[2], struct sgx_rect *out)
 {
     int32_t edge[4];
     for (unsigned a = 0; a < 2u; a++) {
@@ -574,33 +573,33 @@ bool poulsback_wide_vertex_rect(const struct poulsback_wide_view *v, const struc
         edge[a] = (int32_t)ceilf(CLAMP(low[a], 0.0f, extent) - .5f);
         edge[a + 2u] = (int32_t)ceilf(CLAMP(high[a], 0.0f, extent) - .5f);
     }
-    *out = (struct sgx535_rect){MAX2(edge[0], mask->x0), MAX2(edge[1], mask->y0),
-                                MIN2(edge[2], mask->x1), MIN2(edge[3], mask->y1)};
+    *out = (struct sgx_rect){MAX2(edge[0], mask->x0), MAX2(edge[1], mask->y0),
+                             MIN2(edge[2], mask->x1), MIN2(edge[3], mask->y1)};
     if (out->x1 <= out->x0 || out->y1 <= out->y0) {
-        *out = (struct sgx535_rect){0};
+        *out = (struct sgx_rect){0};
         return true;
     }
     if ((uint32_t)(out->x1 - out->x0) > v->stage_width ||
         (uint32_t)(out->y1 - out->y0) > v->stage_height)
         return false;
     struct poulsback_wide_view moved = *v;
-    const struct sgx535_rect reach = bounds_rect(low, high);
+    const struct sgx_rect reach = bounds_rect(low, high);
     if (!poulsback_wide_settled(v, out, &reach))
         poulsback_wide_place(&moved, out, &reach);
     return low[0] >= (float)moved.x - 1024.0f && high[0] <= (float)moved.x + 2048.0f &&
            low[1] >= (float)moved.y - 1024.0f && high[1] <= (float)moved.y + 2048.0f;
 }
 
-unsigned poulsback_wide_tiles(const struct poulsback_wide_view *v, const struct sgx535_rect *r,
-                              struct sgx535_rect out[4])
+unsigned poulsback_wide_tiles(const struct poulsback_wide_view *v, const struct sgx_rect *r,
+                              struct sgx_rect out[4])
 {
     unsigned n = 0;
     for (int32_t y = r->y0; y < r->y1; y += (int32_t)v->stage_height)
         for (int32_t x = r->x0; x < r->x1; x += (int32_t)v->stage_width) {
             if (n == 4u)
                 return 0;
-            out[n++] = (struct sgx535_rect){x, y, MIN2(x + (int32_t)v->stage_width, r->x1),
-                                            MIN2(y + (int32_t)v->stage_height, r->y1)};
+            out[n++] = (struct sgx_rect){x, y, MIN2(x + (int32_t)v->stage_width, r->x1),
+                                         MIN2(y + (int32_t)v->stage_height, r->y1)};
         }
     return n;
 }
@@ -608,7 +607,7 @@ unsigned poulsback_wide_tiles(const struct poulsback_wide_view *v, const struct 
 /* Splits an axis-aligned rectangle with affine attributes that no one stage holds into tiles. */
 static int rect_tiles(struct poulsback_context *c, const struct pipe_draw_info *info,
                       const struct pipe_draw_start_count_bias *draws, unsigned n,
-                      const struct sgx535_rect *mask)
+                      const struct sgx_rect *mask)
 {
     struct poulsback_wide *w = &c->wide;
     const struct state *vs = c->bound[VS], *raster = c->bound[RASTER];
@@ -632,7 +631,7 @@ static int rect_tiles(struct poulsback_context *c, const struct pipe_draw_info *
                                    &w->rect))
         return -EOPNOTSUPP;
     const float low[2] = {w->rect.x0, w->rect.y0}, high[2] = {w->rect.x1, w->rect.y1};
-    struct sgx535_rect pixels;
+    struct sgx_rect pixels;
     (void)poulsback_wide_vertex_rect(&w->view, mask, low, high, &pixels);
     if (pixels.x1 <= pixels.x0 || pixels.y1 <= pixels.y0) {
         w->tile_count = 0;
@@ -646,8 +645,7 @@ static int rect_tiles(struct poulsback_context *c, const struct pipe_draw_info *
  * -EOPNOTSUPP where one stage does not hold them. */
 static int vertex_rect(struct poulsback_context *c, const struct pipe_draw_info *info,
                        const struct pipe_draw_start_count_bias *draws, unsigned n,
-                       const struct sgx535_rect *mask, struct sgx535_rect *out,
-                       struct sgx535_rect *reach)
+                       const struct sgx_rect *mask, struct sgx_rect *out, struct sgx_rect *reach)
 {
     struct poulsback_wide *w = &c->wide;
     const struct state *vs = c->bound[VS];
@@ -676,12 +674,12 @@ int poulsback_context_wide_draw(struct poulsback_context *c, const struct pipe_d
 {
     struct poulsback_wide *w = &c->wide;
     const struct state *raster = c->bound[RASTER];
-    struct sgx535_rect mask =
+    struct sgx_rect mask =
         w->replay ? w->tile
                   : poulsback_wide_mask(&w->view, &w->viewport,
                                         raster && raster->u.raster.scissor ? &w->scissor : NULL);
     const struct state *z = c->bound[DEPTH];
-    struct sgx535_rect reach = w->replay ? w->tile : viewport_reach(&w->view, &w->viewport);
+    struct sgx_rect reach = w->replay ? w->tile : viewport_reach(&w->view, &w->viewport);
     /* A mask larger than the stage, or a viewport that no origin over the mask keeps in the vertex
      * range (Mesa's whole-drawable quads under a scissor): the vertices decide. */
     w->narrowed = !w->replay && ((uint32_t)(mask.x1 - mask.x0) > w->view.stage_width ||
@@ -730,8 +728,8 @@ int poulsback_context_wide_clear(struct poulsback_context *c, unsigned buffers, 
 {
     static const unsigned shifts[4] = {16, 8, 0, 24};
     struct poulsback_wide *w = &c->wide;
-    const struct sgx535_rect all = {0, 0, (int32_t)w->view.width, (int32_t)w->view.height};
-    struct sgx535_rect r = poulsback_scissor_rect(s, w->view.width, w->view.height), out[4];
+    const struct sgx_rect all = {0, 0, (int32_t)w->view.width, (int32_t)w->view.height};
+    struct sgx_rect r = poulsback_scissor_rect(s, w->view.width, w->view.height), out[4];
     /* A pending store goes first: refused, it refuses the clear before anything changes. */
     int e = poulsback_context_wide_store(c);
     if (e)
@@ -776,16 +774,15 @@ int poulsback_context_wide_clear(struct poulsback_context *c, unsigned buffers, 
         for (unsigned i = 0; i < 4; i++)
             w->plan.fill.pixel |= (uint32_t)float_to_ubyte(value->f[i]) << shifts[i];
         for (unsigned i = 0; i < n; i++) {
-            const struct sgx535_rect *part = &out[i];
+            const struct sgx_rect *part = &out[i];
             w->plan.fill.fill[i] =
                 (struct poulsback_2d_rect){part->x0, part->y0, (uint32_t)(part->x1 - part->x0),
                                            (uint32_t)(part->y1 - part->y0)};
         }
     }
-    const struct sgx535_rect stage = {MAX2(r.x0, (int32_t)w->view.x),
-                                      MAX2(r.y0, (int32_t)w->view.y),
-                                      MIN2(r.x1, (int32_t)(w->view.x + w->view.stage_width)),
-                                      MIN2(r.y1, (int32_t)(w->view.y + w->view.stage_height))};
+    const struct sgx_rect stage = {MAX2(r.x0, (int32_t)w->view.x), MAX2(r.y0, (int32_t)w->view.y),
+                                   MIN2(r.x1, (int32_t)(w->view.x + w->view.stage_width)),
+                                   MIN2(r.y1, (int32_t)(w->view.y + w->view.stage_height))};
     *empty = stage.x1 <= stage.x0 || stage.y1 <= stage.y0;
     if (!*empty)
         *inner = (struct pipe_scissor_state){

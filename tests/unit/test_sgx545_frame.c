@@ -30,7 +30,7 @@ static void record(void)
 {
     static const struct poulsback_frame_bo_ops ops = {NULL, fake_alloc, fake_free, fake_idle};
     struct poulsback_frame_writer *w;
-    for (uint32_t i = 0; i < SGX535_FRAME_PARTS; i++)
+    for (uint32_t i = 0; i < SGX_FRAME_PARTS; i++)
         CHECK(core->part[i].bytes[0] == core->part[i].bytes[1]);
     CHECK(poulsback_frame_writer_create(&ops, SGX_USE_CORES, &w) == -EINVAL);
     CHECK(core->texture_from == poulsback_vm_sgx545.images.start);
@@ -59,23 +59,21 @@ static void state_programs(void)
 /* The end program is what the compiler's encoder makes of its five instructions. */
 static void end_program(void)
 {
-    static const struct sgx535_use_instruction in[] = {
-        {.opcode = SGX535_USE_PHASE, .wait = SGX535_USE_WAIT_LAST},
-        {.opcode = SGX535_USE_TEST,
-         .alu = SGX535_USE_ALU_XOR,
-         .test = SGX535_USE_TEST_NE,
-         .src = {{0}, {SGX535_USE_IMM, 0, 0}, {SGX535_USE_IMM, 0, 0}}},
-        {.opcode = SGX535_USE_LD,
-         .pred = 1,
-         .src = {{SGX535_USE_PA, 0, 0}, {SGX535_USE_IMM, 0, 0}}},
-        {.opcode = SGX535_USE_WDF},
-        {.opcode = SGX535_USE_NOP, .end = 1}};
+    static const struct sgx_use_instruction in[] = {
+        {.opcode = SGX_USE_PHASE, .wait = SGX_USE_WAIT_LAST},
+        {.opcode = SGX_USE_TEST,
+         .alu = SGX_USE_ALU_XOR,
+         .test = SGX_USE_TEST_NE,
+         .src = {{0}, {SGX_USE_IMM, 0, 0}, {SGX_USE_IMM, 0, 0}}},
+        {.opcode = SGX_USE_LD, .pred = 1, .src = {{SGX_USE_PA, 0, 0}, {SGX_USE_IMM, 0, 0}}},
+        {.opcode = SGX_USE_WDF},
+        {.opcode = SGX_USE_NOP, .end = 1}};
     enum { COUNT = sizeof(in) / sizeof(in[0]) };
     uint32_t words[2 * COUNT], count = 0;
     for (uint32_t i = 0; i < COUNT; i++) {
-        struct sgx535_use_instruction one = in[i];
+        struct sgx_use_instruction one = in[i];
         one.core = SGX_USE_SGX545;
-        CHECK(sgx535_use_append(words, &count, COUNT, &one) == SGX535_USE_OK);
+        CHECK(sgx_use_append(words, &count, COUNT, &one) == SGX_USE_OK);
     }
     CHECK(core->end_instructions == COUNT);
     CHECK(!memcmp(core->end_program, words, sizeof(words)));
@@ -92,8 +90,8 @@ static void lists(void)
     const struct sgx_frame_constants constants = {0x0f100100, 8};
     uint32_t list[SGX_FRAME_GPU_LIST_WORDS];
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        const struct sgx535_frame_vertex_task v = {cases[i].inputs, cases[i].outputs,
-                                                   cases[i].temps, 8, 0x0f100140};
+        const struct sgx_frame_vertex_task v = {cases[i].inputs, cases[i].outputs, cases[i].temps,
+                                                8, 0x0f100140};
         d.constant_count = cases[i].constants;
         CHECK(core->gpu_draw(&d, &v, &constants, list) == 7);
         CHECK(list[2] == 0x80400006 && list[3] == 0x0f200010);
@@ -102,7 +100,7 @@ static void lists(void)
         CHECK(list[6] == (cases[i].sizes | 2u));
     }
     /* the constants' entry, and the kinds of primitive */
-    const struct sgx535_frame_vertex_task v = {4, 4, 0, 8, 0x0f100140};
+    const struct sgx_frame_vertex_task v = {4, 4, 0, 8, 0x0f100140};
     d.constant_count = 16;
     core->gpu_draw(&d, &v, &constants, list);
     CHECK(list[0] == 0x40f10010 && list[1] == 0x0800e104);
@@ -567,7 +565,7 @@ static uint64_t task_at(uint64_t pds, uint32_t count, uint64_t *source, uint32_t
 static uint64_t pds_at(uint32_t word)
 {
     CHECK(word >> 26 == 1u);
-    return SGX535_FRAME_PDS_EXEC_BASE + ((uint64_t)(word & 0xffffffu) << 4);
+    return SGX_FRAME_PDS_EXEC_BASE + ((uint64_t)(word & 0xffffffu) << 4);
 }
 /* The record of COUNT dwords that a STATE entry's task sends. */
 static uint64_t record_at(const uint32_t entry[2], uint32_t count, bool last)
@@ -706,9 +704,9 @@ static const struct poulsback_frame_buffer kept = {
  * the scene's end. The third raster word and the back faces' three are read only for an object whose
  * first word asks for them. So a frame sends all the others before its first draw. */
 enum {
-    ASKED_FOR = 1 << SGX535_MTE_ISPC | 1 << SGX535_MTE_BF_ISPA | 1 << SGX535_MTE_BF_ISPB |
-        1 << SGX535_MTE_BF_ISPC,
-    KEPT_GROUPS = ((1 << SGX535_MTE_GROUPS) - 1) & ~(ASKED_FOR | 1 << SGX535_MTE_TERMINATE)
+    ASKED_FOR = 1 << SGX_MTE_ISPC | 1 << SGX_MTE_BF_ISPA | 1 << SGX_MTE_BF_ISPB |
+        1 << SGX_MTE_BF_ISPC,
+    KEPT_GROUPS = ((1 << SGX_MTE_GROUPS) - 1) & ~(ASKED_FOR | 1 << SGX_MTE_TERMINATE)
 };
 /* The tasks that the PDS program WORDS, 16 of data and 16 of code, starts for the inputs IR: the first
  * two words of each to TASKS. Returns their number. It knows no more than that program needs. */
@@ -913,7 +911,7 @@ static void depth_planes(void)
         {true, true, true, false, true, true, 0x00166006},
         {false, false, false, false, true, true, 0},
     };
-    const struct sgx535_frame_places at = {.pds = 1, .object = 2};
+    const struct sgx_frame_places at = {.pds = 1, .object = 2};
     static struct poulsback_frame_job job;
     for (size_t k = 0; k < 2 * COUNT(cases); k++) {
         const size_t i = k / 2;
@@ -1018,7 +1016,7 @@ static void sampled_background(uint64_t object, const struct sgx_texture_words *
     /* its corners are the target's own: a pixel's middle is a texel's middle */
     SAME(object + 12, 0, 0, right, 0, 0, bottom, 0, 0x202, 0, 0, 0, 0, 0x00100000, 0x1000, 0x3f80,
          0x11000010, 0x3f800000, 0x0010f000, 0x1000, 0x3f80);
-    words_at(SGX535_FRAME_PDS_EXEC_BASE + ((uint64_t)(state[2] & 0xffffffu) << 4), program, 16);
+    words_at(SGX_FRAME_PDS_EXEC_BASE + ((uint64_t)(state[2] & 0xffffffu) << 4), program, 16);
     SAME(code_at(program[0]), 0, 0xfa440700, 0xa0000000, 0x28a50001);
     CHECK(program[1] == 0x02000004 && !program[2] && program[3] == 0x46012001);
     CHECK(!memcmp(program + 6, words->word, 12) && program[9] == (words->word[3] | 0x00800000));
@@ -1184,8 +1182,8 @@ static void targets(void)
  * more register of the job, which the kernel takes. */
 static void copies(void)
 {
-    static const struct sgx535_texture_sampler nearest = {
-        .wrap = {SGX535_WRAP_CLAMP_TO_EDGE, SGX535_WRAP_CLAMP_TO_EDGE}};
+    static const struct sgx_texture_sampler nearest = {
+        .wrap = {SGX_WRAP_CLAMP_TO_EDGE, SGX_WRAP_CLAMP_TO_EDGE}};
     static const uint32_t orders[5][2] = {
         {0, 0},
         {POULSBACK_FRAME_ORDERED, 0x03},
@@ -1193,12 +1191,12 @@ static void copies(void)
         {POULSBACK_FRAME_ORDERED | POULSBACK_FRAME_FROM_BOTTOM, 0x23},
         {POULSBACK_FRAME_ORDERED | POULSBACK_FRAME_FROM_RIGHT | POULSBACK_FRAME_FROM_BOTTOM, 0x33}};
     static struct poulsback_frame_job job;
-    struct sgx535_texture_layout layout;
+    struct sgx_texture_layout layout;
     struct poulsback_frame_copy copy = {
         .source = 2, .width = 64, .height = 32, .sample.uv = {0.0f, 0.5f, 0.0f, 0.5f}};
-    CHECK(!core->texture_layout(&layout, SGX535_TEXTURE_2D, SGX535_TEXEL_B8G8R8A8_UNORM, 128, 64, 1,
-                                0, true) &&
-          !core->texture_words(&layout, &nearest, &(struct sgx535_texture_view){0}, 0x68300000,
+    CHECK(!core->texture_layout(&layout, SGX_TEXTURE_2D, SGX_TEXEL_B8G8R8A8_UNORM, 128, 64, 1, 0,
+                                true) &&
+          !core->texture_words(&layout, &nearest, &(struct sgx_texture_view){0}, 0x68300000,
                                &copy.sample.words));
     for (uint32_t x = 0; x < 34; x++) {
         const uint32_t left = x % 16u, width = copy.width + left;
@@ -1223,9 +1221,9 @@ static void copies(void)
         registers(&job, true, &stream, &event, &object);
         words_at(event, &link, 1);
         words_at(code_at(link), use, COUNT(use));
-        sgx535_limm_compose_flags(0, 0, left, 0, 0, 0, first);
-        sgx535_limm_compose_flags(0, 1, (copy.height - 1u) << 16 | (width - 1u), 0, 0, 0, last);
-        sgx535_limm_compose_flags(0, 3, TARGET_VA + 4u * (x - left), 0, 0, 0, address);
+        sgx_limm_compose_flags(0, 0, left, 0, 0, 0, first);
+        sgx_limm_compose_flags(0, 1, (copy.height - 1u) << 16 | (width - 1u), 0, 0, 0, last);
+        sgx_limm_compose_flags(0, 3, TARGET_VA + 4u * (x - left), 0, 0, 0, address);
         CHECK(!memcmp(use + 2, first, 8) && !memcmp(use + 4, last, 8) &&
               !memcmp(use + 8, address, 8));
         /* the first pixel that is stored has the source's first texel */
@@ -1381,7 +1379,7 @@ static void vertex_end(void)
     const struct poulsback_frame_shape solid = scene_shape(true);
     uint32_t words[10] = {0, 0, 0, 0xf8000140}, placed[10], w[5], count = 2;
     struct scene s;
-    CHECK(sgx535_use_append_emit(words, SGX_USE_SGX545, &count, 5) == SGX535_USE_OK);
+    CHECK(sgx_use_append_emit(words, SGX_USE_SGX545, &count, 5) == SGX_USE_OK);
     CHECK(count == 5u && words[0] == 3u && words[7] == 0xfa440700u);
     const struct poulsback_frame_gpu_program p = {
         .id = 20, .words = words, .instruction_count = count, .core = SGX_USE_SGX545};

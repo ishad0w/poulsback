@@ -16,11 +16,11 @@ int main(void)
             if (stride != count) {
                 memset(&p, 0xa5, sizeof(p));
                 before = p;
-                assert(sgx535_vertex_pds_project(count, stride, &p) == SGX535_VERTEX_DMA_RANGE);
+                assert(sgx535_vertex_pds_project(count, stride, &p) == SGX_VERTEX_DMA_RANGE);
                 assert(!memcmp(&p, &before, sizeof(p)));
                 continue;
             }
-            assert(sgx535_vertex_pds_project(count, stride, &p) == SGX535_VERTEX_DMA_OK);
+            assert(sgx535_vertex_pds_project(count, stride, &p) == SGX_VERTEX_DMA_OK);
             checks++;
             assert(p.data_words == 12 && p.dma_count >= 1 && p.dma_count <= 2);
             assert(p.word_count == 15 + p.dma_count && p.words[8] == stride * 4);
@@ -49,16 +49,16 @@ int main(void)
         }
     }
     before = p;
-    assert(sgx535_vertex_pds_project(0, 4, &p) == SGX535_VERTEX_DMA_RANGE);
+    assert(sgx535_vertex_pds_project(0, 4, &p) == SGX_VERTEX_DMA_RANGE);
     assert(!memcmp(&before, &p, sizeof(p)));
-    assert(sgx535_vertex_pds_project(257, 257, &p) == SGX535_VERTEX_DMA_RANGE);
+    assert(sgx535_vertex_pds_project(257, 257, &p) == SGX_VERTEX_DMA_RANGE);
     assert(!memcmp(&before, &p, sizeof(p)));
-    assert(sgx535_vertex_pds_project(4, 3, &p) == SGX535_VERTEX_DMA_RANGE);
+    assert(sgx535_vertex_pds_project(4, 3, &p) == SGX_VERTEX_DMA_RANGE);
     assert(!memcmp(&before, &p, sizeof(p)));
-    assert(sgx535_vertex_pds_project(4, UINT32_MAX, &p) == SGX535_VERTEX_DMA_RANGE);
+    assert(sgx535_vertex_pds_project(4, UINT32_MAX, &p) == SGX_VERTEX_DMA_RANGE);
     assert(!memcmp(&before, &p, sizeof(p)));
-    assert(sgx535_vertex_pds_project(4, 4, NULL) == SGX535_VERTEX_DMA_INVALID);
-    assert(sgx535_vertex_pds_project(4, 4, &p) == SGX535_VERTEX_DMA_OK);
+    assert(sgx535_vertex_pds_project(4, 4, NULL) == SGX_VERTEX_DMA_INVALID);
+    assert(sgx535_vertex_pds_project(4, 4, &p) == SGX_VERTEX_DMA_OK);
     assert(p.word_count == 16 && p.words[1] == 0x80600003 && p.words[8] == 16);
     printf(
         "PASS %u vertex PDS layouts: full data/code, DMA spans, zero unused words; execution unqualified\n",

@@ -17,8 +17,8 @@ static unsigned long checks;
         }                                                                                          \
     } while (0)
 
-static void action(const struct sgx535_engine121_action *a, uint32_t kind, uint32_t reg,
-                   uint32_t value, uint32_t mask)
+static void action(const struct sgx_engine_action *a, uint32_t kind, uint32_t reg, uint32_t value,
+                   uint32_t mask)
 {
     CHECK(a->kind == kind);
     CHECK(a->offset == reg);
@@ -33,7 +33,7 @@ static void action(const struct sgx535_engine121_action *a, uint32_t kind, uint3
  */
 static void check_scene(uint32_t width, uint32_t height)
 {
-    struct sgx535_engine121_scene scene;
+    struct sgx_engine_scene scene;
     uint32_t groups[2], tiles[2], extent[2] = {width, height};
     uint32_t expected[16] = {0};
     uint64_t root_cells = 1, cursor, pages;
@@ -64,7 +64,7 @@ static void check_scene(uint32_t width, uint32_t height)
     cursor += 144;
     expected[11] = (uint32_t)cursor;
     cursor += 64;
-    CHECK(sgx535_engine121_scene_build(width, height, &scene) == SGX535_ENGINE121_OK);
+    CHECK(sgx535_engine_scene_build(width, height, &scene) == SGX_ENGINE_OK);
     CHECK(scene.width == width && scene.height == height);
     for (word = 0; word != 16; ++word)
         CHECK(scene.words[word] == expected[word]);
@@ -77,10 +77,10 @@ static void check_scene(uint32_t width, uint32_t height)
  * (0x7fe7fe for 2047). */
 static void scene_2048_tests(void)
 {
-    struct sgx535_engine121_scene a, b, c;
+    struct sgx_engine_scene a, b, c;
     size_t word;
-    CHECK(sgx535_engine121_scene_build(2047, 2047, &a) == SGX535_ENGINE121_OK);
-    CHECK(sgx535_engine121_scene_build(2048, 2048, &b) == SGX535_ENGINE121_OK);
+    CHECK(sgx535_engine_scene_build(2047, 2047, &a) == SGX_ENGINE_OK);
+    CHECK(sgx535_engine_scene_build(2048, 2048, &b) == SGX_ENGINE_OK);
     CHECK(b.width == 2048 && b.height == 2048);
     for (word = 0; word != 16; ++word)
         CHECK(word == 6 ? a.words[word] == 0x7fe7feu && b.words[word] == 0x7ff7ffu
@@ -89,17 +89,17 @@ static void scene_2048_tests(void)
     CHECK(b.words[1] == 4096u && b.words[4] == 4096u && b.words[7] == 0x10000u);
     CHECK(a.allocation_bytes == b.allocation_bytes && a.clear_page_count == b.clear_page_count &&
           b.clear_page_count == 16u);
-    CHECK(sgx535_engine121_scene_bytes(&a, 2) == sgx535_engine121_scene_bytes(&b, 2));
+    CHECK(sgx_engine_scene_bytes(&a, 2) == sgx_engine_scene_bytes(&b, 2));
     /* A non-square 2048 render keeps each axis's own words. */
-    CHECK(sgx535_engine121_scene_build(2048, 16, &c) == SGX535_ENGINE121_OK);
+    CHECK(sgx535_engine_scene_build(2048, 16, &c) == SGX_ENGINE_OK);
     CHECK(c.words[5] == 0x7fu && c.words[6] == 0xf7ffu);
-    CHECK(sgx535_engine121_scene_build(16, 2048, &c) == SGX535_ENGINE121_OK);
+    CHECK(sgx535_engine_scene_build(16, 2048, &c) == SGX_ENGINE_OK);
     CHECK(c.words[5] == 0x7f000u && c.words[6] == 0x7ff00fu);
 }
 
 static void scene_tests(void)
 {
-    struct sgx535_engine121_scene s, sentinel;
+    struct sgx_engine_scene s, sentinel;
     const uint32_t boundaries[] = {1,   15,  16,  17,  31,   32,   33,   127,  128,
                                    129, 255, 256, 257, 1023, 1024, 1025, 2047, 2048};
     uint32_t x, y;
@@ -112,28 +112,28 @@ static void scene_tests(void)
         for (y = 1; y < 2048; y += 31)
             check_scene(x, y);
     s = sentinel;
-    CHECK(sgx535_engine121_scene_build(0, 32, &s) == SGX535_ENGINE121_INVALID);
+    CHECK(sgx535_engine_scene_build(0, 32, &s) == SGX_ENGINE_INVALID);
     CHECK(!memcmp(&s, &sentinel, sizeof(s)));
     /* The render maximum is 2048 per axis: 2049 is refused on either axis, untouched. */
-    CHECK(sgx535_engine121_scene_build(32, 2049, &s) == SGX535_ENGINE121_UNSUPPORTED);
+    CHECK(sgx535_engine_scene_build(32, 2049, &s) == SGX_ENGINE_UNSUPPORTED);
     CHECK(!memcmp(&s, &sentinel, sizeof(s)));
-    CHECK(sgx535_engine121_scene_build(2049, 32, &s) == SGX535_ENGINE121_UNSUPPORTED);
+    CHECK(sgx535_engine_scene_build(2049, 32, &s) == SGX_ENGINE_UNSUPPORTED);
     CHECK(!memcmp(&s, &sentinel, sizeof(s)));
-    CHECK(sgx535_engine121_scene_build(2049, 2049, &s) == SGX535_ENGINE121_UNSUPPORTED);
+    CHECK(sgx535_engine_scene_build(2049, 2049, &s) == SGX_ENGINE_UNSUPPORTED);
     CHECK(!memcmp(&s, &sentinel, sizeof(s)));
     scene_2048_tests();
-    CHECK(sgx535_engine121_scene_build(UINT32_MAX, UINT32_MAX, &s) == SGX535_ENGINE121_UNSUPPORTED);
+    CHECK(sgx535_engine_scene_build(UINT32_MAX, UINT32_MAX, &s) == SGX_ENGINE_UNSUPPORTED);
     CHECK(!memcmp(&s, &sentinel, sizeof(s)));
-    CHECK(sgx535_engine121_scene_build(1, 1, NULL) == SGX535_ENGINE121_INVALID);
+    CHECK(sgx535_engine_scene_build(1, 1, NULL) == SGX_ENGINE_INVALID);
 }
 
 /* The array's address alone; a refusal leaves it. */
-static enum sgx535_engine121_status regions_of(const struct sgx535_engine121_scene_binding *scene,
-                                               uint32_t *regions)
+static enum sgx_engine_status regions_of(const struct sgx_engine_scene_binding *scene,
+                                         uint32_t *regions)
 {
-    struct sgx535_engine121_raster at = {.regions = regions ? *regions : 0};
-    const enum sgx535_engine121_status r =
-        sgx535_engine121_regions(sgx535_engine121_scene_build, scene, regions ? &at : NULL);
+    struct sgx_engine_raster at = {.regions = regions ? *regions : 0};
+    const enum sgx_engine_status r =
+        sgx_engine_regions(sgx535_engine_scene_build, scene, regions ? &at : NULL);
 
     if (regions)
         *regions = at.regions;
@@ -142,20 +142,18 @@ static enum sgx535_engine121_status regions_of(const struct sgx535_engine121_sce
 
 static void dpm_tests(void)
 {
-    struct sgx535_engine121_dpm d = {1,          0x23000000,
-                                     0x2000000,  2,
-                                     0x30000000, 0x2000000,
-                                     0x30000000, SGX535_ENGINE121_THRESHOLDS_LEGACY,
-                                     false},
-                                changed;
-    struct sgx535_engine121_action a[40], saved[40];
+    struct sgx_engine_dpm d = {1,          0x23000000, 0x2000000,  2,
+                               0x30000000, 0x2000000,  0x30000000, SGX_ENGINE_THRESHOLDS_LEGACY,
+                               false},
+                          changed;
+    struct sgx_engine_action a[40], saved[40];
     size_t n;
     memset(a, 0xa5, sizeof(a));
     memcpy(saved, a, sizeof(a));
     n = 97;
-    CHECK(sgx535_engine121_dpm_build(&d, a, 20, &n) == SGX535_ENGINE121_NO_SPACE);
+    CHECK(sgx_engine_dpm_build(&d, a, 20, &n) == SGX_ENGINE_NO_SPACE);
     CHECK(n == 97 && !memcmp(a, saved, sizeof(a)));
-    CHECK(sgx535_engine121_dpm_build(&d, a, 40, &n) == SGX535_ENGINE121_OK);
+    CHECK(sgx_engine_dpm_build(&d, a, 40, &n) == SGX_ENGINE_OK);
     CHECK(n == 21);
     action(a, 1, 0x618, 0x23000000, 0);
     action(a + 1, 1, 0x61c, 0x1fff0000, 0);
@@ -179,26 +177,26 @@ static void dpm_tests(void)
     CHECK(!memcmp(a + 21, saved + 21, sizeof(a) - 21 * sizeof(*a)));
     changed = d;
     changed.parameter_bytes = 0x620u * 4096u;
-    CHECK(sgx535_engine121_dpm_build(&changed, a, 40, &n) == SGX535_ENGINE121_OK);
+    CHECK(sgx_engine_dpm_build(&changed, a, 40, &n) == SGX_ENGINE_OK);
     action(a + 4, 1, 0x620, 0x20, 0);
     action(a + 7, 1, 0x668, 0, 0);
     changed.parameter_bytes = 0x640u * 4096u;
-    CHECK(sgx535_engine121_dpm_build(&changed, a, 40, &n) == SGX535_ENGINE121_OK);
+    CHECK(sgx_engine_dpm_build(&changed, a, 40, &n) == SGX_ENGINE_OK);
     action(a + 7, 1, 0x668, 0, 0);
     changed.parameter_bytes = 0x641u * 4096u;
-    CHECK(sgx535_engine121_dpm_build(&changed, a, 40, &n) == SGX535_ENGINE121_OK);
+    CHECK(sgx_engine_dpm_build(&changed, a, 40, &n) == SGX_ENGINE_OK);
     action(a + 7, 1, 0x668, 1, 0);
     /* Thresholds for 0x2000 pages: literals, not the formula. */
     changed = d;
-    changed.thresholds = SGX535_ENGINE121_THRESHOLDS_ENGINE;
-    CHECK(sgx535_engine121_dpm_build(&changed, a, 40, &n) == SGX535_ENGINE121_OK && n == 21);
+    changed.thresholds = SGX_ENGINE_THRESHOLDS_ENGINE;
+    CHECK(sgx_engine_dpm_build(&changed, a, 40, &n) == SGX_ENGINE_OK && n == 21);
     action(a + 4, 1, 0x620, 0x2010, 0);
     action(a + 5, 1, 0x624, 0x1e23, 0);
     action(a + 6, 1, 0x628, 0x12010, 0);
     action(a + 7, 1, 0x668, 0x1c4a, 0);
     /* Each load with its own wait, and nothing after the second. */
     changed.load_waits = true;
-    CHECK(sgx535_engine121_dpm_build(&changed, a, 40, &n) == SGX535_ENGINE121_OK && n == 20);
+    CHECK(sgx_engine_dpm_build(&changed, a, 40, &n) == SGX_ENGINE_OK && n == 20);
     action(a + 8, 1, 0x684, 1, 0);
     action(a + 9, 2, 0x118, 1, 1);
     action(a + 10, 1, 0x114, 1, 0);
@@ -208,62 +206,62 @@ static void dpm_tests(void)
     action(a + 17, 2, 0x118, 2, 2);
     action(a + 18, 1, 0x114, 2, 0);
     action(a + 19, 3, 0x118, 0, 2);
-    changed.thresholds = SGX535_ENGINE121_THRESHOLDS_SGX545;
-    CHECK(sgx535_engine121_dpm_build(&changed, a, 40, &n) == SGX535_ENGINE121_OK);
+    changed.thresholds = SGX_ENGINE_THRESHOLDS_SGX545;
+    CHECK(sgx_engine_dpm_build(&changed, a, 40, &n) == SGX_ENGINE_OK);
     action(a + 4, 1, 0x620, 0x2010, 0);
     action(a + 5, 1, 0x624, 0x1ffc, 0);
     action(a + 6, 1, 0x628, 0x11ffc, 0);
     action(a + 7, 1, 0x668, 0x1efc, 0);
     changed.thresholds = 3;
-    CHECK(sgx535_engine121_dpm_build(&changed, a, 40, &n) == SGX535_ENGINE121_INVALID);
+    CHECK(sgx_engine_dpm_build(&changed, a, 40, &n) == SGX_ENGINE_INVALID);
     changed = d;
     changed.parameter_gpu_va_bytes += 0x1000000;
-    CHECK(sgx535_engine121_dpm_build(&changed, a, 40, &n) == SGX535_ENGINE121_OK);
+    CHECK(sgx_engine_dpm_build(&changed, a, 40, &n) == SGX_ENGINE_OK);
     action(a + 1, 1, 0x61c, 0x2fff1000, 0);
     /* The table holds one u32 per parameter page: 8192 pages, 32 KiB. */
     changed = d;
     changed.table_allocation_bytes = 0x8000;
-    CHECK(sgx535_engine121_dpm_build(&changed, a, 40, &n) == SGX535_ENGINE121_OK);
+    CHECK(sgx_engine_dpm_build(&changed, a, 40, &n) == SGX_ENGINE_OK);
     /* Pages starting at index 0x1000 need entries up to 0x2fff: 48 KiB. */
     changed.parameter_gpu_va_bytes += 0x1000000;
-    CHECK(sgx535_engine121_dpm_build(&changed, a, 40, &n) == SGX535_ENGINE121_RANGE);
+    CHECK(sgx_engine_dpm_build(&changed, a, 40, &n) == SGX_ENGINE_RANGE);
     changed.table_allocation_bytes = 0xc000;
-    CHECK(sgx535_engine121_dpm_build(&changed, a, 40, &n) == SGX535_ENGINE121_OK);
+    CHECK(sgx_engine_dpm_build(&changed, a, 40, &n) == SGX_ENGINE_OK);
 #define REFUSE(member, value, status)                                                              \
     do {                                                                                           \
         changed = d;                                                                               \
         changed.member = (value);                                                                  \
         memcpy(a, saved, sizeof(a));                                                               \
         n = 97;                                                                                    \
-        CHECK(sgx535_engine121_dpm_build(&changed, a, 40, &n) == (status));                        \
+        CHECK(sgx_engine_dpm_build(&changed, a, 40, &n) == (status));                              \
         CHECK(n == 97 && !memcmp(a, saved, sizeof(a)));                                            \
     } while (0)
-    REFUSE(parameter_storage, 1, SGX535_ENGINE121_INVALID);
-    REFUSE(table_storage, 0, SGX535_ENGINE121_INVALID);
-    REFUSE(table_gpu_va_bytes, 0x23000001, SGX535_ENGINE121_ALIGNMENT);
-    REFUSE(parameter_gpu_va_bytes, 0x30001000, SGX535_ENGINE121_ALIGNMENT);
-    REFUSE(parameter_bytes, 0x2000001, SGX535_ENGINE121_ALIGNMENT);
-    REFUSE(parameter_bytes, 0x61fu * 4096u, SGX535_ENGINE121_RANGE);
-    REFUSE(parameter_bytes, 0x10000000, SGX535_ENGINE121_RANGE);
-    REFUSE(parameter_gpu_va_bytes, 0x3ff00000, SGX535_ENGINE121_RANGE);
-    REFUSE(parameter_gpu_va_bytes, 0x2ff00000, SGX535_ENGINE121_RANGE);
-    REFUSE(table_allocation_bytes, 0x7fff, SGX535_ENGINE121_RANGE);
-    REFUSE(table_gpu_va_bytes, UINT64_C(0x100000000), SGX535_ENGINE121_RANGE);
-    REFUSE(table_allocation_bytes, UINT64_MAX, SGX535_ENGINE121_RANGE);
-    REFUSE(table_gpu_va_bytes, 0x30000000, SGX535_ENGINE121_RANGE);
-    REFUSE(raster_geometry_base_bytes, 0x30000001, SGX535_ENGINE121_ALIGNMENT);
+    REFUSE(parameter_storage, 1, SGX_ENGINE_INVALID);
+    REFUSE(table_storage, 0, SGX_ENGINE_INVALID);
+    REFUSE(table_gpu_va_bytes, 0x23000001, SGX_ENGINE_ALIGNMENT);
+    REFUSE(parameter_gpu_va_bytes, 0x30001000, SGX_ENGINE_ALIGNMENT);
+    REFUSE(parameter_bytes, 0x2000001, SGX_ENGINE_ALIGNMENT);
+    REFUSE(parameter_bytes, 0x61fu * 4096u, SGX_ENGINE_RANGE);
+    REFUSE(parameter_bytes, 0x10000000, SGX_ENGINE_RANGE);
+    REFUSE(parameter_gpu_va_bytes, 0x3ff00000, SGX_ENGINE_RANGE);
+    REFUSE(parameter_gpu_va_bytes, 0x2ff00000, SGX_ENGINE_RANGE);
+    REFUSE(table_allocation_bytes, 0x7fff, SGX_ENGINE_RANGE);
+    REFUSE(table_gpu_va_bytes, UINT64_C(0x100000000), SGX_ENGINE_RANGE);
+    REFUSE(table_allocation_bytes, UINT64_MAX, SGX_ENGINE_RANGE);
+    REFUSE(table_gpu_va_bytes, 0x30000000, SGX_ENGINE_RANGE);
+    REFUSE(raster_geometry_base_bytes, 0x30000001, SGX_ENGINE_ALIGNMENT);
 #undef REFUSE
 }
 
 /* The raster program of R: FULL, a raster after its own TA, with R's region base and deallocation
  * and without what R leaves out; nothing written past its end. */
-static void raster_variant(const struct sgx535_engine121_action full[20],
-                           const struct sgx535_engine121_raster r)
+static void raster_variant(const struct sgx_engine_action full[20],
+                           const struct sgx_engine_raster r)
 {
-    struct sgx535_engine121_action a[SGX535_ENGINE121_RASTER_ACTIONS + 1];
+    struct sgx_engine_action a[SGX535_ENGINE_RASTER_ACTIONS + 1];
     size_t n, at = 0, i;
     memset(a, 0xa5, sizeof(a));
-    n = sgx535_engine121_raster_build(&r, a);
+    n = sgx535_engine_raster_build(&r, a);
     for (i = 0; i < 20; i++) {
         const uint32_t reg = full[i].offset;
         if ((r.in_split && (reg == 0x65c || reg == 0x658)) || (r.beside_ta && reg == 0xa08))
@@ -274,22 +272,22 @@ static void raster_variant(const struct sgx535_engine121_action full[20],
                                          : full[i].value,
                full[i].mask);
     }
-    CHECK(at == n && n <= SGX535_ENGINE121_RASTER_ACTIONS && a[n].kind == 0xa5a5a5a5u);
+    CHECK(at == n && n <= SGX535_ENGINE_RASTER_ACTIONS && a[n].kind == 0xa5a5a5a5u);
 }
 
 static void plan_tests(void)
 {
-    struct sgx535_engine121_action a[40], sentinel[40];
+    struct sgx_engine_action a[40], sentinel[40];
     /* The bootstrap's register accesses in order, written apart from the builder, including five
      * observed (not compared) reads. */
-    const struct sgx535_engine121_action bootstrap[] = {
+    const struct sgx_engine_action bootstrap[] = {
         {1, 0xca0, 0xc07c, 0},     {4, 0xca0, 0, 0},       {1, 0x13c, 0, 0},
         {1, 0xa7c, 0, 0},          {1, 0xa80, 0, 0},       {4, 0xa80, 0, 0},
         {1, 0xa74, 0x05188200, 0}, {1, 0xa78, 0, 0},       {4, 0xa78, 0, 0},
         {1, 0xaac, 0x44, 0},       {1, 0xabc, 0x4c, 0},    {1, 0x804, 0xffff, 0},
         {4, 0x804, 0, 0},          {1, 0xa00, 0x7c000, 0}, {4, 0xa00, 0, 0},
         {1, 0x630, 0, 0},          {1, 0xa58, 0, 0}};
-    const struct sgx535_engine121_action raster[] = {
+    const struct sgx_engine_action raster[] = {
         {1, 0x65c, 0, 0},          {1, 0x63c, 3, 0},
         {1, 0x658, 0, 0},          {1, 0x408, 0x20001000, 0},
         {1, 0xad4, 1, 0},          {2, 0x138, 0x44, 0x44},
@@ -300,19 +298,18 @@ static void plan_tests(void)
         {1, 0x134, 0x4000000, 0},  {3, 0x12c, 0, 0x4000000},
         {1, 0x43c, 1, 0},          {1, 0xa08, 1, 0},
         {4, 0xa08, 0, 0},          {1, 0x428, 1, 0}};
-    struct sgx535_engine121_scene_binding scene = {1, 0x20000000, 0x2000, 32, 32, 0, 0, 0};
+    struct sgx_engine_scene_binding scene = {1, 0x20000000, 0x2000, 32, 32, 0, 0, 0};
     size_t n = 99, i;
     uint32_t regions = 0;
     memset(a, 0xa5, sizeof(a));
     memcpy(sentinel, a, sizeof(a));
-    CHECK(SGX535_ENGINE121_WRITE == 1 && SGX535_ENGINE121_WAIT_SET == 2 &&
-          SGX535_ENGINE121_WAIT_CLEAR == 3 && SGX535_ENGINE121_READBACK == 4);
-    CHECK(SGX535_ENGINE121_BOOTSTRAP_ACTIONS == 17 &&
-          sizeof(bootstrap) / sizeof(bootstrap[0]) == 17);
-    CHECK(!memcmp(sgx535_engine121_bootstrap, bootstrap, sizeof(bootstrap)));
+    CHECK(SGX_ENGINE_WRITE == 1 && SGX_ENGINE_WAIT_SET == 2 && SGX_ENGINE_WAIT_CLEAR == 3 &&
+          SGX_ENGINE_READBACK == 4);
+    CHECK(SGX535_ENGINE_BOOTSTRAP_ACTIONS == 17 && sizeof(bootstrap) / sizeof(bootstrap[0]) == 17);
+    CHECK(!memcmp(sgx535_engine_bootstrap, bootstrap, sizeof(bootstrap)));
     /* No context selector or USE cache invalidate: the caller's. */
-    CHECK(sgx535_engine121_ta_build(&scene, a, 40, &n) == SGX535_ENGINE121_OK);
-    CHECK(n == 30 && SGX535_ENGINE121_TA_ACTIONS == 30);
+    CHECK(sgx535_engine_ta_build(&scene, a, 40, &n) == SGX_ENGINE_OK);
+    CHECK(n == 30 && SGX535_ENGINE_TA_ACTIONS == 30);
     action(a, 1, 0x220, 0x20000000, 0);
     action(a + 11, 1, 0x21c, 0x20001000, 0);
     action(a + 13, 2, 0x12c, 0x100a40, 0x100a40);
@@ -329,63 +326,61 @@ static void plan_tests(void)
     /* Region array 1 of the 32x32 scene: after the control table (0x1420),
      * 64-byte aligned; the TA and the raster use it, everything else as array 0. */
     {
-        struct sgx535_engine121_scene s32;
-        struct sgx535_engine121_action b[40];
-        CHECK(sgx535_engine121_scene_build(32, 32, &s32) == SGX535_ENGINE121_OK);
+        struct sgx_engine_scene s32;
+        struct sgx_engine_action b[40];
+        CHECK(sgx535_engine_scene_build(32, 32, &s32) == SGX_ENGINE_OK);
         CHECK(s32.allocation_bytes == 0x1420);
-        CHECK(sgx535_engine121_scene_bytes(&s32, 1) == 0x1420);
-        CHECK(sgx535_engine121_scene_bytes(&s32, 2) == 0x1440 + 768);
-        CHECK(sgx535_engine121_scene_bytes(&s32, 0) == 0 &&
-              sgx535_engine121_scene_bytes(&s32, 3) == 0);
-        CHECK(sgx535_engine121_scene_bytes(NULL, 1) == 0);
+        CHECK(sgx_engine_scene_bytes(&s32, 1) == 0x1420);
+        CHECK(sgx_engine_scene_bytes(&s32, 2) == 0x1440 + 768);
+        CHECK(sgx_engine_scene_bytes(&s32, 0) == 0 && sgx_engine_scene_bytes(&s32, 3) == 0);
+        CHECK(sgx_engine_scene_bytes(NULL, 1) == 0);
         scene.region_array = 1;
-        CHECK(sgx535_engine121_ta_build(&scene, b, 40, &n) == SGX535_ENGINE121_OK && n == 30);
+        CHECK(sgx535_engine_ta_build(&scene, b, 40, &n) == SGX_ENGINE_OK && n == 30);
         for (i = 0; i < n; i++)
             CHECK(i == 11 ? b[i].offset == 0x21c && b[i].value == 0x20001440
                           : !memcmp(&b[i], &a[i], sizeof(b[i])));
-        CHECK(regions_of(&scene, &regions) == SGX535_ENGINE121_OK && regions == 0x20001440);
+        CHECK(regions_of(&scene, &regions) == SGX_ENGINE_OK && regions == 0x20001440);
         scene.allocation_bytes = 0x1440 + 767;
         n = 99;
-        CHECK(sgx535_engine121_ta_build(&scene, b, 40, &n) == SGX535_ENGINE121_RANGE && n == 99);
+        CHECK(sgx535_engine_ta_build(&scene, b, 40, &n) == SGX_ENGINE_RANGE && n == 99);
         scene.allocation_bytes = 0x2000;
         scene.region_array = 2;
-        CHECK(regions_of(&scene, &regions) == SGX535_ENGINE121_INVALID && regions == 0x20001440);
+        CHECK(regions_of(&scene, &regions) == SGX_ENGINE_INVALID && regions == 0x20001440);
         scene.region_array = 0;
     }
     /* The 3D pass after the job's own TA: no context selector, scene LOAD or
      * DPM page counts. */
-    CHECK(regions_of(&scene, &regions) == SGX535_ENGINE121_OK &&
-          regions_of(&scene, NULL) == SGX535_ENGINE121_INVALID);
-    raster_variant(raster, (struct sgx535_engine121_raster){.regions = regions});
-    raster_variant(raster, (struct sgx535_engine121_raster){.regions = regions, .in_split = true});
-    raster_variant(raster, (struct sgx535_engine121_raster){.regions = 0x4c078000, .no_ta = true});
-    raster_variant(raster, (struct sgx535_engine121_raster){
+    CHECK(regions_of(&scene, &regions) == SGX_ENGINE_OK &&
+          regions_of(&scene, NULL) == SGX_ENGINE_INVALID);
+    raster_variant(raster, (struct sgx_engine_raster){.regions = regions});
+    raster_variant(raster, (struct sgx_engine_raster){.regions = regions, .in_split = true});
+    raster_variant(raster, (struct sgx_engine_raster){.regions = 0x4c078000, .no_ta = true});
+    raster_variant(raster, (struct sgx_engine_raster){
                                .regions = 0x4c078000, .no_ta = true, .beside_ta = true});
     scene.allocation_bytes = 0x141f;
     memcpy(a, sentinel, sizeof(a));
     n = 99;
-    CHECK(sgx535_engine121_ta_build(&scene, a, 40, &n) == SGX535_ENGINE121_RANGE);
+    CHECK(sgx535_engine_ta_build(&scene, a, 40, &n) == SGX_ENGINE_RANGE);
     CHECK(n == 99 && !memcmp(a, sentinel, sizeof(a)));
     scene.allocation_bytes = 0x2000;
     scene.gpu_va_bytes = 0xfffff000;
-    CHECK(regions_of(&scene, &regions) == SGX535_ENGINE121_RANGE && regions == 0x20001000);
+    CHECK(regions_of(&scene, &regions) == SGX_ENGINE_RANGE && regions == 0x20001000);
 }
 
 /* A render's region array as the TA plan points TE_RGNBASE at it: its first
  * byte and its size (48 bytes a four-tile group). */
-static void region_span(struct sgx535_engine121_scene_binding *binding, uint32_t *first,
-                        uint32_t *bytes)
+static void region_span(struct sgx_engine_scene_binding *binding, uint32_t *first, uint32_t *bytes)
 {
-    struct sgx535_engine121_scene s;
-    struct sgx535_engine121_action b[40];
+    struct sgx_engine_scene s;
+    struct sgx_engine_action b[40];
     uint32_t regions = 0;
     size_t n = 0;
     *first = *bytes = 0;
-    CHECK(sgx535_engine121_ta_build(binding, b, 40, &n) == SGX535_ENGINE121_OK && n == 30);
-    CHECK(regions_of(binding, &regions) == SGX535_ENGINE121_OK);
+    CHECK(sgx535_engine_ta_build(binding, b, 40, &n) == SGX_ENGINE_OK && n == 30);
+    CHECK(regions_of(binding, &regions) == SGX_ENGINE_OK);
     /* The raster walks the array its TA filled. */
     CHECK(b[11].offset == 0x21c && b[11].value == regions);
-    CHECK(sgx535_engine121_scene_build(binding->width, binding->height, &s) == SGX535_ENGINE121_OK);
+    CHECK(sgx535_engine_scene_build(binding->width, binding->height, &s) == SGX_ENGINE_OK);
     *first = b[11].value - (uint32_t)binding->gpu_va_bytes;
     *bytes = s.words[9] - s.words[7];
 }
@@ -400,18 +395,18 @@ static void layout_tests(void)
 {
     static const uint32_t sizes[] = {1, 16, 17, 32, 64, 65, 255, 256, 640, 1024, 2047, 2048};
     const size_t count = sizeof(sizes) / sizeof(sizes[0]);
-    struct sgx535_engine121_scene max, s;
-    struct sgx535_engine121_scene_binding binding = {1, 0x20000000, 0, 0, 0, 0, 2048, 2048};
-    struct sgx535_engine121_action b[40];
+    struct sgx_engine_scene max, s;
+    struct sgx_engine_scene_binding binding = {1, 0x20000000, 0, 0, 0, 0, 2048, 2048};
+    struct sgx_engine_action b[40];
     uint32_t first[2] = {0, 0}, bytes, end0 = 0, end1 = 0, at;
     size_t i, j, n = 99;
-    CHECK(sgx535_engine121_scene_build(2048, 2048, &max) == SGX535_ENGINE121_OK);
-    binding.allocation_bytes = sgx535_engine121_scene_bytes(&max, 2);
+    CHECK(sgx535_engine_scene_build(2048, 2048, &max) == SGX_ENGINE_OK);
+    binding.allocation_bytes = sgx_engine_scene_bytes(&max, 2);
     for (i = 0; i < count; i++)
         for (j = 0; j < count; j++) {
             binding.width = sizes[i];
             binding.height = sizes[j];
-            CHECK(sgx535_engine121_scene_build(sizes[i], sizes[j], &s) == SGX535_ENGINE121_OK);
+            CHECK(sgx535_engine_scene_build(sizes[i], sizes[j], &s) == SGX_ENGINE_OK);
             for (binding.region_array = 0; binding.region_array < 2; binding.region_array++) {
                 region_span(&binding, &at, &bytes);
                 if (!i && !j)
@@ -428,18 +423,17 @@ static void layout_tests(void)
     /* A layout smaller than the render is refused. */
     binding.width = 2047;
     binding.layout_width = 2046;
-    CHECK(sgx535_engine121_ta_build(&binding, b, 40, &n) == SGX535_ENGINE121_RANGE && n == 99);
+    CHECK(sgx535_engine_ta_build(&binding, b, 40, &n) == SGX_ENGINE_RANGE && n == 99);
     binding.width = 2048;
     binding.layout_width = 2047;
-    CHECK(sgx535_engine121_ta_build(&binding, b, 40, &n) == SGX535_ENGINE121_RANGE && n == 99);
+    CHECK(sgx535_engine_ta_build(&binding, b, 40, &n) == SGX_ENGINE_RANGE && n == 99);
     binding.layout_width = 2048;
-    CHECK(sgx535_engine121_ta_build(&binding, b, 40, &n) == SGX535_ENGINE121_OK &&
-          n == SGX535_ENGINE121_TA_ACTIONS);
+    CHECK(sgx535_engine_ta_build(&binding, b, 40, &n) == SGX_ENGINE_OK &&
+          n == SGX535_ENGINE_TA_ACTIONS);
     binding.width = 2049;
     binding.layout_width = 2049;
     n = 99;
-    CHECK(sgx535_engine121_ta_build(&binding, b, 40, &n) == SGX535_ENGINE121_UNSUPPORTED &&
-          n == 99);
+    CHECK(sgx535_engine_ta_build(&binding, b, 40, &n) == SGX_ENGINE_UNSUPPORTED && n == 99);
     /* Each render's own layout (no layout given): the overlap the kernel avoids. */
     binding.layout_width = binding.layout_height = 0;
     binding.width = binding.height = 256;
@@ -457,6 +451,6 @@ int main(void)
     dpm_tests();
     plan_tests();
     layout_tests();
-    printf("PASS %lu CPU/static engine121 checks; hardware and retirement unqualified\n", checks);
+    printf("PASS %lu CPU/static sgx_engine checks; hardware and retirement unqualified\n", checks);
     return 0;
 }

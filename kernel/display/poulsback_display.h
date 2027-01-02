@@ -56,7 +56,7 @@ int poulsback_display_enter(const struct poulsback_display_window *, int *idx);
 int poulsback_display_exit(const struct poulsback_display_window *, int idx, int ret);
 
 /* Stores res's GTT words (the scratch page's when pages is NULL) in bounded groups, each admitted
- * by sgx535_epoch_store_begin, then reads the last one back. -ESTALE at the first refused group;
+ * by poulsback_epoch_store_begin, then reads the last one back. -ESTALE at the first refused group;
  * *stored (if set) counts the words written. */
 int poulsback_display_gtt_store(struct drm_device *, u64 epoch, u32 tolerated,
 				const struct resource *res, struct page **pages, u32 *stored);

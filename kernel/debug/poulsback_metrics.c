@@ -83,9 +83,9 @@ static int metrics_show(struct seq_file *m, void *unused)
 {
 	const struct poulsback_errsite *site;
 	(void)unused;
-	seq_printf(m, "schema %u\nenabled %u\nt_ns %llu\n", METRICS_SCHEMA, sgx535_metrics_on(),
-		   ktime_get_ns());
-	if (sgx535_metrics_on()) {
+	seq_printf(m, "schema %u\nenabled %u\nt_ns %llu\n", METRICS_SCHEMA,
+		   poulsback_debug_metrics_on(), ktime_get_ns());
+	if (poulsback_debug_metrics_on()) {
 		poulsback_bo_metrics(m);
 		poulsback_engine_metrics(m);
 		poulsback_video_metrics(m);
@@ -144,7 +144,8 @@ static int transitions_show(struct seq_file *m, void *unused)
 	}
 	first = head > TRANSITIONS_RECORDS ? head - TRANSITIONS_RECORDS : 0;
 	seq_printf(m, "schema %u\nenabled %u\nt_ns %llu\nrecords %llu\nkept %llu\n",
-		   TRANSITIONS_SCHEMA, sgx535_engine_on(), ktime_get_ns(), head, head - first);
+		   TRANSITIONS_SCHEMA, poulsback_debug_engine_on(), ktime_get_ns(), head,
+		   head - first);
 	for (seq = first; seq < head; seq++) {
 		const struct transition_record *r = &copy[seq & (TRANSITIONS_RECORDS - 1U)];
 		seq_printf(m, "%llu %llu %s %u %u\n", seq, r->ns, transition_names[r->kind], r->job,

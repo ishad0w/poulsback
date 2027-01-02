@@ -126,17 +126,17 @@ int main(void)
 {
     struct poulsback_vm *vm = poulsback_vm_create(&poulsback_sgx535), *held;
     struct poulsback_scene *scene, *other, *slots[64];
-    struct sgx535_engine121_scene sizes;
+    struct sgx_engine_scene sizes;
     u32 count, empty, i;
     unsigned pages;
 
     programs = poulsback_sgx535.programs;
-    CHECK(vm && !sgx535_engine121_scene_build(POULSBACK_SUBMIT_MAX_SIZE, POULSBACK_SUBMIT_MAX_SIZE,
-                                              &sizes));
+    CHECK(vm &&
+          !sgx535_engine_scene_build(POULSBACK_SUBMIT_MAX_SIZE, POULSBACK_SUBMIT_MAX_SIZE, &sizes));
     /* the scene, then the DPM state table's page */
     /* both region-header arrays, page aligned, then the raster-only array of
      * 128 x 128 headers of 12 bytes, then the state table's page */
-    empty = (u32)DIV_ROUND_UP(sgx535_engine121_scene_bytes(&sizes, 2), PAGE_SIZE) * PAGE_SIZE;
+    empty = (u32)DIV_ROUND_UP(sgx_engine_scene_bytes(&sizes, 2), PAGE_SIZE) * PAGE_SIZE;
     count = (u32)DIV_ROUND_UP(empty + 128u * 128u * 12u, PAGE_SIZE) + 1;
     CHECK((u64)count * PAGE_SIZE <= POULSBACK_VM_SCENE_SLOT - PAGE_SIZE);
     CHECK((u64)count * PAGE_SIZE <= POULSBACK_VM_SCENE_SLOT);
@@ -144,16 +144,16 @@ int main(void)
     /* 2048 is the maximum, and its layout is 2047's (128 x 128 tiles either way); only
      * the pixel end fields (word 6) differ, so the scene slot is unchanged. */
     {
-        struct sgx535_engine121_scene old;
-        CHECK(POULSBACK_SUBMIT_MAX_SIZE == 2048 && !sgx535_engine121_scene_build(2047, 2047, &old));
+        struct sgx_engine_scene old;
+        CHECK(POULSBACK_SUBMIT_MAX_SIZE == 2048 && !sgx535_engine_scene_build(2047, 2047, &old));
         CHECK(old.allocation_bytes == sizes.allocation_bytes &&
               old.clear_page_start == sizes.clear_page_start &&
               old.clear_page_count == sizes.clear_page_count &&
-              sgx535_engine121_scene_bytes(&old, 2) == sgx535_engine121_scene_bytes(&sizes, 2));
+              sgx_engine_scene_bytes(&old, 2) == sgx_engine_scene_bytes(&sizes, 2));
         for (i = 0; i < 16; i++)
             CHECK(i == 6 || old.words[i] == sizes.words[i]);
-        CHECK(sgx535_engine121_scene_build(2049, 2048, &old) &&
-              sgx535_engine121_scene_build(2048, 2049, &old));
+        CHECK(sgx535_engine_scene_build(2049, 2048, &old) &&
+              sgx535_engine_scene_build(2048, 2049, &old));
     }
 
     /* Failed reservation never owns a charge; successful reservation before
@@ -277,7 +277,7 @@ int main(void)
                                             &sizes));
     other = poulsback_scene_create(vm, poulsback_sgx545.programs);
     CHECK(!IS_ERR(other) && other->count == 0x43u + 1u &&
-          sgx535_engine121_scene_bytes(&sizes, 2) == 0x43000u &&
+          sgx_engine_scene_bytes(&sizes, 2) == 0x43000u &&
           poulsback_scene_state_table(other) == other->node.start + 0x43000u);
     poulsback_scene_put(other);
     /* A recreated context's scene while the old one still retires takes the

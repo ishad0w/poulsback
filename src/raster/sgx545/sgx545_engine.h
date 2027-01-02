@@ -11,15 +11,15 @@
 #define SGX545_ENGINE_TA_ACTIONS 35u
 #define SGX545_ENGINE_RASTER_ACTIONS 19u /* at most */
 
-extern const struct sgx535_engine121_action sgx545_engine_start_up[SGX545_ENGINE_START_UP_ACTIONS];
+extern const struct sgx_engine_action sgx545_engine_start_up[SGX545_ENGINE_START_UP_ACTIONS];
 
-/* One sample. sgx535_engine121_scene_bytes gives the bytes. */
-sgx535_engine121_scene_builder sgx545_engine_scene_build;
-enum sgx535_engine121_status
-sgx545_engine_ta_build(const struct sgx535_engine121_scene_binding *scene,
-                       struct sgx535_engine121_action *out, size_t capacity, size_t *written);
+/* One sample. sgx_engine_scene_bytes gives the bytes. */
+sgx_engine_scene_builder sgx545_engine_scene_build;
+enum sgx_engine_status sgx545_engine_ta_build(const struct sgx_engine_scene_binding *scene,
+                                              struct sgx_engine_action *out, size_t capacity,
+                                              size_t *written);
 /* No TA runs beside this core's raster: beside_ta is clear. */
-size_t sgx545_engine_raster_build(const struct sgx535_engine121_raster *raster,
-                                  struct sgx535_engine121_action *out);
+size_t sgx545_engine_raster_build(const struct sgx_engine_raster *raster,
+                                  struct sgx_engine_action *out);
 
 #endif

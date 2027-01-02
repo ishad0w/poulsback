@@ -21,27 +21,27 @@ static unsigned long checks;
         }                                                                                          \
     } while (0)
 
-#define W(o, v) {SGX535_ENGINE121_WRITE, (o), (v), 0}
-#define WS(o, m) {SGX535_ENGINE121_WAIT_SET, (o), (m), (m)}
-#define WC(o, m) {SGX535_ENGINE121_WAIT_CLEAR, (o), 0, (m)}
-#define RB(o) {SGX535_ENGINE121_READBACK, (o), 0, 0}
-#define SET(o, v) {SGX535_SPM_SET_BITS, (o), (v), 0}
-#define CLR(o, v) {SGX535_SPM_CLEAR_BITS, (o), (v), 0}
-#define PAUSE {SGX535_SPM_PAUSE, 0xa74, 1, 0}
-#define RELOAD {SGX535_SPM_RELOAD, 0x684, 1, 0}
+#define W(o, v) {SGX_ENGINE_WRITE, (o), (v), 0}
+#define WS(o, m) {SGX_ENGINE_WAIT_SET, (o), (m), (m)}
+#define WC(o, m) {SGX_ENGINE_WAIT_CLEAR, (o), 0, (m)}
+#define RB(o) {SGX_ENGINE_READBACK, (o), 0, 0}
+#define SET(o, v) {SGX_SPM_SET_BITS, (o), (v), 0}
+#define CLR(o, v) {SGX_SPM_CLEAR_BITS, (o), (v), 0}
+#define PAUSE {SGX_SPM_PAUSE, 0xa74, 1, 0}
+#define RELOAD {SGX_SPM_RELOAD, 0x684, 1, 0}
 #define ACK(m) WS(0x12c, m), W(0x134, m), WC(0x12c, m)
 
 /* The 300x300 scene at GPU 0x00100000: region array 0 at +0x1000, the state
  * table at +0x2b50 (words[10]). */
 #define SCENE UINT32_C(0x00100000)
 #define STATE_TABLE (SCENE + 0x2b50u)
-static const struct sgx535_engine121_scene_binding scene = {1, SCENE, 0x5000, 300, 300, 0, 0, 0};
+static const struct sgx_engine_scene_binding scene = {1, SCENE, 0x5000, 300, 300, 0, 0, 0};
 
 /* The job's raster writes as SUBMIT passes them: D24S8 kept after the render
  * (ZLSCTL extent 19, format 1, store bits), the planes in one BO, IPFMISC and
  * the background object. */
 #define DEPTH_BO UINT32_C(0x02000000)
-static const struct sgx535_engine121_action client[] = {
+static const struct sgx_engine_action client[] = {
     W(0x480, 0x004513d0), W(0x484, DEPTH_BO),   W(0x488, DEPTH_BO),   W(0x48c, DEPTH_BO),
     W(0x490, DEPTH_BO),   W(0x414, 0x000f0000), W(0x4c4, 0x08012340),
 };
@@ -51,7 +51,7 @@ static const struct sgx535_engine121_action client[] = {
 #define CLIENT_COUNT (sizeof(client) / sizeof(client[0]))
 #define CONTINUATION UINT32_C(0x08045670)
 
-/* engine121's raster tail for the scene; a partial or whole-scene render has
+/* sgx_engine's raster tail for the scene; a partial or whole-scene render has
  * it without the 0x65c and 0x658 writes. */
 #define CACHES                                                                                     \
     W(0xad4, 1), WS(0x138, 0x44), W(0x140, 0x44), WC(0x138, 0x44), W(0xae0, 1), WS(0x138, 1),      \
@@ -60,8 +60,8 @@ static const struct sgx535_engine121_action client[] = {
 #define TAIL_SPM W(0x63c, 3), W(0x408, SCENE + 0x1000), CACHES
 #define TAIL_FULL W(0x65c, 0), W(0x63c, 3), W(0x658, 0), W(0x408, SCENE + 0x1000), CACHES
 
-static void same(const struct sgx535_spm_program *p, const struct sgx535_engine121_action *e,
-                 size_t n, int line)
+static void same(const struct sgx_spm_program *p, const struct sgx_engine_action *e, size_t n,
+                 int line)
 {
     size_t i;
     ++checks;
@@ -70,7 +70,7 @@ static void same(const struct sgx535_spm_program *p, const struct sgx535_engine1
         exit(1);
     }
     for (i = 0; i < n; i++) {
-        const struct sgx535_engine121_action *a = &p->actions[i];
+        const struct sgx_engine_action *a = &p->actions[i];
         if (a->kind != e[i].kind || a->offset != e[i].offset || a->value != e[i].value ||
             a->mask != e[i].mask) {
             fprintf(stderr,
@@ -83,32 +83,32 @@ static void same(const struct sgx535_spm_program *p, const struct sgx535_engine1
 }
 #define SAME(p, e) same(p, e, sizeof(e) / sizeof(e[0]), __LINE__)
 
-static struct sgx535_spm_program program;
+static struct sgx_spm_program program;
 
 static void te_step_and_abort(void)
 {
-    static const struct sgx535_engine121_action t[] = {
+    static const struct sgx_engine_action t[] = {
         PAUSE, W(0x24c, 1), ACK(0x00100000), W(0x624, 7716), SET(0x218, 0x00400000), RELOAD,
     };
-    static const struct sgx535_engine121_action a[] = {
+    static const struct sgx_engine_action a[] = {
         W(0x24c, 1),
         ACK(0x00100000),
         W(0x69c, 4),
         SET(0xa74, 1),
     };
-    CHECK(sgx535_spm_te_step_build(7715, 8188, &program) == SGX535_ENGINE121_OK);
+    CHECK(sgx535_spm_te_step_build(7715, 8188, &program) == SGX_ENGINE_OK);
     SAME(&program, t);
-    CHECK(sgx535_spm_te_step_build(8187, 8188, &program) == SGX535_ENGINE121_OK);
+    CHECK(sgx535_spm_te_step_build(8187, 8188, &program) == SGX_ENGINE_OK);
     CHECK(program.actions[5].value == 8188);
     /* The engine's steps from the base N - 477 up to N - 2 (SPM 0x07f0-0x0808,
      * one page each), the program's checked bound while its 2-page deadlock
      * reserve is unused: 475 steps, the next refused. */
     for (uint32_t zls = 8192 - 477; zls < 8190; zls++) {
-        CHECK(sgx535_spm_te_step_build(zls, 8190, &program) == SGX535_ENGINE121_OK);
+        CHECK(sgx535_spm_te_step_build(zls, 8190, &program) == SGX_ENGINE_OK);
         CHECK(program.actions[5].value == zls + 1);
     }
-    CHECK(sgx535_spm_te_step_build(8190, 8190, &program) == SGX535_ENGINE121_RANGE);
-    CHECK(sgx535_spm_abort_build(&program) == SGX535_ENGINE121_OK);
+    CHECK(sgx535_spm_te_step_build(8190, 8190, &program) == SGX_ENGINE_RANGE);
+    CHECK(sgx_spm_abort_build(&program) == SGX_ENGINE_OK);
     SAME(&program, a);
 }
 
@@ -119,85 +119,84 @@ static void handoff(void)
 #define HANDOFF(id)                                                                                \
     W(0x630, id), W(0x62c, STATE_TABLE), CLR(0xc74, 0x200), W(0x694, 1), ACK(0x10), W(0x694, 2),   \
         ACK(0x40), W(0x630, (id) ^ 1u), W(0x694, 4), ACK(0x20), W(0x630, id), W(0x65c, 0)
-    static const struct sgx535_engine121_action c0[] = {W(0x658, 1), HANDOFF(0x2u)};
-    static const struct sgx535_engine121_action c1[] = {W(0x658, 1), HANDOFF(0x5u)};
-    static const struct sgx535_engine121_action whole[] = {HANDOFF(0x5u)};
+    static const struct sgx_engine_action c0[] = {W(0x658, 1), HANDOFF(0x2u)};
+    static const struct sgx_engine_action c1[] = {W(0x658, 1), HANDOFF(0x5u)};
+    static const struct sgx_engine_action whole[] = {HANDOFF(0x5u)};
     /* At the TA: ALLOC and LS on c, DALLOC on whatever the last raster freed. */
-    CHECK(sgx535_spm_handoff_build(0x2, 0, STATE_TABLE, 1, &program) == SGX535_ENGINE121_OK);
+    CHECK(sgx535_spm_handoff_build(0x2, 0, STATE_TABLE, 1, &program) == SGX_ENGINE_OK);
     SAME(&program, c0);
-    CHECK(sgx535_spm_handoff_build(0x0, 0, STATE_TABLE, 1, &program) == SGX535_ENGINE121_OK);
+    CHECK(sgx535_spm_handoff_build(0x0, 0, STATE_TABLE, 1, &program) == SGX_ENGINE_OK);
     SAME(&program, c0);
-    CHECK(sgx535_spm_handoff_build(0x5, 1, STATE_TABLE, 1, &program) == SGX535_ENGINE121_OK);
+    CHECK(sgx535_spm_handoff_build(0x5, 1, STATE_TABLE, 1, &program) == SGX_ENGINE_OK);
     SAME(&program, c1);
-    CHECK(sgx535_spm_handoff_build(0x7, 1, STATE_TABLE, 0, &program) == SGX535_ENGINE121_OK);
+    CHECK(sgx535_spm_handoff_build(0x7, 1, STATE_TABLE, 0, &program) == SGX_ENGINE_OK);
     SAME(&program, whole);
-    CHECK(SGX535_SPM_HANDOFF_DPM_ID(UINT32_C(0x7), 1u) == 0x5u);
+    CHECK(SGX_SPM_HANDOFF_DPM_ID(UINT32_C(0x7), 1u) == 0x5u);
 #undef HANDOFF
 }
 
-static struct sgx535_spm_render render(uint32_t kind, uint32_t planes, uint32_t done)
+static struct sgx_spm_render render(uint32_t kind, uint32_t planes, uint32_t done)
 {
-    struct sgx535_spm_render r = {kind,   client, CLIENT_COUNT, &scene,
-                                  planes, done,   CONTINUATION, {0}};
+    struct sgx_spm_render r = {kind, client, CLIENT_COUNT, &scene, planes, done, CONTINUATION, {0}};
     return r;
 }
 
 static void build(uint32_t kind, uint32_t planes, uint32_t done)
 {
-    struct sgx535_spm_render r = render(kind, planes, done);
-    CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_OK);
+    struct sgx_spm_render r = render(kind, planes, done);
+    CHECK(sgx535_spm_render_build(&r, &program) == SGX_ENGINE_OK);
 }
 
 /* C: the job's writes, the plane bits (LOADMASK from the second partial render
  * on), PROCESSEMPTY, the continuation from the second on, the tail. */
 static void partial(void)
 {
-    static const struct sgx535_engine121_action ds_first[] = {CLIENT, SET(0x480, 0x004000d6),
-                                                              SET(0x414, 0x100), TAIL_SPM};
-    static const struct sgx535_engine121_action ds_later[] = {
+    static const struct sgx_engine_action ds_first[] = {CLIENT, SET(0x480, 0x004000d6),
+                                                        SET(0x414, 0x100), TAIL_SPM};
+    static const struct sgx_engine_action ds_later[] = {
         CLIENT, SET(0x480, 0x006000d6), SET(0x414, 0x100), W(0x4c4, CONTINUATION), TAIL_SPM};
-    static const struct sgx535_engine121_action d_first[] = {CLIENT, SET(0x480, 0x00400054),
-                                                             SET(0x414, 0x100), TAIL_SPM};
-    static const struct sgx535_engine121_action d_later[] = {
+    static const struct sgx_engine_action d_first[] = {CLIENT, SET(0x480, 0x00400054),
+                                                       SET(0x414, 0x100), TAIL_SPM};
+    static const struct sgx_engine_action d_later[] = {
         CLIENT, SET(0x480, 0x00600054), SET(0x414, 0x100), W(0x4c4, CONTINUATION), TAIL_SPM};
-    static const struct sgx535_engine121_action stencil[] = {CLIENT, SET(0x480, 0x82),
-                                                             SET(0x414, 0x100), TAIL_SPM};
-    const uint32_t ds = SGX535_SPM_DEPTH | SGX535_SPM_STENCIL;
-    build(SGX535_SPM_RENDER_PARTIAL, ds, 0);
+    static const struct sgx_engine_action stencil[] = {CLIENT, SET(0x480, 0x82), SET(0x414, 0x100),
+                                                       TAIL_SPM};
+    const uint32_t ds = SGX_SPM_DEPTH | SGX_SPM_STENCIL;
+    build(SGX_SPM_RENDER_PARTIAL, ds, 0);
     SAME(&program, ds_first);
-    build(SGX535_SPM_RENDER_PARTIAL, ds, 1);
+    build(SGX_SPM_RENDER_PARTIAL, ds, 1);
     SAME(&program, ds_later);
-    build(SGX535_SPM_RENDER_PARTIAL, ds, 3);
+    build(SGX_SPM_RENDER_PARTIAL, ds, 3);
     SAME(&program, ds_later);
-    build(SGX535_SPM_RENDER_PARTIAL, SGX535_SPM_DEPTH, 0);
+    build(SGX_SPM_RENDER_PARTIAL, SGX_SPM_DEPTH, 0);
     SAME(&program, d_first);
-    build(SGX535_SPM_RENDER_PARTIAL, SGX535_SPM_DEPTH, 1);
+    build(SGX_SPM_RENDER_PARTIAL, SGX_SPM_DEPTH, 1);
     SAME(&program, d_later);
-    build(SGX535_SPM_RENDER_PARTIAL, SGX535_SPM_STENCIL, 0);
+    build(SGX_SPM_RENDER_PARTIAL, SGX_SPM_STENCIL, 0);
     SAME(&program, stencil);
     /* Route E's render changes the planes as a partial render does. */
-    build(SGX535_SPM_RENDER_WHOLE, ds, 0);
+    build(SGX_SPM_RENDER_WHOLE, ds, 0);
     SAME(&program, ds_first);
-    build(SGX535_SPM_RENDER_WHOLE, ds, 2);
+    build(SGX_SPM_RENDER_WHOLE, ds, 2);
     SAME(&program, ds_later);
 }
 
 /* F: load what the partial renders stored, the job's store bits kept. */
 static void final(void)
 {
-    static const struct sgx535_engine121_action ds[] = {
-        CLIENT, SET(0x480, 0x00200006), SET(0x414, 0x100), W(0x4c4, CONTINUATION), TAIL_FULL};
-    static const struct sgx535_engine121_action d[] = {
-        CLIENT, SET(0x480, 0x00200004), SET(0x414, 0x100), W(0x4c4, CONTINUATION), TAIL_FULL};
-    static const struct sgx535_engine121_action own_background[] = {CLIENT, SET(0x480, 0x00200004),
-                                                                    SET(0x414, 0x100), TAIL_FULL};
-    struct sgx535_spm_render r = render(SGX535_SPM_RENDER_FINAL, SGX535_SPM_DEPTH, 1);
-    build(SGX535_SPM_RENDER_FINAL, SGX535_SPM_DEPTH | SGX535_SPM_STENCIL, 1);
+    static const struct sgx_engine_action ds[] = {CLIENT, SET(0x480, 0x00200006), SET(0x414, 0x100),
+                                                  W(0x4c4, CONTINUATION), TAIL_FULL};
+    static const struct sgx_engine_action d[] = {CLIENT, SET(0x480, 0x00200004), SET(0x414, 0x100),
+                                                 W(0x4c4, CONTINUATION), TAIL_FULL};
+    static const struct sgx_engine_action own_background[] = {CLIENT, SET(0x480, 0x00200004),
+                                                              SET(0x414, 0x100), TAIL_FULL};
+    struct sgx_spm_render r = render(SGX_SPM_RENDER_FINAL, SGX_SPM_DEPTH, 1);
+    build(SGX_SPM_RENDER_FINAL, SGX_SPM_DEPTH | SGX_SPM_STENCIL, 1);
     SAME(&program, ds);
-    build(SGX535_SPM_RENDER_FINAL, SGX535_SPM_DEPTH, 4);
+    build(SGX_SPM_RENDER_FINAL, SGX_SPM_DEPTH, 4);
     SAME(&program, d);
     r.continuation = 0;
-    CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_OK);
+    CHECK(sgx535_spm_render_build(&r, &program) == SGX_ENGINE_OK);
     SAME(&program, own_background);
 }
 
@@ -206,23 +205,22 @@ static void final(void)
  * job's bits, loads and stores nothing. */
 static void nostore(void)
 {
-    static const struct sgx535_engine121_action own[] = {
+    static const struct sgx_engine_action own[] = {
         W(0x480, 0x00051300), W(0x484, DEPTH_BO),   W(0x488, DEPTH_BO),   W(0x48c, DEPTH_BO),
         W(0x490, DEPTH_BO),   W(0x414, 0x000f0000), W(0x4c4, 0x08012340),
     };
-    const uint32_t ds = SGX535_SPM_DEPTH | SGX535_SPM_STENCIL;
+    const uint32_t ds = SGX_SPM_DEPTH | SGX_SPM_STENCIL;
     for (uint32_t done = 0; done < 3; done++) {
-        const uint32_t kind = done == 2 ? SGX535_SPM_RENDER_FINAL : SGX535_SPM_RENDER_PARTIAL;
-        struct sgx535_spm_render r = render(kind, ds, done);
+        const uint32_t kind = done == 2 ? SGX_SPM_RENDER_FINAL : SGX_SPM_RENDER_PARTIAL;
+        struct sgx_spm_render r = render(kind, ds, done);
         uint32_t zls = 0;
         r.client = own;
-        CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_OK);
+        CHECK(sgx535_spm_render_build(&r, &program) == SGX_ENGINE_OK);
         for (uint32_t i = 0; i < program.count; i++)
             if (program.actions[i].offset == 0x480)
                 zls |= program.actions[i].value;
         /* the partial renders store both planes, the final stores none */
-        CHECK((zls & SGX535_ZLS_STORE) ==
-              (kind == SGX535_SPM_RENDER_FINAL ? 0u : SGX535_ZLS_STORE));
+        CHECK((zls & SGX535_ZLS_STORE) == (kind == SGX_SPM_RENDER_FINAL ? 0u : SGX535_ZLS_STORE));
         /* every render after the first loads both */
         CHECK(!done || (zls & (SGX535_ZLS_DEPTH_LOAD | SGX535_ZLS_STENCIL_LOAD)) ==
                            (SGX535_ZLS_DEPTH_LOAD | SGX535_ZLS_STENCIL_LOAD));
@@ -240,109 +238,109 @@ static void reload(void)
 #define MIXED(zls)                                                                                 \
     W(0x480, zls), W(0x484, A_BO), W(0x488, S_BO), W(0x48c, A_BO), W(0x490, S_STENCIL),            \
         W(0x414, 0x000f0000), W(0x4c4, 0x08012340)
-    static const struct sgx535_engine121_action mixed[] = {MIXED(0x00410fd0)};
-    static const struct sgx535_engine121_action first[] = {
-        MIXED(0x00410fd0), SET(0x480, 0x004000d6), SET(0x414, 0x100), TAIL_SPM};
-    static const struct sgx535_engine121_action later[] = {W(0x480, 0x00400fd0),
-                                                           W(0x484, S_BO),
-                                                           W(0x488, S_BO),
-                                                           W(0x48c, S_STENCIL),
-                                                           W(0x490, S_STENCIL),
-                                                           W(0x414, 0x000f0000),
-                                                           W(0x4c4, 0x08012340),
-                                                           SET(0x480, 0x006000d6),
-                                                           SET(0x414, 0x100),
-                                                           W(0x4c4, CONTINUATION),
-                                                           TAIL_SPM};
-    static const struct sgx535_engine121_action last[] = {W(0x480, 0x00400fd0),
-                                                          W(0x484, S_BO),
-                                                          W(0x488, S_BO),
-                                                          W(0x48c, S_STENCIL),
-                                                          W(0x490, S_STENCIL),
-                                                          W(0x414, 0x000f0000),
-                                                          W(0x4c4, 0x08012340),
-                                                          SET(0x480, 0x00200006),
-                                                          SET(0x414, 0x100),
-                                                          W(0x4c4, CONTINUATION),
-                                                          TAIL_FULL};
+    static const struct sgx_engine_action mixed[] = {MIXED(0x00410fd0)};
+    static const struct sgx_engine_action first[] = {MIXED(0x00410fd0), SET(0x480, 0x004000d6),
+                                                     SET(0x414, 0x100), TAIL_SPM};
+    static const struct sgx_engine_action later[] = {W(0x480, 0x00400fd0),
+                                                     W(0x484, S_BO),
+                                                     W(0x488, S_BO),
+                                                     W(0x48c, S_STENCIL),
+                                                     W(0x490, S_STENCIL),
+                                                     W(0x414, 0x000f0000),
+                                                     W(0x4c4, 0x08012340),
+                                                     SET(0x480, 0x006000d6),
+                                                     SET(0x414, 0x100),
+                                                     W(0x4c4, CONTINUATION),
+                                                     TAIL_SPM};
+    static const struct sgx_engine_action last[] = {W(0x480, 0x00400fd0),
+                                                    W(0x484, S_BO),
+                                                    W(0x488, S_BO),
+                                                    W(0x48c, S_STENCIL),
+                                                    W(0x490, S_STENCIL),
+                                                    W(0x414, 0x000f0000),
+                                                    W(0x4c4, 0x08012340),
+                                                    SET(0x480, 0x00200006),
+                                                    SET(0x414, 0x100),
+                                                    W(0x4c4, CONTINUATION),
+                                                    TAIL_FULL};
     /* Depth only: the stencil bases the job does not write stay. */
-    static const struct sgx535_engine121_action no_stencil[] = {
-        W(0x480, 0x00410f50), W(0x484, A_BO), W(0x488, S_BO), W(0x414, 0x000f0000)};
-    static const struct sgx535_engine121_action no_stencil_later[] = {
+    static const struct sgx_engine_action no_stencil[] = {W(0x480, 0x00410f50), W(0x484, A_BO),
+                                                          W(0x488, S_BO), W(0x414, 0x000f0000)};
+    static const struct sgx_engine_action no_stencil_later[] = {
         W(0x480, 0x00400f50),   W(0x484, S_BO),    W(0x488, S_BO),         W(0x414, 0x000f0000),
         SET(0x480, 0x00600054), SET(0x414, 0x100), W(0x4c4, CONTINUATION), TAIL_SPM};
     /* A stencil load base without a stencil store base has nothing to follow either. */
-    static const struct sgx535_engine121_action no_stencil_store[] = {
+    static const struct sgx_engine_action no_stencil_store[] = {
         W(0x480, 0x00410fd0), W(0x484, A_BO), W(0x488, S_BO), W(0x48c, A_BO), W(0x414, 0x000f0000)};
-    static const struct sgx535_engine121_action no_stencil_store_later[] = {
+    static const struct sgx_engine_action no_stencil_store_later[] = {
         W(0x480, 0x00400fd0), W(0x484, S_BO),         W(0x488, S_BO),
         W(0x48c, A_BO),       W(0x414, 0x000f0000),   SET(0x480, 0x006000d6),
         SET(0x414, 0x100),    W(0x4c4, CONTINUATION), TAIL_SPM};
     /* A 0x484 write without a 0x488 write has nothing to follow. */
-    static const struct sgx535_engine121_action no_store[] = {W(0x480, 0x00410f50), W(0x484, A_BO),
-                                                              W(0x414, 0x000f0000)};
-    static const struct sgx535_engine121_action no_store_later[] = {W(0x480, 0x00400f50),
-                                                                    W(0x484, A_BO),
-                                                                    W(0x414, 0x000f0000),
-                                                                    SET(0x480, 0x00600054),
-                                                                    SET(0x414, 0x100),
-                                                                    W(0x4c4, CONTINUATION),
-                                                                    TAIL_SPM};
-    struct sgx535_spm_render r = {SGX535_SPM_RENDER_PARTIAL,
-                                  mixed,
-                                  sizeof(mixed) / sizeof(mixed[0]),
-                                  &scene,
-                                  SGX535_SPM_DEPTH | SGX535_SPM_STENCIL,
-                                  0,
-                                  CONTINUATION,
-                                  {0}};
+    static const struct sgx_engine_action no_store[] = {W(0x480, 0x00410f50), W(0x484, A_BO),
+                                                        W(0x414, 0x000f0000)};
+    static const struct sgx_engine_action no_store_later[] = {W(0x480, 0x00400f50),
+                                                              W(0x484, A_BO),
+                                                              W(0x414, 0x000f0000),
+                                                              SET(0x480, 0x00600054),
+                                                              SET(0x414, 0x100),
+                                                              W(0x4c4, CONTINUATION),
+                                                              TAIL_SPM};
+    struct sgx_spm_render r = {SGX_SPM_RENDER_PARTIAL,
+                               mixed,
+                               sizeof(mixed) / sizeof(mixed[0]),
+                               &scene,
+                               SGX_SPM_DEPTH | SGX_SPM_STENCIL,
+                               0,
+                               CONTINUATION,
+                               {0}};
     /* The job's first partial render loads as the job asked. */
-    CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_OK);
+    CHECK(sgx535_spm_render_build(&r, &program) == SGX_ENGINE_OK);
     SAME(&program, first);
     r.done = 1;
-    CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_OK);
+    CHECK(sgx535_spm_render_build(&r, &program) == SGX_ENGINE_OK);
     SAME(&program, later);
     r.done = 5;
-    CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_OK);
+    CHECK(sgx535_spm_render_build(&r, &program) == SGX_ENGINE_OK);
     SAME(&program, later);
-    r.kind = SGX535_SPM_RENDER_FINAL;
+    r.kind = SGX_SPM_RENDER_FINAL;
     r.done = 1;
-    CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_OK);
+    CHECK(sgx535_spm_render_build(&r, &program) == SGX_ENGINE_OK);
     SAME(&program, last);
     /* A client without a 0x488 or 0x490 write keeps its 0x484 and 0x48c. */
-    r.kind = SGX535_SPM_RENDER_PARTIAL;
+    r.kind = SGX_SPM_RENDER_PARTIAL;
     r.client = no_stencil;
     r.client_count = sizeof(no_stencil) / sizeof(no_stencil[0]);
-    r.planes = SGX535_SPM_DEPTH;
-    CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_OK);
+    r.planes = SGX_SPM_DEPTH;
+    CHECK(sgx535_spm_render_build(&r, &program) == SGX_ENGINE_OK);
     SAME(&program, no_stencil_later);
     r.client = no_store;
     r.client_count = sizeof(no_store) / sizeof(no_store[0]);
-    CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_OK);
+    CHECK(sgx535_spm_render_build(&r, &program) == SGX_ENGINE_OK);
     SAME(&program, no_store_later);
     r.client = no_stencil_store;
     r.client_count = sizeof(no_stencil_store) / sizeof(no_stencil_store[0]);
-    r.planes = SGX535_SPM_DEPTH | SGX535_SPM_STENCIL;
-    CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_OK);
+    r.planes = SGX_SPM_DEPTH | SGX_SPM_STENCIL;
+    CHECK(sgx535_spm_render_build(&r, &program) == SGX_ENGINE_OK);
     SAME(&program, no_stencil_store_later);
     /* The whole-scene render after partial renders reloads the same way (done > 0). */
-    r.kind = SGX535_SPM_RENDER_WHOLE;
+    r.kind = SGX_SPM_RENDER_WHOLE;
     r.client = mixed;
     r.client_count = sizeof(mixed) / sizeof(mixed[0]);
     r.done = 2;
-    CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_OK);
+    CHECK(sgx535_spm_render_build(&r, &program) == SGX_ENGINE_OK);
     SAME(&program, later);
-    r.kind = SGX535_SPM_RENDER_PARTIAL;
+    r.kind = SGX_SPM_RENDER_PARTIAL;
     /* A store format 3 would become a load format 3, which is refused on the client's words: a
      * reload of it is refused, the job's first render is not. */
-    struct sgx535_engine121_action dpm_store[sizeof(mixed) / sizeof(mixed[0])];
+    struct sgx_engine_action dpm_store[sizeof(mixed) / sizeof(mixed[0])];
     memcpy(dpm_store, mixed, sizeof(dpm_store));
     dpm_store[0].value = 0x004c0fd0; /* load F32Z, store format 3 */
     r.client = dpm_store;
     r.done = 1;
-    CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_UNSUPPORTED);
+    CHECK(sgx535_spm_render_build(&r, &program) == SGX_ENGINE_UNSUPPORTED);
     r.done = 0;
-    CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_OK);
+    CHECK(sgx535_spm_render_build(&r, &program) == SGX_ENGINE_OK);
 #undef MIXED
 #undef A_BO
 #undef S_BO
@@ -352,32 +350,28 @@ static void reload(void)
 static void end_and_ta_end(void)
 {
 #define END W(0x698, 2), W(0x658, 0), ACK(0x200), W(0x65c, 0)
-    static const struct sgx535_engine121_action restart[] = {CLR(0xa74, 1), END, W(0x69c, 1)};
-    static const struct sgx535_engine121_action partial[] = {CLR(0xa74, 1), END};
-    static const struct sgx535_engine121_action after_steps[] = {
+    static const struct sgx_engine_action restart[] = {CLR(0xa74, 1), END, W(0x69c, 1)};
+    static const struct sgx_engine_action partial[] = {CLR(0xa74, 1), END};
+    static const struct sgx_engine_action after_steps[] = {
         W(0x624, 7715), RELOAD, W(0x218, 0x00000003), CLR(0xa74, 1), END, W(0x69c, 1)};
-    static const struct sgx535_engine121_action whole[] = {
-        CLR(0xa74, 1), END, W(0x694, 2), W(0x698, 2), W(0x24c, 1), ACK(0x00100240)};
-    static const struct sgx535_engine121_action ta_end[] = {W(0x624, 7715), RELOAD,
-                                                            CLR(0xa74, 0xf)};
-    CHECK(sgx535_spm_end_build(SGX535_SPM_END_RESTART, 0, 7715, 3, &program) ==
-          SGX535_ENGINE121_OK);
+    static const struct sgx_engine_action whole[] = {CLR(0xa74, 1), END,         W(0x694, 2),
+                                                     W(0x698, 2),   W(0x24c, 1), ACK(0x00100240)};
+    static const struct sgx_engine_action ta_end[] = {W(0x624, 7715), RELOAD, CLR(0xa74, 0xf)};
+    CHECK(sgx_spm_end_build(SGX_SPM_END_RESTART, 0, 7715, 3, &program) == SGX_ENGINE_OK);
     SAME(&program, restart);
-    CHECK(sgx535_spm_end_build(SGX535_SPM_END_PARTIAL, 0, 7715, 3, &program) ==
-          SGX535_ENGINE121_OK);
+    CHECK(sgx_spm_end_build(SGX_SPM_END_PARTIAL, 0, 7715, 3, &program) == SGX_ENGINE_OK);
     SAME(&program, partial);
-    CHECK(sgx535_spm_end_build(SGX535_SPM_END_RESTART, 2, 7715, 3, &program) ==
-          SGX535_ENGINE121_OK);
+    CHECK(sgx_spm_end_build(SGX_SPM_END_RESTART, 2, 7715, 3, &program) == SGX_ENGINE_OK);
     SAME(&program, after_steps);
-    CHECK(sgx535_spm_end_build(SGX535_SPM_END_WHOLE, 0, 7715, 3, &program) == SGX535_ENGINE121_OK);
+    CHECK(sgx_spm_end_build(SGX_SPM_END_WHOLE, 0, 7715, 3, &program) == SGX_ENGINE_OK);
     SAME(&program, whole);
-    CHECK(sgx535_spm_ta_end_build(1, 7715, &program) == SGX535_ENGINE121_OK);
+    CHECK(sgx535_spm_ta_end_build(1, 7715, &program) == SGX_ENGINE_OK);
     SAME(&program, ta_end);
 #undef END
 }
 
 /* Every refusal leaves the program as it was. */
-static void refused(enum sgx535_engine121_status got, enum sgx535_engine121_status want, int line)
+static void refused(enum sgx_engine_status got, enum sgx_engine_status want, int line)
 {
     static const uint8_t poison = 0xa5;
     size_t i;
@@ -401,75 +395,70 @@ static void refused(enum sgx535_engine121_status got, enum sgx535_engine121_stat
 
 static void refusals(void)
 {
-    struct sgx535_engine121_action bad[CLIENT_COUNT];
-    struct sgx535_engine121_scene_binding small = scene;
-    struct sgx535_spm_render r = render(SGX535_SPM_RENDER_PARTIAL, SGX535_SPM_DEPTH, 0);
-    static struct sgx535_engine121_action many[SGX535_SPM_ACTIONS];
+    struct sgx_engine_action bad[CLIENT_COUNT];
+    struct sgx_engine_scene_binding small = scene;
+    struct sgx_spm_render r = render(SGX_SPM_RENDER_PARTIAL, SGX_SPM_DEPTH, 0);
+    static struct sgx_engine_action many[SGX_SPM_ACTIONS];
     size_t i;
     /* T: the step past the ceiling, a ceiling beyond 16 bits. */
-    REFUSED(sgx535_spm_te_step_build(8188, 8188, &program), SGX535_ENGINE121_RANGE);
-    REFUSED(sgx535_spm_te_step_build(7715, 0x10000, &program), SGX535_ENGINE121_RANGE);
-    CHECK(sgx535_spm_te_step_build(1, 2, NULL) == SGX535_ENGINE121_INVALID);
-    CHECK(sgx535_spm_abort_build(NULL) == SGX535_ENGINE121_INVALID);
+    REFUSED(sgx535_spm_te_step_build(8188, 8188, &program), SGX_ENGINE_RANGE);
+    REFUSED(sgx535_spm_te_step_build(7715, 0x10000, &program), SGX_ENGINE_RANGE);
+    CHECK(sgx535_spm_te_step_build(1, 2, NULL) == SGX_ENGINE_INVALID);
+    CHECK(sgx_spm_abort_build(NULL) == SGX_ENGINE_INVALID);
     /* B: an unaligned state table, c > 1, a shadow whose ALLOC or LS is not c, no
      * table. */
-    REFUSED(sgx535_spm_handoff_build(0x2, 0, STATE_TABLE + 8u, 1, &program),
-            SGX535_ENGINE121_ALIGNMENT);
-    REFUSED(sgx535_spm_handoff_build(0x2, 0, STATE_TABLE + 4u, 0, &program),
-            SGX535_ENGINE121_ALIGNMENT);
-    REFUSED(sgx535_spm_handoff_build(0x7, 2, STATE_TABLE, 1, &program), SGX535_ENGINE121_INVALID);
-    REFUSED(sgx535_spm_handoff_build(0x5, 0, STATE_TABLE, 1, &program), SGX535_ENGINE121_STALE);
-    REFUSED(sgx535_spm_handoff_build(0x4, 1, STATE_TABLE, 1, &program), SGX535_ENGINE121_STALE);
-    REFUSED(sgx535_spm_handoff_build(0x1, 1, STATE_TABLE, 1, &program), SGX535_ENGINE121_STALE);
-    REFUSED(sgx535_spm_handoff_build(0x2, 0, 0, 1, &program), SGX535_ENGINE121_INVALID);
+    REFUSED(sgx535_spm_handoff_build(0x2, 0, STATE_TABLE + 8u, 1, &program), SGX_ENGINE_ALIGNMENT);
+    REFUSED(sgx535_spm_handoff_build(0x2, 0, STATE_TABLE + 4u, 0, &program), SGX_ENGINE_ALIGNMENT);
+    REFUSED(sgx535_spm_handoff_build(0x7, 2, STATE_TABLE, 1, &program), SGX_ENGINE_INVALID);
+    REFUSED(sgx535_spm_handoff_build(0x5, 0, STATE_TABLE, 1, &program), SGX_ENGINE_STALE);
+    REFUSED(sgx535_spm_handoff_build(0x4, 1, STATE_TABLE, 1, &program), SGX_ENGINE_STALE);
+    REFUSED(sgx535_spm_handoff_build(0x1, 1, STATE_TABLE, 1, &program), SGX_ENGINE_STALE);
+    REFUSED(sgx535_spm_handoff_build(0x2, 0, 0, 1, &program), SGX_ENGINE_INVALID);
     /* C, route E's render, F. */
     r.kind = 0;
-    REFUSED(sgx535_spm_render_build(&r, &program), SGX535_ENGINE121_INVALID);
-    r.kind = SGX535_SPM_RENDER_FINAL + 1u;
-    REFUSED(sgx535_spm_render_build(&r, &program), SGX535_ENGINE121_INVALID);
-    r = render(SGX535_SPM_RENDER_FINAL, SGX535_SPM_DEPTH, 0); /* F needs a partial render */
-    REFUSED(sgx535_spm_render_build(&r, &program), SGX535_ENGINE121_INVALID);
-    r = render(SGX535_SPM_RENDER_PARTIAL, 4, 0);
-    REFUSED(sgx535_spm_render_build(&r, &program), SGX535_ENGINE121_INVALID);
-    r = render(SGX535_SPM_RENDER_PARTIAL, SGX535_SPM_DEPTH, 0);
+    REFUSED(sgx535_spm_render_build(&r, &program), SGX_ENGINE_INVALID);
+    r.kind = SGX_SPM_RENDER_FINAL + 1u;
+    REFUSED(sgx535_spm_render_build(&r, &program), SGX_ENGINE_INVALID);
+    r = render(SGX_SPM_RENDER_FINAL, SGX_SPM_DEPTH, 0); /* F needs a partial render */
+    REFUSED(sgx535_spm_render_build(&r, &program), SGX_ENGINE_INVALID);
+    r = render(SGX_SPM_RENDER_PARTIAL, 4, 0);
+    REFUSED(sgx535_spm_render_build(&r, &program), SGX_ENGINE_INVALID);
+    r = render(SGX_SPM_RENDER_PARTIAL, SGX_SPM_DEPTH, 0);
     r.client = NULL;
-    REFUSED(sgx535_spm_render_build(&r, &program), SGX535_ENGINE121_INVALID);
+    REFUSED(sgx535_spm_render_build(&r, &program), SGX_ENGINE_INVALID);
     memcpy(bad, client, sizeof(bad));
-    bad[2].kind = SGX535_ENGINE121_WAIT_SET; /* SUBMIT passes writes only */
+    bad[2].kind = SGX_ENGINE_WAIT_SET; /* SUBMIT passes writes only */
     r.client = bad;
-    REFUSED(sgx535_spm_render_build(&r, &program), SGX535_ENGINE121_INVALID);
+    REFUSED(sgx535_spm_render_build(&r, &program), SGX_ENGINE_INVALID);
     memcpy(bad, client, sizeof(bad));
     bad[0].value |= 0x30000u; /* ZLOADFORMAT 3: the DPM's own depth buffer */
-    REFUSED(sgx535_spm_render_build(&r, &program), SGX535_ENGINE121_UNSUPPORTED);
-    for (i = 0; i < SGX535_SPM_ACTIONS; i++)
+    REFUSED(sgx535_spm_render_build(&r, &program), SGX_ENGINE_UNSUPPORTED);
+    for (i = 0; i < SGX_SPM_ACTIONS; i++)
         many[i] = client[1];
-    r = render(SGX535_SPM_RENDER_PARTIAL, SGX535_SPM_DEPTH, 0);
+    r = render(SGX_SPM_RENDER_PARTIAL, SGX_SPM_DEPTH, 0);
     r.client = many;
-    r.client_count = SGX535_SPM_ACTIONS - 3u - SGX535_ENGINE121_RASTER_ACTIONS;
-    CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_OK &&
-          program.count == SGX535_SPM_ACTIONS - 3u);
+    r.client_count = SGX_SPM_ACTIONS - 3u - SGX535_ENGINE_RASTER_ACTIONS;
+    CHECK(sgx535_spm_render_build(&r, &program) == SGX_ENGINE_OK &&
+          program.count == SGX_SPM_ACTIONS - 3u);
     r.client_count++;
-    REFUSED(sgx535_spm_render_build(&r, &program), SGX535_ENGINE121_NO_SPACE);
+    REFUSED(sgx535_spm_render_build(&r, &program), SGX_ENGINE_NO_SPACE);
     /* A job without planes cannot be split. */
-    r = render(SGX535_SPM_RENDER_PARTIAL, 0, 0);
-    REFUSED(sgx535_spm_render_build(&r, &program), SGX535_ENGINE121_INVALID);
-    r = render(SGX535_SPM_RENDER_PARTIAL, SGX535_SPM_DEPTH, 0);
-    /* engine121's own refusal of the scene passes through. */
+    r = render(SGX_SPM_RENDER_PARTIAL, 0, 0);
+    REFUSED(sgx535_spm_render_build(&r, &program), SGX_ENGINE_INVALID);
+    r = render(SGX_SPM_RENDER_PARTIAL, SGX_SPM_DEPTH, 0);
+    /* sgx_engine's own refusal of the scene passes through. */
     small.allocation_bytes = 0x1000;
     r.scene = &small;
-    REFUSED(sgx535_spm_render_build(&r, &program), SGX535_ENGINE121_RANGE);
+    REFUSED(sgx535_spm_render_build(&r, &program), SGX_ENGINE_RANGE);
     r.scene = NULL;
-    REFUSED(sgx535_spm_render_build(&r, &program), SGX535_ENGINE121_INVALID);
+    REFUSED(sgx535_spm_render_build(&r, &program), SGX_ENGINE_INVALID);
     /* D, route E's start. */
-    REFUSED(sgx535_spm_end_build(0, 0, 7715, 3, &program), SGX535_ENGINE121_INVALID);
-    REFUSED(sgx535_spm_end_build(SGX535_SPM_END_WHOLE + 1, 0, 7715, 3, &program),
-            SGX535_ENGINE121_INVALID);
-    REFUSED(sgx535_spm_end_build(SGX535_SPM_END_WHOLE, 1, 7715, 3, &program),
-            SGX535_ENGINE121_INVALID);
-    REFUSED(sgx535_spm_end_build(SGX535_SPM_END_RESTART, 1, 0x10000, 3, &program),
-            SGX535_ENGINE121_RANGE);
-    REFUSED(sgx535_spm_ta_end_build(0, 7715, &program), SGX535_ENGINE121_INVALID);
-    REFUSED(sgx535_spm_ta_end_build(1, 0x10000, &program), SGX535_ENGINE121_RANGE);
+    REFUSED(sgx_spm_end_build(0, 0, 7715, 3, &program), SGX_ENGINE_INVALID);
+    REFUSED(sgx_spm_end_build(SGX_SPM_END_WHOLE + 1, 0, 7715, 3, &program), SGX_ENGINE_INVALID);
+    REFUSED(sgx_spm_end_build(SGX_SPM_END_WHOLE, 1, 7715, 3, &program), SGX_ENGINE_INVALID);
+    REFUSED(sgx_spm_end_build(SGX_SPM_END_RESTART, 1, 0x10000, 3, &program), SGX_ENGINE_RANGE);
+    REFUSED(sgx535_spm_ta_end_build(0, 7715, &program), SGX_ENGINE_INVALID);
+    REFUSED(sgx535_spm_ta_end_build(1, 0x10000, &program), SGX_ENGINE_RANGE);
 }
 
 /* M: the both-denied route. The handoff without its last steps, the state
@@ -484,24 +473,24 @@ static uint32_t read_pt(void *ctx, uint32_t page)
 
 static void both_denied(void)
 {
-    static const struct sgx535_engine121_action head[] = {W(0x658, 1), W(0x630, 0x5),
-                                                          W(0x62c, STATE_TABLE), CLR(0xc74, 0x200)};
-    static const struct sgx535_engine121_action store[] = {W(0x694, 1), ACK(0x10)};
-    static const struct sgx535_engine121_action clear[] = {W(0x694, 2), ACK(0x40)};
-    static const struct sgx535_engine121_action load[] = {W(0x694, 4), ACK(0x20)};
-    uint32_t table[2 * SGX535_SPM_RGNS] = {0};
+    static const struct sgx_engine_action head[] = {W(0x658, 1), W(0x630, 0x5),
+                                                    W(0x62c, STATE_TABLE), CLR(0xc74, 0x200)};
+    static const struct sgx_engine_action store[] = {W(0x694, 1), ACK(0x10)};
+    static const struct sgx_engine_action clear[] = {W(0x694, 2), ACK(0x40)};
+    static const struct sgx_engine_action load[] = {W(0x694, 4), ACK(0x20)};
+    uint32_t table[2 * SGX_SPM_RGNS] = {0};
     struct sgx535_spm_mte_unlink u;
-    CHECK(sgx535_spm_handoff_head_build(5, 1, STATE_TABLE, &program) == SGX535_ENGINE121_OK);
+    CHECK(sgx535_spm_handoff_head_build(5, 1, STATE_TABLE, &program) == SGX_ENGINE_OK);
     SAME(&program, head);
-    REFUSED(sgx535_spm_handoff_head_build(0, 1, STATE_TABLE, &program), SGX535_ENGINE121_STALE);
-    CHECK(sgx535_spm_state_build(SGX535_SPM_STATE_STORE, &program) == SGX535_ENGINE121_OK);
+    REFUSED(sgx535_spm_handoff_head_build(0, 1, STATE_TABLE, &program), SGX_ENGINE_STALE);
+    CHECK(sgx535_spm_state_build(SGX_SPM_STATE_STORE, &program) == SGX_ENGINE_OK);
     SAME(&program, store);
-    CHECK(sgx535_spm_state_build(SGX535_SPM_STATE_CLEAR, &program) == SGX535_ENGINE121_OK);
+    CHECK(sgx535_spm_state_build(SGX_SPM_STATE_CLEAR, &program) == SGX_ENGINE_OK);
     SAME(&program, clear);
-    CHECK(sgx535_spm_state_build(SGX535_SPM_STATE_LOAD, &program) == SGX535_ENGINE121_OK);
+    CHECK(sgx535_spm_state_build(SGX_SPM_STATE_LOAD, &program) == SGX_ENGINE_OK);
     SAME(&program, load);
-    REFUSED(sgx535_spm_state_build(3, &program), SGX535_ENGINE121_INVALID);
-    CHECK(sgx535_spm_state_build(1, NULL) == SGX535_ENGINE121_INVALID);
+    REFUSED(sgx535_spm_state_build(3, &program), SGX_ENGINE_INVALID);
+    CHECK(sgx535_spm_state_build(1, NULL) == SGX_ENGINE_INVALID);
 
     /* Region 3: 7 -> 2 -> 9 (count 3); the global list (16): 4 alone. A
      * zero-count region with tail 9 does not count. */
@@ -512,8 +501,8 @@ static void both_denied(void)
     table[2 * 5 + 1] = 9u;
     CHECK(sgx535_spm_mte_rgn(table, 9) == 3);
     CHECK(sgx535_spm_mte_rgn(table, 4) == 16);
-    CHECK(sgx535_spm_mte_rgn(table, 2) == SGX535_SPM_NO_PAGE); /* not a tail */
-    CHECK(sgx535_spm_mte_rgn(NULL, 9) == SGX535_SPM_NO_PAGE);
+    CHECK(sgx535_spm_mte_rgn(table, 2) == SGX_SPM_NO_PAGE); /* not a tail */
+    CHECK(sgx535_spm_mte_rgn(NULL, 9) == SGX_SPM_NO_PAGE);
     pt[7] = 0xffffu << 16 | 2u;
     pt[2] = 7u << 16 | 9u;
     pt[9] = 2u << 16 | 0xffffu;
@@ -558,16 +547,16 @@ static void both_denied(void)
  * the CSM's first valid entry, and the page moved from the free list to its region's end. */
 static void idle_route(void)
 {
-    struct sgx535_spm_program p;
+    struct sgx_spm_program p;
     struct sgx535_spm_reissue r;
-    uint32_t csm[SGX535_SPM_RGNS] = {0}, page = 0;
-    CHECK(sgx535_spm_csm_flush_build(0x4c0fe200u, &p) == SGX535_ENGINE121_OK && p.count == 5);
+    uint32_t csm[SGX_SPM_RGNS] = {0}, page = 0;
+    CHECK(sgx535_spm_csm_flush_build(0x4c0fe200u, &p) == SGX_ENGINE_OK && p.count == 5);
     CHECK(p.actions[0].offset == 0x230 && p.actions[0].value == 0x4c0fe200u);
     CHECK(p.actions[1].offset == 0x24c && p.actions[1].value == 4);
-    CHECK(p.actions[2].kind == SGX535_ENGINE121_WAIT_SET && p.actions[2].mask == 0x80000u);
+    CHECK(p.actions[2].kind == SGX_ENGINE_WAIT_SET && p.actions[2].mask == 0x80000u);
     CHECK(p.actions[3].offset == 0x134 && p.actions[3].value == 0x80000u);
-    CHECK(sgx535_spm_csm_flush_build(2, &p) == SGX535_ENGINE121_INVALID);
-    CHECK(sgx535_spm_csm_find(csm, &page) == SGX535_SPM_NO_PAGE);
+    CHECK(sgx535_spm_csm_flush_build(2, &p) == SGX_ENGINE_INVALID);
+    CHECK(sgx535_spm_csm_find(csm, &page) == SGX_SPM_NO_PAGE);
     csm[3] = 0x03fffc00u; /* page bits without VALID */
     csm[5] = 0x04000000u | 123u << 10 | 7u;
     csm[9] = 0x04000000u | 99u << 10;
@@ -609,134 +598,121 @@ static void mask_scratch(void)
 #define M UINT32_C(0x02200000)
 #define MS UINT32_C(0x02290000)
 #define MSE (MS | SGX535_SPM_STENCIL_BASE_ENABLE)
-    static const struct sgx535_engine121_action first[] = {
-        W(0x480, 0x004113d0), W(0x484, DEPTH_BO),
-        W(0x488, M),          W(0x48c, DEPTH_BO),
-        W(0x490, MSE),        W(0x414, 0x000f0000),
-        W(0x4c4, 0x08012340), SET(0x480, 0x004000d6),
-        SET(0x414, 0x100),    TAIL_SPM};
-    static const struct sgx535_engine121_action later[] = {W(0x480, 0x004013d0),
-                                                           W(0x484, M),
-                                                           W(0x488, M),
-                                                           W(0x48c, MSE),
-                                                           W(0x490, MSE),
-                                                           W(0x414, 0x000f0000),
-                                                           W(0x4c4, 0x08012340),
-                                                           SET(0x480, 0x006000d6),
-                                                           SET(0x414, 0x100),
-                                                           W(0x4c4, CONTINUATION),
-                                                           TAIL_SPM};
-    static const struct sgx535_engine121_action last[] = {W(0x480, 0x004413d0),
-                                                          W(0x484, M),
-                                                          W(0x488, DEPTH_BO),
-                                                          W(0x48c, MSE),
-                                                          W(0x490, DEPTH_BO),
-                                                          W(0x414, 0x000f0000),
-                                                          W(0x4c4, 0x08012340),
-                                                          SET(0x480, 0x00200006),
-                                                          SET(0x414, 0x100),
-                                                          W(0x4c4, CONTINUATION),
-                                                          TAIL_FULL};
-    static const struct sgx535_engine121_action whole[] = {W(0x480, 0x004413d0),
-                                                           W(0x484, M),
-                                                           W(0x488, DEPTH_BO),
-                                                           W(0x48c, MSE),
-                                                           W(0x490, DEPTH_BO),
-                                                           W(0x414, 0x000f0000),
-                                                           W(0x4c4, 0x08012340),
-                                                           SET(0x480, 0x006000d6),
-                                                           SET(0x414, 0x100),
-                                                           W(0x4c4, CONTINUATION),
-                                                           TAIL_SPM};
-    static const struct sgx535_engine121_action d16[] = {
-        W(0x480, 0x004a13d0), W(0x484, DEPTH_BO), W(0x488, DEPTH_BO),
-        W(0x48c, DEPTH_BO),   W(0x490, DEPTH_BO), W(0x414, 0x000f0000)};
-    static const struct sgx535_engine121_action d16_first[] = {
+    static const struct sgx_engine_action first[] = {W(0x480, 0x004113d0), W(0x484, DEPTH_BO),
+                                                     W(0x488, M),          W(0x48c, DEPTH_BO),
+                                                     W(0x490, MSE),        W(0x414, 0x000f0000),
+                                                     W(0x4c4, 0x08012340), SET(0x480, 0x004000d6),
+                                                     SET(0x414, 0x100),    TAIL_SPM};
+    static const struct sgx_engine_action later[] = {W(0x480, 0x004013d0),
+                                                     W(0x484, M),
+                                                     W(0x488, M),
+                                                     W(0x48c, MSE),
+                                                     W(0x490, MSE),
+                                                     W(0x414, 0x000f0000),
+                                                     W(0x4c4, 0x08012340),
+                                                     SET(0x480, 0x006000d6),
+                                                     SET(0x414, 0x100),
+                                                     W(0x4c4, CONTINUATION),
+                                                     TAIL_SPM};
+    static const struct sgx_engine_action last[] = {W(0x480, 0x004413d0),
+                                                    W(0x484, M),
+                                                    W(0x488, DEPTH_BO),
+                                                    W(0x48c, MSE),
+                                                    W(0x490, DEPTH_BO),
+                                                    W(0x414, 0x000f0000),
+                                                    W(0x4c4, 0x08012340),
+                                                    SET(0x480, 0x00200006),
+                                                    SET(0x414, 0x100),
+                                                    W(0x4c4, CONTINUATION),
+                                                    TAIL_FULL};
+    static const struct sgx_engine_action whole[] = {W(0x480, 0x004413d0),
+                                                     W(0x484, M),
+                                                     W(0x488, DEPTH_BO),
+                                                     W(0x48c, MSE),
+                                                     W(0x490, DEPTH_BO),
+                                                     W(0x414, 0x000f0000),
+                                                     W(0x4c4, 0x08012340),
+                                                     SET(0x480, 0x006000d6),
+                                                     SET(0x414, 0x100),
+                                                     W(0x4c4, CONTINUATION),
+                                                     TAIL_SPM};
+    static const struct sgx_engine_action d16[] = {W(0x480, 0x004a13d0), W(0x484, DEPTH_BO),
+                                                   W(0x488, DEPTH_BO),   W(0x48c, DEPTH_BO),
+                                                   W(0x490, DEPTH_BO),   W(0x414, 0x000f0000)};
+    static const struct sgx_engine_action d16_first[] = {
         W(0x480, 0x00421350),   W(0x484, DEPTH_BO), W(0x488, M),
         W(0x48c, DEPTH_BO),     W(0x490, DEPTH_BO), W(0x414, 0x000f0000),
         SET(0x480, 0x00400054), SET(0x414, 0x100),  TAIL_SPM};
-    static const struct sgx535_engine121_action d16_later[] = {W(0x480, 0x00401350),
-                                                               W(0x484, M),
-                                                               W(0x488, M),
-                                                               W(0x48c, DEPTH_BO),
-                                                               W(0x490, DEPTH_BO),
-                                                               W(0x414, 0x000f0000),
-                                                               SET(0x480, 0x00600054),
-                                                               SET(0x414, 0x100),
-                                                               W(0x4c4, CONTINUATION),
-                                                               TAIL_SPM};
-    static const struct sgx535_engine121_action d16_last[] = {
+    static const struct sgx_engine_action d16_later[] = {W(0x480, 0x00401350),
+                                                         W(0x484, M),
+                                                         W(0x488, M),
+                                                         W(0x48c, DEPTH_BO),
+                                                         W(0x490, DEPTH_BO),
+                                                         W(0x414, 0x000f0000),
+                                                         SET(0x480, 0x00600054),
+                                                         SET(0x414, 0x100),
+                                                         W(0x4c4, CONTINUATION),
+                                                         TAIL_SPM};
+    static const struct sgx_engine_action d16_last[] = {
         W(0x480, 0x004813d0),   W(0x484, M),
         W(0x488, DEPTH_BO),     W(0x48c, DEPTH_BO),
         W(0x490, DEPTH_BO),     W(0x414, 0x000f0000),
         SET(0x480, 0x00200004), SET(0x414, 0x100),
         W(0x4c4, CONTINUATION), TAIL_FULL};
-    struct sgx535_spm_render r = {SGX535_SPM_RENDER_PARTIAL,
-                                  client,
-                                  CLIENT_COUNT,
-                                  &scene,
-                                  SGX535_SPM_DEPTH | SGX535_SPM_STENCIL,
-                                  0,
-                                  CONTINUATION,
-                                  {1, M, MS}};
-    CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_OK);
+    struct sgx_spm_render r = {SGX_SPM_RENDER_PARTIAL,          client, CLIENT_COUNT, &scene,
+                               SGX_SPM_DEPTH | SGX_SPM_STENCIL, 0,      CONTINUATION, {1, M, MS}};
+    CHECK(sgx535_spm_render_build(&r, &program) == SGX_ENGINE_OK);
     SAME(&program, first);
     r.done = 1;
-    CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_OK);
+    CHECK(sgx535_spm_render_build(&r, &program) == SGX_ENGINE_OK);
     SAME(&program, later);
     r.done = 4;
-    CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_OK);
+    CHECK(sgx535_spm_render_build(&r, &program) == SGX_ENGINE_OK);
     SAME(&program, later);
-    r.kind = SGX535_SPM_RENDER_FINAL;
+    r.kind = SGX_SPM_RENDER_FINAL;
     r.done = 1;
-    CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_OK);
+    CHECK(sgx535_spm_render_build(&r, &program) == SGX_ENGINE_OK);
     SAME(&program, last);
     /* The whole-scene render after partial renders is the scene's last: it stores as the job. */
-    r.kind = SGX535_SPM_RENDER_WHOLE;
+    r.kind = SGX_SPM_RENDER_WHOLE;
     r.done = 2;
-    CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_OK);
+    CHECK(sgx535_spm_render_build(&r, &program) == SGX_ENGINE_OK);
     SAME(&program, whole);
     /* With none before it, it is the job's first and last: nothing goes through the scratch. */
     r.done = 0;
-    CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_OK);
+    CHECK(sgx535_spm_render_build(&r, &program) == SGX_ENGINE_OK);
     CHECK(program.actions[0].value == 0x004513d0u && program.actions[1].value == DEPTH_BO &&
           program.actions[2].value == DEPTH_BO && program.actions[4].value == DEPTH_BO);
-    r.kind = SGX535_SPM_RENDER_PARTIAL;
+    r.kind = SGX_SPM_RENDER_PARTIAL;
     r.client = d16;
     r.client_count = sizeof(d16) / sizeof(d16[0]);
-    r.planes = SGX535_SPM_DEPTH;
-    CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_OK);
+    r.planes = SGX_SPM_DEPTH;
+    CHECK(sgx535_spm_render_build(&r, &program) == SGX_ENGINE_OK);
     SAME(&program, d16_first);
     r.done = 3;
-    CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_OK);
+    CHECK(sgx535_spm_render_build(&r, &program) == SGX_ENGINE_OK);
     SAME(&program, d16_later);
-    r.kind = SGX535_SPM_RENDER_FINAL;
+    r.kind = SGX_SPM_RENDER_FINAL;
     r.done = 1;
-    CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_OK);
+    CHECK(sgx535_spm_render_build(&r, &program) == SGX_ENGINE_OK);
     SAME(&program, d16_last);
     /* Without the scratch the job reloads its own store side, as before. */
     r.mask.on = 0, r.mask.depth = r.mask.stencil = 0;
-    CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_OK);
+    CHECK(sgx535_spm_render_build(&r, &program) == SGX_ENGINE_OK);
     CHECK(program.actions[0].value == 0x004a13d0u && program.actions[1].value == DEPTH_BO);
-    r = (struct sgx535_spm_render){SGX535_SPM_RENDER_PARTIAL,
-                                   client,
-                                   CLIENT_COUNT,
-                                   &scene,
-                                   SGX535_SPM_DEPTH | SGX535_SPM_STENCIL,
-                                   1,
-                                   CONTINUATION,
-                                   {1, M, MS}};
+    r = (struct sgx_spm_render){SGX_SPM_RENDER_PARTIAL,          client, CLIENT_COUNT, &scene,
+                                SGX_SPM_DEPTH | SGX_SPM_STENCIL, 1,      CONTINUATION, {1, M, MS}};
     /* Refused: a base outside the 256 MiB window or unaligned, bases without ON, ON above 1. */
     r.mask.depth = UINT32_C(0x10000000);
-    CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_RANGE);
+    CHECK(sgx535_spm_render_build(&r, &program) == SGX_ENGINE_RANGE);
     r.mask.depth = M + 8u;
-    CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_RANGE);
+    CHECK(sgx535_spm_render_build(&r, &program) == SGX_ENGINE_RANGE);
     r.mask.depth = M, r.mask.stencil = MS | SGX535_SPM_STENCIL_BASE_ENABLE;
-    CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_RANGE);
+    CHECK(sgx535_spm_render_build(&r, &program) == SGX_ENGINE_RANGE);
     r.mask.stencil = MS, r.mask.on = 0;
-    CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_INVALID);
+    CHECK(sgx535_spm_render_build(&r, &program) == SGX_ENGINE_INVALID);
     r.mask.on = 2;
-    CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_INVALID);
+    CHECK(sgx535_spm_render_build(&r, &program) == SGX_ENGINE_INVALID);
 #undef MSE
 #undef MS
 #undef M
@@ -748,9 +724,9 @@ static void mask_scratch(void)
  * wrote. */
 static void tiled_bits(void)
 {
-    struct sgx535_engine121_action tiled[CLIENT_COUNT];
-    static const uint32_t kinds[] = {SGX535_SPM_RENDER_PARTIAL, SGX535_SPM_RENDER_FINAL,
-                                     SGX535_SPM_RENDER_WHOLE};
+    struct sgx_engine_action tiled[CLIENT_COUNT];
+    static const uint32_t kinds[] = {SGX_SPM_RENDER_PARTIAL, SGX_SPM_RENDER_FINAL,
+                                     SGX_SPM_RENDER_WHOLE};
     unsigned zls = 0;
     memcpy(tiled, client, sizeof(tiled));
     CHECK(tiled[0].offset == 0x480);
@@ -758,20 +734,20 @@ static void tiled_bits(void)
     for (unsigned mask = 0; mask < 2; mask++)
         for (unsigned k = 0; k < 3; k++)
             for (uint32_t done = 0; done < 3; done++) {
-                struct sgx535_spm_render r = {
+                struct sgx_spm_render r = {
                     kinds[k],
                     tiled,
                     CLIENT_COUNT,
                     &scene,
-                    SGX535_SPM_DEPTH | SGX535_SPM_STENCIL,
+                    SGX_SPM_DEPTH | SGX_SPM_STENCIL,
                     done,
                     CONTINUATION,
                     {mask, mask ? UINT32_C(0x02200000) : 0, mask ? UINT32_C(0x02290000) : 0}};
-                if (kinds[k] == SGX535_SPM_RENDER_FINAL && !done)
+                if (kinds[k] == SGX_SPM_RENDER_FINAL && !done)
                     continue; /* a final render follows a partial one */
-                CHECK(sgx535_spm_render_build(&r, &program) == SGX535_ENGINE121_OK);
+                CHECK(sgx535_spm_render_build(&r, &program) == SGX_ENGINE_OK);
                 for (uint32_t i = 0; i < program.count; i++)
-                    if (program.actions[i].kind == SGX535_ENGINE121_WRITE &&
+                    if (program.actions[i].kind == SGX_ENGINE_WRITE &&
                         program.actions[i].offset == 0x480) {
                         CHECK((program.actions[i].value & SGX535_ZLS_TILED) == SGX535_ZLS_TILED);
                         zls++;

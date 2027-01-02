@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: MIT
 
 /* What a frame's render is beside its draws: poulsback_frame_end fills it after the TA stream
- * (docs/internals/mesa/frames.md#what-the-writer-builds), and sgx535_frame_emit.c turns it into the
- * SGX535's target, register and background words. Only a sampled background's texture is in the
- * hardware's words already. A BO is named by its 1-based place in the job's list. */
+ * (docs/internals/mesa/frames.md#what-the-writer-builds), and sgx535_frame_emit.c or
+ * sgx545_frame_emit.c turns it into its core's target, register and background words. Only a sampled
+ * background's texture is in the hardware's words already. A BO is named by its 1-based place in the
+ * job's list. */
 #ifndef POULSBACK_FRAME_DESC_H
 #define POULSBACK_FRAME_DESC_H
 #include <stdbool.h>

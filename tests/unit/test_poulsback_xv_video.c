@@ -281,8 +281,8 @@ static void test_direct(void)
     screen_of(1920, 1080);
     CHECK(put_on(ports[0].ptr, FOURCC_YV12, 720, 480, 100, 50, 720, 480, FALSE) == Success);
     CHECK(call_count == 1 && calls[0].target == &screen_pixmap && calls[0].count == 1);
-    CHECK(calls[0].source == SGX535_RENDER_YUV_PLANAR && calls[0].planes[2] != NULL);
-    CHECK(calls[0].matrix == SGX535_RENDER_BT601);
+    CHECK(calls[0].source == SGX_RENDER_YUV_PLANAR && calls[0].planes[2] != NULL);
+    CHECK(calls[0].matrix == SGX_RENDER_BT601);
     CHECK(calls[0].quad[0].x == 100 && calls[0].quad[0].y == 50 && calls[0].quad[0].width == 720);
     CHECK(!copy_count && damaged == 1);
 }
@@ -332,7 +332,7 @@ static void test_tiles(void)
     CHECK(calls[0].quad[0].width == 2048 && calls[1].quad[0].width == 952);
     CHECK(copies[0].src == &calls[0].target->drawable);
     CHECK(copies[1].src == &calls[1].target->drawable && copies[0].seq > calls[1].seq);
-    CHECK(calls[1].quad[0].x == 0 && calls[0].source == SGX535_RENDER_YUV_YUY2);
+    CHECK(calls[1].quad[0].x == 0 && calls[0].source == SGX_RENDER_YUV_YUY2);
     /* Tile two starts at destination x 2048, source x 1024 (texel 512). */
     CHECK(calls[1].quad[0].tc[0][0] == 512.0f);
     CHECK(copy_count == 2 && copies[0].dx == 0 && copies[0].w == 2048 && copies[1].dx == 2048);
@@ -350,8 +350,8 @@ static void test_nv12(void)
     set_clip(1, &(BoxRec){100, 100, 740, 460});
     CHECK(poulsback_video_fallback_put(&model_scrn, &p, FOURCC_NV12, frame, 640, 360, FALSE, &clip,
                                        &window.drawable) == Success);
-    CHECK(call_count == 1 && calls[0].source == SGX535_RENDER_YUV_NV12 && !calls[0].planes[2]);
-    CHECK(calls[0].matrix == SGX535_RENDER_BT601);
+    CHECK(call_count == 1 && calls[0].source == SGX_RENDER_YUV_NV12 && !calls[0].planes[2]);
+    CHECK(calls[0].matrix == SGX_RENDER_BT601);
     PixmapPtr y = calls[0].planes[0], uv = calls[0].planes[1];
     CHECK(y->drawable.width == 640 && y->drawable.height == 360 && y->drawable.depth == 8);
     CHECK(uv->drawable.width == 640 && uv->drawable.height == 180 && uv->drawable.depth == 8);
@@ -362,7 +362,7 @@ static void test_nv12(void)
     /* a player's own NV12 image on a port of the adaptor */
     screen_of(1920, 1080);
     CHECK(put_on(ports[0].ptr, FOURCC_NV12, 640, 360, 100, 100, 640, 360, FALSE) == Success);
-    CHECK(call_count == 1 && calls[0].source == SGX535_RENDER_YUV_NV12 && !calls[0].planes[2]);
+    CHECK(call_count == 1 && calls[0].source == SGX_RENDER_YUV_NV12 && !calls[0].planes[2]);
 }
 
 /* A BT.709 frame on the fallback port (the overlay's read-back of a BT.709 VA surface) keeps its
@@ -376,17 +376,17 @@ static void test_bt709_fallback(void)
     CHECK(poulsback_video_fallback_put(&model_scrn, &p, FOURCC_NV12, frame, 640, 360, TRUE, &clip,
                                        &window.drawable) == Success);
     CHECK(call_count == 1 && calls[0].target == &screen_pixmap);
-    CHECK(calls[0].source == SGX535_RENDER_YUV_NV12 && calls[0].matrix == SGX535_RENDER_BT709);
+    CHECK(calls[0].source == SGX_RENDER_YUV_NV12 && calls[0].matrix == SGX_RENDER_BT709);
     screen_of(3200, 1080);
     set_clip(1, &(BoxRec){960, 100, 1600, 460});
     CHECK(poulsback_video_fallback_put(&model_scrn, &wide, FOURCC_NV12, frame, 640, 360, TRUE,
                                        &clip, &window.drawable) == Success);
     CHECK(call_count == 1 && calls[0].target != &screen_pixmap && copy_count == 1);
-    CHECK(calls[0].matrix == SGX535_RENDER_BT709);
+    CHECK(calls[0].matrix == SGX_RENDER_BT709);
     screen_of(3200, 1080);
     CHECK(put_on(ports[0].ptr, FOURCC_I420, 640, 360, 960, 100, 640, 360, FALSE) == Success);
     CHECK(call_count == 1 && calls[0].target != &screen_pixmap);
-    CHECK(calls[0].matrix == SGX535_RENDER_BT601);
+    CHECK(calls[0].matrix == SGX_RENDER_BT601);
 }
 
 Atom MakeAtom(const char *name, unsigned len, Bool create)
@@ -416,15 +416,15 @@ static void test_port_matrix(void)
     set_clip(1, &(BoxRec){100, 100, 740, 460});
     CHECK(poulsback_video_fallback_put(&model_scrn, &p, FOURCC_NV12, frame, 640, 360, FALSE, &clip,
                                        &window.drawable) == Success);
-    CHECK(call_count == 3 && calls[0].matrix == SGX535_RENDER_BT709);
-    CHECK(calls[1].matrix == SGX535_RENDER_BT601 && calls[2].matrix == SGX535_RENDER_BT601);
+    CHECK(call_count == 3 && calls[0].matrix == SGX_RENDER_BT709);
+    CHECK(calls[1].matrix == SGX_RENDER_BT601 && calls[2].matrix == SGX_RENDER_BT601);
     screen_of(3200, 1080);
     CHECK(put_on(ports[0].ptr, FOURCC_I420, 640, 360, 960, 100, 640, 360, FALSE) == Success);
-    CHECK(copy_count == 1 && calls[0].matrix == SGX535_RENDER_BT709);
+    CHECK(copy_count == 1 && calls[0].matrix == SGX_RENDER_BT709);
     CHECK(adaptor.SetPortAttribute(&model_scrn, 77, 0, ports[0].ptr) == Success);
     screen_of(1920, 1080);
     CHECK(put_on(ports[0].ptr, FOURCC_YUY2, 720, 480, 100, 50, 720, 480, FALSE) == Success);
-    CHECK(calls[0].matrix == SGX535_RENDER_BT601);
+    CHECK(calls[0].matrix == SGX_RENDER_BT601);
 }
 
 /* A later tile refused: nothing reaches the drawable (no CopyArea, no damage), the scratch GC is

@@ -357,12 +357,12 @@ static void checks_window_source(void)
 static void checks_operators(void)
 {
     enum {
-        ZERO = SGX535_FS_ZERO,
-        ONE = SGX535_FS_ONE,
-        AS = SGX535_FS_SRC_ALPHA,
-        AD = SGX535_FS_DST_ALPHA,
-        NOT_AS = SGX535_FS_ONE_MINUS_SRC_ALPHA,
-        NOT_AD = SGX535_FS_ONE_MINUS_DST_ALPHA
+        ZERO = SGX_FS_ZERO,
+        ONE = SGX_FS_ONE,
+        AS = SGX_FS_SRC_ALPHA,
+        AD = SGX_FS_DST_ALPHA,
+        NOT_AS = SGX_FS_ONE_MINUS_SRC_ALPHA,
+        NOT_AD = SGX_FS_ONE_MINUS_DST_ALPHA
     };
     static const struct {
         int op;
@@ -384,16 +384,16 @@ static void checks_operators(void)
     };
     for (unsigned i = 0; i < sizeof(table) / sizeof(table[0]); i++)
         for (int opaque = 0; opaque < 2; opaque++) {
-            struct sgx535_fs_epilogue_key key;
+            struct sgx_fs_epilogue_key key;
             CHECK(blend(table[i].op, opaque, &key));
             CHECK(key.rgb_src == table[i].fa && key.alpha_src == table[i].fa);
             CHECK(key.rgb_dst == table[i].fb && key.alpha_dst == table[i].fb);
-            CHECK(key.blend == (table[i].op != PictOpSrc) && key.rgb_eq == SGX535_FS_EQ_ADD &&
-                  key.alpha_eq == SGX535_FS_EQ_ADD);
-            CHECK(key.rounding == SGX535_FS_ROUND_TERMS && key.colormask == 15);
-            CHECK(key.target == (opaque ? SGX535_FS_TARGET_RGB8 : SGX535_FS_TARGET_B8G8R8A8));
+            CHECK(key.blend == (table[i].op != PictOpSrc) && key.rgb_eq == SGX_FS_EQ_ADD &&
+                  key.alpha_eq == SGX_FS_EQ_ADD);
+            CHECK(key.rounding == SGX_FS_ROUND_TERMS && key.colormask == 15);
+            CHECK(key.target == (opaque ? SGX_FS_TARGET_RGB8 : SGX_FS_TARGET_B8G8R8A8));
         }
-    struct sgx535_fs_epilogue_key key;
+    struct sgx_fs_epilogue_key key;
     CHECK(!blend(PictOpSaturate, FALSE, &key) && !blend(PictOpSaturate, TRUE, &key));
 }
 
@@ -651,16 +651,15 @@ static void checks_shape(void)
 }
 
 /* VARIANT holds what the compiler makes of KEY with EPILOGUE. */
-static void same_program(const struct sgx535_fs_variant *variant,
-                         const struct sgx535_render_key *key,
-                         const struct sgx535_fs_epilogue_key *epilogue)
+static void same_program(const struct sgx_fs_variant *variant, const struct sgx_render_key *key,
+                         const struct sgx_fs_epilogue_key *epilogue)
 {
-    static struct sgx535_render_ir ir;
-    static struct sgx535_fs_program body;
-    static struct sgx535_fs_variant want;
-    CHECK(sgx535_render_ir(key, &ir) == SGX535_FS_OK);
-    CHECK(sgx535_fs_compile(ir.instruction, ir.count, &ir.key, &body) == SGX535_FS_OK);
-    CHECK(sgx535_fs_link(&body, epilogue, &want) == SGX535_FS_OK);
+    static struct sgx_render_ir ir;
+    static struct sgx_fs_program body;
+    static struct sgx_fs_variant want;
+    CHECK(sgx_render_ir(key, &ir) == SGX_FS_OK);
+    CHECK(sgx_fs_compile(ir.instruction, ir.count, &ir.key, &body) == SGX_FS_OK);
+    CHECK(sgx_fs_link(&body, epilogue, &want) == SGX_FS_OK);
     CHECK(want.instruction_count && variant->instruction_count == want.instruction_count);
     CHECK(!memcmp(variant->words, want.words, want.instruction_count * 2 * sizeof(want.words[0])));
     CHECK(variant->constant_count == want.constant_count);
@@ -671,17 +670,16 @@ static void same_program(const struct sgx535_fs_variant *variant,
  * the family has not are refused. */
 static void checks_programs(void)
 {
-    static struct sgx535_fs_variant variant;
-    static struct sgx535_render_ir ir;
+    static struct sgx_fs_variant variant;
+    static struct sgx_render_ir ir;
     static struct poulsback_render own;
-    const struct sgx535_render_key argb = {.op = SGX535_RENDER_OVER,
-                                           .source_repeat = SGX535_RENDER_PAD};
-    const struct sgx535_render_key nv12 = {.source = SGX535_RENDER_YUV_NV12,
-                                           .source_repeat = SGX535_RENDER_PAD,
-                                           .target_opaque = 1,
-                                           .matrix = SGX535_RENDER_BT709};
-    struct sgx535_render_key none = argb;
-    struct sgx535_fs_epilogue_key over, add, copy;
+    const struct sgx_render_key argb = {.op = SGX_RENDER_OVER, .source_repeat = SGX_RENDER_PAD};
+    const struct sgx_render_key nv12 = {.source = SGX_RENDER_YUV_NV12,
+                                        .source_repeat = SGX_RENDER_PAD,
+                                        .target_opaque = 1,
+                                        .matrix = SGX_RENDER_BT709};
+    struct sgx_render_key none = argb;
+    struct sgx_fs_epilogue_key over, add, copy;
     CHECK(blend(PictOpOver, FALSE, &over) && blend(PictOpAdd, FALSE, &add) &&
           blend(PictOpSrc, TRUE, &copy));
     struct render_program *composed = program(&own, PictOpOver, &argb);
@@ -693,16 +691,16 @@ static void checks_programs(void)
     CHECK(program(&own, PictOpOver, &argb) == composed && program(&own, PictOpAdd, &argb) == sum);
     CHECK(poulsback_video_program(SGX_USE_SGX535, &nv12, &copy, &variant));
     same_program(&variant, &nv12, &copy);
-    CHECK(sgx535_render_ir(&nv12, &ir) == SGX535_FS_OK);
+    CHECK(sgx_render_ir(&nv12, &ir) == SGX_FS_OK);
     memset(&variant, 0, sizeof(variant));
     CHECK(poulsback_video_program_ir(SGX_USE_SGX535, &ir, &copy, &variant));
     same_program(&variant, &nv12, &copy);
 
-    none.source = SGX535_RENDER_YUV_NV12 + 1;
+    none.source = SGX_RENDER_YUV_NV12 + 1;
     CHECK(!poulsback_video_program(SGX_USE_SGX535, &none, &over, &variant) &&
           !program(&own, PictOpOver, &none));
     CHECK(own.programs == sum && sum->next == composed && !composed->next);
-    struct sgx535_fs_epilogue_key refused = copy;
+    struct sgx_fs_epilogue_key refused = copy;
     refused.alpha_test = 1;
     CHECK(!poulsback_video_program(SGX_USE_SGX535, &argb, &refused, &variant) && variant.phase2);
     refused = copy;
@@ -774,41 +772,41 @@ void poulsback_fence_reference(struct pipe_fence_handle **out, struct pipe_fence
 {
     *out = fence;
 }
-void poulsback_frame_fragment_init(const struct sgx535_fs_variant *v, uint64_t id,
+void poulsback_frame_fragment_init(const struct sgx_fs_variant *v, uint64_t id,
                                    const uint32_t *constants, struct poulsback_frame_fragment *f)
 {
     (void)v, (void)id, (void)constants;
     memset(f, 0, sizeof(*f));
 }
-bool sgx535_isp_words(enum sgx_use_core core, const struct sgx535_isp_state *state,
-                      struct sgx535_isp_words *words)
+bool sgx_isp_words(enum sgx_use_core core, const struct sgx_isp_state *state,
+                   struct sgx_isp_words *words)
 {
     (void)state;
     memset(words, 0, sizeof(*words));
     return true;
 }
-static enum sgx535_texture_status texture_layout(struct sgx535_texture_layout *out,
-                                                 enum sgx535_texture_target kind,
-                                                 enum sgx535_texel_format format, uint32_t width,
-                                                 uint32_t height, uint32_t depth,
-                                                 uint32_t last_level, bool stride)
+static enum sgx_texture_status texture_layout(struct sgx_texture_layout *out,
+                                              enum sgx_texture_target kind,
+                                              enum sgx_texel_format format, uint32_t width,
+                                              uint32_t height, uint32_t depth, uint32_t last_level,
+                                              bool stride)
 {
-    CHECK(kind == SGX535_TEXTURE_2D && depth == 1 && !last_level && stride);
+    CHECK(kind == SGX_TEXTURE_2D && depth == 1 && !last_level && stride);
     memset(out, 0, sizeof(*out));
     out->width = width;
     out->height = height;
-    out->level_pitch[0] = width * (format == SGX535_TEXEL_U8 ? 1 : 4);
+    out->level_pitch[0] = width * (format == SGX_TEXEL_U8 ? 1 : 4);
     out->size = out->level_pitch[0] * height;
-    return SGX535_TEXTURE_OK;
+    return SGX_TEXTURE_OK;
 }
-static enum sgx535_texture_status texture_words(const struct sgx535_texture_layout *layout,
-                                                const struct sgx535_texture_sampler *sampler,
-                                                const struct sgx535_texture_view *view,
-                                                uint32_t gpu_va, struct sgx_texture_words *words)
+static enum sgx_texture_status texture_words(const struct sgx_texture_layout *layout,
+                                             const struct sgx_texture_sampler *sampler,
+                                             const struct sgx_texture_view *view, uint32_t gpu_va,
+                                             struct sgx_texture_words *words)
 {
     (void)layout, (void)sampler, (void)view;
     *words = (struct sgx_texture_words){{0, 0, gpu_va}};
-    return SGX535_TEXTURE_OK;
+    return SGX_TEXTURE_OK;
 }
 /* What X asks of the cores' records: the textures, and its programs' iterations. */
 const struct sgx_frame_core sgx535_frame_core = {.iterate = sgx535_pixel_pds_douti,
@@ -835,28 +833,28 @@ void poulsback_exa_lost(struct poulsback *ddx, int error)
  * a packed frame's width. */
 static void checks_every_program(enum sgx_use_core core)
 {
-    static struct sgx535_fs_variant variant;
-    static uint32_t constants[SGX535_FS_MAX_CONSTANTS];
+    static struct sgx_fs_variant variant;
+    static uint32_t constants[SGX_FS_MAX_CONSTANTS];
     static struct poulsback_render own;
     const struct sgx_texture_words words[RENDER_SAMPLERS] = {{{1}}, {{2}}, {{3}}};
     const struct poulsback_video_sources src = {
         .words = words, .samplers = RENDER_SAMPLERS, .constant = render_constant, .user = &own};
     unsigned made = 0;
     for (unsigned n = 0; n < 9u * 4 * 3 * 3 * 2 * 2; n++) {
-        const struct sgx535_render_key key = {.source = (uint8_t)(n % 9),
-                                              .mask = (uint8_t)(n / 9 % 4),
-                                              .source_repeat = (uint8_t)(n / 36 % 3),
-                                              .mask_repeat = (uint8_t)(n / 108 % 3),
-                                              .target_opaque = (uint8_t)(n / 324 % 2),
-                                              .matrix = (uint8_t)(n / 648)};
-        struct sgx535_render_ir ir;
-        if ((!key.mask && key.mask_repeat) || sgx535_render_ir(&key, &ir) != SGX535_FS_OK)
+        const struct sgx_render_key key = {.source = (uint8_t)(n % 9),
+                                           .mask = (uint8_t)(n / 9 % 4),
+                                           .source_repeat = (uint8_t)(n / 36 % 3),
+                                           .mask_repeat = (uint8_t)(n / 108 % 3),
+                                           .target_opaque = (uint8_t)(n / 324 % 2),
+                                           .matrix = (uint8_t)(n / 648)};
+        struct sgx_render_ir ir;
+        if ((!key.mask && key.mask_repeat) || sgx_render_ir(&key, &ir) != SGX_FS_OK)
             continue; /* a video frame with a mask or a repeat, a matrix without a video frame */
         for (int op = PictOpClear; op <= PictOpAdd; op++) {
-            struct sgx535_fs_epilogue_key epilogue;
+            struct sgx_fs_epilogue_key epilogue;
             struct poulsback_frame_fragment f;
             /* X answers PictOpDst itself, without a program: it writes no colour. */
-            if (op == PictOpDst || (key.source >= SGX535_RENDER_YUV_PLANAR && op != PictOpSrc))
+            if (op == PictOpDst || (key.source >= SGX_RENDER_YUV_PLANAR && op != PictOpSrc))
                 continue;
             CHECK(blend(op, key.target_opaque, &epilogue));
             CHECK(poulsback_video_program(core, &key, &epilogue, &variant));
@@ -921,8 +919,8 @@ static void checks_job_results(void)
             if (video) {
                 const struct poulsback_video_quad quad = {0, 0, W, H, {{0, 0}, {W, H}}};
                 unsigned long jobs = 0;
-                CHECK(poulsback_render_video(&pb, SGX535_RENDER_YUV_PLANAR, SGX535_RENDER_BT601,
-                                             planes, to, &quad, 1, &jobs) == accepted);
+                CHECK(poulsback_render_video(&pb, SGX_RENDER_YUV_PLANAR, SGX_RENDER_BT601, planes,
+                                             to, &quad, 1, &jobs) == accepted);
                 CHECK(jobs == accepted && !by_fb);
             } else {
                 CHECK(PrepareComposite(PictOpOver, &source.picture, &second.picture,

@@ -6,7 +6,7 @@
 #include <math.h>
 #include <string.h>
 
-_Static_assert(sizeof(struct sgx535_isp_state) == 2u * sizeof(float) + 32u, "no unnamed bytes");
+_Static_assert(sizeof(struct sgx_isp_state) == 2u * sizeof(float) + 32u, "no unnamed bytes");
 
 #define ISPA_ALWAYS 7u
 #define ISPA_NO_TAG_WRITE (1u << 21)
@@ -16,26 +16,26 @@ _Static_assert(sizeof(struct sgx535_isp_state) == 2u * sizeof(float) + 32u, "no 
 #define ISPA_C_PRESENT (1u << 8)
 #define SGX545_ISPB_OFFSET (1u << 23)
 
-static bool stencil_ok(const struct sgx535_isp_stencil *s)
+static bool stencil_ok(const struct sgx_isp_stencil *s)
 {
     return s->func <= 7u && s->fail <= 7u && s->zfail <= 7u && s->zpass <= 7u;
 }
 
-static uint32_t ispc(const struct sgx535_isp_stencil *s)
+static uint32_t ispc(const struct sgx_isp_stencil *s)
 {
     return (uint32_t)s->func << 25 | (uint32_t)s->fail << 22 | (uint32_t)s->zfail << 19 |
            (uint32_t)s->zpass << 16 | (uint32_t)s->value_mask << 8 | s->write_mask;
 }
 
 /* ISPC holds every field of a face but the reference. */
-static bool same_stencil(const struct sgx535_isp_stencil *a, const struct sgx535_isp_stencil *b)
+static bool same_stencil(const struct sgx_isp_stencil *a, const struct sgx_isp_stencil *b)
 {
     return ispc(a) == ispc(b) && a->ref == b->ref;
 }
 
 /* The window's y flip turns GL's front faces into the hardware's back faces: ISPA takes GL's
  * back state there, BF-ISPA its front (EMGD, CCW front faces); CW front faces swap them. */
-const struct sgx535_isp_stencil *sgx535_isp_main_face(const struct sgx535_isp_state *state)
+const struct sgx_isp_stencil *sgx_isp_main_face(const struct sgx_isp_state *state)
 {
     return state->front_ccw ? &state->back : &state->front;
 }
@@ -48,16 +48,16 @@ static uint32_t width_a(enum sgx_use_core core, uint32_t width)
 }
 static uint32_t width_b(enum sgx_use_core core, uint32_t object, uint32_t width)
 {
-    if (core == SGX_USE_SGX535 || object == SGX535_ISP_TRIANGLES)
+    if (core == SGX_USE_SGX535 || object == SGX_ISP_TRIANGLES)
         return 0;
     return (width < 15u ? 16u * (width + 1u) : 255u) << 8;
 }
 /* On the SGX545 a program that answers the test runs in pass 4, or 2 where it blends, for triangles
  * alone, and in pass 5 where it hands back a depth: its own, or the one that a line, a point or a
  * sprite has. Not known: any of them for the edges or corners that a polygon mode draws. */
-static bool sgx545_has_form(const struct sgx535_isp_state *s)
+static bool sgx545_has_form(const struct sgx_isp_state *s)
 {
-    const bool edges = s->object >= SGX535_ISP_LINETRI || (s->back_own && s->back_object);
+    const bool edges = s->object >= SGX_ISP_LINETRI || (s->back_own && s->back_object);
     /* the counters stay at 0 for a program that answers the test itself */
     if (s->vistest && s->pass_type > 1u)
         return false;
@@ -66,10 +66,10 @@ static bool sgx545_has_form(const struct sgx535_isp_state *s)
     return (s->pass_type != 2u && s->pass_type != 4u) || (!s->object && !edges);
 }
 
-struct sgx535_isp_state sgx535_isp_counting(const struct sgx535_isp_state *state, bool own_depth)
+struct sgx_isp_state sgx545_isp_counting(const struct sgx_isp_state *state, bool own_depth)
 {
-    struct sgx535_isp_state s = *state;
-    struct sgx535_isp_stencil *const face[2] = {&s.front, &s.back};
+    struct sgx_isp_state s = *state;
+    struct sgx_isp_stencil *const face[2] = {&s.front, &s.back};
     bool changes = false;
     for (unsigned i = 0; i < 2; i++)
         changes |= face[i]->write_mask && (face[i]->fail || face[i]->zfail);
@@ -96,18 +96,18 @@ void sgx545_isp_offset(float factor, float units, uint32_t words[SGX545_ISP_OFFS
     words[2] = 0;
 }
 
-bool sgx535_isp_words(enum sgx_use_core core, const struct sgx535_isp_state *state,
-                      struct sgx535_isp_words *words)
+bool sgx_isp_words(enum sgx_use_core core, const struct sgx_isp_state *state,
+                   struct sgx_isp_words *words)
 {
-    const struct sgx535_isp_stencil *main_face, *other_face;
-    struct sgx535_isp_words w = {0};
+    const struct sgx_isp_stencil *main_face, *other_face;
+    struct sgx_isp_words w = {0};
     uint32_t common, ispb;
     if (!state || !words || state->depth_func > 7u || state->pass_type > 7u ||
         state->vistest > 8u ||
         (state->stencil_test && (!stencil_ok(&state->front) || !stencil_ok(&state->back))) ||
         (state->offset && (isnan(state->offset_factor) || isnan(state->offset_units))))
         return false;
-    main_face = sgx535_isp_main_face(state);
+    main_face = sgx_isp_main_face(state);
     other_face = main_face == &state->front ? &state->back : &state->front;
     if (state->width > 15u ||
         (state->back_own && (state->back_object > 15u || state->back_width > 15u)) ||
@@ -194,11 +194,11 @@ static bool any_face(const uint32_t *isp, uint32_t groups,
     return face(isp[0], groups & 4u, isp[2]) ||
            ((groups & 8u) && face(isp[3], groups & 32u, isp[5]));
 }
-bool sgx535_isp_writes_zs(const uint32_t *isp, uint32_t groups)
+bool sgx_isp_writes_zs(const uint32_t *isp, uint32_t groups)
 {
     return any_face(isp, groups, face_writes_zs);
 }
-bool sgx535_isp_uses_zs(const uint32_t *isp, uint32_t groups)
+bool sgx_isp_uses_zs(const uint32_t *isp, uint32_t groups)
 {
     return any_face(isp, groups, face_uses_zs);
 }

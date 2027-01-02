@@ -109,9 +109,9 @@ const struct poulsback_code_rules poulsback_code_sgx545 = {
 };
 
 /* The most registers by which a repeat of an SGX545 instruction can move an operand's number. */
-static sgx535_u32 steps(sgx535_u32 high)
+static poulsback_u32 steps(poulsback_u32 high)
 {
-	const sgx535_u32 op = OP(OPCODE(high)), count = high >> 12 & 15U;
+	const poulsback_u32 op = OP(OPCODE(high)), count = high >> 12 & 15U;
 
 	if (op & (OP(9) | OP(15))) /* a test: one enable bit for each lane */
 		return count > 1 ? 3 : 0;
@@ -125,19 +125,19 @@ static sgx535_u32 steps(sgx535_u32 high)
  * which a shader reads two, one at a time: the face of its triangle and its pipe. */
 #define FACE 80U
 #define PIPE 81U
-static int special_readable(sgx535_u32 number, sgx535_u32 more)
+static int special_readable(poulsback_u32 number, poulsback_u32 more)
 {
 	return number + more < 64 || ((number == FACE || number == PIPE) && !more);
 }
 
 /* Whether an SGX545 instruction writes and reads no global register but those. A destination in the
  * special bank is the sink of an instruction that writes nothing, number 0. */
-static int operands_allowed(sgx535_u32 low, sgx535_u32 high)
+static int operands_allowed(poulsback_u32 low, poulsback_u32 high)
 {
-	const sgx535_u32 op = OPCODE(high), more = steps(high);
+	const poulsback_u32 op = OPCODE(high), more = steps(high);
 	const int limm = (high & LIMM_MASK) == OP_LIMM;
 	/* The second source's bank extension; in opcode 7 bits 17:16 say what is added. */
-	const sgx535_u32 second = op == 7 ? 1U << 7 : 1U << 16;
+	const poulsback_u32 second = op == 7 ? 1U << 7 : 1U << 16;
 	/* Bit 19 extends the destination's bank but in opcode 7, two forms of the dot product and
 	 * from the samples on. */
 	const int extends = op < 27 ? op != 7 && !(op == 2 && ((high >> 9 & 3U) - 1) < 2) : limm;
@@ -152,10 +152,10 @@ static int operands_allowed(sgx535_u32 low, sgx535_u32 high)
 	return !(high & second && (low >> 28 & 3U) == 1 && !special_readable(low & 127U, more));
 }
 
-static int form_allowed(const struct poulsback_code_rules *rules, sgx535_u32 low, sgx535_u32 high,
-			sgx535_u32 at, sgx535_u32 total)
+static int form_allowed(const struct poulsback_code_rules *rules, poulsback_u32 low,
+			poulsback_u32 high, poulsback_u32 at, poulsback_u32 total)
 {
-	sgx535_u32 i;
+	poulsback_u32 i;
 
 	for (i = 0; i < rules->form_count; i++) {
 		const struct poulsback_code_form *const f = &rules->forms[i];
@@ -168,13 +168,14 @@ static int form_allowed(const struct poulsback_code_rules *rules, sgx535_u32 low
 	return 0;
 }
 
-sgx535_u32 poulsback_code_check(const struct poulsback_code_rules *rules, const sgx535_u32 *words,
-				sgx535_u32 count, sgx535_u32 first, sgx535_u32 total)
+poulsback_u32 poulsback_code_check(const struct poulsback_code_rules *rules,
+				   const poulsback_u32 *words, poulsback_u32 count,
+				   poulsback_u32 first, poulsback_u32 total)
 {
-	sgx535_u32 i;
+	poulsback_u32 i;
 
 	for (i = 0; i < count; i++) {
-		const sgx535_u32 low = words[2 * i], high = words[2 * i + 1];
+		const poulsback_u32 low = words[2 * i], high = words[2 * i + 1];
 
 		if ((rules->listed >> OPCODE(high) & 1U &&
 		     !form_allowed(rules, low, high, first + i, total)) ||

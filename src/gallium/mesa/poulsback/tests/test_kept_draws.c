@@ -42,8 +42,8 @@ enum { DRAWS = 128 };
 static struct drawn {
     uint64_t vertex_program;
     const struct poulsback_frame_fragment *source;
-    uint32_t vertex_constants[SGX535_VERTEX_CONSTANTS];
-    uint32_t pixel_constants[SGX535_FS_MAX_CONSTANTS];
+    uint32_t vertex_constants[SGX_VERTEX_CONSTANTS];
+    uint32_t pixel_constants[SGX_FS_MAX_CONSTANTS];
     struct poulsback_frame_fragment pixel; /* without its pointers and GENERATION */
     struct poulsback_frame_shape shape;
     uint32_t vertex_constant_count, indices, generation;

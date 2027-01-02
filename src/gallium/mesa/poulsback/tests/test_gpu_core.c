@@ -262,7 +262,7 @@ struct read {
         bool copy;               /* the words are of a copy */
         bool in_use;             /* USE filters */
         bool taps;               /* USE decodes four nearest taps and filters those */
-        uint8_t decode, filters; /* enum sgx535_fs_decode; 13:10 of the first word under LEAST */
+        uint8_t decode, filters; /* enum sgx_fs_decode; 13:10 of the first word under LEAST */
     } want[SGX_USE_CORES];
 };
 /* One triangle, and what makes it more than a plain one. */
@@ -973,16 +973,16 @@ static void reads(struct pipe_context *p)
          .want = {{VOLUME, .in_use = true}, {VOLUME}}},
         {"sRGB levels", REPEAT, LEVELS(6), LINEAR, .target = PIPE_TEXTURE_2D,
          .format = PIPE_FORMAT_B8G8R8A8_SRGB, .width = 64, .height = 64, .depth = 1,
-         .want = {{TWIDDLED}, {TWIDDLED, .decode = SGX535_FS_DECODE_ALWAYS}}},
+         .want = {{TWIDDLED}, {TWIDDLED, .decode = SGX_FS_DECODE_ALWAYS}}},
         {"one sRGB level", EDGE, ONE_LEVEL, LINEAR, .target = PIPE_TEXTURE_2D,
          .format = PIPE_FORMAT_B8G8R8A8_SRGB, .width = 48, .height = 20, .depth = 1,
-         .want = {{ROWS, .taps = true, .decode = SGX535_FS_DECODE_DEPENDENT},
-                  {TWIDDLED, .taps = true, .decode = SGX535_FS_DECODE_ALWAYS}}},
+         .want = {{ROWS, .taps = true, .decode = SGX_FS_DECODE_DEPENDENT},
+                  {TWIDDLED, .taps = true, .decode = SGX_FS_DECODE_ALWAYS}}},
         {"compressed sRGB from a level of 0.75 on", EDGE, TWO, .target = PIPE_TEXTURE_CUBE,
          .format = PIPE_FORMAT_DXT1_SRGBA, .width = 32, .height = 32, .depth = 1, .last_level = 5,
          .mip = PIPE_TEX_MIPFILTER_NEAREST, .least = 0.75f,
-         .want = {{CUBE, .decode = SGX535_FS_DECODE_ALWAYS},
-                  {CUBE, .decode = SGX535_FS_DECODE_ALWAYS, .filters = MAG_LINEAR}}},
+         .want = {{CUBE, .decode = SGX_FS_DECODE_ALWAYS},
+                  {CUBE, .decode = SGX_FS_DECODE_ALWAYS, .filters = MAG_LINEAR}}},
     };
     unsigned wrong = 0;
     for (unsigned i = 0; i < ARRAY_SIZE(table); i++) {
@@ -999,7 +999,7 @@ static void reads(struct pipe_context *p)
             kind == r->want[core].kind && kept.shadow == r->want[core].copy &&
             t->form.linear == r->want[core].in_use &&
             /* nothing is padded there, so no read is mapped into a part of what is stored */
-            (!own || ((!t->form.padded_cube || t->form.padded_cube == SGX535_FS_PADDED_POT_CHAIN) &&
+            (!own || ((!t->form.padded_cube || t->form.padded_cube == SGX_FS_PADDED_POT_CHAIN) &&
                       !t->form.padded_volume && !t->lod_rebase)) &&
             (!own || !r->base || (t->words.word[0] >> 10 & 15u) == BOTH_LINEAR) &&
             (t->words.word[0] >> 27 & 1u) == (srgb && !own) &&
@@ -1046,10 +1046,10 @@ static void depth_reads(struct pipe_context *p)
         const struct poulsback_fragment_texture *const t = &captured;
         either(p, programs[at].what,
                &(struct scene){.read = &depth, .vs = programs[at].vs, .fs = programs[at].fs});
-        CHECK(t->form.result == (floats ? SGX535_FS_RESULT_F32 : SGX535_FS_RESULT_D24S8));
+        CHECK(t->form.result == (floats ? SGX_FS_RESULT_F32 : SGX_FS_RESULT_D24S8));
         CHECK(levels || (t->words.word[1] >> 29 == (floats ? OWN_ROWS : ROWS) &&
-                         sgx535_texture_words_format(&t->words) ==
-                             (floats ? SGX535_TEXFORMAT_F32 : SGX535_TEXFORMAT_B8G8R8A8) &&
+                         sgx_texture_words_format(&t->words) ==
+                             (floats ? SGX_TEXFORMAT_F32 : SGX_TEXFORMAT_B8G8R8A8) &&
                          t->form.linear == (min || mag) && t->width == 48 && t->height == 20));
     }
 }
@@ -1113,15 +1113,14 @@ static void centres(struct pipe_context *p)
             .format = format,
             .last_level = t.last_level,
             .resource = r};
-        struct sgx535_texture_layout layout;
+        struct sgx_texture_layout layout;
         uint32_t w = 0, h = 0;
         CHECK(r);
         /* one level of BGRA8 or BGRX8 is an image in rows on either core */
         const bool rows = poulsback_resource_texture(r, &layout) != 0;
         CHECK(rows == (!chain && (format == PIPE_FORMAT_B8G8R8A8_UNORM ||
                                   format == PIPE_FORMAT_B8G8R8X8_UNORM)));
-        CHECK(rows ||
-              (layout.type == SGX535_TEXTYPE_STRIDE) == (core == SGX_USE_SGX535 && !square));
+        CHECK(rows || (layout.type == SGX_TEXTYPE_STRIDE) == (core == SGX_USE_SGX535 && !square));
         CHECK(poulsback_context_bias_texture(&b, &w, &h) == !square);
         CHECK(square || (w == 160 && h == 120));
         b.sampler.wrap_t = PIPE_TEX_WRAP_REPEAT;
@@ -1245,9 +1244,9 @@ static void level_targets(struct pipe_context *p)
         if (t.width0 == 1 && t.height0 == 1)
             continue;
         struct pipe_resource *r = screen->resource_create(screen, &t);
-        struct sgx535_texture_layout layout;
+        struct sgx_texture_layout layout;
         CHECK(r && !poulsback_resource_texture(r, &layout));
-        CHECK(core == SGX_USE_SGX535 || layout.type == SGX535_TEXTYPE_2D);
+        CHECK(core == SGX_USE_SGX535 || layout.type == SGX_TEXTYPE_2D);
         for (unsigned level = 0; level < layout.levels; level++) {
             const uint32_t w = u_minify(t.width0, level), h = u_minify(t.height0, level);
             const struct pipe_framebuffer_state fb = {
@@ -1258,7 +1257,7 @@ static void level_targets(struct pipe_context *p)
             const bool target = !poulsback_context_level_target(c, r, level, 0),
                        whole = w == h && util_is_power_of_two_nonzero(w);
             CHECK(target || poulsback_context_copied_target(c, &fb));
-            if (layout.type != SGX535_TEXTYPE_2D)
+            if (layout.type != SGX_TEXTYPE_2D)
                 continue;
             /* the store of one row of BGRA8 is that of rows */
             CHECK(!target || whole || (h == 1 && !form));
