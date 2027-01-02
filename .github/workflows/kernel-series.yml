@@ -6,7 +6,7 @@ name: Kernel series
 # variables CHECK_ON_DEMAND and RUNS_ON.
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, labeled]
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - .github/workflows/kernel-series.yml
       - Makefile
@@ -33,15 +33,13 @@ permissions:
 
 concurrency:
   group: kernel-series-${{ github.event.pull_request.number }}
-  # A label that asks for no check must not end one.
-  cancel-in-progress: ${{ github.event.action != 'labeled' || github.event.label.name == 'check' }}
+  cancel-in-progress: true
 
 jobs:
   series:
     if: >-
-      (github.event.action != 'labeled' || github.event.label.name == 'check') &&
-      (vars.CHECK_ON_DEMAND != 'true' || github.event.action == 'ready_for_review' ||
-       contains(github.event.pull_request.labels.*.name, 'check'))
+      vars.CHECK_ON_DEMAND != 'true' || github.event.action == 'ready_for_review' ||
+      contains(github.event.pull_request.labels.*.name, 'check')
     strategy:
       fail-fast: false
       matrix:
