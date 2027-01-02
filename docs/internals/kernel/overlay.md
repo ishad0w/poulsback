@@ -153,9 +153,10 @@ A mode set checks the overlay again. A primary that gets another format without 
 XRGB8888 image in place of the 16 bpp console, leaves the key as it is until the overlay's next
 commit.
 
-The colour controls' defaults, brightness/contrast/saturation, depend on the chip: Poulsbo -5/0x43/0x91 as
-EMGD, Oak Trail 0/0x40/0x80 as psb_video, Tunnel Creek -19/0x4b/0x91, which stretch video levels to the full
-range ([HW-TNC-016](../../hardware/platforms.md#hw-tnc-016)). There brightness and contrast belong together: a
+The colour controls' defaults, brightness/contrast/saturation, depend on the chip: Oak Trail
+0/0x40/0x80 as psb_video, Poulsbo and Tunnel Creek -19/0x4b/0x91, which stretch video levels to the full
+range ([HW-OVL-005](../../hardware/display.md#overlay-colour-and-keying),
+[HW-TNC-016](../../hardware/platforms.md#hw-tnc-016)). There brightness and contrast belong together: a
 program that sets one of them should set both. There is no hue control: hue stays 0 on every chip.
 
 Both colour enums come from the core's helper, with its names and plane state fields.
@@ -288,9 +289,9 @@ double-precision model.
 
 | Chip | Rules followed | Line buffers | Other |
 | --- | --- | --- | --- |
-| Poulsbo | EMGD's PLB rules | three, up to 1024/1280 source pixels | phases, colour defaults |
+| Poulsbo | EMGD's PLB rules | three, up to 1024/1280 source pixels | phases, colour defaults that stretch the luma (HW-OVL-005) |
 | Oak Trail | psb_video's | two | its scale rounding, zero phases |
-| Tunnel Creek | Poulsbo's | as Poulsbo | split picture addresses, whole fetch counts, vertical filter tables with two line buffers too, its own colour defaults (HW-TNC-016) |
+| Tunnel Creek | Poulsbo's | as Poulsbo | split picture addresses, whole fetch counts, vertical filter tables with two line buffers too (HW-TNC-016) |
 | Cedarview | Oak Trail's | two | without OCONFIG bits 3 and 27, which it reserves |
 
 The polyphase coefficients are a Hann-windowed sinc, 17 phases, rounded to the register's 16-bit

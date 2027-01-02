@@ -203,8 +203,16 @@ The colour controls and the selected defaults, with hue zero:
 
 | Register | Fields | Poulsbo default | Tunnel Creek default | Oak Trail default |
 | --- | --- | --- | --- | --- |
-| OCLRC0 | Signed brightness 7:0; contrast 26:18 (unity `0x40`, max `0x1ff`) | `0x010c00fb` | `0x012c00ed` | `0x01000000` |
+| OCLRC0 | Signed brightness 7:0; contrast 26:18 (unity `0x40`, max `0x1ff`) | `0x012c00ed` | `0x012c00ed` | `0x01000000` |
 | OCLRC1 | Saturation 9:0 (unity `0x80`, max `0x3ff`) | `0x91` | `0x91` | `0x80` |
+
+The Poulsbo and Tunnel Creek defaults stretch luma from 16..235 to 0..255, which the converter does
+not do. [HW-TNC-016](platforms.md#hw-tnc-016) has the captures of Tunnel Creek. On Poulsbo it was
+judged by eye on an O2 Joggler's panel, with five greys on the overlay beside the same greys on the
+primary plane, and the panel's gamma correction in the overlay's gamma too. With EMGD's Poulsbo
+values (brightness -5, contrast `0x43`; by the same sum 16 to 12 and 235 to 241) the overlay's dark
+end was lighter than the primary's. With these defaults the dark greys matched and the two brightest
+were slightly bluer, perhaps lighter, on the overlay.
 
 For XRGB8888, on Poulsbo and Oak Trail, the [project
 encoder](../../kernel/display/poulsback_overlay_regs.c) uses OCMD format `0x400`, bypasses colour

@@ -659,12 +659,12 @@ static void test_init(void)
     CHECK(ovl->chip == POULSBACK_OVERLAY_POULSBO && ovl->page->uc);
     CHECK((p = property("COLORKEY", &v)) && v == 0 && p->max == 0x1ffffff);
     CHECK((p = property("BRIGHTNESS", &v)) && p->is_signed && p->min == -128 && p->max == 127 &&
-          (s64)v == -5);
-    CHECK((p = property("CONTRAST", &v)) && p->max == 0x1ff && v == 0x43);
+          (s64)v == -19);
+    CHECK((p = property("CONTRAST", &v)) && p->max == 0x1ff && v == 0x4b);
     CHECK((p = property("SATURATION", &v)) && p->max == 0x3ff && v == 0x91);
     CHECK((p = property("zpos", &v)) && p->immutable && v == 1);
     check_listed_properties();
-    CHECK(to_ovl_state(plane->state)->colour.brightness == -5);
+    CHECK(to_ovl_state(plane->state)->colour.brightness == -19);
     CHECK(mock_display_users == 0 && mock_power_refs == 0 && mock_ovadd_writes == 0);
     plane->funcs->late_register(plane);
     CHECK(mock_debugfs_files == 1);
@@ -697,7 +697,7 @@ static void test_init(void)
     dev->plane_init_fail = false;
 }
 
-/* Tunnel Creek (HW-TNC-016): YUV formats only, its own colour defaults, the register page in the GTT and
+/* Tunnel Creek (HW-TNC-016): YUV formats only, the register page in the GTT and
  * freed with the session, no island cycle at the master's drop, and a stuck overlay is refused for
  * good. */
 static void test_tunnel_creek(void)
@@ -857,7 +857,7 @@ static void test_show(void)
     CHECK(loaded(POULSBACK_OVL_OBUF_0Y) == 0 && loaded(POULSBACK_OVL_OBUF_0U) == 640 * 360);
     CHECK(loaded(POULSBACK_OVL_DWINPOS) == (50u << 16 | 100) &&
           loaded(POULSBACK_OVL_DWINSZ) == (360u << 16 | 640));
-    CHECK(loaded(POULSBACK_OVL_OCLRC0) == 0x010c00fb && loaded(POULSBACK_OVL_OCLRC1) == 0x91);
+    CHECK(loaded(POULSBACK_OVL_OCLRC0) == 0x012c00ed && loaded(POULSBACK_OVL_OCLRC1) == 0x91);
     CHECK(loaded(POULSBACK_OVL_DCLRKM) == 0x80ffffff);
     CHECK(ovl->on && ovl->pipe == 0 && !ovl->held && ovl->early == 0);
     CHECK(tables_loaded());
@@ -1067,7 +1067,7 @@ static void test_master_gone(void)
     run_work();
     s = to_ovl_state(plane->state);
     CHECK(!plane->state->crtc && !plane->state->fb && !plane->state->visible);
-    CHECK(s->colorkey == 0 && s->colour.brightness == -5 && s->colour.contrast == 0x43 &&
+    CHECK(s->colorkey == 0 && s->colour.brightness == -19 && s->colour.contrast == 0x4b &&
           s->colour.saturation == 0x91);
     CHECK(plane->state->color_encoding == DRM_COLOR_YCBCR_BT601 &&
           plane->state->color_range == DRM_COLOR_YCBCR_LIMITED_RANGE);
@@ -1525,7 +1525,7 @@ static void test_rgb(void)
     /* A YUV frame after it takes the controls again. */
     CHECK(commit(next_state(&fbs[1], 0, 0, 0, 640, 360)) == 0);
     mock_vblank();
-    CHECK(loaded(POULSBACK_OVL_OCLRC0) == (0x100u << 18 | 0xfb) &&
+    CHECK(loaded(POULSBACK_OVL_OCLRC0) == (0x100u << 18 | 0xed) &&
           !(loaded(POULSBACK_OVL_OCONFIG) & 0x10));
     fb.width = 962;
     fb.pitches[0] = 3904;
