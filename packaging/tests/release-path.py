@@ -611,6 +611,11 @@ class Apk(Distro):
         if names:
             self.guest.run(f"apk del -q {' '.join(names)}", timeout=1800)
         self.drop_feeds()
+        # apk keeps a poulsback-mesa that is newer than Alpine's Mesa until the world refuses it.
+        self.guest.run(
+            "apk update -q && apk add -q '!poulsback-mesa' && apk del -q poulsback-mesa",
+            timeout=1800,
+        )
 
 
 def probe(guest, options):

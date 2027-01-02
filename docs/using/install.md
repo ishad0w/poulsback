@@ -235,6 +235,15 @@ If one differs, see [troubleshooting](troubleshooting.md); otherwise go on to
    [repository page](https://repo.poulsback.in/) created and, on Alpine, its line in
    `/etc/apk/repositories`. Void keeps the key in `/var/db/xbps/keys/`, in the `.plist` file named
    after the fingerprint on that page.
+6. On Alpine, bring back Alpine's Mesa. `apk` keeps `poulsback-mesa` while its version is newer than
+   Alpine's. The second command refuses it, which installs Alpine's; the third takes the refusal out
+   of `/etc/apk/world` again:
+
+    ```sh
+    apk update
+    apk add '!poulsback-mesa'
+    apk del poulsback-mesa
+    ```
 
 Settings you made yourself stay: delete `/etc/poulsback`, and undo the
 [CPU power settings](../hardware/cpu-power.md#switching-the-controls-off) if you set any.

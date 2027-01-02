@@ -195,13 +195,10 @@ Alpine packages no libglvnd, so `poulsback-mesa` there is a complete Mesa (`libG
 Remove `mesa-dev`, `mesa-rusticl`, `mesa-va-gallium` and `mesa-vulkan-*` first: they require
 Alpine's exact Mesa version.
 
-Because `poulsback-mesa` provides the Mesa names at Alpine's version, apk keeps it for them after
-the stack goes. This swaps Alpine's Mesa back
-([Remove Poulsback](../using/install.md#remove-poulsback)):
-
-```sh
-apk del poulsback-mesa
-```
+`poulsback-mesa` provides the Mesa names, so apk keeps it for them after the stack goes, and prefers it
+to Alpine's Mesa while its version is newer. Without the Poulsback repository,
+`apk add '!poulsback-mesa'` and then `apk del poulsback-mesa` swap Alpine's Mesa back
+([Remove Poulsback](../using/install.md#remove-poulsback)).
 
 The DDX package's `10-poulsback.conf` selects the Poulsback DDX for a DRM device of the kernel's
 Poulsback driver, so the recovery kernel's device keeps the server's default driver. A local

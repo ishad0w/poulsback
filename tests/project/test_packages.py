@@ -1207,6 +1207,11 @@ class TestReleasePath(unittest.TestCase):
         apk, commands = self.scripted({"cat /etc/apk/world": "poulsback-wayland\n"})
         apk.purge()
         self.assertIn("apk del -q poulsback-wayland", commands)
+        # Alpine's Mesa comes back although it is the older one.
+        self.assertEqual(
+            commands[-1],
+            "apk update -q && apk add -q '!poulsback-mesa' && apk del -q poulsback-mesa",
+        )
 
     def test_system_mesa_is_packages_and_file_owners(self):
         apk, _ = self.scripted(
