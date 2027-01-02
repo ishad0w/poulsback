@@ -254,12 +254,7 @@ static void fog_colour(void)
 }
 static void uniform(void)
 {
-    const char *source = "uniform vec4 u; void main() { gl_FragColor = u; }";
-    const GLuint shader = GL(CreateShader)(GL_FRAGMENT_SHADER), program = GL(CreateProgram)();
-    GL(ShaderSource)(shader, 1, &source, NULL);
-    GL(CompileShader)(shader);
-    GL(AttachShader)(program, shader);
-    GL(LinkProgram)(program);
+    const GLuint program = gl_program(NULL, "uniform vec4 u; void main() { gl_FragColor = u; }");
     GL(UseProgram)(program);
     const GLint u = GL(GetUniformLocation)(program, "u");
     GL(Uniform4f)(u, .25f, 0, 0, 1);
@@ -268,7 +263,6 @@ static void uniform(void)
     draw();
     CHECK(draws == 2 && reads(0, .25f) && !reads(0, .75f) && reads(1, .75f));
     GL(UseProgram)(0);
-    GL(DeleteShader)(shader);
     GL(DeleteProgram)(program);
 }
 static void small_and_large(void)

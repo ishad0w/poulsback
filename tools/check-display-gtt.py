@@ -1209,13 +1209,7 @@ def run(output, series, i386=False, flavors=FLAVORS):
         re.search(r"(?ms)^#define _wait_for\(.*?^#define wait_for\([^\n]*\n", gmbus_source)[0]
     )
     (output / "gmbus.current.inc").write_text(
-        function(gmbus_source, "gmbus_wait_idle")
-        + "\n"
-        + function(gmbus_source, "gmbus_xfer_body")
-        + "\n"
-        + function(gmbus_source, "gma_intel_del_gmbus")
-        + "\n"
-        + function(gmbus_source, "gma_intel_teardown_gmbus")
+        function(gmbus_source, "gmbus_wait_idle") + "\n" + function(gmbus_source, "gmbus_xfer_body")
     )
     (output / "test-gmbus.c").write_bytes(GMBUS_FIXTURE.read_bytes())
     registers = (stage / "psb_intel_reg.h").read_text()
@@ -1608,27 +1602,7 @@ def run(output, series, i386=False, flavors=FLAVORS):
         "scope": "I386_RAM_CPU" if i386 else "HOST_RAM_CPU",
         "project_inputs": project,
         "series": series,
-        "staged_sources": [
-            identity(stage / name)
-            for name in (
-                "backlight.c",
-                "gtt.c",
-                "gtt.h",
-                "gem.c",
-                "psb_drv.c",
-                "psb_drv.h",
-                "psb_reg.h",
-                "psb_device.c",
-                "psb_intel_drv.h",
-                "psb_intel_lvds.c",
-                "psb_intel_reg.h",
-                "psb_irq.c",
-                "intel_bios.c",
-                "intel_bios.h",
-                "opregion.c",
-                "oaktrail_device.c",
-            )
-        ],
+        "staged_sources": [identity(path) for path in sorted(stage.iterdir())],
         "binaries": binaries,
         "children": children,
         "inputs_unchanged": True,

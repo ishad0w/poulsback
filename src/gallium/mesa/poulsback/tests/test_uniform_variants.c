@@ -406,32 +406,11 @@ static const char pixel_slopes[] = "#version 120\n"
                                    "    gl_FragColor = value == 3 ? c : c.wzyx;\n"
                                    "}\n";
 
-static GLuint shader(GLenum stage, const char *text)
-{
-    const GLuint name = GL(CreateShader)(stage);
-    GLint ok = 0;
-    GL(ShaderSource)(name, 1, &text, NULL);
-    GL(CompileShader)(name);
-    GL(GetShaderiv)(name, GL_COMPILE_STATUS, &ok);
-    CHECK(ok);
-    return name;
-}
-static GLuint linked(const char *vertices, const char *fragment)
-{
-    const GLuint name = GL(CreateProgram)();
-    GLint ok = 0;
-    GL(AttachShader)(name, shader(GL_VERTEX_SHADER, vertices));
-    GL(AttachShader)(name, shader(GL_FRAGMENT_SHADER, fragment));
-    GL(LinkProgram)(name);
-    GL(GetProgramiv)(name, GL_LINK_STATUS, &ok);
-    CHECK(ok);
-    return name;
-}
 /* begin's image is the sampler STILL's. */
 enum { STILL_UNIT = 3 };
 static GLuint program(const char *fragment)
 {
-    const GLuint name = linked(vertex, fragment);
+    const GLuint name = gl_program(vertex, fragment);
     GL(UseProgram)(name);
     GL(Uniform1i)(GL(GetUniformLocation)(name, "still"), STILL_UNIT);
     return name;
@@ -601,7 +580,7 @@ static void switch_sets(const char *what, unsigned sets, unsigned compiles, unsi
                         unsigned discard)
 {
     struct st_context *st = begin(NULL);
-    const GLuint name = linked(switched_vertex, switched);
+    const GLuint name = gl_program(switched_vertex, switched);
     GL(Finish)();
     unsigned folds = 0;
     for (unsigned frame = 0; frame < 40; frame++) {
@@ -625,7 +604,7 @@ static void switch_values(void)
 {
     static const GLfloat other[] = {-0.0f, 0.5f, 2.0f, -1.0f};
     struct st_context *st = begin(NULL);
-    const GLuint name = linked(switched_vertex, switched);
+    const GLuint name = gl_program(switched_vertex, switched);
     GL(Finish)();
     count_reset();
     for (unsigned k = 0; k < ARRAY_SIZE(other); k++) {
@@ -1300,7 +1279,7 @@ static void refused_unfolded(void)
     GLubyte pattern[128];
     memset(pattern, 0x55, sizeof(pattern));
     struct st_context *st = begin(NULL);
-    const GLuint name = linked(units, both);
+    const GLuint name = gl_program(units, both);
     GL(Finish)();
     count_reset();
     draw_value(name, 4);
@@ -1623,15 +1602,15 @@ static void projector_beside_room(void)
     image(GL_TEXTURE0, 60, 60, false);
     GL(TexCoordPointer)(3, GL_FLOAT, 0, position);
     const GLuint name =
-        linked("#version 120\n"
-               "void main() { gl_Position = gl_Vertex; gl_TexCoord[0] = gl_MultiTexCoord0; }\n",
-               "#version 120\n"
-               "uniform vec4 u[31]; uniform sampler2D image;\n"
-               "void main() {\n"
-               "    vec4 c = texture2DProj(image, gl_TexCoord[0]);\n"
-               "    for (int i = 0; i < 31; i++) c = c.wxyz + u[i] * gl_TexCoord[0];\n"
-               "    gl_FragColor = c;\n"
-               "}\n");
+        gl_program("#version 120\n"
+                   "void main() { gl_Position = gl_Vertex; gl_TexCoord[0] = gl_MultiTexCoord0; }\n",
+                   "#version 120\n"
+                   "uniform vec4 u[31]; uniform sampler2D image;\n"
+                   "void main() {\n"
+                   "    vec4 c = texture2DProj(image, gl_TexCoord[0]);\n"
+                   "    for (int i = 0; i < 31; i++) c = c.wxyz + u[i] * gl_TexCoord[0];\n"
+                   "    gl_FragColor = c;\n"
+                   "}\n");
     GL(UseProgram)(name);
     GL(Finish)();
     count_reset();
@@ -1655,12 +1634,12 @@ static void guard_without_projector(void)
         struct st_context *st = begin(NULL);
         image(GL_TEXTURE0, 64, 64, false);
         GL(TexCoordPointer)(3, GL_FLOAT, 0, position);
-        const GLuint name =
-            linked("#version 120\n"
-                   "void main() { gl_Position = gl_Vertex; gl_TexCoord[0] = gl_MultiTexCoord0; }\n",
-                   "#version 120\n"
-                   "uniform sampler2D image;\n"
-                   "void main() { gl_FragColor = texture2DProj(image, gl_TexCoord[0]); }\n");
+        const GLuint name = gl_program(
+            "#version 120\n"
+            "void main() { gl_Position = gl_Vertex; gl_TexCoord[0] = gl_MultiTexCoord0; }\n",
+            "#version 120\n"
+            "uniform sampler2D image;\n"
+            "void main() { gl_FragColor = texture2DProj(image, gl_TexCoord[0]); }\n");
         GL(UseProgram)(name);
         GL(Finish)();
         count_reset();
@@ -1696,17 +1675,17 @@ static void forms_and_room(void)
 {
     struct st_context *st = begin(NULL);
     const GLuint name =
-        linked("#version 120\n"
-               "void main() {\n"
-               "    gl_Position = gl_Vertex; gl_TexCoord[0] = gl_TexCoord[1] = vec4(1.0);\n"
-               "}\n",
-               "#version 120\n"
-               "uniform vec4 u[31]; uniform sampler2D image;\n"
-               "void main() {\n"
-               "    vec4 c = texture2D(image, gl_TexCoord[0].xy) + gl_TexCoord[1];\n"
-               "    for (int i = 0; i < 31; i++) c = c.wxyz + u[i] * gl_TexCoord[0].yxyx;\n"
-               "    gl_FragColor = c;\n"
-               "}\n");
+        gl_program("#version 120\n"
+                   "void main() {\n"
+                   "    gl_Position = gl_Vertex; gl_TexCoord[0] = gl_TexCoord[1] = vec4(1.0);\n"
+                   "}\n",
+                   "#version 120\n"
+                   "uniform vec4 u[31]; uniform sampler2D image;\n"
+                   "void main() {\n"
+                   "    vec4 c = texture2D(image, gl_TexCoord[0].xy) + gl_TexCoord[1];\n"
+                   "    for (int i = 0; i < 31; i++) c = c.wxyz + u[i] * gl_TexCoord[0].yxyx;\n"
+                   "    gl_FragColor = c;\n"
+                   "}\n");
     GL(UseProgram)(name);
     image(GL_TEXTURE0, 60, 60, false);
     GL(Enable)(GL_POINT_SPRITE);

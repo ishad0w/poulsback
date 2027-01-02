@@ -1455,23 +1455,6 @@ static void draws(void)
     CHECK(!captable_held());
 }
 
-static GLuint linked(const char *const text[2])
-{
-    const GLuint program = GL(CreateProgram)();
-    GLint status;
-    for (unsigned k = 0; k < 2; k++) {
-        const GLuint shader = GL(CreateShader)(k ? GL_FRAGMENT_SHADER : GL_VERTEX_SHADER);
-        GL(ShaderSource)(shader, 1, &text[k], NULL);
-        GL(CompileShader)(shader);
-        GL(AttachShader)(program, shader);
-        GL(DeleteShader)(shader);
-    }
-    GL(BindAttribLocation)(program, 0, "at");
-    GL(LinkProgram)(program);
-    GL(GetProgramiv)(program, GL_LINK_STATUS, &status);
-    CHECK(status);
-    return program;
-}
 struct varying {
     const char *declared, *written, *value, *read; /* VALUE of a vec4 in the vertex shader */
     bool colour;                                   /* flat by the shade model alone */
@@ -1488,7 +1471,9 @@ static uint32_t iterated(const struct varying *v, const char *precision, const c
              v->declared, source, v->written, v->value);
     snprintf(fs, sizeof(fs), "%s %s\nvoid main() { gl_FragColor = vec4(%s); }\n", precision,
              v->declared, v->read);
-    const GLuint program = linked((const char *const[]){vs, fs});
+    const GLuint program = gl_program(vs, fs);
+    GL(BindAttribLocation)(program, 0, "at");
+    gl_link(program);
     GL(UseProgram)(program);
     GL(Uniform4f)(GL(GetUniformLocation)(program, "same"), 0.1f, 0.2f, 0.3f, 0.4f);
     GL(Uniform1i)(GL(GetUniformLocation)(program, "rounds"), 3);

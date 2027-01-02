@@ -522,5 +522,4 @@ installs or loads it.
 
 Kernel code is also exercised on the host CPU, without a device. The [kernel host
 tests](../../../tests/kernel/README.md) compile kernel code and
-the UAPI outside Kbuild without loading a module; `check-gem-policy.py` runs the
-staged GEM bodies with CPU substitutes. There is no fixture module.
+the UAPI outside Kbuild without loading a module. There is no fixture module.

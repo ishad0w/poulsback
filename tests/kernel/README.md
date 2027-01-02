@@ -63,14 +63,8 @@ registration or allocation that fails leaves nothing, a shrinker freed is unregi
 
 ## Separate checks on the display sources
 
-These extract bodies of `kernel/gma500/`; the first needs a staged kernel build:
+These extract bodies of `kernel/gma500/`:
 
-- [GEM policy](test_legacy_gem.c): `tools/check-gem-policy.py --kernel-build
-  <build-kernel.py output> --output <new dir>` extracts the compiled
-  bodies of `psb_gem_create`, `psb_gem_pin`, `psb_gem_unpin`, `psb_gem_free_object` and the display gate
-  and runs them on CPU models of pages, the GTT and HOLD. It requires an i686 environment; the
-  pinned build image works (`setarch i686`). The display GTT check below runs the same fixture over
-  the sources.
 - [Display GTT](test_display_gtt.c): see
   [`check-display-gtt.py`](../../docs/development/tests.md#display-fixtures). Runs the system
   sleep callbacks ([poulsback_sleep.c](../../kernel/integration/poulsback_sleep.c)) too: prepare refusal/cancellation, saved mappings, allocation
@@ -121,7 +115,8 @@ These extract bodies of `kernel/gma500/`; the first needs a staged kernel build:
   its parts and keeps the load. From Linux 6.6 on this runs the console's DRM client: the next
   hotplug tries the setup once more, an open framebuffer device keeps the parts until its close, and
   a load without the client fails.
-  It also runs the GEM fixture above, the interrupt
+  It also runs the GEM bodies ([test_legacy_gem.c](test_legacy_gem.c): an object's making, its pins and
+  its end, with the display gate, on models of pages, the GTT and HOLD), the interrupt
   ([test_system_sleep_irq.c](test_system_sleep_irq.c), with the pipe or the mailbox each display bit
   goes to), vblank
   ([test_sleep_vblank.c](test_sleep_vblank.c), the pipe's count and pipe B's interrupt bit on each
@@ -138,10 +133,10 @@ These extract bodies of `kernel/gma500/`; the first needs a staged kernel build:
   LVDS port word, the table of hooks, the outputs of a load, pipe B's mode set and DPMS),
   GMBUS ([test_gmbus.c](test_gmbus.c):
   messages of any length, zero included, with their whole command words, Tunnel Creek's STOP after the
-  wait phase, its index cycle and timeout, the length of the driver's sleeps, and the adapters' teardown),
+  wait phase, its index cycle and timeout, and the length of the driver's sleeps),
   I²C by the lines ([test_i2c_lines.c](test_i2c_lines.c): an EDID read bit by bit from a model of a
   monitor on the GMBUS pins, on a GPIO pair and on the LPC's pins, and the setup of their adapters
-  with each of its failures), ACPI backlight
+  with each of its failures, and the GMBUS ports' end, each before its pins' adapter), ACPI backlight
   ([test_acpi_backlight.c](test_acpi_backlight.c): the panel's choice, its range and first level,
   the device's end, its level read and set, the firmware's power switch), Poulsbo backlight
   ([test_vbt_backlight.c](test_vbt_backlight.c): tables with and without the panel's data, the list of

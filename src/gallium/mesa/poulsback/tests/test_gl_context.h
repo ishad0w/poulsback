@@ -44,5 +44,29 @@ static void gl_target(GLsizei size)
     GL(BindTexture)(GL_TEXTURE_2D, 0);
     GL(Viewport)(0, 0, size, size);
 }
+static inline void gl_link(GLuint program)
+{
+    GLint linked = 0;
+    GL(LinkProgram)(program);
+    GL(GetProgramiv)(program, GL_LINK_STATUS, &linked);
+    CHECK(linked);
+}
+/* A linked program of the two stages' GLSL texts, NULL for a stage of the fixed function's. */
+static inline GLuint gl_program(const char *vertex, const char *fragment)
+{
+    const char *const text[] = {vertex, fragment};
+    const GLuint program = GL(CreateProgram)();
+    for (unsigned k = 0; k < 2; k++) {
+        if (!text[k])
+            continue;
+        const GLuint shader = GL(CreateShader)(k ? GL_FRAGMENT_SHADER : GL_VERTEX_SHADER);
+        GL(ShaderSource)(shader, 1, &text[k], NULL);
+        GL(CompileShader)(shader);
+        GL(AttachShader)(program, shader);
+        GL(DeleteShader)(shader);
+    }
+    gl_link(program);
+    return program;
+}
 
 #endif

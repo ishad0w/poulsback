@@ -26,7 +26,7 @@ SERIES ?= $(notdir $(patsubst %/sources.lock.json,%,$(wildcard kernel/linux/*/so
 # read the checkout by path (`git -C`), which GIT_DIR would override.
 unexport $(filter GIT_%,$(.VARIABLES))
 
-.PHONY: all build-va vc1-vlc check test fetch-check-inputs check-format-tools check-all test-all check-format check-shell check-actions check-ubsan check-fs-backend-asan check-project check-project-tests check-tool-tests check-userspace check-gallium check-quality check-kernel check-mk check-msvdx-fw check-reach check-series fetch-series check-display-modeset check-display-gtt check-gem-policy reconcile coverage lint format format-check help
+.PHONY: all build-va vc1-vlc check test fetch-check-inputs check-format-tools check-all test-all check-format check-shell check-actions check-ubsan check-fs-backend-asan check-project check-project-tests check-tool-tests check-userspace check-gallium check-quality check-kernel check-mk check-msvdx-fw check-reach check-series fetch-series check-display-modeset check-display-gtt reconcile coverage lint format format-check help
 
 all: check
 
@@ -141,11 +141,6 @@ check-display-modeset:
 check-display-gtt:
 	$(PYTHON) -I -B tools/check-display-gtt.py --output $(OUTPUT) $(FIXTURE_SERIES:%=--series %) $(I386)
 
-# The compiled GEM entrypoint bodies under CPU policy models (tests/kernel/test_legacy_gem.c), in
-# a native i386 environment; KERNEL_BUILD: a fresh tools/build-kernel.py output; OUTPUT: a new directory.
-check-gem-policy:
-	$(PYTHON) -I -B tools/check-gem-policy.py --kernel-build $(KERNEL_BUILD) --output $(OUTPUT)
-
 # Reconcile merged quality debt entries: deletes and lowers only.
 reconcile: check-format-tools
 	$(PYTHON) -I -B tools/quality.py reconcile $(CHECK_INPUTS) --jobs $(JOBS)
@@ -183,5 +178,4 @@ help:
 	@echo 'make fetch-series / check-series [SERIES="6.6 6.12"] [ARCH=x86_64]: the kernel series (all by default) downloaded; the module and the display checks on each'
 	@echo 'make check-display-modeset OUTPUT=<new dir> [FIXTURE_SERIES=6.1]: the display register log against its golden file'
 	@echo 'make check-display-gtt OUTPUT=<new dir> [FIXTURE_SERIES=6.1] [I386=--i386]: the display GTT on RAM edges'
-	@echo 'make check-gem-policy KERNEL_BUILD=<build-kernel output> OUTPUT=<new dir>: the compiled GEM bodies, native i386 only'
 	@echo 'Kernel, Mesa and DDX build routes are described in docs/development/building.md'

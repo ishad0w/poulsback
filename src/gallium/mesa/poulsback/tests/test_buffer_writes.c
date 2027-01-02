@@ -684,23 +684,13 @@ static void drawn_beside_map(void)
 static void rows_replaced(struct st_context *const st[2])
 {
     enum { ARRAYS = 5 };
-    static const char *const text[2] = {
-        "attribute vec2 a, b, c, d, e;\n"
-        "void main() { gl_Position = vec4(a + b + c + d + e, 0.0, 1.0); }\n",
-        "void main() { gl_FragColor = vec4(1.0); }\n"};
-    const GLuint program = GL(CreateProgram)();
-    GLint linked = 0;
-    for (unsigned i = 0; i < 2; i++) {
-        const GLuint shader = GL(CreateShader)(i ? GL_FRAGMENT_SHADER : GL_VERTEX_SHADER);
-        GL(ShaderSource)(shader, 1, &text[i], NULL);
-        GL(CompileShader)(shader);
-        GL(AttachShader)(program, shader);
-    }
+    const GLuint program =
+        gl_program("attribute vec2 a, b, c, d, e;\n"
+                   "void main() { gl_Position = vec4(a + b + c + d + e, 0.0, 1.0); }\n",
+                   "void main() { gl_FragColor = vec4(1.0); }\n");
     for (GLuint i = 0; i < ARRAYS; i++)
         GL(BindAttribLocation)(program, i, (const char[2]){(char)('a' + i)});
-    GL(LinkProgram)(program);
-    GL(GetProgramiv)(program, GL_LINK_STATUS, &linked);
-    CHECK(linked);
+    gl_link(program);
     const struct poulsback_context *c = (const struct poulsback_context *)st[0]->pipe;
     losses = row_draws = 0;
     for (unsigned n = 0; n < 8; n++) {

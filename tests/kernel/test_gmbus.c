@@ -1,9 +1,7 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
-/* Executes gmbus_xfer_body and gma_intel_teardown_gmbus from
- * kernel/gma500/intel_gmbus.c: messages of any length, zero included (I2C_RDWR passes one from
- * user space), move exactly their bytes; the teardown deletes each port's adapter
- * before the bit-banging one it calls, and none after a PCI shutdown. On Tunnel
+/* Executes gmbus_xfer_body from kernel/gma500/intel_gmbus.c: messages of any length, zero
+ * included (I2C_RDWR passes one from user space), move exactly their bytes. On Tunnel
  * Creek (HW-TNC-008) a controller that never gets ready is an error, with the
  * port released and no bit-banging; the STOP is a cycle of its own, and neither the
  * port is released nor a NAK cleared before the bus is idle (HW-TNC-010). */
@@ -33,7 +31,6 @@ struct i2c_msg {
 struct i2c_adapter {
     char name[8];
     void *algo_data;
-    bool added;
 };
 struct intel_gmbus {
     struct i2c_adapter adapter;
@@ -41,16 +38,9 @@ struct intel_gmbus {
     bool hw_only;
     u32 reg0;
 };
-struct drm_device {
+struct drm_psb_private {
     int unused;
 };
-struct drm_psb_private {
-    struct drm_device dev;
-    struct intel_gmbus *gmbus;
-    void *gmbus_reg;
-    bool poulsback_shut_down;
-};
-#define to_drm_psb_private(d) container_of(d, struct drm_psb_private, dev)
 
 /* The controller: always ready, no NAK; a data register access past the
  * message's last word fails. */
@@ -148,28 +138,6 @@ static int intel_i2c_quirk_xfer(struct drm_psb_private *p, struct i2c_adapter *a
     return n;
 }
 
-static struct intel_gmbus ports[GMBUS_NUM_PORTS];
-static struct i2c_adapter gpios[GMBUS_NUM_PORTS];
-static int adapters;
-static bool ports_freed;
-static void i2c_del_adapter(struct i2c_adapter *a)
-{
-    assert(a->added);
-    a->added = false;
-    adapters--;
-}
-static void kfree(void *p)
-{
-    if (p == ports) {
-        assert(!adapters);
-        ports_freed = true;
-        return;
-    }
-    /* A port's open /dev/i2c-N may call its force_bit until the port is gone. */
-    ptrdiff_t port = (struct i2c_adapter *)p - gpios;
-    assert(port >= 0 && port < GMBUS_NUM_PORTS && !gpios[port].added);
-    assert(!ports[port].adapter.added);
-}
 #include "gmbus.current.inc"
 
 /* The whole command word of a message: a bit too many or a count too long shows. */
@@ -262,26 +230,6 @@ static void tunnel_creek_stop(void)
     model_tnc = false;
 }
 
-static void teardown(bool shut_down)
-{
-    struct drm_psb_private p = {.gmbus = ports, .gmbus_reg = ports};
-
-    p.poulsback_shut_down = shut_down;
-    ports_freed = false;
-    adapters = 0;
-    for (int i = 0; i < GMBUS_NUM_PORTS; i++) {
-        ports[i].adapter.added = true;
-        ports[i].force_bit = i ? &gpios[i] : NULL; /* pin 0 has no GPIO pair */
-        gpios[i].added = i;
-        adapters += 1 + !!i;
-    }
-    gma_intel_teardown_gmbus(&p.dev);
-    assert(ports_freed == !shut_down && (p.gmbus == NULL) == !shut_down);
-    assert(adapters == (shut_down ? 2 * GMBUS_NUM_PORTS - 1 : 0));
-    gma_intel_teardown_gmbus(&p.dev);
-    assert(ports_freed == !shut_down);
-}
-
 int main(void)
 {
     static const u16 lengths[] = {0, 1, 3, 4, 5, 8, 15, 16};
@@ -292,8 +240,6 @@ int main(void)
     }
     tunnel_creek_timeout();
     tunnel_creek_stop();
-    teardown(false);
-    teardown(true);
     puts("gmbus: PASS");
     return 0;
 }

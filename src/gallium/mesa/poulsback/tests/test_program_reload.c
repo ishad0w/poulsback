@@ -113,25 +113,15 @@ static void *watched_create_vs(struct pipe_context *p, const struct pipe_shader_
 /* A linked program that asks for CAPTURED, if any, as its transform feedback. */
 static GLuint glsl_program(const char *captured)
 {
-    static const char *const text[] = {
-        "varying vec4 colour;\n"
-        "void main() { gl_Position = gl_Vertex; colour = gl_Color; }\n",
-        "varying vec4 colour;\nvoid main() { gl_FragColor = colour; }\n"};
-    const GLuint program = GL(CreateProgram)();
-    for (unsigned k = 0; k < 2; k++) {
-        const GLuint shader = GL(CreateShader)(k ? GL_FRAGMENT_SHADER : GL_VERTEX_SHADER);
-        GL(ShaderSource)(shader, 1, &text[k], NULL);
-        GL(CompileShader)(shader);
-        GL(AttachShader)(program, shader);
-        GL(DeleteShader)(shader);
+    const GLuint program =
+        gl_program("varying vec4 colour;\n"
+                   "void main() { gl_Position = gl_Vertex; colour = gl_Color; }\n",
+                   "varying vec4 colour;\nvoid main() { gl_FragColor = colour; }\n");
+    if (captured) {
+        GL(TransformFeedbackVaryings)(program, 1, &captured, GL_INTERLEAVED_ATTRIBS);
+        gl_link(program);
     }
     CHECK(GL(GetError)() == GL_NO_ERROR);
-    if (captured)
-        GL(TransformFeedbackVaryings)(program, 1, &captured, GL_INTERLEAVED_ATTRIBS);
-    GL(LinkProgram)(program);
-    GLint linked;
-    GL(GetProgramiv)(program, GL_LINK_STATUS, &linked);
-    CHECK(linked && GL(GetError)() == GL_NO_ERROR);
     return program;
 }
 /* The jobs of a rectangle drawn with PROGRAM. */

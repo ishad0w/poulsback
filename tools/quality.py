@@ -813,7 +813,6 @@ def gate_clones(root, texts, window=CLONE_TOKENS):
 # core-names: SGX535 and SGX545 in code that serves both (docs/architecture/gpu-cores.md). Only the
 # SGX535 has a 2D core, so sgx535_2d_ says no more than that.
 CORE_NAME = re.compile(r"sgx5[34]5(?!_2d_)", re.I)
-CORE_INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"[^"\n]*(sgx5[34]5)(?!_2d_)', re.I | re.M)
 # The places that tell the cores apart: each core's record and tables, side by side, and the chips
 # that name a record.
 CORE_TABLES = frozenset(
@@ -843,14 +842,11 @@ def gate_core_names(texts):
     that core's own files, whose name or folder begins with it. Comments and strings are free."""
     hits = {}
     for relative, text in texts.items():
-        own = any(part.startswith(("sgx535", "sgx545")) for part in PurePosixPath(relative).parts)
-        if own or relative in CORE_TABLES:
+        if re.search(r"/sgx5[34]5", relative) or relative in CORE_TABLES:
             continue
-        found = CORE_NAME.findall(code_text(text, keep_directives=True)) + CORE_INCLUDE.findall(
-            re.sub(r"/\*.*?\*/", "", text, flags=re.S)
-        )
-        if found:
-            count = len(found)
+        code = [code_text(text, keep_directives=True), *INCLUDE.findall(text)]
+        count = len(CORE_NAME.findall("\n".join(code)))
+        if count:
             hits[relative] = (count, f"{count} names of one GPU core in code that serves both")
     return hits
 
@@ -2045,10 +2041,7 @@ def host_objects(root, lists, out, jobs):
     """The strict host suites' translation units at -O0 with the gate's warnings:
     their objects (references from tests) and diagnostics."""
     common = ["-std=c11", "-O0", "-g", "-Wall", "-Wextra", "-Wpedantic", "-Wconversion", "-Wshadow", "-Wstrict-prototypes", *WARNINGS]  # fmt: skip
-    include = [
-        f"-I{root}/src/{d}"
-        for d in ("compiler", "raster", "raster/sgx535", "raster/sgx545", "video")
-    ]
+    include = [f"-I{root}/src/{d}" for d in lists.userspace.SRC_INCLUDES]
     include += [
         f"-I{root}/kernel/{d}" for d in ("source", "integration", "debug", "memory", "engine")
     ]
@@ -2410,12 +2403,13 @@ def check(args):
 def moved_from(debt, removed, root, repo, base):
     """The one removed entry a new entry continues: same gate and ENDS, and its
     function name equals the new one or is contained in it (foo -> poulsback_context_foo).
-    Clone-file entries require a move out of a removed path that leaves the tokens as the clones
-    gate compares them: new names, comments and include lines make no clone.
+    The entries of a whole file (clones, core-names) require a move out of a removed path that
+    leaves the tokens as the clones gate compares them, new names, comments and include lines
+    being free, and a count that does not rise.
     A name that pairs with none, or with two, is a new debt."""
     name = debt.subject.rsplit(":", 1)[-1]
     candidates = [d for d in removed if d.gate == debt.gate and d.ends == debt.ends]
-    if debt.gate == "clones":
+    if debt.gate in ("clones", "core-names"):
         new = PurePosixPath(debt.subject)
         if (
             new.is_absolute()

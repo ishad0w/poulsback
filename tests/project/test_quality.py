@@ -483,7 +483,7 @@ class TextGates(Tree):
 
     def test_names_of_one_core_count_in_shared_code_only(self):
         text = (
-            '/* SGX535 */\n#include "sgx545_spm.h"\n#include "sgx_spm.h"\n'
+            '// SGX535 /*\n#include "sgx545_spm.h"\n#include "sgx_spm.h"\n'
             'int a(void) { return sgx535_spm() + SGX_USE_SGX545; } /* sgx545 */ char b[] = "SGX535";\n'
             "int c(void) { return sgx535_2d_raster_fill(); }\n"
         )
@@ -1142,12 +1142,13 @@ class DebtList(Tree):
         self.assertEqual(code, 1)
         self.assertIn("rose from 2 to 3", errors)
 
-    def test_ratchet_clone_file_moves_require_the_tokens_of_a_removed_source(self):
+    def test_ratchet_file_moves_require_the_tokens_of_a_removed_source(self):
         import argparse
 
         subprocess.run(["git", "init", "-q", str(self.root)], check=True)
         original = self.write("src/old.c", "int original_source;\n")
-        self.write(QUALITY.DEBTS, "clones src/old.c=3 shared-clones original finding\n")
+        finding = "src/old.c=3 shared-clones original finding\n"
+        self.write(QUALITY.DEBTS, f"clones {finding}core-names {finding}")
         subprocess.run(["git", "-C", str(self.root), "add", "."], check=True)
         subprocess.run(
             [
@@ -1168,16 +1169,18 @@ class DebtList(Tree):
         moved.parent.mkdir()
         original.rename(moved)
 
-        def ratchet(count=3, label="shared-clones", reason="original finding"):
+        def ratchet(count=3, label="shared-clones", reason="original finding", gate="clones"):
             self.write(
                 QUALITY.DEBTS,
-                f"open: shared-clones static-names\nclones src/shared/renamed.c={count} {label} {reason}\n",
+                f"open: shared-clones static-names\n{gate} src/shared/renamed.c={count} {label} {reason}\n",
             )
             with contextlib.redirect_stderr(io.StringIO()):
                 return QUALITY.ratchet(argparse.Namespace(root=self.root, base="HEAD", repo=None))
 
         self.assertEqual(ratchet(), 0)
         self.assertEqual(ratchet(count=4), 1)
+        self.assertEqual(ratchet(gate="core-names"), 0)
+        self.assertEqual(ratchet(count=4, gate="core-names"), 1)
         self.assertEqual(ratchet(label="static-names"), 1)
         self.assertEqual(ratchet(reason="different finding"), 1)
         original.write_bytes(moved.read_bytes())
