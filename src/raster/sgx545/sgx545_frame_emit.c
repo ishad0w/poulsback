@@ -609,13 +609,14 @@ static bool put_sample(const struct poulsback_frame_bo *pds, uint32_t pds_at, ui
                        const struct poulsback_frame_background *b, uint32_t name[2])
 {
     const struct sgx_pixel_pds_request r = {.link = link,
+                                            .temps = b->replicate,
                                             .iteration_count = 1,
                                             .iteration = {SGX545_PIXEL_PDS_SCREEN_TEXTURE},
                                             .texture_mask = 1,
                                             .texture = {b->texture}};
     struct sgx_pixel_pds p;
     if (!b->texture.word[2] || !sgx545_pixel_pds_build(&r, &p) || 4u * p.word_count > OPEN_RECORD ||
-        !sgx545_pixel_pds_state(1, 0, 0, &name[0]))
+        !sgx545_pixel_pds_state(1, r.temps, 0, &name[0]))
         return false;
     poulsback_frame_put(pds, pds_at, p.words, 4u * p.word_count);
     name[1] = sgx_frame_pds_word(pds->gpu_va + pds_at, p.data_words);
@@ -634,16 +635,23 @@ static bool background(const struct sgx_frame_state *s, const struct poulsback_f
                    bottom = start + (height << 8), depth = DEPTH_ONE;
     uint32_t words[23] = {s->no_constants, NO_ATTRIBUTES}, n = 3;
     if (link == SGX_FRAME_NO_LINK || (b->sampled && (b->texture.word[2] & 3u)) ||
-        !sgx_frame_background_placed(code, code_at, 16, pds, pds_at, OPEN_TASK + 44u, object))
+        /* 32: the longest program, and the step between a continuation's two */
+        !sgx_frame_background_placed(code, code_at, 32, pds, pds_at, OPEN_TASK + 44u, object))
         return false;
     if (b->sampled) {
         /* mov.end o0, pa0: the texel as it was read */
         static const uint32_t hand_on[4] = {0, PHASE_HIGH, 0xa0000000u, 0x28a10001u | USE_END};
+        /* unpckf32u8.scale r0, pa0.0, then pcku8f32.scale o0, r0, r0 for the bytes 1 and 2 and,
+         * with .end, for 0 and 3: the same byte again, as the compiler packs a colour */
+        static const uint32_t replicate[8] = {0,           PHASE_HIGH,           0xa0040000u,
+                                              0x40a101bcu, 0x00040000u,          0x40801c19u,
+                                              0x00040000u, 0x40801c25u | USE_END};
         /* the coordinates at the top left, the top right and the bottom left */
         const float uv[6] = {b->uv[0], b->uv[2], b->uv[1], b->uv[2], b->uv[0], b->uv[3]};
         if (!put_sample(pds, pds_at, link, b, words + 1))
             return false;
-        poulsback_frame_put(code, code_at, hand_on, sizeof(hand_on));
+        poulsback_frame_put(code, code_at, b->replicate ? replicate : hand_on,
+                            b->replicate ? sizeof(replicate) : sizeof(hand_on));
         memcpy(words + n, uv, sizeof(uv));
         n += 6u;
         words[n + 1u] = ONE_SET;

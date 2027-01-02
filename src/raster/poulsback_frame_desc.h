@@ -26,9 +26,11 @@ struct poulsback_frame_zs {
 };
 
 /* What a render's pixels are before its first object: a colour, or with SAMPLED one texture at the
- * render's size, the coordinates UV at its edges (U left, U right, V top, V bottom). */
+ * render's size, the coordinates UV at its edges (U left, U right, V top, V bottom). REPLICATE: the
+ * texel is one byte, which the unit returns in the lowest place; the program puts it into all
+ * four of the pixel. */
 struct poulsback_frame_background {
-    bool sampled;
+    bool sampled, replicate;
     uint32_t colour; /* packed ARGB */
     struct sgx_texture_words texture;
     float uv[4];

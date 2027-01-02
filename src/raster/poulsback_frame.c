@@ -625,8 +625,8 @@ uint32_t poulsback_frame_load_pitch(uint32_t width, uint32_t height)
 }
 /* The background that loads TARGET into a render of WIDTH x HEIGHT: one level of the target's
  * stored form, nearest and clamped, so the tile's pixel comes back as the target holds it: 16-bit
- * forms as U8X4, A8 and R8 as replicated U8, R8G8 as U88. False: no such texture, or the core's unit
- * does not replicate and the one byte would come back where the store does not take it.
+ * forms as U8X4, A8 and R8 as replicated U8, by the background's program where the core's unit does
+ * not, R8G8 as U88. False: no such texture.
  *
  * B8G8R8A8 rows are a texture of TEXTURE_WIDTH texels, the unregioned frame's logical width (a
  * region samples its left texels) or, where the rows are wider than the frame, their own width: a
@@ -673,10 +673,10 @@ static bool target_background(const struct sgx_frame_core *core,
             core->texture_layout(&layout, SGX_TEXTURE_2D, texel[target->format], w, h, 1, 0,
                                  !target->twiddled) != SGX_TEXTURE_OK ||
             layout.level_pitch[0] != (target->twiddled ? 0u : target->stride) ||
-            (b == 1u && !layout.chan_replicate) ||
             core->texture_words(&layout, &nearest, &(struct sgx_texture_view){0},
                                 (uint32_t)target->gpu_va, &out->texture) != SGX_TEXTURE_OK)
             return false;
+        out->replicate = b == 1u && !layout.chan_replicate;
     }
     out->uv[0] = (float)left / (float)w;
     out->uv[1] = (float)(left + width) / (float)w;
@@ -752,8 +752,10 @@ static int continuation(struct poulsback_frame_job *job, struct poulsback_frame_
     if (!w->cont_object ||
         !target_background(w->core, target, job->width, job->height, texture_width, &b) ||
         !target_apart(target, w->cont_code, &w->pds, w->cont_object) ||
-        !w->core->background(&w->fs->words, &b, job->width, job->height, w->cont_code, 0, &w->pds,
-                             pds_at, w->cont_object))
+        /* a place for each of the two programs, so targets that take turns change no code: 32 bytes,
+         * the room that the background asks for */
+        !w->core->background(&w->fs->words, &b, job->width, job->height, w->cont_code,
+                             b.replicate ? 32 : 0, &w->pds, pds_at, w->cont_object))
         return 0;
     job->bos[job->bo_count++] = (struct poulsback_submit_bo){w->cont_code->handle, 0};
     job->bos[job->bo_count++] = (struct poulsback_submit_bo){w->cont_object->handle, 0};

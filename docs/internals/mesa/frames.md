@@ -447,12 +447,12 @@ written, so a word is written once, with its final value.
     face, R5G6B5, A1R5G5B5, A4R4G4B4, A8, R8, R8G8) is sampled as one level of its own stored
     form, nearest and clamped: the texture unit returns the 16-bit forms in the tile's byte order
     and the 8-bit forms replicated, which the PBE packs back unchanged ([device
-    witness](#continuation-witness)).
+    witness](#continuation-witness)). An SGX545's unit returns the byte of A8 and R8 in the lowest
+    place, and the background's program replicates it.
 
     Stride rows are read at the frame's width when their pitch is the texture unit's for it (rows
     of 32 texels), else at the rows' own width when that is a multiple of 32 texels; other rows
-    name none, and their scenes cannot be split. So it is with A8 and R8 on an SGX545, whose unit
-    does not replicate: it returns the byte in the lowest place, and the store takes another.
+    name none, and their scenes cannot be split.
 
     The kernel uses the continuation only for renders after a partial render ([split
     scenes](../kernel/engine.md#out-of-memory)).
@@ -513,6 +513,12 @@ Every form passes on the Dell Inspiron 1210 and the Fujitsu LOOX U/C50N with one
 partial renders and no reserve resume. With the continuation withheld
 (`POULSBACK_NO_CONTINUATION` in a self-check driver), the same kind of frame takes the kernel's
 one reserve resume.
+
+On the SGX545 of a [Fujitsu STYLISTIC Q552](../../devices/tablets/fujitsu-stylistic-q552.md), tested by
+[poulsback-remote-lab](../../devices/index.md#remote-lab), these targets of 512 x 512 pass with two
+partial renders: stride rows and level 0 of a mipmap chain in BGRA8, R5G6B5, A1R5G5B5, A4R4G4B4, A8, R8
+and R8G8, and the -Y face of a cube in BGRA8 and in the three 16-bit forms. The levels in A8, R8 and R8G8
+are drawn into rows and copied.
 
 ### Split chain depth
 

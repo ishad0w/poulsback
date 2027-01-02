@@ -7,45 +7,30 @@
 
 #include <string.h>
 
-/* In header bit order. */
-static const uint8_t size[SGX_MTE_GROUPS] = {1, 1, 1, 1, 1, 1, 3, 2, 6, 1, 1, 1, 1, 1, 1, 1};
-
-uint32_t sgx_mte_group_size(enum sgx_mte_group g)
-{
-    return (unsigned)g < SGX_MTE_GROUPS ? size[g] : 0;
-}
-
-uint32_t sgx_mte_group_offset(enum sgx_mte_group g)
-{
-    uint32_t at = 0;
-    for (unsigned i = 0; i < (unsigned)g && i < SGX_MTE_GROUPS; i++)
-        at += size[i];
-    return at;
-}
+const uint8_t sgx_mte_group_start[SGX_MTE_GROUPS + 1] = {0,  1,  2,  3,  4,  5,  6,  9, 11,
+                                                         17, 18, 19, 20, 21, 22, 23, 24};
 
 void sgx_mte_set(struct sgx_mte_state *s, enum sgx_mte_group g, const uint32_t *value)
 {
     if (!s || !value || (unsigned)g >= SGX_MTE_GROUPS)
         return;
-    memcpy(s->words + sgx_mte_group_offset(g), value, size[g] * sizeof(uint32_t));
+    memcpy(s->words + sgx_mte_group_offset(g), value, sgx_mte_group_size(g) * sizeof(uint32_t));
     s->present |= 1u << g;
 }
 
 uint32_t sgx_mte_record(const struct sgx_mte_state *s, uint32_t mask,
                         uint32_t words[SGX_MTE_STATE_WORDS])
 {
-    uint32_t n = 1, header = 0, at = 0;
+    uint32_t n = 1;
     if (!s || !words)
         return 0;
-    for (unsigned g = 0; g < SGX_MTE_GROUPS; at += size[g], g++) {
-        if (!((mask & s->present) >> g & 1u))
-            continue;
-        header |= 1u << g;
-        memcpy(words + n, s->words + at, size[g] * sizeof(uint32_t));
-        n += size[g];
+    words[0] = mask & s->present;
+    for (uint32_t left = words[0]; left; left &= left - 1u) {
+        const unsigned g = (unsigned)__builtin_ctz(left);
+        for (unsigned i = sgx_mte_group_start[g]; i < sgx_mte_group_start[g + 1]; i++)
+            words[n++] = s->words[i];
     }
-    words[0] = header;
-    return header ? n : 0;
+    return words[0] ? n : 0;
 }
 
 bool sgx535_mte_emit_program(uint32_t count, uint32_t words[4])

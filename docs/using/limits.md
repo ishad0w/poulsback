@@ -479,8 +479,8 @@ A job can be split only when it names a continuation and its depth and stencil b
 set and rows at least as long as the frame is wide; or the job has no depth word and no base, and
 then no draw may need the depth or stencil of an earlier one. Mesa names a
 continuation for every frame except a linear target whose row pitch suits neither of the texture
-unit's stride reads ([frames](../internals/mesa/frames.md#what-the-writer-builds)) or, on SGX545, a
-target in A8 or R8, or when `POULSBACK_NO_CONTINUATION` withholds it in a self-check build.
+unit's stride reads ([frames](../internals/mesa/frames.md#what-the-writer-builds)), or when
+`POULSBACK_NO_CONTINUATION` withholds it in a self-check build.
 
 Only clients idle at the moment of the reset go on.
 

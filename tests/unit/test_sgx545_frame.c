@@ -1005,9 +1005,9 @@ static void depth_room(void)
     poulsback_frame_writer_destroy(s.w);
 }
 /* The background at OBJECT whose program hands on the texels of WORDS, sampled from (0, 0) to the
- * corner RIGHT, BOTTOM. */
+ * corner RIGHT, BOTTOM; ONE_BYTE: the lowest byte of each, four times. */
 static void sampled_background(uint64_t object, const struct sgx_texture_words *words,
-                               uint32_t right, uint32_t bottom)
+                               uint32_t right, uint32_t bottom, bool one_byte)
 {
     uint32_t state[3], program[16];
     words_at(object, state, 3);
@@ -1017,7 +1017,13 @@ static void sampled_background(uint64_t object, const struct sgx_texture_words *
     SAME(object + 12, 0, 0, right, 0, 0, bottom, 0, 0x202, 0, 0, 0, 0, 0x00100000, 0x1000, 0x3f80,
          0x11000010, 0x3f800000, 0x0010f000, 0x1000, 0x3f80);
     words_at(SGX_FRAME_PDS_EXEC_BASE + ((uint64_t)(state[2] & 0xffffffu) << 4), program, 16);
-    SAME(code_at(program[0]), 0, 0xfa440700, 0xa0000000, 0x28a50001);
+    /* its temporaries, in fours, and a place of its own: targets that take turns change no code */
+    CHECK(program[0] >> 24 == one_byte && code_at(program[0]) % 4096u == (one_byte ? 32u : 0u));
+    if (one_byte)
+        SAME(code_at(program[0]), 0, 0xfa440700, 0xa0040000, 0x40a101bc, 0x00040000, 0x40801c19,
+             0x00040000, 0x40841c25);
+    else
+        SAME(code_at(program[0]), 0, 0xfa440700, 0xa0000000, 0x28a50001);
     CHECK(program[1] == 0x02000004 && !program[2] && program[3] == 0x46012001);
     CHECK(!memcmp(program + 6, words->word, 12) && program[9] == (words->word[3] | 0x00800000));
     CHECK(program[12] == 0x07000365 && program[13] == 0x070418a2 && program[14] == 0x07083624 &&
@@ -1050,7 +1056,7 @@ static void old_picture(void)
         registers(&job, load, &stream, &event, &object);
         CHECK(load == (object == picture.gpu_va) && job.continuation >> 24 == 2u);
         CHECK(job.bos[(job.continuation & 0xffffffu) - 1u].handle == picture.handle);
-        sampled_background(picture.gpu_va, &rows, 0x3f800000, 0x3f800000);
+        sampled_background(picture.gpu_va, &rows, 0x3f800000, 0x3f800000, false);
         words_at(stream, w, 2);
         words_at(record_at(w, 14, false), state, 14);
         CHECK(state[1] == (load ? 0x01f00200u : 0x01c00200u));
@@ -1092,12 +1098,12 @@ static void old_picture_and_depth(void)
     poulsback_frame_writer_destroy(s.w);
 }
 /* The pixels' form is in the last message, 27:22, and in its second word the byte of a pixel that a
- * one-byte form takes, 5:3, and bit 23 for a tiled target. A split scene goes on over every form but
- * the one-byte ones. What this core cannot do yet is refused. */
+ * one-byte form takes, 5:3, and bit 23 for a tiled target. A split scene goes on over every form.
+ * What this core cannot do yet is refused. */
 static void targets(void)
 {
     static const uint8_t bytes[] = {4, 2, 2, 2, 1, 1, 2}, form[] = {0, 3, 4, 5, 8, 8, 0x1b},
-                         number[] = {0, 0, 0, 0, 0, 1, 0};
+                         number[] = {0, 0, 0, 0, 0, 1, 0}, texel[] = {12, 5, 4, 2, 0, 0, 7};
     static struct poulsback_frame_job job;
     uint64_t stream, event, object;
     struct scene s;
@@ -1124,7 +1130,15 @@ static void targets(void)
             CHECK(!scene_begin(&s, true));
             poulsback_frame_continuation(s.w, &own, &picture);
             CHECK(!poulsback_frame_end(s.w, &t, &kept, &job));
-            CHECK(!job.continuation == (bytes[f] == 1));
+            CHECK(job.continuation >> 24 == 2u &&
+                  job.bos[(job.continuation & 0xffffffu) - 1u].handle == picture.handle);
+            if (tiled)
+                continue;
+            /* the target's own rows, whose length in DWORDs less one is in 11:9 and from 17 on */
+            const struct sgx_texture_words rows = {
+                {0x00000e90u | (bytes[f] * WIDTH / 32u - 1u) << 17,
+                 0xc00ff0efu | (uint32_t)texel[f] << 24, TARGET_VA, 0x00000800}};
+            sampled_background(picture.gpu_va, &rows, 0x3f800000, 0x3f800000, bytes[f] == 1);
         }
     }
     struct poulsback_frame_buffer t = bgra8, d = kept;
