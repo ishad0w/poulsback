@@ -651,12 +651,16 @@ unit. An SGX545 differs in six points:
 
 A one-level BGRA8 texture that repeats and that the CPU wrote is read from that shadow, too, and the
 unit wraps it: an SGX535 does so for power-of-two sides alone. Other rows repeat in USE on either
-core. Two reads have less than on the SGX535. A view of several levels of a chain with one or two
-bytes a texel is refused ("a texture's image or words") where it begins at a level that lies off a
-word boundary, as the descriptor's address is a word's. And an sRGB chain has the whole levels of
-MIN_LOD and MAX_LOD alone, since USE decodes it and so gives it no
-[fraction](../compiler/fragment.md#fractional-colour-lod). What no program on an SGX545 has shown yet is
-[on the hardware page](../../hardware/3d.md#texture-memory-of-the-sgx545).
+core. The [coordinate bias](#linear-coordinate-bias) wants CLAMP_TO_EDGE on S and on T. So that
+shadow, and any other tiles that repeat or mirror on one axis or on both, are read without it: a
+linear read is up to 1/64 texel low on each axis that is not a power of two, a clamped one too, and
+in a vertex program as well. An SGX535 filters those reads in USE, or with a bias. Two reads have
+less than on the SGX535. A view of several levels of a chain with one or two bytes a texel is
+refused ("a texture's image or words") where it begins at a level that lies off a word boundary, as
+the descriptor's address is a word's. And an sRGB chain has the whole levels of MIN_LOD and MAX_LOD
+alone, since USE decodes it and so gives it no
+[fraction](../compiler/fragment.md#fractional-colour-lod). What no program on an SGX545 has shown
+yet is [on the hardware page](../../hardware/3d.md#texture-memory-of-the-sgx545).
 
 <a id="block-order"></a>
 **Block order.** An SGX545 has the four colours of a DXT3 or DXT5 block only where the first end
@@ -1565,11 +1569,17 @@ The driver corrects an NPOT axis on a texture the unit filters itself at level 0
       RG texture, which is stride, and an imported video plane, such as NV12's Y and UV
       or a lone GR88 layer); L8, A8, I8 or L8A8, which have the layout and texel words of
       R8 and R8G8;
+    - on an SGX545 the same formats in tiles: a one-level L8, I8 or L8A8 texture, into which no
+      frame renders, and level 0 of a chain of any of them read without a mip filter;
 - with at least one axis that is not a power of two.
 
 A vertex read whose words keep two different filters takes no bias, whatever its LOD bias.
 
 R8, R8G8, L8, A8, I8 and L8A8 read 1/64 texel low without the bias like the 8-bit BGRA channels.
+So do one-level L8, I8 and L8A8 tiles on an SGX545: of a 160 x 120 texture, read without it at the
+texel centres, 77 % of the values were 2 or 4 of 255 off, and none of one of 128 x 128. A chain in
+tiles takes the same bias by the same rule: with it, level 0 of a 160 x 120 RGBA8, RG8 and R8 chain
+was exact at the texel centres there, and within one step of 255 half a texel beside them.
 The POT vertex route below stays BGRA8 and BGRX8 only.
 
 A RECT view of a one-level RECT image qualifies the same way. The shader lowers its unnormalized

@@ -768,7 +768,9 @@ than the driver can read with it:
 
 - a fraction of level 1 (a maximum LOD below 1 with `GL_NEAREST_MIPMAP_LINEAR` or
   `GL_LINEAR_MIPMAP_LINEAR`) of a cube map with a side that is not a power of two, and of a 1D or 2D
-  texture with such a side, unless that clamps to its edges;
+  texture with such a side, unless that clamps to its edges (the GMA 3600/3650 draws them, but for a
+  1D or 2D texture under `GL_CLAMP_TO_BORDER`: of the cube map it reads level 0 alone, as of any cube
+  map, and a 1D or 2D texture has the fraction as one with power-of-two sides has it);
 - more than one level, the last one whole or a fraction, of such a 1D or 2D texture under `GL_CLAMP`
   or `GL_CLAMP_TO_BORDER`, and under the repeating wraps once it was rendered to or shared with
   another process, or when memory for its copy runs out (clamped to its edges it is then refused only

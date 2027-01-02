@@ -249,6 +249,7 @@ struct read {
     bool rendered; /* it has been a target, so it has no copy */
     bool base;     /* a MAX_LOD of 0, so that GL only magnifies */
     float least;   /* the MIN_LOD */
+    float most;    /* the MAX_LOD, 0 for none */
     struct {
         uint8_t kind;            /* 31:29 of the second word */
         bool copy;               /* the words are of a copy */
@@ -413,7 +414,9 @@ static void draw(struct pipe_context *p, const struct scene *s)
         .compare_mode = t->compare ? PIPE_TEX_COMPARE_R_TO_TEXTURE : PIPE_TEX_COMPARE_NONE,
         .compare_func = PIPE_FUNC_LEQUAL,
         .min_lod = t->least,
-        .max_lod = t->base ? 0.0f : 15.0f};
+        .max_lod = t->base          ? 0.0f
+                   : t->most > 0.0f ? t->most
+                                    : 15.0f};
     const struct pipe_sampler_view view = {
         .target = t->target,
         .format = t->view ? t->view : t->format,
@@ -1071,6 +1074,89 @@ static void repeats_in_the_box(struct pipe_context *p)
     pipe_resource_reference(&r, NULL);
 }
 
+/* A LINEAR read of level 0 takes the coordinate bias of an axis that is not a power of two, of one
+ * level as of a chain, however the core stores such a size: in rows on the SGX535, in tiles on the
+ * SGX545. Under a mip filter, or a wrap that is the unit's own, it takes none. */
+static void centres(struct pipe_context *p)
+{
+    static const enum pipe_format formats[] = {
+        PIPE_FORMAT_L8_UNORM,       PIPE_FORMAT_I8_UNORM,      PIPE_FORMAT_L8A8_UNORM,
+        PIPE_FORMAT_A8_UNORM,       PIPE_FORMAT_R8_UNORM,      PIPE_FORMAT_R8G8_UNORM,
+        PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_B8G8R8X8_UNORM};
+    for (unsigned i = 0; i < 4 * ARRAY_SIZE(formats); i++) {
+        const bool square = i & 1, chain = i & 2;
+        const enum pipe_format format = formats[i / 4];
+        const struct pipe_resource t = {.target = PIPE_TEXTURE_2D,
+                                        .format = format,
+                                        .width0 = square ? 128 : 160,
+                                        .height0 = square ? 128 : 120,
+                                        .depth0 = 1,
+                                        .array_size = 1,
+                                        .last_level = chain ? 7 : 0,
+                                        .bind = PIPE_BIND_SAMPLER_VIEW};
+        struct pipe_resource *r = p->screen->resource_create(p->screen, &t);
+        struct poulsback_sampler_binding b = {
+            .sampler = {.wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+                        .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+                        .min_img_filter = PIPE_TEX_FILTER_LINEAR,
+                        .mag_img_filter = PIPE_TEX_FILTER_LINEAR,
+                        .min_mip_filter = PIPE_TEX_MIPFILTER_NONE},
+            .target = t.target,
+            .format = format,
+            .last_level = t.last_level,
+            .resource = r};
+        struct sgx535_texture_layout layout;
+        uint32_t w = 0, h = 0;
+        CHECK(r);
+        /* one level of BGRA8 or BGRX8 is an image in rows on either core */
+        const bool rows = poulsback_resource_texture(r, &layout) != 0;
+        CHECK(rows == (!chain && (format == PIPE_FORMAT_B8G8R8A8_UNORM ||
+                                  format == PIPE_FORMAT_B8G8R8X8_UNORM)));
+        CHECK(rows ||
+              (layout.type == SGX535_TEXTYPE_STRIDE) == (core == SGX_USE_SGX535 && !square));
+        CHECK(poulsback_context_bias_texture(&b, &w, &h) == !square);
+        CHECK(square || (w == 160 && h == 120));
+        b.sampler.wrap_t = PIPE_TEX_WRAP_REPEAT;
+        CHECK(!poulsback_context_bias_texture(&b, &w, &h));
+        b.sampler.wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE;
+        b.sampler.min_mip_filter = PIPE_TEX_MIPFILTER_NEAREST;
+        CHECK(rows || !poulsback_context_bias_texture(&b, &w, &h));
+        pipe_resource_reference(&r, NULL);
+    }
+}
+
+/* Of two filters a LOD range of 0.6 to 0.75 leaves the one that minifies, and a fraction of level 1,
+ * which rows have no words for. The SGX545 has no rows here and draws with the fraction, under every
+ * wrap but the border, which is refused on either core. */
+static void ranges(struct pipe_context *p)
+{
+    static const enum pipe_tex_wrap wraps[] = {PIPE_TEX_WRAP_REPEAT, PIPE_TEX_WRAP_MIRROR_REPEAT,
+                                               PIPE_TEX_WRAP_CLAMP, PIPE_TEX_WRAP_CLAMP_TO_BORDER};
+    for (unsigned i = 0; i < 2 * ARRAY_SIZE(wraps); i++) {
+        const bool line = i & 1;
+        const struct read r = {.target = line ? PIPE_TEXTURE_1D : PIPE_TEXTURE_2D,
+                               .format = PIPE_FORMAT_L8_UNORM,
+                               .width = 48,
+                               .height = line ? 1 : 20,
+                               .depth = 1,
+                               .last_level = 5,
+                               .wrap = wraps[i / 2],
+                               .min = PIPE_TEX_FILTER_LINEAR,
+                               .mag = PIPE_TEX_FILTER_NEAREST,
+                               .mip = PIPE_TEX_MIPFILTER_LINEAR,
+                               .least = 0.6f,
+                               .most = 0.75f};
+        const bool drawn_here = core == SGX_USE_SGX545 && r.wrap != PIPE_TEX_WRAP_CLAMP_TO_BORDER;
+        draw(p, &(struct scene){.read = &r, .fs = line ? READING_FS("1D") : TEXTURED_FS});
+        if (!takes == drawn_here)
+            fprintf(stderr, "core %d, wrap %d, 1D %d: %u draws, skipped: %s\n", core, r.wrap, line,
+                    takes, skipped);
+        CHECK(drawn_here ? !skipped[0] && takes && captured.form.fractional_lod_clamp
+                         : !takes && skipped[0]);
+        plain(p);
+    }
+}
+
 /* A draw like an earlier one takes what that one had, but for its texture's words: from its fragment
  * program, or as a KEPT draw. On an SGX545 two MIN_LODs differ in the fourth word alone. */
 static void words_in_turn(struct pipe_context *p, bool kept_draws)
@@ -1285,6 +1371,8 @@ static void draws(void)
     either(p, "a vertex's texture", &(struct scene){.vs = TEXTURED_VS});
     reads(p);
     repeats_in_the_box(p);
+    centres(p);
+    ranges(p);
     block_uploads(p);
     depth_reads(p);
     level_targets(p);

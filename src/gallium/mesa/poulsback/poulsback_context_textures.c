@@ -1392,10 +1392,11 @@ static void clamped_filter(struct poulsback_sampler_binding *b)
 }
 
 /* Whether the unit filters B LINEAR under WRAP on the coordinate as given, at level 0's own texels:
- * a 2D BGRA8 or BGRX8 view in the stride layout, not sRGB. LEVELS admits RECT, RGBA8, RGBX8 and
- * those of one or two 8-bit channels too. Of two filters the one that the LOD clamps leave counts
- * (clamped_filter), as in the capture of a fragment read; a vertex read's capture asks only where
- * both are the same. Its size into *WIDTH and *HEIGHT. */
+ * a 2D BGRA8 or BGRX8 view in the stride layout, not sRGB. LEVELS, for a size that is no power of
+ * two, admits RECT, RGBA8, RGBX8 and those of one or two 8-bit channels too, and level 0 of a chain
+ * without a mip filter, in rows or in tiles, as the core stores such a size. Of two filters the one
+ * that the LOD clamps leave counts (clamped_filter), as in the capture of a fragment read; a vertex
+ * read's capture asks only where both are the same. Its size into *WIDTH and *HEIGHT. */
 static bool unit_linear(const struct poulsback_sampler_binding *b, enum pipe_tex_wrap wrap,
                         bool levels, uint32_t *width, uint32_t *height)
 {
@@ -1423,8 +1424,7 @@ static bool unit_linear(const struct poulsback_sampler_binding *b, enum pipe_tex
     if (s->min_img_filter != PIPE_TEX_FILTER_LINEAR || s->mag_img_filter != PIPE_TEX_FILTER_LINEAR)
         return false;
     if (!poulsback_resource_texture(r, &layout)
-            ? !levels || layout.type != SGX535_TEXTYPE_STRIDE ||
-                  s->min_mip_filter != PIPE_TEX_MIPFILTER_NONE
+            ? !levels || s->min_mip_filter != PIPE_TEX_MIPFILTER_NONE
             : b->last_level || r->last_level || !stride_sampled(r, &layout, &stride))
         return false;
     *width = r->width0, *height = r->height0;
