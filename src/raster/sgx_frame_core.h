@@ -146,6 +146,9 @@ struct sgx_frame_core {
     /* The visibility counters leave out a program that answers the test: an object of its own counts
      * before such a draw (sgx535_isp_counting). */
     bool counts_apart;
+    /* In a bottom-up target, too, flag k of an outline's index list is the edge from vertex k. Else
+     * it is the edge before that one there. */
+    bool edges_stay;
     /* A job without a TA may name the order of its tiles (POULSBACK_FRAME_ORDERED). */
     bool orders_tiles;
     /* The second word of a STATE entry, over the record's size in fours. */

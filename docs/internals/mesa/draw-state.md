@@ -768,8 +768,9 @@ the vertices and vertex program.
 
 [Polygon outlines](../../re/register.md#hw-raster-005--polygon-mode-outlines).
 
-Under a bottom-up viewport (Sy > 0, an FBO's) the hardware reads each flag bit
+Under a bottom-up viewport (Sy > 0, an FBO's) an SGX535 reads each flag bit
 one edge back, so every flag moves up one bit (bit 10 to 8; `0x0700` unchanged).
+An SGX545 reads the bits there as they are, and the list keeps them.
 
 ISPA's object is LINETRI with the line width or POINTTRI with the point size
 (rounded, 1 to 16 pixels, ISPA 31:28).
