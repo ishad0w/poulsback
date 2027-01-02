@@ -75,8 +75,8 @@ These extract bodies of `kernel/gma500/`:
   retained references/mappings after an unknown outcome. Engine callbacks are
   CPU boundaries here; the engine suite above covers their implementation.
   The same check runs [test_lvds_init.c](test_lvds_init.c): Poulsbo's LVDS init with
-  and without a panel mode, its LVDSBLC_B backlight bus deleted on the error path
-  with no pointer left for the unload's delete, and what either chip's init and the VBT parse
+  and without a panel mode, its backlight-on delay, and its LVDSBLC_B backlight bus deleted
+  on the error path with no pointer left for the unload's delete, and what either chip's init and the VBT parse
   allocated freed once by the unload and the encoder's and the connector's destroy.
   Tunnel Creek's takes the EDID from the GPIO bus alone (HW-TNC-002), and a missing VBT, EDID
   or panel mode is an error in the log on every other chip and information there.

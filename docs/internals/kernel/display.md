@@ -1680,9 +1680,11 @@ The firmware's image survives only where the firmware mapped stolen memory from 
 ### Panel power sequencer
 
 The LVDS panel's power sequencer keeps the firmware's delays (`PP_ON`, `PP_OFF`, `PP_CYCLE`; the
-driver has none of its own and only writes the saved ones back at resume), and the driver polls
-`PP_STATUS` after each `PP_CONTROL` change, on every chip.
+driver writes the saved ones back at resume), and the driver polls `PP_STATUS` after each
+`PP_CONTROL` change, on every chip.
 
+- On Poulsbo a backlight-on delay that the firmware left at 0 becomes 250 ms at load: with none the
+  backlight lights with the panel's power, and a panel that starts white flashes at each power on.
 - The longest sequence in the known VBTs is about 3 s (power-cycle field 0x1e on the LOOX U/C50N).
 - A sequencer that has not settled after at least 5 s of 1 ms sleeps is logged and the call
   returns, so a stuck panel cannot spin a CPU. On Oak Trail an LVDS power-on that times out

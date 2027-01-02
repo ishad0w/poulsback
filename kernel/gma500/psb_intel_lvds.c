@@ -846,6 +846,7 @@ void psb_intel_lvds_init(struct drm_device *dev,
 	 */
 out:
 	mutex_unlock(&dev->mode_config.mutex);
+	psb_intel_lvds_light_on_delay(dev);
 	return;
 
 err_unlock:
