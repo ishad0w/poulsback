@@ -478,8 +478,8 @@ static void made(void)
         assert(encoder->possible_crtcs == chips[chip].output[i].pipes);
         /* An output clones none but its own kind, and each clone names the other. VGA and HDMI alone
          * have clones, and count as their own. */
-        assert((encoder->possible_clones >> i & 1) == (encoders[i].type == INTEL_OUTPUT_ANALOG ||
-                                                       encoders[i].type == INTEL_OUTPUT_HDMI));
+        assert((encoder->possible_clones >> i & 1) ==
+               (encoders[i].type == INTEL_OUTPUT_ANALOG || encoders[i].type == INTEL_OUTPUT_HDMI));
         for (int j = 0; j < connector_count; j++) {
             const bool clones = encoder->possible_clones >> j & 1;
 
