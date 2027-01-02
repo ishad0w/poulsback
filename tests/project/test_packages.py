@@ -536,11 +536,15 @@ class TestAptCandidate(unittest.TestCase):
                 (cell / "manifest.json").write_text(
                     json.dumps({"target": f"debian-12-{arch}", "kernel_release": "6.1-x"})
                 )
-                done = subprocess.CompletedProcess([], 0, "found", "")
                 output = str(Path(work, "out"))
+
+                def docker(command, **_):  # every file is there, no module is unsigned
+                    found = "" if "Module signature" in command[-1] else "found"
+                    return subprocess.CompletedProcess(command, 0, found, "")
+
                 arguments = ["", str(cell), output, "--test-image", "t", "--relations"]
                 with (
-                    unittest.mock.patch.object(check.subprocess, "run", return_value=done) as run,
+                    unittest.mock.patch.object(check.subprocess, "run", side_effect=docker) as run,
                     unittest.mock.patch.object(check.sys, "argv", arguments),
                     unittest.mock.patch("builtins.print"),
                     self.assertRaises(SystemExit) as ended,

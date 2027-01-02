@@ -257,7 +257,8 @@ A run is the same build as `--matrix`, split into jobs:
       XBPS the index, the signature files and each package's
       [configuration files](#graphics-packages));
     - an install of the recommended selection into a clean container of the distribution
-      ([package-check.py](../../packaging/tests/package-check.py)). On Void also an upgrade over an
+      ([package-check.py](../../packaging/tests/package-check.py)), where every installed module must
+      still carry the kernel build's signature. On Void also an upgrade over an
       edited configuration file; on Alpine also the menus of extlinux and GRUB, the switch between
       Xorg and XLibre, the removal and an install without either boot loader.
 

@@ -11,8 +11,9 @@ pkgcheck for the Gentoo overlay). Then a fresh container of TEST_IMAGE takes the
 repository with its key, prepares the system (retried: a mirror failure is an infrastructure
 failure), installs the recommended selection, runs the cases of
 packaging/tests/formats/<format>.sh, and the check requires exit code 0, the kernel image, module,
-DRI, DDX and VA driver in place, and an install log without the format's error and warning lines,
-except the exact lines of packaging/tests/formats/<format>.allow.
+DRI, DDX and VA driver in place, the kernel build's signature on every installed module, and an
+install log without the format's error and warning lines, except the exact lines of
+packaging/tests/formats/<format>.allow.
 
 With --relations, two more fresh containers check the servers and the DDX packages of a Debian or
 Void candidate (packaging/tests/formats/relations.sh): Xorg to XLibre and back, the other server's
@@ -50,6 +51,8 @@ UNCLEAN = {
     "ebuild": (r"^!!! ", r"^ \* ERROR", r"QA Notice"),
 }
 SHARED = (r"depmod: (WARNING|ERROR)", r"^ldconfig: ", r"[Ss]egmentation fault")
+# What scripts/sign-file ends a signed module with.
+SIGNED = "~Module signature appended~"
 # Every selection installs these: find -path patterns under /boot, /lib and /usr (KR: kernel release).
 FILES = (
     "/boot/vmlinuz-{kr}",
@@ -196,6 +199,23 @@ def install(form, cell, image, platform, manifest, suite, output):
             ).stdout.strip()
             if not found:
                 problems.append(f"missing after install: {path}")
+        # A package manager that strips the modules takes the signature with the symbols.
+        signatures = docker(
+            "exec",
+            name,
+            "sh",
+            "-c",
+            # Only the end is read: BusyBox's grep misses the text in a whole module.
+            f"find /lib/modules/{release}/ -name '*.ko' | while read -r module; do "
+            f"tail -c 28 \"$module\" | grep -q '{SIGNED}' || echo \"$module\"; done",
+            check=False,
+            capture_output=True,
+        )
+        unsigned = signatures.stdout.split()
+        if signatures.returncode:
+            problems.append(f"reading the modules' signatures exited with {signatures.returncode}")
+        if unsigned:
+            problems.append(f"{len(unsigned)} installed modules are unsigned: {unsigned[0]}")
         allow = FORMATS / f"{form}.allow"
         allowed = set()
         if allow.is_file():

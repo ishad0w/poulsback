@@ -226,6 +226,30 @@ class TestPackageCheck(unittest.TestCase):
             self.assertIn(form, self.check.UNCLEAN)
             self.assertTrue((ROOT / "packaging/tests/formats" / f"{form}.sh").is_file(), form)
 
+    def test_an_unsigned_installed_module_is_a_problem(self):
+        """The check's own shell script looks at a signed module and at a stripped one."""
+        with tempfile.TemporaryDirectory() as work:
+            modules = Path(work, "lib/modules/6.1-x/kernel")
+            modules.mkdir(parents=True)
+            (modules / "a.ko").write_bytes(b"\x7fELF\0\xff" + b"~Module signature appended~\n")
+
+            def docker(*arguments, **kwargs):
+                script = arguments[-1]
+                if "Module signature" in script:
+                    script = script.replace("/lib/modules/", f"{work}/lib/modules/")
+                    return subprocess.run(["sh", "-c", script], capture_output=True, text=True)
+                return subprocess.CompletedProcess(arguments, 0, "found\n", "")
+
+            with unittest.mock.patch.object(self.check, "docker", docker):
+                arguments = ("ebuild", Path(work), "image", "linux/386")
+                arguments += ({"kernel_release": "6.1-x"}, "", Path(work))
+                self.assertEqual(self.check.install(*arguments), [])
+                (modules / "b.ko").write_bytes(b"\x7fELF\0\xff")
+                self.assertEqual(
+                    self.check.install(*arguments),
+                    [f"1 installed modules are unsigned: {modules / 'b.ko'}"],
+                )
+
     def test_a_failed_relations_case_is_a_problem(self):
         cases = []
 
