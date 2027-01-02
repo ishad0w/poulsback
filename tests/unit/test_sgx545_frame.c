@@ -710,12 +710,88 @@ enum {
         1 << SGX535_MTE_BF_ISPC,
     KEPT_GROUPS = ((1 << SGX535_MTE_GROUPS) - 1) & ~(ASKED_FOR | 1 << SGX535_MTE_TERMINATE)
 };
+/* The tasks that the PDS program WORDS, 16 of data and 16 of code, starts for the inputs IR: the first
+ * two words of each to TASKS. Returns their number. It knows no more than that program needs. */
+static uint32_t pds_tasks(const uint32_t words[32], const uint32_t ir[2], uint32_t tasks[][2])
+{
+    uint32_t ds[2][64] = {{0}}, count = 0, pc = 0;
+    bool p0 = false;
+    for (uint32_t i = 0; i < 16; i++) /* rows of two, the banks in turn */
+        ds[i >> 1 & 1][i >> 2 << 1 | (i & 1)] = words[i];
+    for (uint32_t steps = 0; steps < 64 && pc < 16; steps++) {
+        const uint32_t w = words[16 + pc++], when = w >> 24 & 7;
+        CHECK(when == 0 || when == 7); /* under p0, or always */
+        if (!when && !p0)
+            continue;
+        /* the first source: an input or bank 0; the second one: bank 1 */
+        const uint32_t n = w >> 17 & 63, a = w >> 23 & 1 ? ir[n & 1] : ds[0][n],
+                       b = ds[1][w >> 10 & 63];
+        uint32_t *const to = &ds[w >> 6 & 1][w & 63];
+        switch (w >> 27) {
+        case 0x18: /* or */
+            *to = a | b;
+            break;
+        case 0x19: /* and */
+            *to = a & b;
+            break;
+        case 0x1e: /* shl */
+            *to = ds[w >> 22 & 1][w >> 16 & 63] << (w >> 8 & 31);
+            break;
+        case 0x10: /* tstz p0 */
+            p0 = !a;
+            break;
+        case 0x12: /* bra */
+            pc = w & 0x7ffff;
+            break;
+        case 0x15: /* halt */
+            return count;
+        default: /* movs doutu: two of a pair of bank 0 and a pair of bank 1 */
+            CHECK(w >> 27 == 0 && (w & 0x80000f) == 5 && count < 2);
+            for (uint32_t i = 0; i < 2; i++) {
+                const uint32_t from = w >> (11 - 2 * i) & 3;
+                tasks[count][i] = ds[from >> 1][(w >> (from > 1 ? 13 : 18) & 31) << 1 | (from & 1)];
+            }
+            count++;
+        }
+    }
+    CHECK(!"the program halts");
+    return 0;
+}
+/* What each combination of the events' bits starts: one with a pass's end its task alone, another one
+ * with a tile's end the store for the tile's place, and the rest nothing. Those that have been seen are
+ * a pass's end, a tile's and that with the last tile's bit. A pass's end with a tile's would leave
+ * the tile unstored. */
+static void tile_events(const uint32_t program[32])
+{
+    enum { X = 127, Y = 254 }; /* the last half of a tile of 2048 x 2048 pixels */
+    const uint32_t store = program[0], pass_end = program[4];
+    static const struct {
+        uint32_t event, place; /* the place as the store has it, 0: another task or none */
+        bool pass;
+    } rows[] = {{0x000, 0, false}, {0x002, 0x008fe3f8, false},
+                {0x004, 0, false}, {0x006, 0x00cfe3f8, false},
+                {0x008, 0, true},  {0x00a, 0, true},
+                {0x00c, 0, true},  {0x00e, 0, true},
+                {0x100, 0, false}, {0x102, 0x008fe3f8, false},
+                {0x104, 0, false}, {0x106, 0x00cfe3f8, false},
+                {0x108, 0, true},  {0x10a, 0, true},
+                {0x10c, 0, true},  {0x10e, 0, true}};
+    for (uint32_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        /* the bits without a meaning here are set */
+        const uint32_t ir[2] = {0xfff80000u | Y << 9 | X, 0xfffffef1u | rows[i].event};
+        uint32_t tasks[2][2];
+        const uint32_t count = pds_tasks(program, ir, tasks);
+        CHECK(count == (rows[i].pass || rows[i].place));
+        if (count)
+            CHECK(tasks[0][0] == (rows[i].pass ? pass_end : store) && tasks[0][1] == rows[i].place);
+    }
+}
 static void whole_frame(bool no_depth)
 {
     static struct poulsback_frame_job job;
     struct scene s;
     uint64_t stream, event, object, record;
-    uint32_t w[24], list[6], state[16], program[42];
+    uint32_t w[24], list[6], state[16], program[32];
     scene_new(&s);
     CHECK(!scene_end(&s, no_depth, &bgra8, &kept, &job));
     CHECK(job.width == WIDTH && job.height == HEIGHT && !job.raster_only && !job.continuation);
@@ -789,22 +865,21 @@ static void whole_frame(bool no_depth)
          0x8010ef80, 0xfff, 0x3f80);
 
     /* the end of a tile */
-    words_at(event, program, 42);
-    static const uint32_t rest[] = {
-        2,          0x7ffff,    0x00800000, 0,          4,          0,          0,
-        0,          8,          4,          0,          0,          0x100,      0x00c00000,
-        0xcf821030, 0x87600000, 0x90000005, 0x070802a5, 0xaf000000, 0xcf820030, 0x87600000,
-        0x90000015, 0xcf821830, 0x87600000, 0x9000000d, 0x070c66a5, 0xaf000000, 0xcf800430,
-        0xf7300370, 0xcf820831, 0xf7311431, 0xc762c070, 0xc704c070, 0x070304a5, 0xaf000000,
-        0xcf821430, 0x87600000, 0x90000019, 0x070c66a5, 0xaf000000};
-    const uint32_t store = program[0], pass_end = program[8], empty = program[12];
-    program[8] = program[12] = 0;
+    words_at(event, program, 32);
+    static const uint32_t rest[] = {8,          2,          0,          0,          0x7ffff,
+                                    4,          0,          0,          0x00800000, 0,
+                                    0,          0,          0,          0,          0xcf820030,
+                                    0x87600000, 0x90000005, 0x070402a5, 0xaf000000, 0xcf820430,
+                                    0x87600000, 0x9000000f, 0xcf800830, 0xcf820c31, 0xf7300330,
+                                    0xf7311470, 0xc760c030, 0xc7601070, 0x070304a5, 0xaf000000};
+    tile_events(program);
+    const uint32_t store = program[0], pass_end = program[4];
+    program[4] = 0;
     CHECK(!program[1] && !memcmp(program + 2, rest, sizeof(rest)));
     /* the store lies behind the places of the clear colours' programs */
     CHECK(code_at(store) >= s.code.gpu_va + 3584u && code_at(store) < s.code.gpu_va + 4096u);
-    CHECK(store >> 24 == 1u && empty >> 24 == 1u && !(pass_end >> 24));
+    CHECK(store >> 24 == 1u && !(pass_end >> 24));
     SAME(code_at(pass_end), 0, 0xfa440700, 0, 0xf8348000);
-    SAME(code_at(empty), 0, 0xfa440700, 0, 0xfc200000, 0x80200000, 0xfb260040);
     SAME(code_at(store), 0, 0xfa440700, 0, 0xfc200000, 0x2f00ff, 0xfc200070, 0x5f8000, 0xfc200030,
          0x700000, 0xfc21a000, 0x20200080, 0xfb210100, 0x20208180, 0xfb250040);
     poulsback_frame_writer_destroy(s.w);

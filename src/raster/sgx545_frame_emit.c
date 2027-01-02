@@ -226,7 +226,7 @@ enum {
     AFTER_POINTS_RECORD = 240
 };
 enum { COPY = 0, IDLE = 64, OPEN_EMIT = 96, DRAW_EMIT = 160, END_EMIT = 224 };
-enum { PASS_END = 0, NO_CONSTANTS = 32, EMPTY = 64 };
+enum { PASS_END = 0, NO_CONSTANTS = 32 };
 #define OPEN_CORNERS 3u
 #define OPEN_RECORD_WORDS 14u
 #define DRAW_RECORD_WORDS 16u
@@ -377,16 +377,14 @@ static bool frame_state(const struct poulsback_frame_bo bo[SGX535_FRAME_MEMORIES
     static const uint32_t idle_program[2] = {0, 0xfa4c0700u}; /* a last phase that ends at once */
     static const uint32_t pass_end[4] = {0, PHASE_HIGH, 0, 0xf8308000u | USE_END};
     static const uint32_t nothing[4] = {0, PHASE_HIGH, 0, 0xf8000140u | USE_END};
-    /* writes nothing and frees the partition */
-    uint32_t empty[6] = {0, PHASE_HIGH, 0, 0, 0x80000000u | USE_FREE, 0xfb220040u | USE_END};
     /* the box of the render in 32 x 32 pixels, each less 1 */
     const uint32_t end[END_RECORD_WORDS] = {
         1u << SGX535_MTE_TERMINATE, ((width + 31u) / 32u - 1u) << 16 | ((height + 31u) / 32u - 1u)};
     uint32_t program[SGX535_FRAME_VERTEX_PDS_WORDS], small[OPEN_RECORD_WORDS];
     static const uint32_t vertex_at[] = {COPY, IDLE, OPEN_EMIT, DRAW_EMIT, END_EMIT},
-                          fragment_at[] = {PASS_END, NO_CONSTANTS, EMPTY};
-    uint32_t v[5], f[3];
-    if (!use_links(vertex, vertex_at, 5, 0, v) || !use_links(fragment, fragment_at, 3, 1, f))
+                          fragment_at[] = {PASS_END, NO_CONSTANTS};
+    uint32_t v[5], f[2];
+    if (!use_links(vertex, vertex_at, 5, 0, v) || !use_links(fragment, fragment_at, 2, 1, f))
         return false;
     const uint32_t idle = v[1], end_emit = v[4], no_constants = f[1];
     /* the opening's record is a task's of its own frame (open) */
@@ -395,7 +393,6 @@ static bool frame_state(const struct poulsback_frame_bo bo[SGX535_FRAME_MEMORIES
                                      .open_emit = v[2],
                                      .draw_emit = v[3],
                                      .pass_end = f[0],
-                                     .empty_tile = f[2],
                                      .clip = {(width + 31u) / 32u - 1u, (height + 15u) / 16u - 1u}};
     copy[0] = first_word(copy, vertex->gpu_va + COPY);
     poulsback_frame_put(vertex, COPY, copy, sizeof(copy));
@@ -405,8 +402,6 @@ static bool frame_state(const struct poulsback_frame_bo bo[SGX535_FRAME_MEMORIES
     put_emit(vertex, END_EMIT, END_RECORD_WORDS);
     poulsback_frame_put(fragment, PASS_END, pass_end, sizeof(pass_end));
     poulsback_frame_put(fragment, NO_CONSTANTS, nothing, sizeof(nothing));
-    sgx535_limm_compose_flags(0, 0, 0, 0, 0, 0, empty + 2);
-    poulsback_frame_put(fragment, EMPTY, empty, sizeof(empty));
     poulsback_frame_put(mesh, 0, &triangles, sizeof(triangles));
     /* a program without a task would stop the pixel tasks after a few tiles */
     s->no_constants = put_pixel_task(pds, NO_CONSTANTS_PDS, no_constants);
@@ -523,9 +518,14 @@ static bool frame_kind(const struct sgx535_frame_state *s,
  * the level's size. */
 #define STORE_TILED (1u << 23)
 #define TILE_PLACE 64u
-/* The event of a pass that ends, in the event program's input 1. A pass that needs its end, as that
- * of a program that discards, goes on only when a task has run for it: PASS_END. */
-#define PASS_END_EVENT 8u
+/* The program of an event has what has come about in its input 1, and the place in input 0: X in 8:0,
+ * in 16 pixels, and Y in 18:9, in 8. Each half of a tile, 16 x 16 pixels, has an end of its own. */
+#define EVENT_TILE (1u << 1)
+#define EVENT_LAST (1u << 2) /* with EVENT_TILE, in both halves of a frame's last tile */
+#define EVENT_PASS (1u << 3)
+#define EVENT_PLACE 0x7ffffu
+/* Of the store's second word, which has the place from bit 3 on and the last tile at 22. */
+#define STORE_TASK (1u << 23)
 static bool tile_end(const struct sgx535_frame_state *s, const struct poulsback_frame_desc *d,
                      const struct poulsback_frame_bo *pds, uint32_t event_at,
                      const struct poulsback_frame_bo *code)
@@ -554,55 +554,35 @@ static bool tile_end(const struct sgx535_frame_state *s, const struct poulsback_
     use[12] = 0x20008180u | (uint32_t)form[t->format] << 22 | USE_FREE;
     use[13] =
         0xfb210040u | (uint32_t)number[t->format] << 3 | USE_END | (t->twiddled ? STORE_TILED : 0u);
-    /* What the event starts, by its input 1. When a pass ends (bit 3), PASS_END. Bit 1, a tile ends:
-     * the store, with the tile's X at 11:3 and Y at 21:12 (input 0, 18:0), the last tile (bit 2) at
-     * 22 and bit 23; for a tile that is marked empty (bit 8), and for the last tile without an end,
-     * the program that stores nothing. */
-    const uint32_t temps = sgx545_pds_task_temps(TILE_TEMPS);
-    const uint32_t program[42] = {
-        /* ds0[0], ds0[1], ds1[0], ds1[1], then ds0[2] and so on */
-        link | temps,
-        0,
-        2,
-        0x7ffff,
-        0x00800000,
-        0,
-        4,
-        0,
-        s->pass_end,
-        0,
-        PASS_END_EVENT,
-        4,
-        s->empty_tile | temps,
-        0,
-        0x100,
-        0x00c00000,
-        0xcf821030, /* and ds0[48], ir1, ds1[4] */
-        0x87600000, /* tstz p0, ds0[48] */
-        0x90000005, /* p0 bra to the tile's part */
-        0x070802a5, /* movs doutu, ds0[4], ds0[5], ds0[5], ds0[5] */
-        0xaf000000, /* halt */
-        0xcf820030, /* and ds0[48], ir1, ds1[0] */
-        0x87600000, /* tstz p0, ds0[48] */
-        0x90000015, /* p0 bra to the last part */
-        0xcf821830, /* and ds0[48], ir1, ds1[6] */
-        0x87600000, /* tstz p0, ds0[48] */
-        0x9000000d, /* p0 bra behind the halt */
-        0x070c66a5, /* movs doutu, ds0[6], ds1[7], ds0[7], ds0[7] */
-        0xaf000000, /* halt */
-        0xcf800430, /* and ds0[48], ir0, ds1[1] */
-        0xf7300370, /* shl ds1[48], ds0[48], #3 */
-        0xcf820831, /* and ds0[49], ir1, ds1[2] */
-        0xf7311431, /* shl ds0[49], ds0[49], #20 */
-        0xc762c070, /* or ds1[48], ds0[49], ds1[48] */
-        0xc704c070, /* or ds1[48], ds0[2], ds1[48] */
-        0x070304a5, /* movs doutu, ds0[0], ds1[48], ds0[1], ds0[1] */
-        0xaf000000, /* halt */
-        0xcf821430, /* the last part: and ds0[48], ir1, ds1[5] */
-        0x87600000, /* tstz p0, ds0[48] */
-        0x90000019, /* p0 bra halt */
-        0x070c66a5, /* movs doutu, ds0[6], ds1[7], ds0[7], ds0[7] */
-        0xaf000000, /* halt */
+    /* A pass that needs its end, as that of a program that discards, goes on only when a task has run
+     * for it: PASS_END. It is asked first, as a frame of many such passes has more of their ends than
+     * of tiles'. The end of a tile starts the store. The recorded events were for one of the two;
+     * one with neither starts nothing. */
+    const uint32_t program[32] = {
+        link | sgx545_pds_task_temps(TILE_TEMPS), /* ds0[0], and ds0[1] is 0 */
+        [2] = EVENT_PASS,                         /* ds1[0] */
+        [3] = EVENT_TILE,                         /* ds1[1] */
+        [4] = s->pass_end,                        /* ds0[2], and ds0[3] is 0 */
+        [6] = EVENT_PLACE,                        /* ds1[2] */
+        [7] = EVENT_LAST,                         /* ds1[3] */
+        [10] = STORE_TASK,                        /* ds1[4] */
+        [16] =                                    /* the code, behind as much data as 0xa60 says */
+        0xcf820030,                               /* and ds0[48], ir1, ds1[0] */
+        0x87600000,                               /* tstz p0, ds0[48] */
+        0x90000005,                               /* p0 bra 5 */
+        0x070402a5,                               /* movs doutu, ds0[2], ds0[3], ds0[3], ds0[3] */
+        0xaf000000,                               /* halt */
+        0xcf820430,                               /* 5: and ds0[48], ir1, ds1[1] */
+        0x87600000,                               /* tstz p0, ds0[48] */
+        0x9000000f,                               /* p0 bra 15 */
+        0xcf800830,                               /* and ds0[48], ir0, ds1[2] */
+        0xcf820c31,                               /* and ds0[49], ir1, ds1[3] */
+        0xf7300330,                               /* shl ds0[48], ds0[48], #3 */
+        0xf7311470,                               /* shl ds1[48], ds0[49], #20 */
+        0xc760c030,                               /* or ds0[48], ds0[48], ds1[48] */
+        0xc7601070,                               /* or ds1[48], ds0[48], ds1[4] */
+        0x070304a5,                               /* movs doutu, ds0[0], ds1[48], ds0[1], ds0[1] */
+        0xaf000000,                               /* 15: halt */
     };
     _Static_assert(sizeof(use) <= TILE_PLACE && sizeof(program) <= SGX_FRAME_EVENT_BYTES,
                    "the event's places");
