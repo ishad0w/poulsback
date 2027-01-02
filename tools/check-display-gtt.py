@@ -1177,6 +1177,10 @@ def run(output, series, i386=False, flavors=FLAVORS):
                 function(gma_display_source, "gma_encoder_destroy"),
                 item(gma_display_source, "const struct drm_encoder_funcs ", "gma_encoder_funcs"),
                 function(lvds_init_source, "psb_intel_lvds_connector_setup"),
+                re.search(r"(?m)^#define PSB_LVDS_LIGHT_ON_DELAY\b[^\n]*", LVDS_SOURCE.read_text())[
+                    0
+                ],
+                function(LVDS_SOURCE.read_text(), "psb_intel_lvds_light_on_delay"),
                 function(lvds_init_source, "psb_intel_lvds_init"),
                 function(lvds_init_source, "psb_intel_lvds_destroy"),
                 function(oaktrail_lvds_source, "oaktrail_lvds_init"),

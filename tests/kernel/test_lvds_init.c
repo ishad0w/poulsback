@@ -5,6 +5,8 @@
  * backlight bus and leaves no pointer to it, so the unload's delete of
  * dev_priv->lvds_i2c_bus deletes nothing twice; with a mode the bus stays
  * published for the unload. The mode the firmware left on a lit panel is read back on Poulsbo alone.
+ * With a panel, a backlight-on delay that the firmware left at zero becomes 250 ms,
+ * written under the sequencer's key, with PP_CONTROL put back; a delay it set stays.
  * And oaktrail_lvds_init with psb_intel_lvds_destroy (the connector's destroy,
  * Oak Trail adapter 1): the adapter i2c_get_adapter finds by
  * number is another owner's (or this module's GMBUS pin), so its reference is
@@ -33,6 +35,11 @@ typedef unsigned int u32;
 #define LVDS 0x61180
 #define LVDS_PIPEB_SELECT (1U << 30)
 #define LVDS_PORT_EN (1U << 31)
+#define PP_CONTROL 0x61204
+#define PANEL_UNLOCK_REGS (0xabcdU << 16)
+#define PANEL_UNLOCK_MASK (0xffffU << 16)
+#define LVDSPP_ON 0x61208
+#define PANEL_LIGHT_ON_DELAY_MASK 0x1fff
 #define DRM_MODE_CONNECTOR_LVDS 7
 #define DRM_MODE_ENCODER_LVDS 3
 #define DRM_MODE_SCALE_FULLSCREEN 1
@@ -389,10 +396,33 @@ static void drm_mode_destroy(struct drm_device *dev, struct drm_display_mode *m)
 }
 /* The firmware left the panel lit, with a mode that the chip can take or not. */
 static bool lvds_on, mode_fits = true;
-static u32 REG_READ(u32 reg)
+/* The panel power sequencer's control word and its power-on delays. */
+static u32 pp_control, pp_on;
+static int pp_writes;
+#define REG_READ(reg) reg_read(dev, reg)
+#define REG_WRITE(reg, value) reg_write(dev, reg, value)
+static u32 reg_read(struct drm_device *dev, u32 reg)
 {
-    (void)reg;
+    (void)dev;
+    if (reg == PP_CONTROL)
+        return pp_control;
+    if (reg == LVDSPP_ON)
+        return pp_on;
+    assert(reg == LVDS);
     return lvds_on ? LVDS_PORT_EN : 0;
+}
+/* The sequencer drops a write to its delays without the key. */
+static void reg_write(struct drm_device *dev, u32 reg, u32 value)
+{
+    (void)dev;
+    pp_writes++;
+    if (reg == PP_CONTROL)
+        pp_control = value;
+    else {
+        assert(reg == LVDSPP_ON);
+        if ((pp_control & PANEL_UNLOCK_MASK) == PANEL_UNLOCK_REGS)
+            pp_on = value;
+    }
 }
 static struct drm_crtc *psb_intel_get_crtc_from_pipe(struct drm_device *dev, int pipe)
 {
@@ -518,7 +548,13 @@ int main(void)
         mode_dev->panel_fixed_mode = NULL;
         psb.lfp_lvds_vbt_mode =
             from == VBT_MODE ? kzalloc(sizeof(struct drm_display_mode), GFP_KERNEL) : NULL;
+        pp_control = 1;
+        pp_on = 0x00320000;
+        pp_writes = 0;
         psb_intel_lvds_init(&dev, mode_dev);
+        /* 250 ms, the panel's own power-up delay and the lock kept; none without a panel. */
+        assert(pp_control == 1 && pp_on == (with_mode ? 0x003209c4 : 0x00320000));
+        assert(with_mode || !pp_writes);
         assert(chan_count == 2 && !dev.mode_config.mutex.locked);
         if (with_mode) {
             /* The DDC bus and the backlight bus stay; the unload deletes it. */
@@ -533,6 +569,11 @@ int main(void)
         assert(live_chans == with_mode);
         teardown(&dev, with_mode);
     }
+    /* A delay that the firmware set, however short, is its own. */
+    pp_on = 1;
+    pp_writes = 0;
+    psb_intel_lvds_light_on_delay(&dev);
+    assert(pp_on == 1 && !pp_writes);
     psb.lfp_lvds_vbt_mode = NULL;
     /* Oak Trail: adapter 1 present or not, the EDID on it, on the GPIO bus
      * (created or refused) or nowhere, a configuration mode or none. */

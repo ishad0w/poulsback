@@ -46,6 +46,23 @@ int psb_intel_lvds_wait_power(struct drm_device *dev, bool on)
 	return ret;
 }
 
+#define PSB_LVDS_LIGHT_ON_DELAY 2500 /* 250 ms, in units of 100 us */
+
+/* With a backlight-on delay of zero the sequencer lights the panel with its
+ * power, and a panel that starts white flashes at every power on. A delay that
+ * the firmware set stays. The delays take a write only under PP_CONTROL's key. */
+void psb_intel_lvds_light_on_delay(struct drm_device *dev)
+{
+	u32 control = REG_READ(PP_CONTROL);
+	u32 delays = REG_READ(LVDSPP_ON);
+
+	if (delays & PANEL_LIGHT_ON_DELAY_MASK)
+		return;
+	REG_WRITE(PP_CONTROL, (control & ~PANEL_UNLOCK_MASK) | PANEL_UNLOCK_REGS);
+	REG_WRITE(LVDSPP_ON, delays | PSB_LVDS_LIGHT_ON_DELAY);
+	REG_WRITE(PP_CONTROL, control);
+}
+
 /* Whether the panel's DPMS is on: the CRTC routed to it lit it. The caller
  * holds the modeset locks, under which blocking commits write the routing and
  * panel_dpms. */

@@ -21,6 +21,8 @@ struct drm_property;
 /* Polls until the panel's power sequencer reports ON: -ETIMEDOUT after 5000 polls,
  * -EIO for a status that reads as all ones. */
 int psb_intel_lvds_wait_power(struct drm_device *dev, bool on);
+/* Gives a panel whose firmware set no backlight-on delay one of 250 ms. */
+void psb_intel_lvds_light_on_delay(struct drm_device *dev);
 bool psb_intel_lvds_dpms_on(struct drm_device *dev);
 /* Full aspect: ADJUSTED, the panel's timings, shrinks to MODE's picture. */
 void psb_intel_lvds_keep_aspect(const struct drm_display_mode *mode,
