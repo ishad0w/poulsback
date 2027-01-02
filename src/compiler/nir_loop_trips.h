@@ -6,7 +6,7 @@
 
 #include "nir.h"
 #include <math.h>
-#include "sgx535_loop_budget.h"
+#include "sgx_loop_budget.h"
 
 /* Both adapters export the loops left after unrolling from the NIR they emit
  * (docs/internals/compiler/index.md#known-bounds says which loops are known). DWORD maps a uniform

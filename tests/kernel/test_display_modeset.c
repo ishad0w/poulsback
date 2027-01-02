@@ -61,7 +61,7 @@ typedef unsigned long long u64; /* int-ll64.h, as the kernel on both arches */
 typedef int32_t s32;
 typedef long long s64;
 typedef s64 ktime_t;    /* ktime.h */
-typedef u32 sgx535_u32; /* sgx535_types.h */
+typedef u32 sgx535_u32; /* poulsback_types.h */
 typedef u64 sgx535_u64;
 typedef unsigned long long __u64;
 typedef u32 __u32;
@@ -90,7 +90,7 @@ typedef uint64_t resource_size_t;
 #include "oaktrail_crtc-c-defines.current.inc"
 #include "gma_display-c-defines.current.inc"
 #include "psb_drv-h-defines.current.inc"
-#include "sgx535_debug-h-defines.current.inc"
+#include "poulsback_debug-h-defines.current.inc"
 #include "poulsback_display_psb_source-c-defines.current.inc"
 /* Our own files, whole. */
 #include "poulsback_errsite-h.current.inc"
@@ -570,7 +570,7 @@ struct work_struct {
     void (*func)(struct work_struct *);
 };
 
-#include "sgx535_source_epoch-h.current.inc"
+#include "poulsback_source_epoch-h.current.inc"
 #include "poulsback_display-h.current.inc"
 #include "poulsback_display_psb_source-h.current.inc"
 

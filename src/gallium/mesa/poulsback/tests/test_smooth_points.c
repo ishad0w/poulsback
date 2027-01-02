@@ -17,7 +17,7 @@
 #include "poulsback_metrics.h"
 #include "poulsback_nir.h"
 #include "poulsback_public.h"
-#include "sgx535_fs_nir.h"
+#include "sgx_fs_nir.h"
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
 #include <stdio.h>

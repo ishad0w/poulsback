@@ -41,7 +41,7 @@ tools tools/render-logo.py unused-tools nothing runs it, or it serves only unuse
 # warning: warnings per file and flag
 
 # clones: cloned regions per file
-clones kernel/debug/sgx535_trace.h=1 SAME-TEXT the trace event's field list, against the SDVO connector's property list
+clones kernel/debug/poulsback_trace.h=1 SAME-TEXT the trace event's field list, against the SDVO connector's property list
 clones kernel/display/poulsback_atomic.c=1 SAME-TEXT a plane state's fields copied one by one, which the DDX's mode only resembles
 clones kernel/engine/poulsback_mk_ring.h=1 SAME-TEXT the microkernel's scratch page words, against register save structures
 clones kernel/gma500/gma_display.c=11 SAME-TEXT other registers in save and restore, other divisor limits; CRTC calls against encoder and Oak Trail ones
@@ -71,7 +71,7 @@ clones src/gallium/mesa/poulsback/poulsback_engine.h=1 packet-emitter-clones clo
 clones src/gallium/mesa/poulsback/poulsback_image.c=2 packet-emitter-clones cloned with itself
 clones src/gallium/mesa/poulsback/poulsback_image.h=1 packet-emitter-clones cloned with src/gallium/mesa/poulsback/poulsback_engine.h
 clones src/gallium/mesa/poulsback/poulsback_resource.c=3 packet-emitter-clones cloned with itself, src/xorg/poulsback_exa.c
-clones src/raster/sgx535_texture_layout.c=2 packet-emitter-clones cloned with itself
+clones src/raster/sgx_texture_layout.c=2 packet-emitter-clones cloned with itself
 clones src/va/poulsback_va.h=1 SAME-TEXT video counters, against register save structures
 clones src/xorg/poulsback_display.c=2 ddx-clones cloned with itself
 clones src/xorg/poulsback_exa.c=1 ddx-clones cloned with src/gallium/mesa/poulsback/poulsback_resource.c

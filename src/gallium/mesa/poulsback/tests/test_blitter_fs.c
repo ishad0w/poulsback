@@ -27,7 +27,7 @@
 #define flush sgx_sim_flush
 #define read sgx_sim_read
 #define write sgx_sim_write
-#include "sgx535_use_sim.c"
+#include "sgx_use_sim.c"
 #undef read
 #undef write
 #undef flush
@@ -36,9 +36,9 @@
 #include "pipe/p_screen.h"
 #include "pipe/p_state.h"
 #include "nir_arrays.h"
-#include "sgx535_fs_nir.h"
-#include "sgx535_pixel_pds.h"
-#include "sgx535_texture_words.h"
+#include "sgx_fs_nir.h"
+#include "sgx_pixel_pds.h"
+#include "sgx_texture_state.h"
 #include "tgsi/tgsi_parse.h"
 #include "util/u_simple_shaders.h"
 #include <math.h>
@@ -2797,7 +2797,7 @@ static void uniform_fold_world(void)
            generic, got.frame.instruction_count, got.frame.temps);
     /* the same under GL's fog (a density the key does not vouch for as +0.0): the shader's own
      * mix() with gl_Fog.color is the epilogue's byte fog over that chain, word for word the
-     * unguarded fogged program; color_word_fog (test_sgx535_fs.c) pins its values */
+     * unguarded fogged program; color_word_fog (test_sgx_fs.c) pins its values */
     value[QW_DENSITY] = 0;
     qw_fold(world, fold, folds, value, &ir, &s, &got);
     CHECK(ir_ops(&ir, SGX535_FS_EXP2) == 1);

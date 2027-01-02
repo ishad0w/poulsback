@@ -238,12 +238,12 @@ Two KMS limits follow:
 | `docs/`, `docs/re/` | Component documentation, evidence methods and provenance |
 | `assets/`, `LICENSES/`, `.github/` | Logo, licence texts, CI workflows |
 
-The kernel module also compiles some `src/` files. `sgx535_engine121` and
-`sgx535_use_code_bank` are shared with the Mesa driver, `msvdx_proto` with the VA driver. The
-sources `sgx535_2d_encoder.c`, `sgx535_spm.c`, `sgx545_engine.c`, `sgx545_spm.c`,
+The kernel module also compiles some `src/` files. `sgx_engine` and
+`sgx_use_code_bank` are shared with the Mesa driver, `msvdx_proto` with the VA driver. The
+sources `sgx535_2d_encoder.c`, `sgx_spm.c`, `sgx545_engine.c`, `sgx545_spm.c`,
 `msvdx_s3.c` and
 `msvdx_validate.c` are kernel-only in the product, compiled in userspace only by their host tests,
-but some headers are shared: Mesa includes `sgx535_zls.h` (and through it `sgx535_spm.h`), and the
+but some headers are shared: Mesa includes `sgx535_zls.h` (and through it `sgx_spm.h`), and the
 VA driver includes `msvdx_cmd.h` and `msvdx_validate.h`.
 `project_sources` in [build-kernel.py](../../tools/build-kernel.py) owns the list. Source
 basenames must be unique across the module's inputs: the staging directory is flat.

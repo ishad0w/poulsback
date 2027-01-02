@@ -10,9 +10,9 @@
 #include "compiler/shader_enums.h"
 #include "nir.h"
 #include "pipe/p_state.h"
-#include "sgx535_fs_nir.h"
-#include "sgx535_texture_layout.h"
-#include "sgx535_texture_words.h"
+#include "sgx_fs_nir.h"
+#include "sgx_texture_layout.h"
+#include "sgx_texture_state.h"
 #include "sgx_frame_core.h"
 #include "util/u_math.h"
 #include <errno.h>

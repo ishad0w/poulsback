@@ -12,7 +12,7 @@
  *
  * usage: poulsback-fragment-bodies */
 #include "poulsback_frame.h"
-#include "sgx535_fs.h"
+#include "sgx_fs.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

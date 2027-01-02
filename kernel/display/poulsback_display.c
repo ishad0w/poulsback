@@ -11,7 +11,7 @@
 #include "poulsback_bo.h"
 #include "poulsback_display.h"
 #include "poulsback_vm_layout.h"
-#include "sgx535_source_epoch.h"
+#include "poulsback_source_epoch.h"
 
 int poulsback_display_window_init(struct poulsback_display_window *w, struct drm_device *dev,
 				  u64 epoch)

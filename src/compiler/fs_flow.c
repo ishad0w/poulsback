@@ -6,7 +6,7 @@
  * has no quad effects and no sync. A TEST and what
  * it predicates stay together, so p0 does not live across a branch or a loop's end; a discard's
  * verdict in p1 does, for each pixel its own. */
-#include "sgx535_fs.h"
+#include "sgx_fs.h"
 #include <stdbool.h>
 
 /* A 2D read at an explicit LOD, or at level 0 for the units in LEVEL0, takes no other pixel's

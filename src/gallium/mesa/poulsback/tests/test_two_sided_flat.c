@@ -20,8 +20,8 @@
  * usage: poulsback-two-sided-flat */
 #include "poulsback_context.c"
 #include "nir_builder.h"
-#include "sgx535_fs_nir.h"
-#include "sgx535_vertex_nir.h"
+#include "sgx_fs_nir.h"
+#include "sgx_vertex_nir.h"
 #include <math.h>
 
 static unsigned checks;

@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-/* The SGX545's vertex PDS and constants programs (src/compiler/sgx535_vertex_pds.c) against worked
+/* The SGX545's vertex PDS and constants programs (src/compiler/sgx_vertex_pds.c) against worked
  * examples. CPU only. */
-#include "sgx535_vertex_pds.h"
+#include "sgx_vertex_pds.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

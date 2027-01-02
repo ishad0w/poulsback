@@ -31,9 +31,9 @@
 #include "util/u_upload_mgr.h"
 #include "util/os_time.h"
 #include "poulsback_refuse.h"
-#include "sgx535_draw_mask.h"
+#include "sgx_draw_mask.h"
 #include "sgx_frame_core.h"
-#include "sgx535_loop_budget.h"
+#include "sgx_loop_budget.h"
 #include <errno.h>
 #include <limits.h>
 
@@ -262,7 +262,7 @@ struct poulsback_rect_object {
     struct sgx535_rect rect;
     float z;
     uint32_t colour[4], isp[3], isp_groups;
-    /* a draw-mask object (sgx535_draw_mask.h) or a polygon offset's: it sets the ISP's per-pixel
+    /* a draw-mask object (sgx_draw_mask.h) or a polygon offset's: it sets the ISP's per-pixel
      * mask or its offset alone and adds nothing to the frame's use */
     bool mask, offset;
 };

@@ -4,7 +4,7 @@
 /* The two fixed fragment programs of a scene (solid constant, colour) as literal words, recorded
  * from this driver's own earlier builder, a fragment compiler; the solid program's from its
  * two-pack form (no clamp). An encoder that refuses an instruction leaves no program. */
-#include "sgx535_use_encode.h"
+#include "sgx_use_encode.h"
 #include "sgx535_window_programs.h"
 #include <assert.h>
 #include <stdint.h>

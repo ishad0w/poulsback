@@ -3,8 +3,8 @@
 
 #include "poulsback_video_draw.h"
 
-#include "sgx535_engine121.h"
-#include "sgx535_isp_words.h"
+#include "sgx_engine.h"
+#include "sgx_isp_words.h"
 #include "sgx_frame_core.h"
 #include <errno.h>
 #include <string.h>

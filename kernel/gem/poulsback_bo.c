@@ -6,7 +6,7 @@
 #include "poulsback_bo_uapi.h"
 #include "poulsback_compat.h"
 #include "poulsback_errsite.h"
-#include "sgx535_debug.h"
+#include "poulsback_debug.h"
 #include "poulsback_file.h"
 #include "poulsback_gpu.h"
 #include "poulsback_code_check.h"

@@ -6,7 +6,7 @@
 #ifndef POULSBACK_VM_LAYOUT_H
 #define POULSBACK_VM_LAYOUT_H
 
-#include "sgx535_types.h"
+#include "poulsback_types.h"
 
 /* Same values as the POULSBACK_BO_CLASS_* UAPI constants; poulsback_bo.c compares them, and the
  * two size limits below, when it is built. */

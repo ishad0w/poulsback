@@ -24,7 +24,7 @@
 #include "poulsback_sgx_regs.h"
 #include "poulsback_vm_layout.h"
 #include "psb_drv.h"
-#include "sgx535_engine_irq.h"
+#include "poulsback_engine_irq.h"
 
 static void __iomem *sgx_regs(struct drm_device *dev)
 {

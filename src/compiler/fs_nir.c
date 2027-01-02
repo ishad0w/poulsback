@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-#include "sgx535_fs_nir.h"
+#include "sgx_fs_nir.h"
 #include "nir.h"
 #include "nir_builder.h"
 #include "nir_arrays.h"
@@ -10,7 +10,7 @@
 #include "nir_loop_exits.h"
 #include "nir_loop_trips.h"
 #include "nir_taint.h"
-#include "sgx535_spill.h"
+#include "sgx_spill.h"
 #include "nir_uniform_selects.h"
 #include "nir_constant_expressions.h"
 #include "nir_deref.h"

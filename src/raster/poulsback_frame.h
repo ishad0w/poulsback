@@ -19,9 +19,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "poulsback_exec_uapi.h"
-#include "sgx535_draw_mask.h"
-#include "sgx535_pixel_pds.h"
-#include "sgx535_use_encode.h"
+#include "sgx_draw_mask.h"
+#include "sgx_pixel_pds.h"
+#include "sgx_use_encode.h"
 #include "sgx_texture_words.h"
 
 /* Bounds the draw table only: the TA window below POULSBACK_FRAME_GPU_PDS is full before it is. A

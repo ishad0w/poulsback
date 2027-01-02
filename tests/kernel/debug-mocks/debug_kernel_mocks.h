@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-/* CPU stand-ins for the kernel interfaces kernel/debug/sgx535_debug.c uses;
+/* CPU stand-ins for the kernel interfaces kernel/debug/poulsback_debug.c uses;
  * linux/ and trace/ here map its includes to this file. */
 #ifndef DEBUG_KERNEL_MOCKS_H
 #define DEBUG_KERNEL_MOCKS_H

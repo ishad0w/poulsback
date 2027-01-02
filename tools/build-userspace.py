@@ -21,25 +21,27 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+# The folders below src/ that an #include finds a header in.
+SRC_INCLUDES = ("compiler", "raster", "raster/sgx535", "raster/sgx545", "video")
 # What the frame writer (raster/poulsback_frame.c) calls.
 FRAME_SOURCES = [
-    "raster/sgx535_engine121.c",
-    "raster/sgx535_frame_emit.c",
-    "raster/sgx535_isp_words.c",
-    "raster/sgx535_mte_state.c",
-    "raster/sgx535_pixel_event.c",
-    "raster/sgx535_pixel_pds.c",
-    "raster/sgx535_texture_layout.c",
-    "raster/sgx535_texture_words.c",
-    "raster/sgx545_texture_words.c",
-    "raster/sgx535_window_programs.c",
-    "raster/sgx545_frame_emit.c",
-    "raster/sgx545_pixel_pds.c",
+    "raster/sgx_engine.c",
+    "raster/sgx535/sgx535_frame_emit.c",
+    "raster/sgx_isp_words.c",
+    "raster/sgx_mte_state.c",
+    "raster/sgx535/sgx535_pixel_event.c",
+    "raster/sgx535/sgx535_pixel_pds.c",
+    "raster/sgx_texture_layout.c",
+    "raster/sgx_texture_state.c",
+    "raster/sgx545/sgx545_texture_words.c",
+    "raster/sgx535/sgx535_window_programs.c",
+    "raster/sgx545/sgx545_frame_emit.c",
+    "raster/sgx545/sgx545_pixel_pds.c",
     "compiler/sgx535_pds_use_link.c",
-    "compiler/sgx535_use_code_bank.c",
-    "compiler/sgx535_vertex_dma.c",
-    "compiler/sgx535_vertex_pds.c",
-    "compiler/sgx535_vertex_use.c",
+    "compiler/sgx_use_code_bank.c",
+    "compiler/sgx_vertex_dma.c",
+    "compiler/sgx_vertex_pds.c",
+    "compiler/sgx_vertex_use.c",
     "compiler/use_encode.c",
 ]
 # The writer itself on top.
@@ -92,16 +94,16 @@ COMPONENTS = {
             "kernel/engine/poulsback_regtable.c",
             "kernel/memory/poulsback_code_check.c",
             "kernel/memory/poulsback_vm_layout.c",
-            "raster/sgx535_engine121.c",
-            "raster/sgx545_engine.c",
-            "raster/sgx535_spm.c",
-            "raster/sgx545_spm.c",
+            "raster/sgx_engine.c",
+            "raster/sgx545/sgx545_engine.c",
+            "raster/sgx_spm.c",
+            "raster/sgx545/sgx545_spm.c",
         ],
         "kernel/test_poulsback_scene.c",
     ),
     "uapi": ([], "kernel/test_uapi.c"),
     "debug": ([], "kernel/test_debug.c"),
-    "epoch": ([], "kernel/test_sgx535_epoch.c"),
+    "epoch": ([], "kernel/test_poulsback_epoch.c"),
     "file": ([], "kernel/test_poulsback_file.c"),
     "gem-hold": ([], "kernel/test_poulsback_gem_hold.c"),
     "framebuffer": (["kernel/memory/poulsback_vm_layout.c"], "kernel/test_poulsback_framebuffer.c"),
@@ -125,10 +127,10 @@ COMPONENTS = {
             "kernel/engine/poulsback_regtable.c",
             "kernel/memory/poulsback_code_check.c",
             "kernel/memory/poulsback_vm_layout.c",
-            "raster/sgx535_engine121.c",
-            "raster/sgx545_engine.c",
-            "raster/sgx535_spm.c",
-            "raster/sgx545_spm.c",
+            "raster/sgx_engine.c",
+            "raster/sgx545/sgx545_engine.c",
+            "raster/sgx_spm.c",
+            "raster/sgx545/sgx545_spm.c",
         ],
         "kernel/test_poulsback_sgx.c",
     ),
@@ -158,11 +160,11 @@ COMPONENTS = {
             "kernel/engine/poulsback_regtable.c",
             "kernel/memory/poulsback_code_check.c",
             "kernel/memory/poulsback_vm_layout.c",
-            "raster/sgx535_2d_encoder.c",
-            "raster/sgx535_engine121.c",
-            "raster/sgx545_engine.c",
-            "raster/sgx535_spm.c",
-            "raster/sgx545_spm.c",
+            "raster/sgx535/sgx535_2d_encoder.c",
+            "raster/sgx_engine.c",
+            "raster/sgx545/sgx545_engine.c",
+            "raster/sgx_spm.c",
+            "raster/sgx545/sgx545_spm.c",
         ],
         "kernel/test_poulsback_submit.c",
     ),
@@ -182,12 +184,12 @@ COMPONENTS = {
             "kernel/engine/poulsback_regtable.c",
             "kernel/memory/poulsback_code_check.c",
             "kernel/memory/poulsback_vm_layout.c",
-            "raster/sgx535_engine121.c",
-            "raster/sgx545_engine.c",
-            "raster/sgx535_spm.c",
-            "raster/sgx545_spm.c",
-            "raster/sgx535_2d_encoder.c",
-            "compiler/sgx535_use_code_bank.c",
+            "raster/sgx_engine.c",
+            "raster/sgx545/sgx545_engine.c",
+            "raster/sgx_spm.c",
+            "raster/sgx545/sgx545_spm.c",
+            "raster/sgx535/sgx535_2d_encoder.c",
+            "compiler/sgx_use_code_bank.c",
         ],
         "kernel/test_poulsback_engine.c",
     ),
@@ -195,44 +197,44 @@ COMPONENTS = {
         [
             "kernel/engine/poulsback_twod.c",
             "kernel/memory/poulsback_vm_layout.c",
-            "raster/sgx535_2d_encoder.c",
+            "raster/sgx535/sgx535_2d_encoder.c",
         ],
         "kernel/test_poulsback_twod.c",
     ),
-    "native-raster": (["raster/sgx535_2d_encoder.c"], "test_sgx535_2d_raster.c"),
+    "native-raster": (["raster/sgx535/sgx535_2d_encoder.c"], "test_sgx535_2d_raster.c"),
     "native-raster-layouts": (
-        ["raster/sgx535_2d_encoder.c"],
+        ["raster/sgx535/sgx535_2d_encoder.c"],
         "test_sgx535_2d_raster_layouts.c",
     ),
     "native-2d-encoder": (
-        ["raster/sgx535_2d_encoder.c"],
+        ["raster/sgx535/sgx535_2d_encoder.c"],
         "test_2d_encoder_vectors.c",
     ),
-    "engine121": (["raster/sgx535_engine121.c"], "test_sgx535_engine121.c"),
+    "engine121": (["raster/sgx_engine.c"], "test_sgx_engine.c"),
     "sgx545-engine": (
-        ["raster/sgx535_engine121.c", "raster/sgx545_engine.c"],
+        ["raster/sgx_engine.c", "raster/sgx545/sgx545_engine.c"],
         "test_sgx545_engine.c",
     ),
     "window-programs": (
-        ["raster/sgx535_window_programs.c", "compiler/use_encode.c"],
+        ["raster/sgx535/sgx535_window_programs.c", "compiler/use_encode.c"],
         "test_sgx535_window_programs.c",
     ),
-    "draw-mask": (["raster/sgx535_draw_mask.c"], "test_sgx535_draw_mask.c"),
+    "draw-mask": (["raster/sgx_draw_mask.c"], "test_sgx_draw_mask.c"),
     "use-code-bank": (
-        ["compiler/sgx535_use_code_bank.c"],
-        "test_sgx535_use_code_bank.c",
+        ["compiler/sgx_use_code_bank.c"],
+        "test_sgx_use_code_bank.c",
     ),
     "pds-use-link": (
-        ["compiler/sgx535_use_code_bank.c", "compiler/sgx535_pds_use_link.c"],
+        ["compiler/sgx_use_code_bank.c", "compiler/sgx535_pds_use_link.c"],
         "test_sgx535_pds_use_link.c",
     ),
-    "vertex-dma": (["compiler/sgx535_vertex_dma.c"], "test_sgx535_vertex_dma.c"),
+    "vertex-dma": (["compiler/sgx_vertex_dma.c"], "test_sgx_vertex_dma.c"),
     "vertex-pds": (
-        ["compiler/sgx535_vertex_pds.c", "compiler/sgx535_vertex_dma.c"],
-        "test_sgx535_vertex_pds.c",
+        ["compiler/sgx_vertex_pds.c", "compiler/sgx_vertex_dma.c"],
+        "test_sgx_vertex_pds.c",
     ),
     "sgx545-vertex-pds": (
-        ["compiler/sgx535_vertex_pds.c", "compiler/sgx535_vertex_dma.c"],
+        ["compiler/sgx_vertex_pds.c", "compiler/sgx_vertex_dma.c"],
         "test_sgx545_vertex_pds.c",
     ),
     "vertex": (
@@ -240,13 +242,13 @@ COMPONENTS = {
             "compiler/vertex.c",
             "compiler/vertex_texture.c",
             "compiler/use_encode.c",
-            "compiler/sgx535_vertex_dma.c",
-            "compiler/sgx535_vertex_pds.c",
-            "compiler/sgx535_vertex_use.c",
+            "compiler/sgx_vertex_dma.c",
+            "compiler/sgx_vertex_pds.c",
+            "compiler/sgx_vertex_use.c",
         ],
-        "test_sgx535_vertex.c",
+        "test_sgx_vertex.c",
     ),
-    "pixel-event": (["raster/sgx535_pixel_event.c"], "test_sgx535_pixel_event.c"),
+    "pixel-event": (["raster/sgx535/sgx535_pixel_event.c"], "test_sgx535_pixel_event.c"),
     # The test includes poulsback_frame.c (Mesa-only otherwise); the other sources define its externals.
     "frame-pbe": (FRAME_SOURCES, "test_poulsback_frame_pbe.c"),
     "frame-golden": (FRAME_WRITER, "test_poulsback_frame_golden.c"),
@@ -259,24 +261,24 @@ COMPONENTS = {
         ],
         "test_sgx545_frame.c",
     ),
-    "pixel-pds": (["raster/sgx535_pixel_pds.c"], "test_sgx535_pixel_pds.c"),
-    "sgx545-pixel-pds": (["raster/sgx545_pixel_pds.c"], "test_sgx545_pixel_pds.c"),
+    "pixel-pds": (["raster/sgx535/sgx535_pixel_pds.c"], "test_sgx535_pixel_pds.c"),
+    "sgx545-pixel-pds": (["raster/sgx545/sgx545_pixel_pds.c"], "test_sgx545_pixel_pds.c"),
     "mte-state": (
         [
-            "raster/sgx535_mte_state.c",
-            "compiler/sgx535_vertex_dma.c",
-            "compiler/sgx535_vertex_pds.c",
-            "compiler/sgx535_vertex_use.c",
+            "raster/sgx_mte_state.c",
+            "compiler/sgx_vertex_dma.c",
+            "compiler/sgx_vertex_pds.c",
+            "compiler/sgx_vertex_use.c",
             "compiler/use_encode.c",
         ],
-        "test_sgx535_mte_state.c",
+        "test_sgx_mte_state.c",
     ),
     "vertex-use": (
         [
-            "compiler/sgx535_vertex_use.c",
+            "compiler/sgx_vertex_use.c",
             "compiler/use_encode.c",
         ],
-        "test_sgx535_vertex_use.c",
+        "test_sgx_vertex_use.c",
     ),
     "msvdx-s3": (["video/msvdx_s3.c"], "test_msvdx_s3.c"),
     "msvdx-proto": (["video/msvdx_proto.c"], "test_msvdx_proto.c"),
@@ -298,29 +300,29 @@ COMPONENTS = {
     # The test includes tests/device/video-decode.c.
     "video-decode": (VA_SOURCES, "test_video_decode.c"),
     "va-draw": (["va/va_bob.c"], "test_poulsback_va_draw.c"),
-    "texture-layout": (["raster/sgx535_texture_layout.c"], "test_sgx535_texture_layout.c"),
-    "isp-words": (["raster/sgx535_isp_words.c"], "test_sgx535_isp_words.c"),
-    "use-encode": (["compiler/use_encode.c"], "test_sgx535_use_encode.c"),
+    "texture-layout": (["raster/sgx_texture_layout.c"], "test_sgx_texture_layout.c"),
+    "isp-words": (["raster/sgx_isp_words.c"], "test_sgx_isp_words.c"),
+    "use-encode": (["compiler/use_encode.c"], "test_sgx_use_encode.c"),
     "fs-backend": (
         [
             "compiler/use_encode.c",
             "compiler/fs_emit.c",
             "compiler/fs_epilogue.c",
             "compiler/fs_flow.c",
-            "raster/sgx535_pixel_pds.c",
-            "raster/sgx535_render.c",
+            "raster/sgx535/sgx535_pixel_pds.c",
+            "raster/sgx_render.c",
             "va/va_bob.c",
             "va/va_bob_ir.c",
         ],
-        "test_sgx535_fs.c",
+        "test_sgx_fs.c",
     ),
-    "spm": (["raster/sgx535_engine121.c", "raster/sgx535_spm.c"], "test_sgx535_spm.c"),
+    "spm": (["raster/sgx_engine.c", "raster/sgx_spm.c"], "test_sgx_spm.c"),
     "sgx545-spm": (
         [
-            "raster/sgx535_engine121.c",
-            "raster/sgx535_spm.c",
-            "raster/sgx545_engine.c",
-            "raster/sgx545_spm.c",
+            "raster/sgx_engine.c",
+            "raster/sgx_spm.c",
+            "raster/sgx545/sgx545_engine.c",
+            "raster/sgx545/sgx545_spm.c",
         ],
         "test_sgx545_spm.c",
     ),
@@ -341,7 +343,7 @@ COMPONENTS = {
         [
             "xorg/poulsback_copy.c",
             "xorg/poulsback_render_tile.c",
-            "raster/sgx535_2d_encoder.c",
+            "raster/sgx535/sgx535_2d_encoder.c",
         ],
         "test_poulsback_exa_access.c",
     ),
@@ -361,9 +363,9 @@ COMPONENTS = {
             "compiler/fs_flow.c",
             "compiler/use_encode.c",
             "raster/poulsback_video_draw.c",
-            "raster/sgx535_pixel_pds.c",
-            "raster/sgx535_render.c",
-            "raster/sgx545_pixel_pds.c",
+            "raster/sgx535/sgx535_pixel_pds.c",
+            "raster/sgx_render.c",
+            "raster/sgx545/sgx545_pixel_pds.c",
             "xorg/poulsback_copy.c",
             "xorg/poulsback_render_route.c",
             "xorg/poulsback_render_tile.c",
@@ -385,14 +387,14 @@ COMPONENTS = {
     ),
     "scanout": ([], "test_poulsback_scanout.c"),
     "texture-words": (
-        ["raster/sgx535_texture_layout.c", "raster/sgx535_texture_words.c"],
-        "test_sgx535_texture_words.c",
+        ["raster/sgx_texture_layout.c", "raster/sgx_texture_state.c"],
+        "test_sgx_texture_state.c",
     ),
     "sgx545-texture": (
         [
-            "raster/sgx535_texture_layout.c",
-            "raster/sgx535_texture_words.c",
-            "raster/sgx545_texture_words.c",
+            "raster/sgx_texture_layout.c",
+            "raster/sgx_texture_state.c",
+            "raster/sgx545/sgx545_texture_words.c",
         ],
         "test_sgx545_texture.c",
     ),
@@ -520,7 +522,7 @@ def component_options(name, libva_include=None):
             # The linker drops what no case reaches, but not a function whose address GCC 16 has
             # put into a vector constant: those of all functions share one section.
             "-fno-tree-slp-vectorize",
-            # sgx535_bytes.h has a finite() of its own, which gnu11 takes for the C library's
+            # sgx_bytes.h has a finite() of its own, which gnu11 takes for the C library's
             "-fno-builtin-finite",
             # ahead of the kernel's header of the same name
             "-iquote",
@@ -554,9 +556,11 @@ def component_options(name, libva_include=None):
             "-I" + str(ROOT / "include/uapi/poulsback"),
             "-I" + str(ROOT / "src/gallium/mesa/poulsback"),
             "-I" + str(ROOT / "src/raster"),
+            "-I" + str(ROOT / "src/raster/sgx535"),
+            "-I" + str(ROOT / "src/raster/sgx545"),
         ]
     if name == "debug":
-        # The test includes sgx535_debug.c; its kernel headers resolve to CPU
+        # The test includes poulsback_debug.c; its kernel headers resolve to CPU
         # stand-ins, which use GNU types (loff_t).
         return [
             "-std=gnu11",
@@ -564,7 +568,7 @@ def component_options(name, libva_include=None):
             "-I" + str(ROOT / "tests/kernel/compat-mocks"),
         ]
     if name == "epoch":
-        # The test includes sgx535_source_epoch.c and sgx535_engine_irq.c; their kernel headers
+        # The test includes poulsback_source_epoch.c and poulsback_engine_irq.c; their kernel headers
         # resolve to CPU stand-ins.
         return ["-I" + str(ROOT / "tests/kernel/epoch-mocks")]
     if name == "sgx":
@@ -777,6 +781,8 @@ def component_options(name, libva_include=None):
             "-I" + str(ROOT / "kernel/engine"),
             "-I" + str(ROOT / "kernel/gem"),
             "-I" + str(ROOT / "src/raster"),
+            "-I" + str(ROOT / "src/raster/sgx535"),
+            "-I" + str(ROOT / "src/raster/sgx545"),
             *shlex.split(libdrm),
             "-I" + str(ROOT / "include/uapi/poulsback"),
         ]
@@ -1440,9 +1446,7 @@ def build(args, output, compiler):
         if targets is not None:
             common += targets.I686_CPU_FLAGS
             report["target_compiler"] = target_compiler_probe(targets, compiler, run_dir, run)
-        include = [
-            "-I" + str(ROOT / "src" / directory) for directory in ("compiler", "raster", "video")
-        ]
+        include = ["-I" + str(ROOT / "src" / directory) for directory in SRC_INCLUDES]
         include += [
             "-I" + str(ROOT / "kernel" / directory)
             for directory in ("source", "integration", "debug", "memory", "engine")

@@ -3,9 +3,9 @@
 
 /* Vertex program words (docs/internals/compiler/vertex.md). */
 #include "poulsback_selfcheck.h"
-#include "sgx535_vertex_nir.h"
-#include "sgx535_vertex_use.h"
-#include "sgx535_use_encode.h"
+#include "sgx_vertex_nir.h"
+#include "sgx_vertex_use.h"
+#include "sgx_use_encode.h"
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>

@@ -6,7 +6,7 @@
 #ifndef POULSBACK_REGTABLE_H
 #define POULSBACK_REGTABLE_H
 
-#include "sgx535_types.h"
+#include "poulsback_types.h"
 
 enum poulsback_reg_phase { POULSBACK_REG_TA, POULSBACK_REG_RASTER, POULSBACK_REG_PHASES };
 /* The most registers of a phase, on any core. */

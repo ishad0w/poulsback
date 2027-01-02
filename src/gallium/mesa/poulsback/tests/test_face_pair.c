@@ -22,7 +22,7 @@
 #include "test_captable.h"
 #include "compiler/glsl_types.h"
 #include "tgsi/tgsi_text.h"
-#include "sgx535_loop_budget.h"
+#include "sgx_loop_budget.h"
 #include <math.h>
 
 #define CHECK(x)                                                                                   \

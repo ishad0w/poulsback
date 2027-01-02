@@ -10,7 +10,7 @@ The work is split across four files:
 
 | File | Role |
 | --- | --- |
-| `fs_nir.c` | lowers a private clone of st/mesa NIR to the scalar IR in `sgx535_fs.h` |
+| `fs_nir.c` | lowers a private clone of st/mesa NIR to the scalar IR in `sgx_fs.h` |
 | `fs_emit.c` | emits through `use_encode.c` |
 | `fs_flow.c` | admits per-pixel flow |
 | `fs_epilogue.c` | links an output variant |
@@ -103,7 +103,7 @@ the whole quad alike.
 
 Such a read leaves nothing behind for another arm or round. It makes its state words in temporaries
 of its own right before it, a branch waits for the samples in flight, and p0 ends at a branch. How
-to check: `level_reads_in_uniform_flow` in `test_sgx535_fs.c`.
+to check: `level_reads_in_uniform_flow` in `test_sgx_fs.c`.
 
 In a program with per-pixel flow the pixels of a quad may be in different places, also in an if on a
 uniform inside a per-pixel loop. Its reads stay as named above.
@@ -596,7 +596,7 @@ coordinate that moves to the vertex stage leaves its product here, [key `alpha_d
 the alpha's values, and a [product with a uniform of 0](#products-with-uniforms-of-0-and-1) its other
 factor, which may be a texture read.
 
-How to check: `unread_chains` in `test_sgx535_fs.c`.
+How to check: `unread_chains` in `test_sgx_fs.c`.
 
 #### Registers and loops
 
@@ -693,7 +693,7 @@ the draw supplies.
 How to check: `conditions` (every pair of the special values above, each compare, kind of operand
 and set of readers), `condition_words` (the instructions each form costs), `condition_in_flow`,
 `condition_held`, `condition_lifetime`, `select_in_place`, `selects_short_of_temporaries` and
-`last_form_of_temporaries` in `test_sgx535_fs.c`, `check_logic_of_uniforms` in `test_fs_nir.cpp`,
+`last_form_of_temporaries` in `test_sgx_fs.c`, `check_logic_of_uniforms` in `test_fs_nir.cpp`,
 [fs-selects-one-compare.frag](../../../tests/compiler/fs-selects-one-compare.frag) and
 [fs-condition-logic.frag](../../../tests/compiler/fs-condition-logic.frag).
 
@@ -735,13 +735,13 @@ apart, since the kept temporary is unused between them. A program that runs out 
 compiled again without such pairs before anything else is given up. Any other read copies its
 coordinates into temporaries of its own; REPEAT and MIRRORED in USE make theirs from the value itself.
 
-How to check: `coordinates_in_place` in `test_sgx535_fs.c`,
+How to check: `coordinates_in_place` in `test_sgx_fs.c`,
 [fs-tex-dependent.frag](../../../tests/compiler/fs-tex-dependent.frag).
 
 A visibility test's ZABS needs an iteration too. A program that discards keeps one free. For an
 alpha test or the stencil workaround on a program that fills all twelve, the driver takes a second
 body that keeps one free (key `zabs`), and other draws keep the first. How to check:
-`iteration_limit` in `test_sgx535_fs.c` and in `test_stencil_scissor.c`, `pixel_pds_outputs` in
+`iteration_limit` in `test_sgx_fs.c` and in `test_stencil_scissor.c`, `pixel_pds_outputs` in
 `test_blitter_fs.c`.
 
 Derivative, implicit-LOD and biased-read programs avoid `.skipinv` up to the last such read
@@ -870,7 +870,7 @@ draw has the program made again with a number of words reserved
 them, and so is the half of SA that the uniforms must take. The body's key
 (`reserved`) then asks the same of the literals.
 
-The vertex stage ranks its dwords by the same plan (`sgx535_spill.h`,
+The vertex stage ranks its dwords by the same plan (`sgx_spill.h`,
 [vertex uniforms](vertex.md#uniforms-that-do-not-fit-sa)).
 
 Each other dword is one lane of a `FETCH` with a constant index (no SA
@@ -916,7 +916,7 @@ not, because they hold the texture's address. In SA they are the same for every 
 read of a chain in rows, a depth chain or a padded volume's chain (`words_in_temporaries`) copies
 the chosen level's words to temporaries, so at an explicit LOD too the program computes them in
 every pixel. How to check: `sample_state_valid` in
-`test_sgx535_fs.c`, which every program of that test passes through.
+`test_sgx_fs.c`, which every program of that test passes through.
 
 In a program without control flow, the words after the last derivative or such read feed
 none, so they carry `.skipinv` again, as the epilogue does. With control flow the whole program
@@ -981,7 +981,7 @@ draw whose bound buffer ends before them is refused as `constants`.
 ### Local memory
 
 The three IR operations `LOCAL_INDEX`, `LOCAL_LOAD` and `LOCAL_STORE`
-(`sgx535_fs.h`) are the [vertex stage's](vertex.md#vertex-ir-local-memory) without `LOCAL_AREA`.
+(`sgx_fs.h`) are the [vertex stage's](vertex.md#vertex-ir-local-memory) without `LOCAL_AREA`.
 
 - The stride is in every access (`stride << 16 | byte offset`, equal in
   all of them, a multiple of four, at most
@@ -1799,7 +1799,7 @@ forms and refuses none.
 
 #### The USSE's arithmetic
 
-`sgx535_f32.h` holds the two operations as measured on GMA 500 and GMA 600, which agree in every bit
+`sgx_f32.h` holds the two operations as measured on GMA 500 and GMA 600, which agree in every bit
 ([HW-SHADER-017](../../re/register.md#hw-shader-017--fmad-rounding)):
 
 - **Sum.** The smaller number is moved to the greater one's exponent and keeps one bit below its
@@ -1843,7 +1843,7 @@ The CPU pays about 120 instructions for a step, the GPU saves one instruction in
 ([CPU routes](../mesa/index.md#gl)).
 
 How to check: `work_arithmetic` (results of the USSE), `work_plan` and `color_word_fog_computed` in
-`test_sgx535_fs.c`, where every other program is also run with and without the key and must give the
+`test_sgx_fs.c`, where every other program is also run with and without the key and must give the
 same bits; `work_on_uniforms`, `work_given_up_in_turn`, `links_of_work` and `changed_words` in
 `test_fragment_bodies.c` for the draw.
 `poulsback-fs-nir` compares the two forms bit for bit too.
@@ -1931,7 +1931,7 @@ own colour, with which neither the form nor the whole program has bytes. The dra
 channels that the whole program reads too, since the compile may keep that one.
 
 How to check: `zero_uniform_products`, `wall_of_ones`, `random_products`, `colour_matrix_of_0_and_1`
-and `kernel_taps_of_0` in `test_sgx535_fs.c`, `colour_matrix_turns`, `uniform_colour_turns`,
+and `kernel_taps_of_0` in `test_sgx_fs.c`, `colour_matrix_turns`, `uniform_colour_turns`,
 `wall_colours`, `lit_ones`, `wall_folds`, `filled_matrix` and `summed_ones` in `test_blitter_fs.c`.
 
 ### F16x2 colour matrix

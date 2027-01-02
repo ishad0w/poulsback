@@ -22,8 +22,8 @@
 #include "util/u_screen.h"
 #include "util/xmlconfig.h"
 #include "util/format/u_format.h"
-#include "sgx535_fs.h"
-#include "sgx535_vertex.h"
+#include "sgx_fs.h"
+#include "sgx_vertex.h"
 #include "poulsback_refuse.h"
 #include <errno.h>
 #include <stdio.h>
@@ -317,7 +317,7 @@ static void init_caps(struct pipe_screen *screen)
     c->max_texture_cube_levels = 10;
     c->generate_mipmap = true;
     c->max_texture_array_layers = 0;
-    /* DOUTT0 carries the LOD bias as 31 + eighths of a level in six bits (sgx535_texture_words.c):
+    /* DOUTT0 carries the LOD bias as 31 + eighths of a level in six bits (sgx_texture_state.c):
      * -3.875 to +4. GL has one magnitude for both signs, so the smaller; GL 2.1 needs 2.0. */
     c->max_texture_lod_bias = 31.0f / 8.0f;
     c->rasterizer_subpixel_bits = 4;

@@ -9,7 +9,7 @@
 
 #include <linux/types.h>
 
-#include "sgx535_spm.h"
+#include "sgx_spm.h"
 
 struct drm_device;
 struct poulsback_code_rules;
@@ -33,7 +33,7 @@ struct poulsback_gpu_programs {
 	size_t (*raster)(const struct sgx535_engine121_raster *raster,
 			 struct sgx535_engine121_action *out);
 	/* A scene that runs out of memory, rendered in parts: the TA's state into the other context, and
-	 * a render (sgx535_spm.h). */
+	 * a render (sgx_spm.h). */
 	enum sgx535_engine121_status (*split_handoff)(u32 dpm_id, u32 context, u32 state_table,
 						      int partial, struct sgx535_spm_program *out);
 	enum sgx535_engine121_status (*split_render)(const struct sgx535_spm_render *render,

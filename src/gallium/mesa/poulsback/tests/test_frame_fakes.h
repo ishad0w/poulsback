@@ -15,7 +15,7 @@
 #include "poulsback_frame.h"
 #include "poulsback_bo_uapi.h"
 #include "test_code_write_model.h"
-#include "sgx535_vertex.h"
+#include "sgx_vertex.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>

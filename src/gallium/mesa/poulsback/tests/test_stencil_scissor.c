@@ -25,7 +25,7 @@
  * usage: poulsback-stencil-scissor */
 #include "poulsback_context.c"
 #include "nir_builder.h"
-#include "sgx535_texture_words.h"
+#include "sgx_texture_state.h"
 
 static unsigned checks;
 #define CHECK(x)                                                                                   \

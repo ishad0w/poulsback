@@ -7,8 +7,8 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include <errno.h>
-#include "sgx535_draw_mask.h"
-#include "sgx535_use_encode.h"
+#include "sgx_draw_mask.h"
+#include "sgx_use_encode.h"
 
 struct pipe_box;
 struct pipe_scissor_state;

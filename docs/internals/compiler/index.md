@@ -178,7 +178,7 @@ precision modes or instruction combinations.
 ## Fixed window programs
 
 The frame writer's own kinds of draw take their fragment programs without a compiler.
-`src/raster/sgx535_window_programs.c` encodes two fixed instruction sequences
+`src/raster/sgx535/sgx535_window_programs.c` encodes two fixed instruction sequences
 with `sgx535_use_encode`.
 
 | Program | Contract |
@@ -256,7 +256,7 @@ the call's vertices as the hardware draws them, as lists (`list_vertices`: a str
 vertices runs 3 (n - 2)). The indices of a list count as if each ran the program: how many share a
 vertex the driver does not know, so a mesh is priced too high rather than too low.
 
-| Symbol (`sgx535_loop_budget.h`) | Value |
+| Symbol (`sgx_loop_budget.h`) | Value |
 | --- | --- |
 | R | 4.778e8 instance-instructions/s, the lower rate of two GMA 500 machines (`gfx.sgx.usse-inst-rate` in [Device metrics](../../development/device-metrics.md)) |
 | R_v | 1.48e8, the slowest vertex loop measured on a GMA 500, one over an array in local memory (`gfx.sgx.vertex-loop-rate`) |
@@ -428,7 +428,7 @@ rises, a lower one for one that falls (`sgx535_nir_trip_bounded`). So `min(u, x)
 that rises whatever x is, and `max(u, x)` does not.
 
 The draw works the values out as ranges in which the USSE's own result lies
-(`sgx535_loop_limit.h`). The count of rounds takes the end that gives more of them:
+(`sgx_loop_limit.h`). The count of rounds takes the end that gives more of them:
 
 - A sum or product of two single numbers is the USSE's, bit for bit
   ([arithmetic](fragment.md#the-usses-arithmetic)). With ranges it is wider by four units of the
@@ -440,7 +440,7 @@ The draw works the values out as ranges in which the USSE's own result lies
 
 A limit that stays without that end is endless: the draw gets the cap of an unknown bound.
 
-How to check: `loop_limits` in `test_sgx535_fs.c` holds random expressions, with everything rolled
+How to check: `loop_limits` in `test_sgx_fs.c` holds random expressions, with everything rolled
 that is open in the USSE's result, against their ranges; `check_loop_trips` and
 `check_vertex_loop_trips` in `test_fs_nir.cpp` compare the tops with the loops' own rounds.
 

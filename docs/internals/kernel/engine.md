@@ -1145,7 +1145,7 @@ The planner (`kernel/engine/poulsback_twod.c`, host-tested) checks them in the i
   rules;
 - every operation's fields.
 
-It encodes operations through the [2D encoder](../../../src/raster/sgx535_2d_encoder.h), one
+It encodes operations through the [2D encoder](../../../src/raster/sgx535/sgx535_2d_encoder.h), one
 function a kind: `sgx535_2d_raster_fill`, `_copy` and `_between` for a turned copy and an Over. A
 rectangle is clipped to its surfaces and an optional clip, so a no-op encodes nothing.
 

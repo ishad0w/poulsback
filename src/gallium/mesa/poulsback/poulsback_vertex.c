@@ -7,7 +7,7 @@
 #include "poulsback_metrics.h"
 #include "poulsback_nir.h"
 #include "poulsback_refuse.h"
-#include "sgx535_vertex_pds.h"
+#include "sgx_vertex_pds.h"
 #include "util/format/u_format.h"
 #include "util/u_atomic.h"
 #include "util/u_prim.h"

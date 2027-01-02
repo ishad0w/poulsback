@@ -12,7 +12,7 @@
 #include "poulsback_engine.h"
 #include "poulsback_fence.h"
 #include "poulsback_video_draw.h"
-#include "sgx535_vertex.h"
+#include "sgx_vertex.h"
 #include "sgx_frame_core.h"
 
 #include <errno.h>

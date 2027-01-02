@@ -4,8 +4,8 @@
 /* Vertex texture reads the texture unit does not make alone, rewritten in USE before the link
  * (docs/internals/compiler/vertex.md#expanded-reads). The arithmetic is that of fs_emit.c for the
  * same form, so that both stages read the same values from the same words. */
-#include "sgx535_fs.h"
-#include "sgx535_vertex_nir.h"
+#include "sgx_fs.h"
+#include "sgx_vertex_nir.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>

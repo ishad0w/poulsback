@@ -5,10 +5,10 @@
  * go into the frame writer's open frame. docs/internals/mesa/draw-state.md,
  * docs/internals/mesa/frames.md. */
 #include "poulsback_context_private.h"
-#include "sgx535_loop_budget.h"
-#include "sgx535_fs.h"
-#include "sgx535_fs_nir.h"
-#include "sgx535_texture_words.h"
+#include "sgx_loop_budget.h"
+#include "sgx_fs.h"
+#include "sgx_fs_nir.h"
+#include "sgx_texture_state.h"
 #include "poulsback_metrics.h"
 #include "util/hash_table.h"
 #include "util/u_blitter.h"

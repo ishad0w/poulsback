@@ -5,7 +5,7 @@
 
 #include "poulsback_mk_layout.h"
 #include "poulsback_mk_ring.h"
-#include "sgx535_engine121.h"
+#include "sgx_engine.h"
 
 #include <linux/mutex.h>
 #include <linux/seq_file.h>

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-/* The SGX545's register programs (src/raster/sgx545_engine.c): the words of three picture sizes and
+/* The SGX545's register programs (src/raster/sgx545/sgx545_engine.c): the words of three picture sizes and
  * both macrotile counts, worked out by hand, the order of every write and wait, the storage of any
  * two sizes in one layout, and that no register of the SGX535 alone is written. */
 #include "sgx545_engine.h"

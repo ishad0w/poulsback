@@ -7,7 +7,7 @@
  * with the user's own "+" for the name, or with no override at all, as under a driver that hides
  * nothing (es-half-float-vertex.patch), it lists and takes it. An OpenGL context lists its names,
  * and there the driver takes every draw with the layout that unpacks halves
- * (tests/unit/test_sgx535_vertex.c runs its words), and what its elements name for each corner has
+ * (tests/unit/test_sgx_vertex.c runs its words), and what its elements name for each corner has
  * the value of the application's half floats. That is every one of the 65536 (a NaN stays one),
  * and one to four components at even and odd offsets and strides, from a buffer and from the
  * client's memory, without indices, with near ones and with ones far apart. A function of

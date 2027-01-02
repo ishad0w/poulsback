@@ -4,7 +4,7 @@
 #ifndef POULSBACK_SGX535_PDS_USE_LINK_H
 #define POULSBACK_SGX535_PDS_USE_LINK_H
 
-#include "sgx535_use_code_bank.h"
+#include "sgx_use_code_bank.h"
 
 enum sgx535_pds_use_link_status {
     SGX535_PDS_USE_LINK_OK = 0,

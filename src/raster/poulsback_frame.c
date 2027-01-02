@@ -4,14 +4,14 @@
 #include "poulsback_frame.h"
 #include "poulsback_bo_uapi.h"
 #include "poulsback_refuse.h"
-#include "sgx535_engine121.h"
-#include "sgx535_isp_words.h"
-#include "sgx535_texture_words.h"
+#include "sgx_engine.h"
+#include "sgx_isp_words.h"
+#include "sgx_texture_state.h"
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include "poulsback_frame_private.h"
-#include "sgx535_bytes.h"
+#include "sgx_bytes.h"
 
 static const uint32_t bo_class[SGX535_FRAME_MEMORIES] = {
     [SGX535_FRAME_PDS] = POULSBACK_BO_CLASS_PDS,

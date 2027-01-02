@@ -6,7 +6,7 @@
 #ifndef POULSBACK_CODE_CHECK_H
 #define POULSBACK_CODE_CHECK_H
 
-#include "sgx535_types.h"
+#include "poulsback_types.h"
 
 #define POULSBACK_CODE_INSTRUCTION 8U
 

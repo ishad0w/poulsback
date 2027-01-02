@@ -3,7 +3,7 @@
 
 /* The ZLS load/store bits (sgx535_zls.h): the named words, the bits render k of a chain of n
  * adds for each plane set (within one scene and across jobs) and the format fields. The
- * expected words are the ones the partial renders (test_sgx535_spm.c) and a fresh depth buffer
+ * expected words are the ones the partial renders (test_sgx_spm.c) and a fresh depth buffer
  * (test_poulsback_frame_golden.c) emit. CPU construction only. */
 #include "sgx535_zls.h"
 #include <stdio.h>

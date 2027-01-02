@@ -272,7 +272,7 @@ When a program reads more float uniform dwords than SA has room for:
 
 - the dwords a branch condition is computed from, then the ones read most
   (ties: the lower dword), stay SA registers: the fragment stage's plan
-  (`sgx535_spill.h`), down to none when only the fetch mask fits;
+  (`sgx_spill.h`), down to none when only the fetch mask fits;
 - each other is read from the draw's copy of the constant buffer, as the indexed
   loads are: one four-dword load per vec4 (`ldad.fetch4`), emitted at its first
   use and reused within the block, from an index the program holds in a
@@ -592,11 +592,11 @@ the code; index × stride is computed from the low 16 index bits. SECONDARY PDS
 transfers the constant block in bounded lines and starts `nop.end`. The task
 waits for the PDS DMA and ends with `emitvtx.end.freep`.
 
-`sgx535_vertex_dma.c` encodes the DMA descriptors of both programs and of the self-contained
+`sgx_vertex_dma.c` encodes the DMA descriptors of both programs and of the self-contained
 packets in `src/raster`. The two users have different words for the same transfer, and
 `enum sgx535_vertex_dma_form` in its header names the form and its differences.
 
-The same builders write the SGX545's programs. `sgx_pds_target[]` in `sgx535_pds_words.h` holds the
+The same builders write the SGX545's programs. `sgx_pds_target[]` in `sgx_pds_words.h` holds the
 two differences: a program's data alternate between the two banks by rows of two dwords instead of
 eight, so programs are shorter, and a DMA descriptor's line distance lies one bit higher. The task
 words are its own (`sgx545_vertex_task`): the code bank and the address with the temporaries in
@@ -613,7 +613,7 @@ backend does.
 A draw of the driver's own that passes its inputs through (the load draw, a volume slice, the X
 driver's Render draws and the video draw) takes `sgx535_vertex_passthrough`: one repeated move for
 each sixteen dwords, then that terminal word. The packets in `src/raster` use the same generator
-(`sgx535_vertex_use.c`).
+(`sgx_vertex_use.c`).
 
 ## Local memory encoding
 
@@ -645,12 +645,12 @@ Every local load has `bpcache` and none an immediate offset
 ([HW-SHADER-016](../../re/register.md#hw-shader-016--local-memory-words)). The base for
 each pipe keeps the pipes' areas apart.
 
-The USE model of the unit tests (`tests/unit/sgx535_use_sim.c`) refuses code that breaks these
+The USE model of the unit tests (`tests/unit/sgx_use_sim.c`) refuses code that breaks these
 rules, a load without `bpcache` or a missing fence included.
 
 ## Vertex IR local memory
 
-The vertex IR carries local memory as four operations (`sgx535_vertex.h`):
+The vertex IR carries local memory as four operations (`sgx_vertex.h`):
 
 | Operation | Meaning |
 | --- | --- |
@@ -689,7 +689,7 @@ for one filter pair.
 
 ### IR operations
 
-The vertex IR also carries one texture read, `SAMPLE` (`sgx535_vertex.h`):
+The vertex IR also carries one texture read, `SAMPLE` (`sgx_vertex.h`):
 `smp2d` with an explicit LOD (mode REPLACE) on the sampler's state words, three or
 [four on SGX545](index.md#two-instruction-sets). Those words sit in consecutive SA registers as the
 fragment stage's dependent reads have them, with u and v moved to two consecutive
@@ -715,7 +715,7 @@ for a LOD with modifiers or a cutoff.
 
 ### Tests and device results
 
-`test_sgx535_vertex.c` runs the words of both reads on its own word model and on the USE model.
+`test_sgx_vertex.c` runs the words of both reads on its own word model and on the USE model.
 On GMA 500 the dEQP-GLES2 vertex texture cases for 2D and cube textures ran on two machines
 with the same results.
 

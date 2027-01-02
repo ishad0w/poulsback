@@ -4,8 +4,8 @@
 
 """The compiler's USSE encoder cases against the project's decoder and assembler.
 
-tests/unit/sgx535_use_encode_cases.inc holds {instruction fields, word 0, word 1, text}
-rows; test_sgx535_use_encode.c checks that the compiler's encoder writes those words.
+tests/unit/sgx_use_encode_cases.inc holds {instruction fields, word 0, word 1, text}
+rows; test_sgx_use_encode.c checks that the compiler's encoder writes those words.
 Here the words go through tools/usse_decode.py, which must decode every row
 without unexplained bits and print exactly these fields of the row: mnemonic
 (TEST's ALU, SMP's dimension and LOD mode, FDP or FDPC), predicate, the skipinv,
@@ -33,7 +33,7 @@ import usse_assemble  # noqa: E402
 import usse_decode  # noqa: E402
 from sgx_isa import SGX535  # noqa: E402
 
-CASES = ROOT / "tests/unit/sgx535_use_encode_cases.inc"
+CASES = ROOT / "tests/unit/sgx_use_encode_cases.inc"
 ROW = re.compile(r"^\{(OP\(.*\)), (0x[0-9a-f]{8}), (0x[0-9a-f]{8}), \"", re.MULTILINE)
 OPERAND = re.compile(r"(NEG|ABS)\((\w+), (\d+)\)|(\w+)\((\w+)\)|NONE")
 BANK = {"R": "r", "O": "o", "PA": "pa", "SA": "sa", "C": "c", "G": "g", "IMM": "#"}
@@ -217,7 +217,7 @@ class EncodeCasesDecode(unittest.TestCase):
 
 
 class StoreWordDecodes(unittest.TestCase):
-    """sgx535_use_store_word's words (the sequence rows of test_sgx535_use_encode.c) through the
+    """sgx535_use_store_word's words (the sequence rows of test_sgx_use_encode.c) through the
     decoder: ST with the absolute address mode, an SA base and offset #0, no residue."""
 
     def test_store_words(self):

@@ -745,7 +745,7 @@ off, so the console redraws text when it scrolls.
 ### The source epoch
 
 The [source epoch](../../reference/glossary.md#source-epoch)
-(`kernel/source/sgx535_source_epoch.c`) binds the SGX at probe.
+(`kernel/source/poulsback_source_epoch.c`) binds the SGX at probe.
 `sgx535_epoch_external_begin` and `_end` serialize foreign transactions by task and
 device; they do not by themselves reject a loss at finalization.
 

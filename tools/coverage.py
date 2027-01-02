@@ -49,8 +49,8 @@ TIMEOUT = 600
 EXCLUDED = {
     "tracepoint glue (the event's inline call and its static-call trampoline): no host fixture "
     "reaches it and the project has no kernel gcov producer": {
-        "kernel/debug/sgx535_debug.c": "__SCT__tp_func_sgx535_cached_lifecycle",
-        "kernel/debug/sgx535_trace.h": "trace_sgx535_cached_lifecycle",
+        "kernel/debug/poulsback_debug.c": "__SCT__tp_func_sgx535_cached_lifecycle",
+        "kernel/debug/poulsback_trace.h": "trace_sgx535_cached_lifecycle",
     },
     "run as the kernel series compile them by tests/project/test_compat.py, outside gcov": {
         "kernel/compat/poulsback_compat.h": "poulsback_set_pages poulsback_shrinker shrinker_free",
@@ -109,7 +109,10 @@ def counted_exit(directory):
 def suite_run(root, lists, name, directory, link=()):
     """Build one host suite with gcov and the LINK options in its own directory and run it."""
     relatives, options = lists.components[name]
-    include = [f"-I{root}/src/{d}" for d in ("compiler", "raster", "video")]
+    include = [
+        f"-I{root}/src/{d}"
+        for d in ("compiler", "raster", "raster/sgx535", "raster/sgx545", "video")
+    ]
     include += [
         f"-I{root}/kernel/{d}" for d in ("source", "integration", "debug", "memory", "engine")
     ]

@@ -13,7 +13,7 @@ draws on the CPU.
 
 ### Supported composites
 
-`src/raster/sgx535_render.c` constructs the premultiplied source/mask body for:
+`src/raster/sgx_render.c` constructs the premultiplied source/mask body for:
 
 - **Sources:** ARGB/xRGB/xBGR/A8 pixmaps or solid sources.
 - **Masks (optional):** A8, ARGB, xRGB or xBGR. A 32-bit mask without component alpha contributes

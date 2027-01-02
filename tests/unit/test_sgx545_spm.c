@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-/* The SGX545's register programs for a scene that runs out of memory (src/raster/sgx545_spm.c): each
+/* The SGX545's register programs for a scene that runs out of memory (src/raster/sgx545/sgx545_spm.c): each
  * whole program for both contexts, the depth word of every render, and the refusals. CPU only. */
 #include "sgx545_engine.h"
 #include "sgx545_spm.h"
@@ -70,7 +70,7 @@ static void test_raise(void)
     SAME(up);
 }
 
-/* The global list's limit down and back, sgx535_spm's. */
+/* The global list's limit down and back, sgx_spm's. */
 static void test_global(void)
 {
     static const struct sgx535_engine121_action down[] = {PAUSE, W(0x628, 0x10000 | 549), RELOAD,

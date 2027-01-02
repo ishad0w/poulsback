@@ -5,7 +5,7 @@
 #include "poulsback_gpu.h"
 #include "poulsback_vm_layout.h"
 #include "poulsback_errsite.h"
-#include "sgx535_debug.h"
+#include "poulsback_debug.h"
 
 #include <asm/cacheflush.h>
 #include <linux/atomic.h>

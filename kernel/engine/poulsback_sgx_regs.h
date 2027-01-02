@@ -26,7 +26,7 @@
 #define REG_ISP_RENDER 0x0404U
 #define REG_ISP_IPFMISC 0x0414U
 #define IPFMISC_PROCESSEMPTY 0x00000100U /* empty tiles shaded with the background */
-#define REG_ISP_ZLSCTL 0x0480U		 /* bits: src/raster/sgx535_zls.h */
+#define REG_ISP_ZLSCTL 0x0480U		 /* bits: src/raster/sgx535/sgx535_zls.h */
 /* The low 28 address bits; REG_ZLS_HIGH holds the top 4. */
 #define REG_ZLS_DEPTH_LOAD 0x0484U
 #define REG_ZLS_DEPTH_STORE 0x0488U

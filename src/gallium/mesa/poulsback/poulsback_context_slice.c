@@ -7,7 +7,7 @@
  * 2D core the raw jobs write the mip in place. The volume is current for readers only once the last
  * of these jobs is published. */
 #include "poulsback_context_private.h"
-#include "sgx535_texture_layout.h"
+#include "sgx_texture_layout.h"
 
 /* Scratch texels of one raw job, which shades each twice. A 128^3 mip in one job took 1.5 s where
  * it was measured, on a GMA 500, near the 2 s job timeout; a band this size about 0.1 s. */

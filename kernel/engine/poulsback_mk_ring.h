@@ -6,8 +6,8 @@
 #include "poulsback_mk_image.h"
 #include "poulsback_mk_layout.h"
 #include "poulsback_sgx_regs.h"
-#include "sgx535_engine121.h"
-#include "sgx535_spm.h"
+#include "sgx_engine.h"
+#include "sgx_spm.h"
 
 /* The control and scratch pages and the command ring. The offsets are those of
  * kernel/engine/mk/resident-{init2,main}.use. */

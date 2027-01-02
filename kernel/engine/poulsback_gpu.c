@@ -13,7 +13,7 @@
 #include "poulsback_regtable.h"
 #include "poulsback_sgx_regs.h"
 #include "poulsback_vm_layout.h"
-#include "sgx535_engine121.h"
+#include "sgx_engine.h"
 #include "sgx545_engine.h"
 #include "sgx545_spm.h"
 

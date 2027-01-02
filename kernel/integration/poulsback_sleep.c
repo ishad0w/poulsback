@@ -64,7 +64,7 @@
 #include "psb_intel_reg.h"
 #include "psb_irq.h"
 #include "psb_reg.h"
-#include "sgx535_source_epoch.h"
+#include "poulsback_source_epoch.h"
 
 /*
  * This kernel is loading a hibernation image, and is about to be replaced by the

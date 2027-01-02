@@ -10,8 +10,8 @@
 
 #include "poulsback_engine.h"
 #include "poulsback_frame.h"
-#include "sgx535_fs.h"
-#include "sgx535_render.h"
+#include "sgx_fs.h"
+#include "sgx_render.h"
 #include <stdbool.h>
 #include <stdint.h>
 

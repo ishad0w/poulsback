@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-#include "sgx535_use_encode.h"
-#include "sgx535_limm_fields.h"
+#include "sgx_use_encode.h"
+#include "sgx_limm_fields.h"
 #include <stdbool.h>
 #include <string.h>
 

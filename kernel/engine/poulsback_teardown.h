@@ -10,7 +10,7 @@
 #ifndef POULSBACK_TEARDOWN_H
 #define POULSBACK_TEARDOWN_H
 
-#include "sgx535_types.h"
+#include "poulsback_types.h"
 
 struct poulsback_teardown_write {
 	sgx535_u32 offset, value;

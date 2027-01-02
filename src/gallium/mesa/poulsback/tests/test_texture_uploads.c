@@ -17,7 +17,7 @@
 #include "poulsback_context_private.h"
 #include "poulsback_public.h"
 #include "poulsback_slab.h"
-#include "sgx535_texture_layout.h"
+#include "sgx_texture_layout.h"
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
 #include "main/texobj.h"

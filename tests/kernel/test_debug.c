@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-#include "../../kernel/debug/sgx535_debug.c"
+#include "../../kernel/debug/poulsback_debug.c"
 
 static unsigned int checks;
 #define CHECK(value)                                                                               \

@@ -1022,7 +1022,7 @@ static void loop_job_split(void)
     CHECK(!poulsback_loop_job_over(100, 0, 120));  /* nothing more to charge, under */
     CHECK(poulsback_loop_job_over(120, 1, 120));   /* one past, the job already full */
     CHECK(!poulsback_loop_job_over(0, UINT64_MAX / 2, 120));
-    /* a mip-filtered padded volume read (at most 803 instructions, test_sgx535_fs.c), charged
+    /* a mip-filtered padded volume read (at most 803 instructions, test_sgx_fs.c), charged
      * at 11/4 of its instructions (the measured rate): the CTS's 256x256 target fits one draw's
      * budget with margin (at most 0.41 of it, a polygon pair of two such faces 0.81), 162,277
      * pixels fit and one more is refused, 1024x600 is refused; a polygon pair costs both faces;

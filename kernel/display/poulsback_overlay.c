@@ -38,7 +38,7 @@
 #include "poulsback_overlay_regs.h"
 #include "poulsback_vm_layout.h"
 #include "psb_intel_reg.h"
-#include "sgx535_source_epoch.h"
+#include "poulsback_source_epoch.h"
 
 #define OVL_OVADD 0x30000
 #define OVL_DOVSTA 0x30008

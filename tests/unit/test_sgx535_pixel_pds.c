@@ -1,13 +1,13 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-/* The pixel PDS program builder (src/raster/sgx535_pixel_pds.c) against
+/* The pixel PDS program builder (src/raster/sgx535/sgx535_pixel_pds.c) against
  * EMGD-form program vectors (docs/hardware/3d.md#pixel-pds-and-isp-words): a small PDS
  * interpreter runs both, and the outputs must agree: DOUTU's first three
  * dwords, each DOUTI's iteration word (the other dwords of an iteration that
  * issues to the USE are not read). Then the refusals. CPU only. */
-#include "sgx535_fs.h"
-#include "sgx535_pixel_pds.h"
+#include "sgx_fs.h"
+#include "sgx_pixel_pds.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

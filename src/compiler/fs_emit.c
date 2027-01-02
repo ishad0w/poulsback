@@ -6,8 +6,8 @@
  * does not contain the definition keeps it to that loop's end, and a VAR keeps its own over every
  * loop that names it. */
 #include "poulsback_selfcheck.h"
-#include "sgx535_f32.h"
-#include "sgx535_fs.h"
+#include "sgx_f32.h"
+#include "sgx_fs.h"
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>

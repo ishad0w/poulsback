@@ -12,9 +12,9 @@
 #include "nir_loop_trips.h"
 #include "nir_taint.h"
 #include "nir_uniform_selects.h"
-#include "sgx535_fs.h"
-#include "sgx535_spill.h"
-#include "sgx535_vertex_nir.h"
+#include "sgx_fs.h"
+#include "sgx_spill.h"
+#include "sgx_vertex_nir.h"
 #include "util/bitset.h"
 #include "util/u_math.h"
 #include <stdlib.h>

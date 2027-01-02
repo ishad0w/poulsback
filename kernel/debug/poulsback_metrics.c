@@ -3,7 +3,7 @@
 
 #include "poulsback_metrics.h"
 #include "poulsback_transition.h"
-#include "sgx535_debug.h"
+#include "poulsback_debug.h"
 
 #include <linux/debugfs.h>
 #include <linux/ktime.h>

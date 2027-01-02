@@ -1,13 +1,13 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-/* The SGX545's words of a frame (src/raster/sgx545_frame_emit.c) against worked examples. CPU
+/* The SGX545's words of a frame (src/raster/sgx545/sgx545_frame_emit.c) against worked examples. CPU
  * only. */
 #include "poulsback_frame_private.h"
 #include "poulsback_regtable.h"
 #include "poulsback_vm_layout.h"
-#include "sgx535_limm_fields.h"
-#include "sgx535_use_encode.h"
+#include "sgx_limm_fields.h"
+#include "sgx_use_encode.h"
 #include "test_frame_fakes.h"
 
 static const struct sgx_frame_core *const core = &sgx545_frame_core;

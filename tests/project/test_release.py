@@ -54,8 +54,8 @@ class ModuleVersion(unittest.TestCase):
             if path.relative_to(ROOT / "kernel").parts[0] != "linux"
             and re.search(r"^MODULE_VERSION\(POULSBACK_RELEASE\);$", path.read_text(), re.M)
         ]
-        self.assertEqual(declared, ["kernel/debug/sgx535_debug.c"])
-        self.assertIn("sgx535_debug.o", self.builder["module_objects"]())
+        self.assertEqual(declared, ["kernel/debug/poulsback_debug.c"])
+        self.assertIn("poulsback_debug.o", self.builder["module_objects"]())
 
     def test_the_package_build_passes_the_packages_version(self):
         calls = [
@@ -204,7 +204,7 @@ class ModuleVersion(unittest.TestCase):
             series = "kernel/linux/" + self.builder["kernel_source"].SERIES
             self.assertLessEqual(
                 {
-                    "kernel/debug/sgx535_debug.c",
+                    "kernel/debug/poulsback_debug.c",
                     "kernel/gma500/psb_drv.c",
                     f"{series}/config/i686-pae.config",
                     "tools/build-kernel.py",

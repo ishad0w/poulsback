@@ -4,7 +4,7 @@
 /* The pixel epilogue: the colour write, or the visibility test and then the colour write as a
  * second phase (docs/internals/compiler/fragment.md#epilogues). */
 #include "poulsback_selfcheck.h"
-#include "sgx535_fs.h"
+#include "sgx_fs.h"
 #include <stdbool.h>
 #include <string.h>
 

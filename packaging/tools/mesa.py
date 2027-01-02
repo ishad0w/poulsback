@@ -42,11 +42,11 @@ OVERLAY = "src/gallium/drivers/poulsback"
 # names them) and the kernel's check of shader code (tests/test_code_write_model.h)
 FIXTURE_SOURCES = (
     "tests/unit/test_fs_nir.cpp",
-    "tests/unit/sgx535_use_sim.c",
-    "tests/unit/sgx535_use_sim.h",
+    "tests/unit/sgx_use_sim.c",
+    "tests/unit/sgx_use_sim.h",
     "kernel/memory/poulsback_code_check.c",
     "kernel/memory/poulsback_code_check.h",
-    "kernel/source/sgx535_types.h",
+    "kernel/source/poulsback_types.h",
 )
 
 

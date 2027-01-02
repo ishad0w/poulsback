@@ -26,7 +26,7 @@
 #include "poulsback_display.h"
 #include "poulsback_errsite.h"
 #include "psb_drv.h"
-#include "sgx535_source_epoch.h"
+#include "poulsback_source_epoch.h"
 
 /* DISPLAY: a display owner's pin of the legacy framebuffer it replaces,
  * counted under the pin's own reservation hold, so another

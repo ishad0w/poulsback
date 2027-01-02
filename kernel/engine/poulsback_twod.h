@@ -8,7 +8,7 @@
 
 #include "poulsback_exec_uapi.h"
 #include "sgx535_2d_encoder.h"
-#include "sgx535_types.h"
+#include "poulsback_types.h"
 
 /* The words the 2D port holds. */
 #define POULSBACK_TWOD_PORT_WORDS 128U

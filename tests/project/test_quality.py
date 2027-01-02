@@ -940,7 +940,7 @@ class SizeLiterals(Tree):
             QUALITY.load_debts(self.root)
 
     def test_original_comparison_keys_survive_line_moves_but_not_added_checks(self):
-        relative = "src/raster/sgx535_frame_emit.c"
+        relative = "src/raster/sgx535/sgx535_frame_emit.c"
         text = "int construct_words(void) {\nif (width == 64u && height == 64u) return 1;\nreturn 0;\n}\n"
         hits = self.hits(text, relative)
         subject = relative + ":construct_words:width==64u,height==64u"
@@ -1123,7 +1123,7 @@ class DebtList(Tree):
         self.assertEqual(code, 1)
         self.assertIn("rose from 2 to 3", errors)
 
-    def test_ratchet_clone_file_moves_require_identical_removed_source(self):
+    def test_ratchet_clone_file_moves_require_the_tokens_of_a_removed_source(self):
         import argparse
 
         subprocess.run(["git", "init", "-q", str(self.root)], check=True)
@@ -1164,8 +1164,10 @@ class DebtList(Tree):
         original.write_bytes(moved.read_bytes())
         self.assertEqual(ratchet(), 1)  # A copy while the old source remains is new.
         original.unlink()
-        moved.write_text("int different_source;\n")
+        moved.write_text("int different_source(void);\n")
         self.assertEqual(ratchet(), 1)  # Same basename/count is insufficient.
+        moved.write_text('#include "new.h"\n/* moved */\nint new_name;\n')
+        self.assertEqual(ratchet(), 0)  # New names make no clone.
         moved.write_text("int original_source;\n")
         self.assertEqual(ratchet(), 0)
 
@@ -1376,8 +1378,8 @@ class Coverage(Tree):
                 bus_get_dev_root poulsback_i2c_class_ddc poulsback_plane_blend_modes
                 poulsback_set_pages poulsback_shrinker shrinker_free vm_flags_set""",
             "kernel/debug/poulsback_metrics.c": "metrics_open poulsback_engine_hang_open",
-            "kernel/debug/sgx535_debug.c": "__SCT__tp_func_sgx535_cached_lifecycle",
-            "kernel/debug/sgx535_trace.h": "trace_sgx535_cached_lifecycle",
+            "kernel/debug/poulsback_debug.c": "__SCT__tp_func_sgx535_cached_lifecycle",
+            "kernel/debug/poulsback_trace.h": "trace_sgx535_cached_lifecycle",
             "kernel/display/poulsback_hdmi.c": "hdmi_connector_destroy hdmi_ddc_functionality",
             "kernel/display/poulsback_overlay.c": "ovl_debugfs_open",
             "kernel/gma500/framebuffer.c": "psb_fbdev_clear",

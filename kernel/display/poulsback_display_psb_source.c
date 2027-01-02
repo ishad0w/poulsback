@@ -45,8 +45,8 @@
 #include "poulsback_display_psb_source.h"
 #include "poulsback_exec_uapi.h"
 #include "poulsback_framebuffer.h"
-#include "sgx535_debug.h"
-#include "sgx535_source_epoch.h"
+#include "poulsback_debug.h"
+#include "poulsback_source_epoch.h"
 
 /* An atomic driver's legacy plane->fb and crtc stay NULL, so the plane state is read; the caller
  * holds the plane's lock. */

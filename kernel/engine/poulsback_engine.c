@@ -8,7 +8,7 @@
 #include "poulsback_file.h"
 #include "poulsback_framebuffer.h"
 #include "poulsback_gpu.h"
-#include "sgx535_debug.h"
+#include "poulsback_debug.h"
 #include "poulsback_job.h"
 #include "poulsback_transition.h"
 #include "poulsback_mk.h"
@@ -23,11 +23,11 @@
 #include "poulsback_vm.h"
 #include "poulsback_vm_layout.h"
 #include "psb_drv.h"
-#include "sgx535_engine121.h"
-#include "sgx535_engine_irq.h"
+#include "sgx_engine.h"
+#include "poulsback_engine_irq.h"
 #include "sgx545_spm.h"
-#include "sgx535_source_epoch.h"
-#include "sgx535_use_code_bank.h"
+#include "poulsback_source_epoch.h"
+#include "sgx_use_code_bank.h"
 
 #include <asm/cacheflush.h>
 #include <linux/bitmap.h>
@@ -1800,7 +1800,7 @@ static void engine_ta_end_work(struct work_struct *work)
 
 /* Partial renders (docs/internals/kernel/engine.md#out-of-memory). The interrupt records events and
  * moves the phase; oom_work, on the ordered queue, runs the register programs of
- * src/raster/sgx535_spm.h with no raster running. The letters used below: T a TE step, A the
+ * src/raster/sgx_spm.h with no raster running. The letters used below: T a TE step, A the
  * ABORTALL, M the page the MTE held when both requesters were denied, B the TA's DPM state into the
  * other context, C a partial render, D its end and the TA's restart, E the whole scene rendered at
  * a TA end after TE steps, F the scene's own raster after partial renders.

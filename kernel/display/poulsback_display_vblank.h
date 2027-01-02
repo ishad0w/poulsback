@@ -5,7 +5,7 @@
 #ifndef POULSBACK_DISPLAY_VBLANK_H
 #define POULSBACK_DISPLAY_VBLANK_H
 
-#include "sgx535_types.h"
+#include "poulsback_types.h"
 
 /* The raw frame counter increments at the start of active, but the vblank interrupt runs in vblank.
  * This count increments at the start of the line before the vblank, or past pixels into it, so

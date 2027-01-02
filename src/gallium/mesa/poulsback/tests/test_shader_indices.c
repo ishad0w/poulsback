@@ -24,7 +24,7 @@
 #include "nir_builder.h"
 #include "nir_constant_expressions.h"
 #include "nir_uniform_selects.h"
-#include "sgx535_fs_nir.h"
+#include "sgx_fs_nir.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

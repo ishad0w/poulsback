@@ -63,11 +63,11 @@ section lists the categories, then describes the lifecycle log they control.
 ### The `debug` parameter
 
 `debug` is the module's logging/metrics parameter
-([`sgx535_debug.c`](../../../kernel/debug/sgx535_debug.c)):
+([`poulsback_debug.c`](../../../kernel/debug/poulsback_debug.c)):
 
 | Property | Value |
 | --- | --- |
-| Type | a mask of the categories in [`sgx535_debug.h`](../../../kernel/debug/sgx535_debug.h) |
+| Type | a mask of the categories in [`poulsback_debug.h`](../../../kernel/debug/poulsback_debug.h) |
 | Default | 0 |
 | Mode | `0600`, writable at runtime by `CAP_SYS_ADMIN` |
 | Set | `/sys/module/poulsback/parameters/debug`, or `poulsback.debug=` at load |
@@ -108,7 +108,7 @@ establish physical slab or page-cache reclaim.
 
 ### Lifecycle log
 
-The source epoch ([`sgx535_source_epoch.c`](../../../kernel/source/sgx535_source_epoch.c))
+The source epoch ([`poulsback_source_epoch.c`](../../../kernel/source/poulsback_source_epoch.c))
 is the lifecycle log's only producer.
 
 - Bind, unbind, PM entry, quiesce and loss produce epoch records.

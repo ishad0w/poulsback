@@ -19,7 +19,7 @@
 #include "poulsback_vm_layout.h"
 #include "psb_drv.h"
 #include "psb_intel_reg.h"
-#include "sgx535_debug.h"
+#include "poulsback_debug.h"
 
 #include <drm/drm_device.h>
 #include <drm/drm_drv.h>

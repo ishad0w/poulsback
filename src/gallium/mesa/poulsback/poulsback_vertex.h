@@ -7,7 +7,7 @@
 #define POULSBACK_VERTEX_H
 #include "poulsback_engine.h"
 #include "poulsback_frame.h"
-#include "sgx535_vertex_nir.h"
+#include "sgx_vertex_nir.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>

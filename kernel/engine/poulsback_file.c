@@ -6,7 +6,7 @@
 #include "poulsback_engine.h"
 #include "poulsback_errsite.h"
 #include "poulsback_gpu.h"
-#include "sgx535_debug.h"
+#include "poulsback_debug.h"
 #include "poulsback_vm.h"
 
 #include <drm/drm_device.h>

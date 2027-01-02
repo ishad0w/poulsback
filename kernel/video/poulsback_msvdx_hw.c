@@ -13,7 +13,7 @@
 #include "poulsback_vm.h"
 #include "poulsback_vm_layout.h"
 #include "psb_drv.h"
-#include "sgx535_debug.h"
+#include "poulsback_debug.h"
 
 #include <asm/cacheflush.h>
 #include <drm/drm_print.h>

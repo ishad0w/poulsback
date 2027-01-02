@@ -152,6 +152,8 @@ def main():
         *drm_cflags,
         f"-I{driver}/src/xorg",
         f"-I{driver}/src/raster",
+        f"-I{driver}/src/raster/sgx535",
+        f"-I{driver}/src/raster/sgx545",
         f"-I{driver}/src/compiler",
         f"-I{driver}/src/gallium/mesa/poulsback",
         f"-I{driver}/include/uapi/poulsback",

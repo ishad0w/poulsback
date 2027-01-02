@@ -6,8 +6,8 @@
 #include "poulsback_job.h"
 #include "poulsback_sgx_regs.h"
 #include "poulsback_vm_layout.h"
-#include "sgx535_engine_irq.h"
-#include "sgx535_spm.h"
+#include "poulsback_engine_irq.h"
+#include "sgx_spm.h"
 
 #include <asm/cacheflush.h>
 #include <linux/io.h>

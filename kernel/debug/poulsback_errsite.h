@@ -11,7 +11,7 @@
  * are kept whatever the mask. Outside Kbuild objects only the value is left. */
 #ifdef KBUILD_MODNAME
 #include "poulsback_metrics.h"
-#include "sgx535_debug.h"
+#include "poulsback_debug.h"
 #include <linux/printk.h>
 #include <linux/stringify.h>
 #define POULSBACK_ERRSITE_COUNT(text, is_refused)                                                  \

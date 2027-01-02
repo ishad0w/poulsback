@@ -56,8 +56,8 @@ bits 31:27 and DOUTU2 bits 3:0. Invalid-instance program-counter behavior remain
 
 [Matched source profile](../sources.md#linux-emgd-18),
 [project compiler](../../../src/compiler/vertex.c),
-[its task encoder](../../../src/compiler/sgx535_vertex_pds.c) and
-[host fixture](../../../tests/unit/test_sgx535_vertex.c).
+[its task encoder](../../../src/compiler/sgx_vertex_pds.c) and
+[host fixture](../../../tests/unit/test_sgx_vertex.c).
 
 ## Per-instance mode with a second phase
 
@@ -74,7 +74,7 @@ verdict, its temporaries and its predicate `p1` are its own:
 Not observed: a branch round the loops that some pixels of a quad skip, beside a second phase; and a
 stencil write with a blend in one phase
 ([HW-SHADER-020](../register.md#hw-shader-020--per-instance-pixels-with-a-second-phase)).
-The project's builder is [sgx535_pixel_pds.c](../../../src/raster/sgx535_pixel_pds.c).
+The project's builder is [sgx535_pixel_pds.c](../../../src/raster/sgx535/sgx535_pixel_pds.c).
 
 ## Static resource allocation
 
@@ -120,8 +120,8 @@ clipped edges; its per-draw clamp is 1e−7, distinct from the 1e−6 global reg
 | Gears edge triangles | Three indices plus an edge-flag word describe each triangle; bits 8–10 mark visible edges. Count includes those words. |
 
 These captures establish the selected state and output convention (B).
-The project's [MTE state](../../../src/raster/sgx535_mte_state.h) and
-[index stream](../../../src/raster/sgx535_frame_emit.c) represent the
+The project's [MTE state](../../../src/raster/sgx_mte_state.h) and
+[index stream](../../../src/raster/sgx535/sgx535_frame_emit.c) represent the
 coupled orientation and provoking-vertex choices (S). Edge ties
 ([HW-RASTER-007](../register.md#hw-raster-007--edge-tie-rule)) and unequal-W interpolation
 ([HW-RASTER-H002](../register.md#hw-raster-h002)) have their own measurements.
@@ -174,7 +174,7 @@ Vertex input DMA counts the words in a burst, while DMS and attribute
 allocation cover the reserved PRIMARY extent. The current multi-input
 path coalesces contiguous input slots when the packed layout allows it (S).
 [HW-PDS-002](../register.md#hw-pds-002--vertex-dma) and
-[vertex PDS fixture](../../../tests/unit/test_sgx535_vertex_pds.c)
+[vertex PDS fixture](../../../tests/unit/test_sgx_vertex_pds.c)
 
 ## How we know this
 

@@ -9,7 +9,7 @@
 #include "poulsback_mk_ring.h"
 #include "poulsback_regtable.h"
 #include "poulsback_scene.h"
-#include "sgx535_engine121.h"
+#include "sgx_engine.h"
 #include "sgx545_engine.h"
 
 #include <drm/gpu_scheduler.h>

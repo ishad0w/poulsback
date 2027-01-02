@@ -9,7 +9,7 @@
 #include "poulsback_bo_uapi.h"
 #include "poulsback_fragment.h"
 #include "poulsback_texture.h"
-#include "sgx535_vertex.h"
+#include "sgx_vertex.h"
 
 static unsigned checks, calls, fail_at, fatal_calls, room_calls, reserve_calls;
 static int fail_error = -ENOMEM;

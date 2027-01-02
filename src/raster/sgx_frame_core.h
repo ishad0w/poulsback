@@ -8,9 +8,9 @@
 #define SGX_FRAME_CORE_H
 #include "poulsback_frame.h"
 #include "poulsback_frame_desc.h"
-#include "sgx535_pixel_pds.h"
-#include "sgx535_texture_words.h"
-#include "sgx535_use_encode.h"
+#include "sgx_pixel_pds.h"
+#include "sgx_texture_state.h"
+#include "sgx_use_encode.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>

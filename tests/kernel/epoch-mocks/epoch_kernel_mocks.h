@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-/* The `epoch` host suite's CPU stand-ins for the kernel calls of sgx535_source_epoch.c and
- * sgx535_engine_irq.c. Locks record their holder: taking a held lock or releasing a free one
+/* The `epoch` host suite's CPU stand-ins for the kernel calls of poulsback_source_epoch.c and
+ * poulsback_engine_irq.c. Locks record their holder: taking a held lock or releasing a free one
  * aborts the suite. `current` is the task the test selects. */
 #ifndef EPOCH_KERNEL_MOCKS_H
 #define EPOCH_KERNEL_MOCKS_H

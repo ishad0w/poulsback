@@ -213,8 +213,8 @@ where the file’s own declaration specifies it.
 
 ## Project compiler and raster code
 
-[Pixel-event construction](src/raster/sgx535_pixel_event.c), its
-[frame emitter](src/raster/sgx535_frame_emit.c) consumer and their project fixtures
+[Pixel-event construction](src/raster/sgx535/sgx535_pixel_event.c), its
+[frame emitter](src/raster/sgx535/sgx535_frame_emit.c) consumer and their project fixtures
 use the project MIT grant. This covers these implementations; third-party binaries
 and external source files retain their own terms.
 
@@ -341,7 +341,7 @@ command, message and PDS program words observed on our devices, each piece under
 bytes, some of them expected values in unit tests. For the SGX545 it also carries instruction
 and word formats, register values and the order of steps that were read in Intel's closed drivers
 for Cedar Trail by static analysis, without running them, among them the 40 start-up writes in
-[`sgx545_engine.c`](src/raster/sgx545_engine.c). The [claims](docs/re/register-sgx545.md) that rest
+[`sgx545_engine.c`](src/raster/sgx545/sgx545_engine.c). The [claims](docs/re/register-sgx545.md) that rest
 on those drivers carry the mark **B**. The main vendor drivers and other
 vendor material studied, Intel's EMGD releases among them, are listed with their licence and use in
 [EMGD versions and their use](docs/re/sources.md#emgd-versions-and-their-use) and

@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-/* The SGX545's iterate words, pixel PDS programs and pixel state (src/raster/sgx545_pixel_pds.c)
+/* The SGX545's iterate words, pixel PDS programs and pixel state (src/raster/sgx545/sgx545_pixel_pds.c)
  * against worked examples, and the refusals. CPU only. */
-#include "sgx535_fs.h"
+#include "sgx_fs.h"
 #include "sgx545_pixel_pds.h"
 #include <stdio.h>
 #include <stdlib.h>

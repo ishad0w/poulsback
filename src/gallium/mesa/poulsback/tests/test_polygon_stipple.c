@@ -17,8 +17,8 @@
  * usage: poulsback-polygon-stipple */
 #include "poulsback_context.c"
 #include "nir_builder.h"
-#include "sgx535_fs_nir.h"
-#include "sgx535_texture_words.h"
+#include "sgx_fs_nir.h"
+#include "sgx_texture_state.h"
 
 static unsigned checks;
 #define CHECK(x)                                                                                   \

@@ -3,8 +3,8 @@
 
 #include "poulsback_nir.h"
 #include "nir_lowering.h"
-#include "sgx535_fs.h"
-#include "sgx535_vertex_nir.h"
+#include "sgx_fs.h"
+#include "sgx_vertex_nir.h"
 #include "pipe/p_screen.h"
 #include "nir/nir_draw_helpers.h"
 #include "nir/tgsi_to_nir.h"

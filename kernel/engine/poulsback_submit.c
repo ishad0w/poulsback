@@ -4,7 +4,7 @@
 #include "poulsback_bo.h"
 #include "poulsback_engine.h"
 #include "poulsback_errsite.h"
-#include "sgx535_debug.h"
+#include "poulsback_debug.h"
 #include "poulsback_exec_uapi.h"
 #include "poulsback_job.h"
 #include "poulsback_transition.h"

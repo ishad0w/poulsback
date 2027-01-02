@@ -7,7 +7,7 @@
 #ifndef POULSBACK_BO_USE_H
 #define POULSBACK_BO_USE_H
 
-#include "sgx535_types.h"
+#include "poulsback_types.h"
 
 struct poulsback_bo_use {
 	sgx535_u32 handles, jobs;

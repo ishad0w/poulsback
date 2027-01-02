@@ -3,7 +3,7 @@
 
 #include "va_bob.h"
 
-#include "sgx535_render.h"
+#include "sgx_render.h"
 #include <string.h>
 
 static uint16_t append(struct sgx535_render_ir *ir, struct sgx535_fs_instruction in)

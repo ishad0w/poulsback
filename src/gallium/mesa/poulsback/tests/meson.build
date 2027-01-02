@@ -21,7 +21,7 @@ if with_tests
   # The fragment backend against NIR on one supplied GLSL pair.
   # Fixture contract and arguments: tests/unit/test_fs_nir.cpp.
   poulsback_fs_nir_check = executable(
-    'poulsback-fs-nir', ['test_fs_nir.cpp', 'sgx535_use_sim.c'],
+    'poulsback-fs-nir', ['test_fs_nir.cpp', 'sgx_use_sim.c'],
     include_directories : [inc_include, inc_src, inc_mesa, inc_gallium,
                            inc_gallium_aux, inc_poulsback],
     dependencies : [dep_clock, dep_thread, dep_libdrm, idep_getopt,
@@ -71,7 +71,7 @@ test('poulsback-loader-refusal', poulsback_loader_test, suite : 'poulsback')
 # runs those that its profile counts).
 if with_tests
   poulsback_private_mip_test = executable(
-    'poulsback-private-mip', ['test_private_mip.c', 'sgx535_use_sim.c'],
+    'poulsback-private-mip', ['test_private_mip.c', 'sgx_use_sim.c'],
     include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_poulsback],
     link_with : [libpoulsback, libgallium],
     dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
@@ -428,7 +428,7 @@ if with_tests
   test('poulsback-frame-textures', poulsback_frame_textures_test, suite : 'poulsback')
   # 32x32 square twiddled mipmap-tail coalescing (L_16..L_1 in one job) and USSE box-shader check.
   poulsback_mipmap_tail_test = executable(
-    'poulsback-mipmap-tail', ['test_mipmap_tail.c', 'sgx535_use_sim.c'],
+    'poulsback-mipmap-tail', ['test_mipmap_tail.c', 'sgx_use_sim.c'],
     include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_poulsback],
     dependencies : [dep_libdrm, dep_thread, idep_nir, idep_mesautil, idep_xmlconfig],
     link_with : [libpoulsback, libgallium],

@@ -6,9 +6,9 @@
 
 #include "poulsback_engine.h"
 #include "poulsback_frame.h"
-#include "sgx535_fs.h"
-#include "sgx535_isp_words.h"
-#include "sgx535_vertex_nir.h"
+#include "sgx_fs.h"
+#include "sgx_isp_words.h"
+#include "sgx_vertex_nir.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>

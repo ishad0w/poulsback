@@ -7,7 +7,7 @@
 #ifndef POULSBACK_TRANSITION_H
 #define POULSBACK_TRANSITION_H
 
-#include "sgx535_debug.h"
+#include "poulsback_debug.h"
 
 #include <linux/types.h>
 

@@ -10,9 +10,9 @@
 #include "poulsback_selfcheck.h"
 #include "poulsback_bo_uapi.h"
 #include "sgx535_frame_emit.h"
-#include "sgx535_mte_state.h"
-#include "sgx535_vertex.h"
-#include "sgx535_vertex_pds.h"
+#include "sgx_mte_state.h"
+#include "sgx_vertex.h"
+#include "sgx_vertex_pds.h"
 #include <stdbool.h>
 #include <stdint.h>
 

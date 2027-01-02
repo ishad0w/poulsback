@@ -765,6 +765,13 @@ def data_initialisers(tokens):
     return found
 
 
+def clone_sequence(tokens):
+    """TOKENS as the clones gate compares them: names and literals by their kind alone."""
+    return [
+        value if kind == "op" or value in KEYWORDS else kind.upper() for value, kind, _ in tokens
+    ]
+
+
 def gate_clones(root, texts, window=CLONE_TOKENS):
     """Type-2 clones: windows of `window` tokens equal after identifiers and literals
     are normalized. A file's count is its maximal cloned regions. A window that overlaps a
@@ -772,10 +779,7 @@ def gate_clones(root, texts, window=CLONE_TOKENS):
     index = collections.defaultdict(list)
     for relative, text in texts.items():
         tokens = c_tokens(text)
-        sequence = [
-            value if kind == "op" or value in KEYWORDS else kind.upper()
-            for value, kind, _ in tokens
-        ]
+        sequence = clone_sequence(tokens)
         hidden = [0] * (len(sequence) + 1)
         for first, last in data_initialisers(tokens):
             for position in range(first, last + 1):
@@ -1592,7 +1596,7 @@ def mesa_plan(root, lists, inputs, out, cache, jobs, env, pins=False):
             flags.append(arg)
     flags += [
         *lists.mesa_c_args, f"-fdebug-prefix-map={root}=driver",
-        *(f"-I{root}/{d}" for d in ("src/gallium/mesa/poulsback", "src/compiler", "src/raster", "include/uapi/poulsback")),
+        *(f"-I{root}/{d}" for d in ("src/gallium/mesa/poulsback", "src/compiler", "src/raster", "src/raster/sgx535", "src/raster/sgx545", "include/uapi/poulsback")),
         *(x for p in system for x in ("-isystem", p)), *WARNINGS, "-Wunused-function", *GRAPH,
     ]  # fmt: skip
     text = run(["ninja", "-C", str(build), "-t", "commands", gallium])
@@ -1918,7 +1922,7 @@ def build_product(
         flags = [
             *DDX_FLAGS, *includes, f"-fdebug-prefix-map={source}=driver",
             *(f"-I{source}/{d}" for d in
-              ("src/xorg", "src/raster", "src/compiler", "src/gallium/mesa/poulsback", "include/uapi/poulsback")),
+              ("src/xorg", "src/raster", "src/raster/sgx535", "src/raster/sgx545", "src/compiler", "src/gallium/mesa/poulsback", "include/uapi/poulsback")),
         ]  # fmt: skip
         objects = compile_all("ddx", lists.ddx, flags)
         # The consumer links the actual same-tree archive, after its producer.
@@ -1995,7 +1999,10 @@ def host_objects(root, lists, out, jobs):
     """The strict host suites' translation units at -O0 with the gate's warnings:
     their objects (references from tests) and diagnostics."""
     common = ["-std=c11", "-O0", "-g", "-Wall", "-Wextra", "-Wpedantic", "-Wconversion", "-Wshadow", "-Wstrict-prototypes", *WARNINGS]  # fmt: skip
-    include = [f"-I{root}/src/{d}" for d in ("compiler", "raster", "video")]
+    include = [
+        f"-I{root}/src/{d}"
+        for d in ("compiler", "raster", "raster/sgx535", "raster/sgx545", "video")
+    ]
     include += [
         f"-I{root}/kernel/{d}" for d in ("source", "integration", "debug", "memory", "engine")
     ]
@@ -2355,7 +2362,8 @@ def check(args):
 def moved_from(debt, removed, root, repo, base):
     """The one removed entry a new entry continues: same gate and ENDS, and its
     function name equals the new one or is contained in it (foo -> poulsback_context_foo).
-    Clone-file entries require a byte-identical move out of a removed path.
+    Clone-file entries require a move out of a removed path that leaves the tokens as the clones
+    gate compares them: new names, comments and include lines make no clone.
     A name that pairs with none, or with two, is a new debt."""
     name = debt.subject.rsplit(":", 1)[-1]
     candidates = [d for d in removed if d.gate == debt.gate and d.ends == debt.ends]
@@ -2373,7 +2381,7 @@ def moved_from(debt, removed, root, repo, base):
         )
         if existed.returncode == 0:
             return None
-        content = (root / new).read_bytes()
+        content = clone_sequence(c_tokens((root / new).read_text("utf-8", "replace")))
         matches = []
         for previous in candidates:
             old = PurePosixPath(previous.subject)
@@ -2389,7 +2397,8 @@ def moved_from(debt, removed, root, repo, base):
             original = subprocess.run(
                 ["git", "-C", str(repo), "show", f"{base}:{old}"], capture_output=True
             )
-            if original.returncode == 0 and original.stdout == content:
+            before = original.stdout.decode("utf-8", "replace")
+            if original.returncode == 0 and clone_sequence(c_tokens(before)) == content:
                 matches.append(previous)
         return matches[0] if len(matches) == 1 else None
     for same in (True, False):
@@ -2406,7 +2415,7 @@ def moved_from(debt, removed, root, repo, base):
 
 def merged_from(debt, removed, root):
     """The removed clones entries a new clones file merges: at least two, with its ENDS and a path the
-    tree no longer has (one file replaced by one needs a byte-identical move, moved_from). The new
+    tree no longer has (one file replaced by one needs a move of the same tokens, moved_from). The new
     count may not exceed their sum; they are all consumed, so one merged file per label and commit.
     A merge may rewrite and deduplicate, never raise the total."""
     gone = [

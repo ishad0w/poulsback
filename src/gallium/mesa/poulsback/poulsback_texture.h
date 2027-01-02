@@ -6,8 +6,8 @@
 
 #include "pipe/p_state.h"
 #include "poulsback_image.h"
-#include "sgx535_texture_layout.h"
-#include "sgx535_use_encode.h"
+#include "sgx_texture_layout.h"
+#include "sgx_use_encode.h"
 #include <stdbool.h>
 #include <stdint.h>
 

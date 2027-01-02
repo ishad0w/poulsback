@@ -7,7 +7,7 @@
  *  - the adapter and backend compile it (sgx535_fs_from_nir_reserved, sgx535_fs_compile);
  *  - a NIR interpreter (Mesa's own constant evaluator, four lanes of a quad,
  *    control flow by lane masks on an out-of-SSA clone) and the USSE model
- *    (tests/unit/sgx535_use_sim.c) run the original NIR and our words on
+ *    (tests/unit/sgx_use_sim.c) run the original NIR and our words on
  *    the same random inputs, and COLOR0, depth and discard must agree (not
  *    in a lane where NIR computed a NaN: GLSL's undefined results). The interpreter's sums
  *    and products round as the USSE's (sgx535_sim_multiply_add). COLOR0 is
@@ -60,18 +60,18 @@
 #include "pipe/p_screen.h"
 extern "C" {
 #include "poulsback_context.h"
-#include "sgx535_fs_nir.h"
+#include "sgx_fs_nir.h"
 #define _Static_assert static_assert
-#include "sgx535_vertex_nir.h"
+#include "sgx_vertex_nir.h"
 #undef _Static_assert
 #include "poulsback_fragment.h"
 #include "poulsback_nir.h"
 #define _Static_assert static_assert
 #include "poulsback_vertex.h"
 #undef _Static_assert
-#include "sgx535_loop_budget.h"
-#include "sgx535_pixel_pds.h"
-#include "sgx535_use_sim.h"
+#include "sgx_loop_budget.h"
+#include "sgx_pixel_pds.h"
+#include "sgx_use_sim.h"
 }
 #include <algorithm>
 #include <cassert>
@@ -2630,7 +2630,7 @@ static void check_external_sampler_is_2d()
     remove_pair(directory);
 }
 
-/* The one spill plan of both stages (sgx535_spill.h). Each case
+/* The one spill plan of both stages (sgx_spill.h). Each case
  * is a GLSL pair whose uniform dwords overflow SA, compiled by the adapter of each stage:
  *  - fragment, a loop bound by u[15].w beside 64 float uniform dwords and as many distinct
  *    literals (fract chain) as leave the other SA words no room for the epilogue's: the counting
@@ -3949,7 +3949,7 @@ int main(int argc, char **argv)
      * the form rounds twice (a chain's first SOP2, an F32 colour's pack), two where a chain
      * doubles its first SOP2's rounding twice (a scale of 8), and one more in R, G and B under
      * GL's fog (docs/internals/compiler/fragment.md#fragment-backend, colour in bytes and GL's fog in bytes;
-     * tests/unit/test_sgx535_fs.c color_word_combine and color_word_fog pin those bounds). */
+     * tests/unit/test_sgx_fs.c color_word_combine and color_word_fog pin those bounds). */
     const bool bytes = body.color_form != SGX535_FS_COLOR_FLOAT;
     const unsigned twice = body.color_form == SGX535_FS_COLOR_CHAINED_WORD && body.color_doubles
                                ? 2u

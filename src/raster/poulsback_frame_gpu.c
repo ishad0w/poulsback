@@ -4,11 +4,11 @@
 /* The frame writer's GPU side (poulsback_frame.h). */
 #include "poulsback_frame_private.h"
 #include "poulsback_refuse.h"
-#include "sgx535_isp_words.h"
-#include "sgx535_pds_words.h"
-#include "sgx535_pixel_pds.h"
-#include "sgx535_vertex.h"
-#include "sgx535_fs.h"
+#include "sgx_isp_words.h"
+#include "sgx_pds_words.h"
+#include "sgx_pixel_pds.h"
+#include "sgx_vertex.h"
+#include "sgx_fs.h"
 #include <errno.h>
 #include <string.h>
 

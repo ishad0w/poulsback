@@ -377,7 +377,7 @@ A call takes a kept draw when all of these are the same:
 - the fragment constants by value, up to 256 bytes; past that only while nobody has set them again;
 - the number of vertex buffers, and both programs, which still hold the linked forms that the kept
   draw names;
-- of each texture its form ([`sgx535_fs_sampler`](../../../src/compiler/sgx535_fs.h)) and, where the
+- of each texture its form ([`sgx535_fs_sampler`](../../../src/compiler/sgx_fs.h)) and, where the
   vertex program carries the
   [bias of its coordinates](resources.md#linear-coordinate-bias), its size.
 
