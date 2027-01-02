@@ -10,6 +10,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -158,6 +159,9 @@ class TestPlan(unittest.TestCase):
                 "void-i686-linux-6.1": "6.1",
                 "alpine-x86-linux-6.1": "6.1",
                 "gentoo-i686-linux-6.1": "6.1",
+                "debian-13-amd64-linux-6.1": "x86_64-6.1",
+                "void-x86_64-linux-6.1": "x86_64-6.1",
+                "alpine-x86_64-linux-6.1": "x86_64-6.1",
             },
         )
         self.assertEqual(result["epoch"], EPOCH)
@@ -384,8 +388,12 @@ class TestBuildStages(unittest.TestCase):
 
     def locked_with_images(self):
         lock = json.loads(json.dumps(self.lock))
-        for role in ("image", "graphics_image", "xlibre_image"):
-            lock["targets"]["debian-12-amd64"][role] = f"sha256:{role}"
+        for target in lock["targets"].values():
+            for role in ("image", "graphics_image", "xlibre_image", "apps_image"):
+                if target.get(role, "") is None:
+                    target[role] = f"sha256:{role}"
+            for app, image in target.get("apps_images", {}).items():
+                target["apps_images"][app] = image or f"sha256:{app}"
         return lock
 
     def test_a_matrix_packages_each_target_with_its_architectures_kernel(self):
@@ -434,12 +442,49 @@ class TestBuildStages(unittest.TestCase):
         expected = {
             "debian-12-i386": ("POULSBACK_ARCH=i686", "POULSBACK_MULTI_ARCH=yes"),
             "debian-12-amd64": ("POULSBACK_ARCH=x86_64", "POULSBACK_MULTI_ARCH=yes"),
+            "debian-13-amd64": ("POULSBACK_ARCH=x86_64",),
+            "void-x86_64": ("POULSBACK_ARCH=x86_64",),
+            "alpine-x86_64": ("POULSBACK_ARCH=x86_64",),
         }
         for name, target in self.lock["targets"].items():
             with self.subTest(name):
                 self.assertEqual(
                     build.target_env(target), expected.get(name, ("POULSBACK_ARCH=i686",))
                 )
+
+    def test_targets_of_one_suite_agree_on_multi_arch(self):
+        # poulsback-initramfs is one file of the suite's pool for every architecture, and carries it.
+        suites = {}
+        for target in self.lock["targets"].values():
+            if target["format"] == "deb":
+                suites.setdefault(target["suite"], set()).add(bool(target.get("multi_arch")))
+        for suite, values in suites.items():
+            with self.subTest(suite):
+                self.assertEqual(len(values), 1)
+
+    def test_every_32_bit_target_pins_its_guest_disk(self):
+        for name, target in self.lock["targets"].items():
+            if target["arch"] == "i686":
+                with self.subTest(name):
+                    self.assertRegex(target["qemu_inputs"]["disk.img"], r"^[0-9a-f]{64}$")
+
+    def test_image_recipes_of_both_widths_differ_only_in_their_base(self):
+        def recipe(target):
+            lines = (ROOT / "packaging/images" / target / "Dockerfile").read_text().splitlines()
+            # The base names the architecture; what follows AS is the stage.
+            return [
+                re.sub(r"^FROM \S+[:@]\S+", "FROM base", line)
+                for line in lines
+                if not line.startswith("#")
+            ]
+
+        for narrow, wide in (
+            ("debian-13-i386", "debian-13-amd64"),
+            ("void-i686", "void-x86_64"),
+            ("alpine-x86", "alpine-x86_64"),
+        ):
+            with self.subTest(wide):
+                self.assertEqual(recipe(narrow), recipe(wide))
 
     def test_apply_images_replaces_roles_and_records_digests(self):
         build = load("poulsback_build_images_test", "packaging/build.py")

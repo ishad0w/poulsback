@@ -49,7 +49,6 @@ KEY_FILES = {
     "xbps": "void-signing.pub.pem",
     "gentoo": "test-signing-key.gpg",
 }
-APK_DIR = "alpine/x86"
 
 
 def digest(path):
@@ -79,9 +78,9 @@ def deb_packages(candidate, suite, arch, keyring):
     return packages
 
 
-def xbps_packages(candidate, key):
+def xbps_packages(candidate, arch, key):
     """Check the index key against the pin and every package's detached signature."""
-    index = candidate / "i686-repodata"
+    index = candidate / f"{arch}-repodata"
     meta = plistlib.loads(
         subprocess.check_output(["tar", "--zstd", "-xOf", index, "index-meta.plist"])
     )
@@ -191,13 +190,13 @@ def apk_signed(streams, key, work):
     )
 
 
-def apk_packages(candidate, key):
+def apk_packages(candidate, arch, key):
     """Follow the signed chain APKINDEX -> package control checksum -> signed .apk."""
     with tempfile.TemporaryDirectory() as work:
-        return apk_signed_packages(candidate / APK_DIR, key, Path(work))
+        return apk_signed_packages(candidate / "alpine" / arch, arch, key, Path(work))
 
 
-def apk_signed_packages(directory, key, work):
+def apk_signed_packages(directory, arch, key, work):
     streams = apk_streams(directory / "APKINDEX.tar.gz")
     apk_signed(streams, key, work)
     packages = {}
@@ -212,7 +211,7 @@ def apk_signed_packages(directory, key, work):
         info = dict(
             re.findall(r"^(\w+) = (.*)$", apk_member(parts[1], ".PKGINFO")[1].decode(), re.M)
         )
-        if (info["pkgname"], info["pkgver"], info["arch"]) != (fields["P"], fields["V"], "x86"):
+        if (info["pkgname"], info["pkgver"], info["arch"]) != (fields["P"], fields["V"], arch):
             raise ValueError(f"{apk.name}: .PKGINFO differs from the signed index")
         packages[apk] = {"Package": fields["P"], "Version": fields["V"]}
     if set(packages) != set(directory.glob("*.apk")):
@@ -493,13 +492,13 @@ def main():
     )
     if digest(key) != args.key_sha256:
         raise ValueError("Candidate public key differs from the package producer pin")
+    arch = ARCHITECTURES[target["arch"]]
     if form == "deb":
-        arch = ARCHITECTURES[target["arch"]].debian
-        packages = deb_packages(candidate, target["suite"], arch, key)
+        packages = deb_packages(candidate, target["suite"], arch.debian, key)
     elif form == "xbps":
-        packages = xbps_packages(candidate, key)
+        packages = xbps_packages(candidate, target["arch"], key)
     elif form == "apk":
-        packages = apk_packages(candidate, key)
+        packages = apk_packages(candidate, arch.alpine, key)
     else:
         packages = gentoo_packages(candidate, key, manifest["image"])
     check_versions(form, packages, manifest)

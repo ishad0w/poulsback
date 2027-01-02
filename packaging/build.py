@@ -487,7 +487,7 @@ def package_native(options, target, output, receipt, archive, payload):
             f"type=bind,src={payload},dst=/kernel,readonly",
         ),
         root=True,
-        env=(source_date(receipt),),
+        env=(source_date(receipt), *target_env(target)),
     )
 
 

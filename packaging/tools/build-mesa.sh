@@ -159,7 +159,7 @@ counts_flags="-fprofile-use -fprofile-partial-training -fprofile-correction -Wno
     -fno-unroll-loops -fno-peel-loops -fno-tracer -mstringop-strategy=libcall"
 configure mesa-build "$build_tests" "$counts_flags"
 
-# alpine-x86 (lock "mesa_layout": "system"): Alpine packages no libglvnd, so this Mesa
+# Alpine (lock "mesa_layout": "system"): Alpine packages no libglvnd, so this Mesa
 # replaces the system Mesa set (libGL, libEGL, GLES, libgbm, DRI) with matching sonames.
 # softpipe (no LLVM) is the software fallback without a GMA 500/600 and in QEMU.
 # The glvnd entrypoint fixture does not apply; the loader fixture still runs, and the

@@ -176,7 +176,7 @@ of every target. A release id `YYYYMMDD-<commit7>-<seconds>` is rendered in each
 The Void and Gentoo kernel packages put the kernel version in place of the leading `0`
 (`<kver>.<day>.<seconds>`).
 
-The lock also enables Alpine x86. The target adapter builds and indexes its APKs. An enabled
+The lock also enables Alpine. The target adapter builds and indexes its APKs. An enabled
 recipe establishes the available build target. Use a signed candidate from a build or
 publisher for installation.
 
@@ -184,8 +184,9 @@ publisher for installation.
 | --- | --- | --- |
 | Debian 12 i386 | APT suite `bookworm` | Standard Bookworm 686 PAE kernel |
 | Debian 13 i386 | APT suite `trixie` | None: Debian 13 has no i386 kernel; experimental full i386 installation |
-| Void i686 | Signed XBPS index | Void stock kernel |
-| Alpine x86 | Signed APK index | Alpine LTS kernel; `poulsback-mesa` replaces the system Mesa (no libglvnd on Alpine) |
+| Debian 12 and 13 amd64 | APT suites `bookworm` and `trixie` | Debian's amd64 kernel |
+| Void i686 and x86_64 | Signed XBPS index | Void stock kernel |
+| Alpine x86 and x86_64 | Signed APK index | Alpine LTS kernel; `poulsback-mesa` replaces the system Mesa (no libglvnd on Alpine) |
 | Gentoo i686 | Signed overlay (Manifest via gemato) with prebuilt `distfiles/<release-id>/` (binaries only) | Gentoo merged-usr OpenRC with the stock Gentoo kernel |
 
 Alpine packages no libglvnd, so `poulsback-mesa` there is a complete Mesa (`libGL`, `libEGL`, GLES,
@@ -231,6 +232,7 @@ installed kernels.
   6.1.0-NN kernels, so GRUB
   boots it first.
 - **Debian 13 i386:** it has no kernel of its own.
+- **Debian 13 amd64:** Debian's kernel (6.12) sorts above the Poulsback one, so GRUB boots Debian's first.
 
 If a newer stock kernel sorts first, select `Linux <release>` for Poulsback under
 **Advanced options** (on Alpine, in the top-level menu). This applies to
@@ -309,7 +311,7 @@ python3 -I -B packaging/images/images.py build --registry localhost/poulsback
 
 To build for one target, give `build` and `refs` the options `--target TARGET --target
 debian-12-i386` (the Debian 12 image builds the kernel; for
-[amd64](#debian-12-amd64) it is the target's own), and give `build.py` `--target TARGET
+[amd64](#64-bit-systems) it is the target's own), and give `build.py` `--target TARGET
 --series 6.1` in place of `--matrix`.
 
 Write their references to a file:
@@ -416,6 +418,8 @@ Three helpers prepare the guest disks:
     python3 -I -B packaging/tests/install-vm-grub.py GUEST --kernel K --initrd I
     ```
 
+    For a 64-bit system add `--arch x86_64`.
+
 - **`seed-bookworm.py`** gives the pinned Debian 12 disk an overlay with an isolated test login:
 
     ```sh
@@ -430,8 +434,9 @@ arguments; `--kvm` uses KVM):
 packaging/tests/release-path.py TARGET MODE --cell CELL ...
 ```
 
-The guest disks are pinned under `qemu_inputs` in the package lock, by hash only: the lock gives no
-download address, and the script refuses any other disk.
+The guest disks of the 32-bit targets are pinned under `qemu_inputs` in the package lock, by hash
+only: the lock gives no download address, and the script refuses any other disk. For a target
+without a pin, which the 64-bit ones are, it takes any disk of that distribution and says so.
 
 The modes:
 
@@ -540,10 +545,10 @@ The Mesa/DDX build route is described [below](#mesa).
 
 The module's sources are also built and checked for x86_64, which Tunnel Creek's Atom E640 and the
 Cedar Trail processors can run: [`make check-series ARCH=x86_64`](tests.md#other-kernel-series).
-Of the packages, those for [Debian 12 amd64](#debian-12-amd64) are x86_64. `ARCHITECTURES` in `build_targets.py` is the one list of what the builds, checks
+The packages for [64-bit systems](#64-bit-systems) are x86_64. `ARCHITECTURES` in `build_targets.py` is the one list of what the builds, checks
 and packages have to know of an architecture: its ELF class, machine and relocations, the CPU flags
 and library directory of the user space, the size of a kernel stack, the container platform and
-Debian's name.
+Debian's and Alpine's names.
 
 The common compiler, raster, UAPI and renderer are shared across targets.
 `kernel/gma500/` and `kernel/integration/` own Linux API/KMS integration, and
@@ -636,7 +641,8 @@ Alpine's `pre-install` and `pre-upgrade`, and Gentoo's `pkg_pretend` (on the run
 `ROOT` empty); the `poulsback` package that pulls the graphics stack depends on that kernel. On
 Alpine it only warns: apk 3 prints the failure, installs the package and ends with an error code.
 
-The package tests' QEMU guests run the `n270` CPU model, which has both.
+The package tests' 32-bit QEMU guests run the `n270` CPU model, which has both; the
+[64-bit ones](#64-bit-systems) get them by name.
 
 No distributed artifact uses `-march=native`. ELF32/EM_386 and ILP32 are checked for all i386 ones,
 ELF64/EM_X86_64 and LP64 for those of amd64; x32 is accepted for neither.
@@ -662,15 +668,15 @@ runtime and package tests, then separate device qualification before extending t
 
 Report BUILD, CPU TESTED, KERNEL RUNTIME TESTED, HARDWARE and PRESENTATION separately.
 
-### Debian 12 amd64
+### 64-bit systems
 
-The target `debian-12-amd64` builds the kernel, Mesa, the VA driver, the DDX modules and their
-packages for Debian 12 amd64. The 64-bit boards are those with GMA 3600 and GMA 3650
+The targets `debian-12-amd64`, `debian-13-amd64`, `void-x86_64` and `alpine-x86_64` build the kernel,
+Mesa, the VA driver, the DDX modules and their packages. The 64-bit boards are those with GMA 3600 and GMA 3650
 ([Cedar Trail](../using/limits.md#cedar-trail)) and Tunnel Creek's Atom
-E640. A Fujitsu STYLISTIC Q552 has run the kernel, Mesa and the DDX module for Xorg from these packages;
-no other board has run any of them. The [release lock](../../packaging/release.lock.json)
-names no images of the target, so a build of it, and with it `--matrix`, needs `--images`. With Docker
-and the [release inputs](#packages-on-github) in `../inputs`, this builds the images and all packages;
+E640. A Fujitsu STYLISTIC Q552 has run the kernel, Mesa and the DDX module for Xorg from the Debian 12
+packages; no other board has run any of them, and no board those of the other three. The
+[release lock](../../packaging/release.lock.json) names no images of these targets, so a build of one,
+and with it `--matrix`, needs `--images`. This example is for Debian 12. With Docker and the [release inputs](#packages-on-github) in `../inputs`, this builds the images and all packages;
 `--kernel-only` in place of `--meson` leaves out the user space:
 
 ```sh
@@ -682,28 +688,33 @@ python3 -I -B packaging/build.py --target debian-12-amd64 --series 6.1 \
   --output ../bookworm-amd64
 ```
 
-The build is the i686 one with `x86_64` as the architecture in the target's lock entry: the same
+The build is the i686 one with `x86_64` as the architecture in the target's lock entry, and the kernel
+is built once, in the Debian 12 image, for all four: the same
 scripts, sources, checks and maintainer scripts. It differs in these points:
 
-- The user space has the [x86_64 CPU flags](#build-targets-and-compatibility) and lies in
+- The user space has the [x86_64 CPU flags](#build-targets-and-compatibility) and lies, on Debian, in
   `/usr/lib/x86_64-linux-gnu`. libglvnd's entrypoints are not patched, as that patch is i386 code.
 - The [configuration](#kernel-configuration) is Debian's amd64 one with the project's fragments. The
   kernel is built for the same Bonnell core and needs MOVBE as well.
 - A [patch](#kernel-configuration) offers the drivers of Tunnel Creek's companion chip, the EG20T.
 - The headers package also has `objtool`, which an external module's build runs on x86_64.
-- There is no `poulsback-xfwm4`: that [patched application](#patched-mpv-xfwm4-and-labwc-opt-in) is
-  built for i386 alone.
+- Debian 12 has no `poulsback-xfwm4`: that [patched application](#patched-mpv-xfwm4-and-labwc-opt-in)
+  is built for its i386 alone. The other three have the applications of their 32-bit counterparts.
 
 Mesa and the VA driver of both architectures can be installed side by side, for i386 programs on an
-amd64 system. `multi_arch` in the lock's two Debian 12 targets makes `poulsback-mesa` and
+amd64 system. `multi_arch` in the lock makes `poulsback-mesa` and
 `poulsback-vaapi` `Multi-Arch: same` and `poulsback-initramfs` `Multi-Arch: foreign`. Debian also
 wants the same version of both, so they come from one release: the same commit and `--build-epoch`.
+The two Debian 12 targets have `multi_arch` and the two of Debian 13 have not, so this works on
+Debian 12 alone. All targets of one suite must agree on it: they share the one file of
+`poulsback-initramfs`, which is `Architecture: all`.
 
-The kernel package has the name of the i386 one, `linux-image-<release>`, so a system holds one of
+The Debian kernel package has the name of the i386 one, `linux-image-<release>`, so a system holds one of
 the two.
 
-`check-candidate.py` and `package-check.py` check the packages of either architecture. The upgrade tests
-in a virtual machine ([release-path.py](#packages-on-github)) know i386 only.
+`check-candidate.py`, `package-check.py` and the upgrade tests in a virtual machine
+([release-path.py](#packages-on-github)) take the packages of either architecture. QEMU has no model of
+a 64-bit Atom; the guest gets a generic processor with SSSE3 and MOVBE.
 
 ### Adding a build target
 
@@ -765,8 +776,8 @@ Use the same build entry points and preserve existing locked kernel inputs when 
 ### Candidate systems
 
 The [packaging description](../../packaging/packages.json) and
-[target recipes](../../packaging/targets) produce packages for Debian 12 and 13 i386, Void i686,
-Alpine x86 and Gentoo i686. Each recipe selects the userspace libraries, server ABI and package
+[target recipes](../../packaging/targets) produce packages for Debian 12 and 13, Void and Alpine, each
+in 32 and 64 bits, and for Gentoo i686. Each recipe selects the userspace libraries, server ABI and package
 dependencies for its distribution.
 
 The kernel build uses the project's locked Linux source and configuration. An ELF32 module needs the
@@ -796,7 +807,7 @@ stock kernel needs its own integration and ABI checks.
 ### Display server metapackages (Xorg, XLibre, Wayland)
 
 Package metadata for every target (`debian-12-i386`, `debian-13-i386`, `void-i686`,
-`debian-12-amd64`, `alpine-x86`, `gentoo-i686`) is rendered from one shared description in
+`debian-12-amd64`, `debian-13-amd64`, `void-x86_64`, `alpine-x86`, `alpine-x86_64`, `gentoo-i686`) is rendered from one shared description in
 [packaging/packages.json](../../packaging/packages.json) by
 [packaging/tools/render-packages.py](../../packaging/tools/render-packages.py).
 
@@ -845,9 +856,9 @@ table shows where each target's XLibre server comes from.
 
 | Target | Where the XLibre server comes from |
 | --- | --- |
-| Debian 12 and 13 i386, Debian 12 amd64 | XLibre 25.2.3 (package version `2:25.2.3-1~pb3` with the suite suffix `~deb12` or `~deb13`: epoch 2, as Debian's X servers and antiX's XLibre carry) and its libinput driver 25.0.1, built from pinned sources and included in the APT candidate output. `xlibre-debian` ships only amd64/arm64 Trixie. |
-| Void i686 | XLibre 25.2.3 (with Void's suid `Xorg.wrap`) and its libinput driver 25.0.1, built from pinned sources in the Void SDK (`packaging/tools/build-xlibre.sh`) and signed into the XBPS candidate as `xlibre-xserver` 25.2.3_3 and `xlibre-xf86-input-libinput` 25.0.1_3 (the lock's `xlibre.void_versions`). Void packages no XLibre. |
-| Alpine x86 | XLibre 25.2.3 and its libinput driver 25.0.1, built from pinned sources in the Alpine SDK (`packaging/tools/build-xlibre.sh`) and signed into the APK candidate index as `xlibre-xserver` and `xlibre-xf86-input-libinput` (both version 25.2.3-r2, the lock's `xlibre.alpine_version`). Alpine has no upstream XLibre port. Like Debian's `xserver-xlibre-core` with `xserver-common`, the server depends on `xorg-server-common` for `/usr/lib/xorg/protocol.txt` (Xwayland keeps it installed; Xorg's copy adds only the removed DMX extension's names). |
+| Debian 12 and 13 | XLibre 25.2.3 (package version `2:25.2.3-1~pb3` with the suite suffix `~deb12` or `~deb13`: epoch 2, as Debian's X servers and antiX's XLibre carry) and its libinput driver 25.0.1, built from pinned sources and included in the APT candidate output. `xlibre-debian` ships only amd64/arm64 Trixie. |
+| Void | XLibre 25.2.3 (with Void's suid `Xorg.wrap`) and its libinput driver 25.0.1, built from pinned sources in the Void SDK (`packaging/tools/build-xlibre.sh`) and signed into the XBPS candidate as `xlibre-xserver` 25.2.3_3 and `xlibre-xf86-input-libinput` 25.0.1_3 (the lock's `xlibre.void_versions`). Void packages no XLibre. |
+| Alpine | XLibre 25.2.3 and its libinput driver 25.0.1, built from pinned sources in the Alpine SDK (`packaging/tools/build-xlibre.sh`) and signed into the APK candidate index as `xlibre-xserver` and `xlibre-xf86-input-libinput` (both version 25.2.3-r2, the lock's `xlibre.alpine_version`). Alpine has no upstream XLibre port. Like Debian's `xserver-xlibre-core` with `xserver-common`, the server depends on `xorg-server-common` for `/usr/lib/xorg/protocol.txt` (Xwayland keeps it installed; Xorg's copy adds only the removed DMX extension's names). |
 | Gentoo i686 | The `X11Libre/ports-gentoo` overlay: `x11-base/xlibre-server`, `x11-drivers/xlibre-drivers`. |
 
 #### Graphics packages
@@ -956,7 +967,7 @@ builds unchanged. Each patch file starts with its rationale.
 | Target | mpv | xfwm4 | labwc | How it replaces the system package |
 | --- | --- | --- | --- | --- |
 | Debian 12 i386 | none (its mpv 0.35 is the reference) | 4.18.0 | none | Diverts `/usr/bin/xfwm4`; the system package stays installed. |
-| Debian 13 i386 | 0.40.0 | 4.20.0 | none | Diverts `/usr/bin/mpv` or `/usr/bin/xfwm4`; the system package stays installed. |
+| Debian 13 | 0.40.0 | 4.20.0 | none | Diverts `/usr/bin/mpv` or `/usr/bin/xfwm4`; the system package stays installed. |
 | Void | 0.42.0 | 4.20.0 | 0.20.3 | Replaces the system package and provides its name and version. |
 | Alpine | 0.42.0 | 4.20.0 | none | Provides the system package's name and version; `apk add` swaps them. |
 | Gentoo | 0.41.0 | 4.20.0 | none | The same atom with a `_p<release>` suffix, masked in the overlay. |
@@ -1382,7 +1393,7 @@ of the hardening options differ from [that of 6.12 and
 later](../../kernel/linux/6.12/config/x86_64.fragment). It is named under `x86_64` in the source lock
 and resolved with the same stops; the last, the comparison with a checked-in
 [resolved file](../../kernel/linux/6.1/config/x86_64.config), is there for 6.1, the only series with
-[amd64 packages](#debian-12-amd64). A setting that only 32-bit x86 has goes into each series'
+[amd64 packages](#64-bit-systems). A setting that only 32-bit x86 has goes into each series'
 `i686-pae.fragment`, not into the common one. The fragment of 6.1 and 6.6 also selects the i686
 kernel's core (`MATOM`); the later series keep Debian's generic x86_64.
 

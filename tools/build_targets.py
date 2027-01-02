@@ -47,6 +47,7 @@ class Architecture(typing.NamedTuple):
     thread_size: int  # the kernel's THREAD_SIZE
     platform: str  # of the containers that build it
     debian: str  # Debian's name for it
+    alpine: str  # Alpine's
     macro: str  # what its compiler defines
     cpu_flags: tuple[str, ...]
     libdir: str  # Debian's multiarch library directory, below /usr
@@ -62,6 +63,7 @@ ARCHITECTURES = {
         thread_size=8192,
         platform="linux/386",
         debian="i386",
+        alpine="x86",
         macro="__i386__",
         cpu_flags=I686_CPU_FLAGS,
         libdir="lib/i386-linux-gnu",
@@ -74,6 +76,7 @@ ARCHITECTURES = {
         thread_size=16384,
         platform="linux/amd64",
         debian="amd64",
+        alpine="x86_64",
         macro="__x86_64__",
         cpu_flags=X86_64_CPU_FLAGS,
         libdir="lib/x86_64-linux-gnu",

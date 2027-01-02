@@ -62,6 +62,13 @@ case "$1" in
         cp /candidate/*.rsa.pub /etc/apk/keys/
         echo /candidate/alpine > /etc/apk/repositories.d/poulsback.list
         apk update
+        # Before anything else brings their libraries: the headers' own programs must find them.
+        apk add /candidate/alpine/*/linux-poulsback-headers-*.apk
+        for tool in /usr/src/linux-headers-*/scripts/mod/modpost \
+            /usr/src/linux-headers-*/tools/objtool/objtool; do
+            test ! -f "$tool" || ldd "$tool" >/dev/null || echo "$tool"
+        done > /var/tmp/broken-header-tools
+        apk info | grep '^linux-poulsback-headers-' | xargs apk del
         apk add syslinux linux-virt linux-firmware-none xorg-server xf86-input-libinput
         # setup-disk's edits.
         sed -i -e "s:^root=.*:root=$root:" -e 's:^default=.*:default=virt:' \
@@ -74,6 +81,7 @@ case "$1" in
         ;;
     install)
         set -x
+        test -z "$(cat /var/tmp/broken-header-tools)"
         stock=vmlinuz-virt
         extlinux_lists "$stock"
         apk add --no-network poulsback
@@ -116,7 +124,7 @@ case "$1" in
         ;;
     lint)
         cp /candidate/*.rsa.pub /etc/apk/keys/
-        apk verify /candidate/alpine/x86/*.apk
+        apk verify /candidate/alpine/*/*.apk
         ;;
     *) exit 2 ;;
 esac

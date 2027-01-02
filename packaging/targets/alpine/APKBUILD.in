@@ -6,7 +6,7 @@ pkgver=@VERSION@
 pkgrel=0
 pkgdesc="Poulsback kernel and common graphics stack"
 url="https://poulsback.in/"
-arch="x86"
+arch="$CARCH"
 license="MIT AND SGI-B-2.0 AND BSD-3-Clause AND BSD-2-Clause AND HPND-sell-variant AND ICU AND GPL-2.0-only"
 release=@RELEASE@
 kernel="linux-poulsback-$release"
@@ -41,8 +41,10 @@ _kernel() {
 }
 
 _headers() {
-    pkgdesc="Native i686 kernel development headers"
+    pkgdesc="Native $POULSBACK_ARCH kernel development headers"
     depends=""
+    # objtool, which only the x86_64 headers have and every external module's build runs.
+    [ ! -e "$startdir/payload/headers/tools/objtool/objtool" ] || depends="so:libelf.so.1"
     mkdir -p "$subpkgdir/usr/src" "$subpkgdir/lib/modules/$release"
     cp -a "$startdir/payload/headers" "$subpkgdir/usr/src/linux-headers-$release"
     ln -s "/usr/src/linux-headers-$release" "$subpkgdir/lib/modules/$release/build"

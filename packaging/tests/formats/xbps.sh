@@ -4,6 +4,9 @@
 # XBPS candidate checks in a clean Void container (packaging/tests/package-check.py):
 #   xbps.sh prepare|install|lint   with the candidate at /candidate.
 set -eu
+# The architecture is that of the candidate's index.
+arch=$(basename /candidate/*-repodata)
+arch=${arch%-repodata}
 case "$1" in
     prepare)
         echo repository=/candidate > /etc/xbps.d/00-poulsback.conf
@@ -33,7 +36,7 @@ case "$1" in
         cd "$old"
         # The oldest version the installed kernel package accepts: it refuses the ones before.
         oldest=$(xbps-query -p conflicts linux-poulsback | sed -n 's/^poulsback-vaapi<//p')
-        xbps-create -A i686 -n "poulsback-vaapi-${oldest}_1" -s old root
+        xbps-create -A "$arch" -n "poulsback-vaapi-${oldest}_1" -s old root
         xbps-rindex -a ./*.xbps
         for upgrade in -u -uU; do
             xbps-remove -Fy poulsback-vaapi
@@ -59,7 +62,7 @@ case "$1" in
         xbps-query --repository=/candidate -s poulsback >/dev/null
         # XBPS keeps an edited file of /etc only if the package has it as a conf_file.
         for package in /candidate/*.xbps; do
-            name=$(xbps-uhelper getpkgname "$(basename "$package" .i686.xbps)")
+            name=$(xbps-uhelper getpkgname "$(basename "$package" ."$arch".xbps)")
             shipped=$(xbps-query -i --repository=/candidate -f "$name" | grep '^/etc/' | sort)
             declared=$(xbps-query -i --repository=/candidate -p conf_files "$name" | sort)
             test "$shipped" = "$declared" || {

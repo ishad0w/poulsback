@@ -33,7 +33,7 @@ case "$(cut -d. -f1 /etc/debian_version)" in
     12) moddir=lib/modules ;;
     *) moddir=usr/lib/modules ;;
 esac
-# Only one model has run an amd64 kernel (docs/development/building.md#debian-12-amd64): its
+# Only one model has run an amd64 kernel (docs/development/building.md#64-bit-systems): its
 # description says so.
 note=
 test "$arch" != amd64 || note='

@@ -1,0 +1,8 @@
+{
+  "stages": {
+    "image": "kernel",
+    "apps_image": "apps",
+    "apps_images.labwc": "labwc"
+  },
+  "test": "ghcr.io/void-linux/void-glibc:20261201R1@sha256:7eb55c4f61cd20f71945769737252f65a9b247bbbd66d899e7080bac5326f243"
+}

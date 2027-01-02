@@ -2,13 +2,17 @@
 # SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 # SPDX-License-Identifier: MIT
 
-"""Give a new i686 QEMU disk a native GRUB boot sector inside the guest."""
+"""Give a new QEMU disk a native GRUB boot sector inside the guest."""
 
 import argparse
 from pathlib import Path
 import socket
 import subprocess
+import sys
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from guest import MACHINES, machine  # noqa: E402
 
 
 def main():
@@ -17,6 +21,7 @@ def main():
     parser.add_argument("--kernel", required=True)
     parser.add_argument("--initrd", required=True)
     parser.add_argument("--kvm", action="store_true")
+    parser.add_argument("--arch", choices=tuple(MACHINES), default="i686")
     options = parser.parse_args()
     base = options.guest.resolve()
     disk = base / "disk.img"
@@ -42,19 +47,8 @@ def main():
         str(port),
         "root@127.0.0.1",
     ]
-    accelerator = (
-        ["-accel", "kvm", "-cpu", "n270,ss=off"]
-        if options.kvm
-        else [
-            "-accel",
-            "tcg,thread=multi",
-            "-cpu",
-            "n270",
-        ]
-    )
     command = [
-        "qemu-system-i386",
-        *accelerator,
+        *machine(options.arch, options.kvm),
         "-m",
         "2048",
         "-smp",
@@ -72,7 +66,8 @@ def main():
         "-initrd",
         str(base / options.initrd),
         "-append",
-        "root=/dev/sda1 rootfstype=ext4 rw console=ttyS0 net.ifnames=0",
+        # modules= is for Alpine's initramfs, which loads no other driver for the disk.
+        "root=/dev/sda1 rootfstype=ext4 rw modules=sd-mod,ext4 console=ttyS0 net.ifnames=0",
         "-nic",
         f"user,model=e1000,restrict=on,hostfwd=tcp:127.0.0.1:{port}-:22",
     ]

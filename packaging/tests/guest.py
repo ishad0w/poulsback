@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 # SPDX-License-Identifier: MIT
 
-"""A disposable i686 QEMU guest reached over SSH, for the package path tests.
+"""A disposable QEMU guest reached over SSH, for the package path tests.
 
 The guest boots from a new qcow2 overlay on a prepared disk that has a root SSH
 login for the key next to it. Outbound network is the user's distro mirrors.
@@ -13,8 +13,22 @@ import subprocess
 import time
 
 
+# The emulated processor: an Atom's for i686, and for x86_64, which QEMU has no Atom for, one with the
+# instructions that the packages ask for.
+MACHINES = {
+    "i686": ("qemu-system-i386", "n270", "n270,ss=off"),
+    "x86_64": ("qemu-system-x86_64", "qemu64,+ssse3,+movbe", "qemu64,+ssse3,+movbe"),
+}
+
+
+def machine(arch, kvm):
+    """The QEMU program of ARCH with its accelerator and processor."""
+    program, emulated, virtual = MACHINES[arch]
+    return [program, "-accel", "kvm" if kvm else "tcg", "-cpu", virtual if kvm else emulated]
+
+
 class Guest:
-    def __init__(self, workdir, base, key, *, kvm=False, memory=2048, scratch_gib=0):
+    def __init__(self, workdir, base, key, *, arch="i686", kvm=False, memory=2048, scratch_gib=0):
         self.workdir = workdir
         self.key = key
         self.overlay = workdir / "guest.qcow2"
@@ -28,12 +42,8 @@ class Guest:
         with socket.socket() as reservation:
             reservation.bind(("127.0.0.1", 0))
             self.port = reservation.getsockname()[1]
-        accel = (
-            ["-accel", "kvm", "-cpu", "n270,ss=off"] if kvm else ["-accel", "tcg", "-cpu", "n270"]
-        )
         self.command = [
-            "qemu-system-i386",
-            *accel,
+            *machine(arch, kvm),
             "-m",
             str(memory),
             "-smp",

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 # SPDX-License-Identifier: MIT
-# XLibre for Alpine x86 (Alpine packages none), from build-xlibre.sh's install trees; abuild
+# XLibre for Alpine (which packages none), from build-xlibre.sh's install trees; abuild
 # traces the shared-library dependencies. Packaged by package-native.sh with the candidate key.
 # Like Debian's xserver-xlibre-core with xserver-common, the server takes protocol.txt from
 # xorg-server-common, which Xwayland also keeps installed: Xorg's copy is XLibre's plus the
@@ -14,7 +14,7 @@ pkgver=25.2.3
 pkgrel=2
 pkgdesc="XLibre X server"
 url="https://github.com/X11Libre/xserver"
-arch="x86"
+arch="$CARCH"
 license="MIT"
 depends="xorg-server-common xkeyboard-config xkbcomp"
 provides="xorg-server=0"
