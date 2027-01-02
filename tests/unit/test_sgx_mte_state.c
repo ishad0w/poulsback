@@ -39,15 +39,45 @@ static const struct {
     {"the next draw's uniforms", 4, {0x00000040, 0x0c000512, 0x00078000, 0x0c008818}},
 };
 
+/* Every choice of groups: the record is the header and the words of the chosen groups, one after
+ * the other, with the groups' sizes as the hardware has them. A group that the state lacks stays
+ * out, whatever the mask asks. */
+static void every_choice(void)
+{
+    static const uint8_t size[SGX_MTE_GROUPS] = {1, 1, 1, 1, 1, 1, 3, 2, 6, 1, 1, 1, 1, 1, 1, 1};
+    uint32_t value[SGX_MTE_GROUPS][6], out[SGX_MTE_STATE_WORDS], want[SGX_MTE_STATE_WORDS];
+    struct sgx_mte_state full, part;
+    uint32_t at = 0;
+    memset(&full, 0, sizeof(full));
+    for (unsigned g = 0; g < SGX_MTE_GROUPS; at += size[g++]) {
+        for (unsigned i = 0; i < 6; i++)
+            value[g][i] = 0xa0000000u | g << 8 | i;
+        CHECK(sgx_mte_group_offset((enum sgx_mte_group)g) == at);
+        CHECK(sgx_mte_group_size((enum sgx_mte_group)g) == size[g]);
+        sgx_mte_set(&full, (enum sgx_mte_group)g, value[g]);
+    }
+    CHECK(at + 1u == SGX_MTE_STATE_WORDS);
+    for (uint32_t mask = 0; mask < 1u << SGX_MTE_GROUPS; mask++) {
+        uint32_t n = 1;
+        memset(&part, 0, sizeof(part));
+        want[0] = mask;
+        for (unsigned g = 0; g < SGX_MTE_GROUPS; g++) {
+            if (!(mask >> g & 1u))
+                continue;
+            sgx_mte_set(&part, (enum sgx_mte_group)g, value[g]);
+            memcpy(want + n, value[g], size[g] * sizeof(uint32_t));
+            n += size[g];
+        }
+        CHECK(sgx_mte_record(&full, mask, out) == (mask ? n : 0) && !memcmp(out, want, n * 4u));
+        CHECK(sgx_mte_record(&part, ~0u, out) == (mask ? n : 0) && !memcmp(out, want, n * 4u));
+    }
+}
+
 int main(void)
 {
     struct sgx_mte_state s;
-    uint32_t out[SGX_MTE_STATE_WORDS], total = 0;
-    for (unsigned g = 0; g < SGX_MTE_GROUPS; g++)
-        total += sgx_mte_group_size((enum sgx_mte_group)g);
-    CHECK(total + 1u == SGX_MTE_STATE_WORDS);
-    CHECK(sgx_mte_group_offset(SGX_MTE_PDS) == 6 && sgx_mte_group_offset(SGX_MTE_VIEWPORT) == 11 &&
-          sgx_mte_group_offset(SGX_MTE_TEXFLOAT) == 23);
+    uint32_t out[SGX_MTE_STATE_WORDS];
+    every_choice();
     memset(&s, 0, sizeof(s));
     for (unsigned r = 0; r < sizeof(records) / sizeof(records[0]); r++) {
         struct sgx_mte_state one;

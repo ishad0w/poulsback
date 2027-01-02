@@ -38,9 +38,18 @@ struct sgx_mte_state {
     uint32_t words[SGX_MTE_STATE_WORDS - 1u]; /* each group at its offset, in bit order */
 };
 
-/* In words. */
-uint32_t sgx_mte_group_offset(enum sgx_mte_group g);
-uint32_t sgx_mte_group_size(enum sgx_mte_group g);
+/* Each group's first word, in bit order, and the end. A group ends where the next starts. */
+extern const uint8_t sgx_mte_group_start[SGX_MTE_GROUPS + 1];
+
+/* In words, of a group below SGX_MTE_GROUPS. */
+static inline uint32_t sgx_mte_group_offset(enum sgx_mte_group g)
+{
+    return sgx_mte_group_start[g];
+}
+static inline uint32_t sgx_mte_group_size(enum sgx_mte_group g)
+{
+    return sgx_mte_group_start[g + 1] - sgx_mte_group_start[g];
+}
 
 void sgx_mte_set(struct sgx_mte_state *state, enum sgx_mte_group g, const uint32_t *value);
 
