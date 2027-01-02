@@ -446,7 +446,7 @@ OpenGL error and goes on, with what it draws missing from the picture; each reas
 | Triangles with a polygon mode other than `GL_FILL` on one face or both, with a fragment program that discards or writes the depth (`gl_FragDepth`), or under an alpha test | `a discard or a written depth with a polygon mode`, `a visibility test on a polygon with one face filled` |
 | The same programs, or an alpha test, in filled polygons during an occlusion query, when front and back faces have different stencil references or masks | `a discard with a stencil for each face under an occlusion query` |
 | A texture with one or two bytes a texel (such as `GL_ALPHA8`, `GL_RG8` or `GL_RGB565`) and mipmaps, read from a base level above 0 that begins at an address the GPU cannot name; small levels alone can do so | `a texture's image or words` |
-| `GL_FLAT` with more than two flat colours | `a flat varying`, `a third flat colour`: [the cases](#hardware-and-api-scope) |
+| `GL_FLAT` with more than two flat colours | `a third flat colour`: [the cases](#hardware-and-api-scope) |
 
 `glGenerateMipmap` works; the CPU makes the levels.
 

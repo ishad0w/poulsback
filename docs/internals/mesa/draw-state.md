@@ -683,6 +683,12 @@ takes it too, in programs with derivatives as well.
 That holds while every flat input is convergent or a colour: GLSL 1.20 and
 OpenGL ES 2.0 have no `flat` qualifier and no integer varyings.
 
+The SGX545 has flat colours only and routes nothing. Mesa's linker makes every varying flat, of any
+size, whose value depends on uniforms and constants alone, and the compiler gives it back its smooth
+iteration there. Its value is then GL's to the interpolator's rounding, which is not measured on
+that GPU: a shader that compares such a varying for equality, or takes the `floor` of a whole
+number in it, may see the next value.
+
 Exposing GLSL 1.30 or OpenGL ES 3.0 first needs the provoking vertex of a user
 `flat` varying under the INDEXLIST's smooth flat field and its integer bit
 patterns proven on this word. util_blitter then copies through TXF, in texels, and the

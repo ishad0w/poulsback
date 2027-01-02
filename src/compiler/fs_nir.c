@@ -1727,6 +1727,7 @@ static bool varyings(struct adapter *a, nir_function_impl *impl)
     uint16_t host[VARYING_SLOT_MAX];
     bool hosts[VARYING_SLOT_MAX] = {false};
     unsigned slots = 0, needed = 0;
+    const bool colours_first = sgx_use_target[a->out->key.core].flat_colours;
     nir_foreach_block(block, impl) nir_foreach_instr(instr, block)
     {
         nir_intrinsic_instr *in;
@@ -1773,6 +1774,10 @@ static bool varyings(struct adapter *a, nir_function_impl *impl)
             continue;
         if (flat[l] && smooth[l])
             return refuse(a, "flat and smooth reads of one varying");
+        /* Without a flat iteration for it, smooth: a flat input is alike on every vertex, or a
+         * colour, which the draw's shade model makes flat. */
+        if (colours_first)
+            flat[l] = 0;
         needed++;
     }
     /* guests, last location first, each in the first host with r or q free */
@@ -1791,7 +1796,6 @@ static bool varyings(struct adapter *a, nir_function_impl *impl)
                 }
         }
     }
-    const bool colours_first = sgx_use_target[a->out->key.core].flat_colours;
     for (unsigned i = 0; i < VARYING_SLOT_MAX; i++) {
         unsigned l = i == 0 ? VARYING_SLOT_PNTC : i <= VARYING_SLOT_PNTC ? i - 1 : i;
         /* the back colours right behind the front ones, before the fog and the coordinates */
