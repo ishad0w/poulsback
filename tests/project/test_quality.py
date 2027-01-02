@@ -495,8 +495,10 @@ class TextGates(Tree):
         )
         hits = QUALITY.gate_core_names(dict.fromkeys(names, text))
         self.assertEqual({name: count for name, (count, _) in hits.items()}, {"src/raster/x.c": 3})
-        for name in QUALITY.CORE_TABLES:
-            self.assertTrue((ROOT / name).is_file(), name)
+        # a table without a name of a core needs no entry, which would hide the name that comes next
+        tables = {name: (ROOT / name).read_text("utf-8") for name in QUALITY.CORE_TABLES}
+        with patch.object(QUALITY, "CORE_TABLES", frozenset()):
+            self.assertEqual(QUALITY.gate_core_names(tables).keys(), tables.keys())
 
     def test_clone_windows_compare_equal_after_a_hash_collision(self):
         class Operator(str):
@@ -1314,7 +1316,7 @@ class Stale(Tree):
         self.write(
             "src/raster/a.c",
             """\
-            /* poulsback_real() calls poulsback_gone() after old_helper(). */
+            /* poulsback_real() calls poulsback_gone() after old_helper(), SGX545_GONE and sgx_gone. */
             int poulsback_real(void) { return 0; }
             const char *poulsback_named = "POULSBACK_TRACE";
             """,
@@ -1329,6 +1331,8 @@ class Stale(Tree):
             {
                 "src/raster/a.c:poulsback_gone",
                 "src/raster/a.c:old_helper",
+                "src/raster/a.c:SGX545_GONE",
+                "src/raster/a.c:sgx_gone",
                 "docs/x.md:src/raster/missing.c",
             },
         )

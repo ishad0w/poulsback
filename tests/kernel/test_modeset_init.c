@@ -146,7 +146,7 @@ static bool step_fails(void)
     return ++steps == fails;
 }
 static int allocated;
-static size_t last_bytes;
+static size_t largest;
 static void *kzalloc(size_t bytes, int flags)
 {
     void *p;
@@ -157,7 +157,8 @@ static void *kzalloc(size_t bytes, int flags)
     p = calloc(1, bytes);
     assert(p);
     allocated++;
-    last_bytes = bytes;
+    if (bytes > largest)
+        largest = bytes;
     return p;
 }
 #define kzalloc_obj(type) kzalloc(sizeof(type), GFP_KERNEL)
@@ -440,6 +441,7 @@ static struct drm_psb_private start(int fail)
 {
     connector_count = steps = warned = 0;
     fails = fail;
+    largest = 0;
     memset(trail, 0, sizeof(trail));
     return (struct drm_psb_private){
         .dev.dev = &graphics.dev, .ops = &chips[chip].ops, .num_pipe = (u32)chips[chip].ops.pipes};
@@ -451,6 +453,9 @@ static void made(void)
     assert(!psb_modeset_init(&p.dev) && p.modeset);
     /* CRTCs before the outputs that name them, the states of all of them after */
     assert(!strcmp(trail, "iccvsore"));
+    /* a CRTC ends with the room for its connectors */
+    assert(largest ==
+           sizeof(struct gma_crtc) + INTELFB_CONN_LIMIT * sizeof(struct drm_connector *));
     assert(p.dev.mode_config.funcs == &psb_mode_funcs);
     assert(!p.dev.mode_config.min_width && !p.dev.mode_config.min_height);
     assert(p.dev.mode_config.max_width == 4096 && p.dev.mode_config.max_height == 4096);
@@ -465,10 +470,7 @@ static void made(void)
         assert(own->mode_dev == &p.mode_dev && own->mode_set.crtc == crtc && own->crtc_state);
         /* what the firmware lit counts as running, so the first commit turns it off */
         assert(own->active && own->panel_dpms == DRM_MODE_DPMS_OFF);
-        for (int i = 0; i < INTELFB_CONN_LIMIT; i++)
-            own->mode_set.connectors[i] = &connectors[i].base;
-        assert((char *)&own->mode_set.connectors[INTELFB_CONN_LIMIT] <=
-               (const char *)own + sizeof(*own) + INTELFB_CONN_LIMIT * sizeof(void *));
+        assert(own->mode_set.connectors == (const void *)(own + 1));
     }
     assert(!p.pipe_to_crtc_mapping[2] && !psb_intel_get_crtc_from_pipe(&p.dev, 2));
     assert(connector_count >= 2);
