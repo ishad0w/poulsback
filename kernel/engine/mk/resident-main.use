@@ -5,8 +5,8 @@
 ; for every event EVENT_PDS_ENABLE (0xa58) routes to the microkernel and for every
 ; host kick (EVENT_KICK 0xac8). One task handles, in this order: TA finished, the 3D
 ; completion pair (which may start the next chained job), 2D complete, then the
-; command ring if the host kicked. It ends by raising one SW_EVENT host interrupt if
-; any of that work asked for one. The job chain's code is at the end of the file: it
+; command ring if the host kicked (SGX545: or if the task found no event). It ends by
+; raising one SW_EVENT host interrupt if any of that work asked for one. The job chain's code is at the end of the file: it
 ; runs from the second USE code page (0xe0001000), so the hot path stays in the first.
 ;
 ; `.core NAME` starts lines for one core alone, `.core all` ends them (tools/check-mk.py). The
@@ -17,6 +17,9 @@
 ; Inputs (event.pds): pa0 = IR0 (bit 14 0x4000 2D complete);
 ;   pa1 = IR1 (bit 4 0x10 pixel end, bit 8 0x100 host kick, bit 9 0x200 TA finished,
 ;   bit 22 0x400000 3D memory free).
+;   On the SGX545 the second task of a raster's end has been seen with an IR1 that names no
+;   event. Its image takes the events from EVENT_STATUS (0x12c), as far as EVENT_PDS_ENABLE gives them to the
+;   microkernel: TA finished 0x2000, pixel end 0x40000, 3D memory free 1.
 ; Secondary attributes (SGX535: loaded once at init from the control page, kept across tasks):
 ;   sa1 = ring control VA 0xe0400100, sa2 = ring slots VA 0xe0400200,
 ;   sa3 = scratch page VA 0xe0401000, sa6 = 2D payload base 0xe0404000,
@@ -27,7 +30,8 @@
 ;   r10 ring control (word 0 write_idx, word 1 read_idx, word 16 ta_notify_seq,
 ;   word 48 chain_gen),
 ;   r11 ring slots, r12 scratch page, r14 = 1, r13 bit 0 = raise SW_EVENT at the end,
-;   r21 = IR0 and r23 = IR1 (r21 is reused once a 2D job starts), r9 = ring read index,
+;   r21 = IR0 and r23 = IR1 (r21 is reused once a 2D job starts; SGX545: r21 = the
+;   events this task found in EVENT_STATUS), r9 = ring read index,
 ;   r15 = ring write index, r22 = continuation code (below).
 ; Per command and per packet loop: r0..r3 the fetched slot {opcode, flags, arg0, arg1}
 ;   or quad {w0, w1, w2, w3}; r5 payload pointer; r7 items done (quads) or words left
@@ -105,8 +109,19 @@ mov.wm1 r21, pa0
 mov.wm1 r23, pa1
 stad.bpcache [r12, #15], r21
 stad.bpcache [r12, #16], r23
+.core sgx535
 limm r4, #0x200
 and.tnz p0, r23, r4
+.core sgx545
+; An event that comes after this look has a task of its own, and only what was seen here is
+; acknowledged. Of two raster ends seen at once the second's task finds nothing.
+ldr r4, #75[0x012c], drc0
+ldr r21, #662[0x0a58], drc0
+wdf drc0
+and r21, r4, r21
+limm r4, #0x2000
+and.tnz p0, r21, r4
+.core all
 !p0 br check_3d_events
 
 ; Hardware TA_FINISHED event routed via EVENT_PDS_ENABLE (0xa58 bit 13 -> IR1 bit 9).
@@ -156,7 +171,9 @@ br pkt_loop
 
 check_3d_events:
 ; Coalesce PIXELBE_END (IR1 bit 4 = 0x10) and DPM_3D_MEM_FREE (IR1 bit 22 = 0x400000)
-; into a single SW_EVENT IRQ per completed 3D frame.
+; into a single SW_EVENT IRQ per completed 3D frame. r3d_events holds them as IR1 bits, on the
+; SGX545 as EVENT_STATUS bits.
+.core sgx535
 limm r4, #0x400010
 and.tzero r6, p0, r23, r4
 p0 br check_2d_events
@@ -169,6 +186,12 @@ limm r4, #0x400000
 and.tnz p0, r6, r4
 !p0 br merge_3d_events
 str #77[0x0134], r14
+.core sgx545
+limm r4, #0x40001
+and.tzero r6, p0, r21, r4
+p0 br check_2d_events
+str #77[0x0134], r6
+.core all
 merge_3d_events:
 ldad.bpcache r5, [r12, #20], drc0
 ldad.bpcache r7, [r12, #21], drc0
@@ -177,7 +200,9 @@ wdf drc0
 imae.u r8, r14.lo, #1.lo, r8, u32
 stad.bpcache [r12, #22], r8
 or r5, r5, r6
+.core sgx535
 limm r4, #0x400010
+.core all
 xor.tzero p0, r5, r4
 p0 br r3d_both_done
 stad.bpcache [r12, #20], r5
@@ -304,11 +329,21 @@ limm r22, #1
 br twod_launch
 .core all
 
-; Command ring: only on a host kick (IR1 bit 8). Drain every slot up to write_idx.
+; Command ring: on a host kick (IR1 bit 8), on the SGX545 also without any event.
+; Drain every slot up to write_idx.
 enter_ring:
 limm r4, #0x100
 and.tnz p0, r23, r4
+.core sgx535
 !p0 br done
+.core sgx545
+p0 br ring_look
+; The kick has no bit in EVENT_STATUS. A task that found no event looks at the ring, too, in case
+; IR1 lacks the kick's bit: a command is complete in memory before write_idx counts it.
+or.tnz p0, r21, r21
+p0 br done
+ring_look:
+.core all
 ldad.bpcache r15, [r10, #0], drc0
 ldad.bpcache r9, [r10, #1], drc0
 wdf drc0

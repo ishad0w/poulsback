@@ -134,6 +134,7 @@ These are the main facts, not all: what a page says beyond them has no ID yet.
 | --- | --- | --- | --- |
 | <a id="hw-545-073"></a>HW-545-073 | The two events of a raster's end can start a task each | T | [One event task at a time](../hardware/microkernel.md#one-event-task-at-a-time) |
 | <a id="hw-545-074"></a>HW-545-074 | An event program takes three task words, and its last attribute is sent three times | B, T | [The SGX545's image](../hardware/microkernel.md#the-sgx545s-image) |
+| <a id="hw-545-077"></a>HW-545-077 | IR1 of an event task can name no event: seen once, in the second task of a raster whose 3D memory free stood in `EVENT_STATUS` 0.6 s later | T | [Which event started a task](../hardware/microkernel.md#which-event-started-a-task) |
 
 ## Cedarview
 

@@ -3489,7 +3489,9 @@ static struct poulsback_job *engine_raster_take_locked(struct poulsback_engine *
  * counts a completion: only the SGX545's image fences that store before the count, the SGX535's may
  * still be on its way when the count shows. Every task ends with a store fence, so with no USE task it
  * is in memory. A later task writes the word only for an event of the raster to come.
- * The second look is for the task that raised this interrupt with its last instructions. */
+ * The second look is for the task that raised this interrupt with its last instructions. On the SGX545
+ * that task may have taken both ends of the raster while the other end's task is still to run: its busy
+ * slot shows here, but not before it has one. */
 static bool engine_mk_task_over(const struct poulsback_engine *e)
 {
 	return e->gpu->use_slots[0] && (!engine_use_busy(e) || !engine_use_busy(e));

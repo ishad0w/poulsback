@@ -206,6 +206,16 @@ class Sgx545Model(Model):
     PROGRAM, LABELS = load(check_mk.SGX545)
     START = ((1, "phas.wait7 #0, #0"), (2, "nop"), (3, "lock #0"))
     ATTRIBUTES = {}
+    # the bits of IR1 and what stands in EVENT_STATUS for them
+    EVENTS = ((0x10, 0x40000), (0x200, 0x2000), (0x400000, 1))
+
+    def task(self, ir0=0, ir1=0):
+        """One event task, with the events of IR1 standing in EVENT_STATUS."""
+        stands = sum(status for bit, status in self.EVENTS if ir1 & bit)
+        self.registers[EVENT_STATUS] |= stands
+        writes = super().task(ir0, ir1)
+        self.registers[EVENT_STATUS] &= ~stands
+        return writes
 
 
 class FullPort(defaultdict):

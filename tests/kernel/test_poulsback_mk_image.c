@@ -17,7 +17,6 @@
 struct image {
     unsigned core; /* 535 or 545, whose words these are */
     struct poulsback_mk_image image;
-    bool chains; /* it has the job chain */
     /* before a raster */
     struct sgx535_engine121_action begin[2];
     unsigned begins;
@@ -29,8 +28,8 @@ static const struct image images[] = {
      .image = {.use = poulsback_mk_resident_use,
                .use_bytes = sizeof(poulsback_mk_resident_use),
                .events = POULSBACK_MK_PDS_ENABLE_BASE,
-               .host = ENGINE_HOST_ENABLE_MK},
-     .chains = true,
+               .host = ENGINE_HOST_ENABLE_MK,
+               .r3d_free = 0x00400000U},
      .begin = {{SGX535_ENGINE121_WRITE, REG_SOFT_RESET, SOFT_RESET_ISP_TSP, 0},
                {SGX535_ENGINE121_WRITE, REG_SOFT_RESET, 0, 0}},
      .begins = 2},
@@ -38,7 +37,8 @@ static const struct image images[] = {
      .image = {.use = poulsback_mk_sgx545_use,
                .use_bytes = sizeof(poulsback_mk_sgx545_use),
                .events = EV_DONE,
-               .host = 0x0200700eU}},
+               .host = 0x0200700eU,
+               .r3d_free = EV_DPM_3D_MEM_FREE}},
 };
 
 #define TEMPORARIES 24U   /* what event.pds asks for */
@@ -68,6 +68,7 @@ static struct machine {
         uint32_t offset, value;
         unsigned reads;
     } later;
+    uint32_t behind;           /* events that come right behind the next read of EVENT_STATUS */
     uint32_t reads[REGISTERS]; /* in the running task */
     /* One task's state. */
     uint32_t r[TEMPORARIES], pa[2], arriving[TEMPORARIES];
@@ -190,13 +191,20 @@ static bool runs(uint32_t field)
 
 static uint32_t register_read(uint32_t index)
 {
+    uint32_t value;
+
     KNOWN(index < REGISTERS);
     if (!m.alone)
         fail("a register is read without the mutex", __LINE__);
     m.reads[index]++;
     if (index * 4U == m.later.offset && m.later.reads && !--m.later.reads)
         m.reg[index] = m.later.value;
-    return m.reg[index];
+    value = m.reg[index];
+    if (index == REG_EVENT_STATUS / 4U) {
+        m.reg[index] |= m.behind;
+        m.behind = 0;
+    }
+    return value;
 }
 
 static void register_write(uint32_t index, uint32_t value)
@@ -544,12 +552,12 @@ static uint32_t pack_job(unsigned slot, uint32_t mark, uint32_t *raster)
     }
 
 /* The TA ends; the flush that Phase 2 asks for is over at its third look. */
-static void ta_finished(void)
+static void ta_finished(uint32_t ir1)
 {
     m.later.offset = REG_EVENT_STATUS;
     m.later.value = m.reg[REG_EVENT_STATUS / 4U] | EV_TPC_FLUSH;
     m.later.reads = 3;
-    event(EV_TA_FINISHED, IR1_TA_FINISHED);
+    event(EV_TA_FINISHED, ir1);
     memset(&m.later, 0, sizeof(m.later));
 }
 
@@ -557,6 +565,13 @@ static void raster_end(void)
 {
     event(EV_DONE, IR1_PIXEL_END | IR1_MEMORY_FREE);
 }
+/* The SGX545's image acknowledges with one write what it found in EVENT_STATUS. */
+#define BY_STATUS (m.image->core == 545U)
+#define ENDS_TAKEN                                                                                 \
+    {REG_HOST_CLEAR, BY_STATUS ? EV_DONE : EV_PIXELBE_END},                                        \
+    {                                                                                              \
+        BY_STATUS ? NO_WRITE : REG_HOST_CLEAR, EV_DPM_3D_MEM_FREE                                  \
+    }
 
 /* ---- the checks ------------------------------------------------------------------------------- */
 
@@ -601,7 +616,7 @@ static void test_ta_then_raster(void)
     task(IR1_KICK);
     WROTE(PHASE_1(0x51));
     CHECK(m.ctrl.ring.read_idx == 1 && m.scratch.ta_pending_count == raster);
-    ta_finished();
+    ta_finished(IR1_TA_FINISHED);
     WROTE(PHASE_2);
     CHECK(m.scratch.ta3d_jobs == 1 && !m.scratch.ta_pending_count && m.scratch.ta_irqs == 1);
     CHECK(m.reg[POULSBACK_MK_REG_EVENT_PDS_ENABLE / 4U] == EVENTS);
@@ -611,14 +626,17 @@ static void test_ta_then_raster(void)
     command(POULSBACK_MK_CMD_EXEC_TA3D, POULSBACK_MK_FLAG_SLOT(1), ta, raster);
     task(IR1_KICK);
     m.reg[POULSBACK_MK_REG_EVENT_PDS_ENABLE / 4U] = EVENTS;
+    m.reg[REG_EVENT_STATUS / 4U] |= EV_TA_FINISHED;
     task(IR1_TA_FINISHED);
-    CHECK(!m.count && !m.scratch.ta_pending_count && m.scratch.ta3d_jobs == 1);
+    CHECK(!m.count && m.scratch.ta3d_jobs == 1);
+    /* The SGX545's task leaves an event that is not its own alone; the next TA replaces the rest. */
+    CHECK(m.scratch.ta_pending_count == (BY_STATUS ? raster : 0) && !m.scratch.pipe_ta_ready);
 }
 
 static void test_raster_end(void)
 {
     raster_end();
-    WROTE({REG_HOST_CLEAR, EV_PIXELBE_END}, {REG_HOST_CLEAR, EV_DPM_3D_MEM_FREE}, INTERRUPT);
+    WROTE(ENDS_TAKEN, INTERRUPT);
     CHECK(m.scratch.r3d_done_seq == 1 && !m.scratch.r3d_events);
     host_interrupts();
     for (unsigned free_first = 0; free_first < 2; free_first++) {
@@ -627,12 +645,82 @@ static void test_raster_end(void)
 
         event(status[free_first], ir1[free_first]);
         CHECK(m.count == 1 && m.scratch.r3d_done_seq == 1 + free_first);
-        CHECK(m.scratch.r3d_events == ir1[free_first]);
+        CHECK(m.scratch.r3d_events == (BY_STATUS ? status[free_first] : ir1[free_first]));
         event(status[!free_first], ir1[!free_first]);
         CHECK(m.count == 2 && host_interrupts() == 1);
         CHECK(m.scratch.r3d_done_seq == 2 + free_first && !m.scratch.r3d_events);
     }
     CHECK(m.scratch.r3d_irqs == 5 && m.scratch.last_ir1 == IR1_PIXEL_END);
+
+    /* A raster that frees no page, as poulsback_mk_r3d_no_free() tells it. */
+    m.scratch.r3d_events = m.image->image.r3d_free;
+    event(EV_PIXELBE_END, IR1_PIXEL_END);
+    CHECK(m.scratch.r3d_done_seq == 4 && !m.scratch.r3d_events && host_interrupts() == 1);
+}
+
+/* IR1 without the bit of the event that started the task, as the SGX545 was seen to give it
+ * (0x67000000): the event stands in EVENT_STATUS. */
+static void test_event_without_its_bit(void)
+{
+    const uint32_t bare = 0x67000000U;
+    uint32_t raster, ta = pack_job(1, 0x53, &raster);
+
+    for (unsigned lost = 1; lost < 16; lost++) {
+        const uint32_t done = m.scratch.r3d_done_seq;
+
+        command(POULSBACK_MK_CMD_EXEC_TA3D, POULSBACK_MK_FLAG_SLOT(1), ta, raster);
+        task(lost & 1U ? bare : IR1_KICK);
+        WROTE(PHASE_1(0x53));
+        ta_finished(lost & 2U ? bare : IR1_TA_FINISHED);
+        WROTE(PHASE_2);
+        event(EV_PIXELBE_END, lost & 4U ? bare : IR1_PIXEL_END);
+        CHECK(m.scratch.r3d_done_seq == done && !host_interrupts());
+        event(EV_DPM_3D_MEM_FREE, lost & 8U ? bare : IR1_MEMORY_FREE);
+        CHECK(m.scratch.r3d_done_seq == done + 1U && host_interrupts() == 1);
+    }
+}
+
+/* Both ends stand when the first one's task looks: it takes both. The task of the second, late or
+ * not, changes nothing, also once the host has set the word for the next raster. */
+static void test_both_ends_in_one_task(void)
+{
+    static const uint32_t ir1[2] = {IR1_PIXEL_END, IR1_MEMORY_FREE};
+
+    for (unsigned first = 0; first < 2; first++) {
+        m.scratch.r3d_events = 0;
+        event(EV_DONE, ir1[first]);
+        WROTE({REG_HOST_CLEAR, EV_DONE}, INTERRUPT);
+        CHECK(m.scratch.r3d_done_seq == first + 1U && host_interrupts() == 1);
+        m.scratch.r3d_events = m.image->image.r3d_free;
+        task(ir1[!first]);
+        CHECK(!m.count && m.scratch.r3d_done_seq == first + 1U && m.scratch.r3d_irqs == first + 1U);
+        CHECK(m.scratch.r3d_events == m.image->image.r3d_free);
+    }
+}
+
+/* The second end comes right behind the look at EVENT_STATUS: it is not acknowledged and its own
+ * task takes it. */
+static void test_end_behind_the_look(void)
+{
+    m.reg[REG_EVENT_STATUS / 4U] = EV_PIXELBE_END;
+    m.behind = EV_DPM_3D_MEM_FREE;
+    task(IR1_PIXEL_END | IR1_MEMORY_FREE);
+    WROTE({REG_HOST_CLEAR, EV_PIXELBE_END});
+    CHECK(m.reg[REG_EVENT_STATUS / 4U] == EV_DPM_3D_MEM_FREE && !m.scratch.r3d_done_seq);
+    task(IR1_MEMORY_FREE);
+    WROTE({REG_HOST_CLEAR, EV_DPM_3D_MEM_FREE}, INTERRUPT);
+    CHECK(m.scratch.r3d_done_seq == 1 && !(m.reg[REG_EVENT_STATUS / 4U] & EV_DONE));
+}
+
+/* During a split scene the host has the events (EVENT_PDS_ENABLE 0): a kicked task leaves them. */
+static void test_events_of_the_host(void)
+{
+    m.reg[POULSBACK_MK_REG_EVENT_PDS_ENABLE / 4U] = 0;
+    m.reg[REG_EVENT_STATUS / 4U] = EV_DONE | EV_TA_FINISHED;
+    command(POULSBACK_MK_CMD_NOP, 0, 1, 0);
+    task(IR1_KICK);
+    CHECK(!m.count && m.ctrl.ring.read_idx == 1 && !m.scratch.r3d_irqs && !m.scratch.ta_irqs);
+    CHECK(m.reg[REG_EVENT_STATUS / 4U] == (EV_DONE | EV_TA_FINISHED));
 }
 
 /* A TA beside the raster of the job before it ends first: its own raster waits for that one's end. */
@@ -649,8 +737,7 @@ static void test_ta_beside_raster(void)
     CHECK(m.scratch.pipe_ta_ready == 1 && m.scratch.ta_pending_count == raster);
     m.reg[REG_EVENT_STATUS / 4U] |= EV_TPC_FLUSH;
     raster_end();
-    WROTE({REG_HOST_CLEAR, EV_PIXELBE_END}, {REG_HOST_CLEAR, EV_DPM_3D_MEM_FREE}, PHASE_2,
-          INTERRUPT);
+    WROTE(ENDS_TAKEN, PHASE_2, INTERRUPT);
     CHECK(!m.scratch.pipe_ta_ready && !m.scratch.pipe_wait_r3d_seq && m.scratch.ta3d_jobs == 1);
 }
 
@@ -695,10 +782,12 @@ static void test_ring(void)
     CHECK(!m.count && m.scratch.unknown_cmds == 1 && m.scratch.completed_cmds == 5);
     CHECK(m.ctrl.ring.read_idx == 4 && m.scratch.last_seq == 8);
 
-    /* Without the kick's input the ring stays as it is. */
+    /* Without the kick's input the ring stays as it is, on the SGX545 only behind another event. */
     command(POULSBACK_MK_CMD_NOP, 0, 9, 0);
+    event(EV_PIXELBE_END, IR1_PIXEL_END);
+    CHECK(m.count == 1 && m.ctrl.ring.read_idx == 4);
     task(0);
-    CHECK(!m.count && m.ctrl.ring.read_idx == 4);
+    CHECK(!m.count && m.ctrl.ring.read_idx == (BY_STATUS ? 5 : 4));
 }
 
 static uint32_t chain(uint32_t id, uint32_t generation, uint32_t completion)
@@ -718,11 +807,10 @@ static void test_chain_start(void)
     task(IR1_KICK);
     CHECK(!m.count && m.ctrl.ring.read_idx == 2 && m.scratch.chain_q_tail == 2);
     raster_end();
-    WROTE({REG_HOST_CLEAR, EV_PIXELBE_END}, {REG_HOST_CLEAR, EV_DPM_3D_MEM_FREE}, PHASE_1(1),
-          INTERRUPT);
+    WROTE(ENDS_TAKEN, PHASE_1(1), INTERRUPT);
     CHECK(m.scratch.chain_result[1] == (first | POULSBACK_MK_CHAIN_STARTED));
     CHECK(m.scratch.r3d_done_seq == 1 && m.scratch.chain_q_head == 1 && !m.scratch.chain_result[2]);
-    ta_finished();
+    ta_finished(IR1_TA_FINISHED);
     WROTE(PHASE_2);
     host_interrupts();
     raster_end();
@@ -742,7 +830,7 @@ static void test_chain_decline(bool busy)
     else
         m.reg[POULSBACK_MK_REG_EVENT_PDS_ENABLE / 4U] = 0;
     raster_end();
-    WROTE({REG_HOST_CLEAR, EV_PIXELBE_END}, {REG_HOST_CLEAR, EV_DPM_3D_MEM_FREE}, INTERRUPT);
+    WROTE(ENDS_TAKEN, INTERRUPT);
     CHECK(m.scratch.chain_decl_busy == busy && m.scratch.chain_decl_state == !busy);
     CHECK(m.scratch.chain_result[1] == (first | POULSBACK_MK_CHAIN_DROPPED));
     CHECK(m.scratch.chain_result[2] == (second | POULSBACK_MK_CHAIN_DROPPED));
@@ -757,7 +845,7 @@ static void test_chain_cancel(void)
     task(IR1_KICK);
     m.ctrl.chain_gen = 1;
     raster_end();
-    WROTE({REG_HOST_CLEAR, EV_PIXELBE_END}, {REG_HOST_CLEAR, EV_DPM_3D_MEM_FREE}, INTERRUPT);
+    WROTE(ENDS_TAKEN, INTERRUPT);
     CHECK(m.scratch.chain_result[1] == (queued | POULSBACK_MK_CHAIN_DROPPED));
     CHECK(m.scratch.chain_q_head == 1 && m.scratch.r3d_done_seq == 1);
     host_interrupts();
@@ -793,17 +881,28 @@ int main(void)
 {
     static const struct {
         void (*run)(void);
-        enum { ANY, CHAINS, NO_CHAINS } images;
+        enum { ANY, SGX535, SGX545 } images;
     } tests[] = {
-        {test_packets, ANY},          {test_ta_then_raster, ANY}, {test_raster_end, ANY},
-        {test_ta_beside_raster, ANY}, {test_abort, ANY},          {test_ring, ANY},
-        {test_chain_start, CHAINS},   {test_chain_busy, CHAINS},  {test_chain_event_taken, CHAINS},
-        {test_chain_cancel, CHAINS},  {test_no_chain, NO_CHAINS},
+        {test_packets, ANY},
+        {test_ta_then_raster, ANY},
+        {test_raster_end, ANY},
+        {test_ta_beside_raster, ANY},
+        {test_abort, ANY},
+        {test_ring, ANY},
+        {test_chain_start, SGX535},
+        {test_chain_busy, SGX535},
+        {test_chain_event_taken, SGX535},
+        {test_chain_cancel, SGX535},
+        {test_no_chain, SGX545},
+        {test_event_without_its_bit, SGX545},
+        {test_both_ends_in_one_task, SGX545},
+        {test_end_behind_the_look, SGX545},
+        {test_events_of_the_host, SGX545},
     };
 
     for (unsigned i = 0; i < sizeof(images) / sizeof(images[0]); i++)
         for (unsigned k = 0; k < sizeof(tests) / sizeof(tests[0]); k++) {
-            if (tests[k].images == (images[i].chains ? NO_CHAINS : CHAINS))
+            if (tests[k].images == (images[i].core == 535U ? SGX545 : SGX535))
                 continue;
             start(&images[i]);
             tests[k].run();

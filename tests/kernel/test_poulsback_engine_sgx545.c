@@ -1457,7 +1457,7 @@ static void test_core_counted(void)
         a = job_ro(i == 1 ? &g : &f);
         CHECK(engine_sched_run(&e->sched) == 1);
         engine_run_work(NULL);
-        CHECK(e->raster_job == a && scratch->r3d_events == POULSBACK_MK_R3D_FREE);
+        CHECK(e->raster_job == a && scratch->r3d_events == EV_DPM_3D_MEM_FREE);
         event(EV_PIXELBE_END);
         CHECK(ended_well(e, a) && scratch->r3d_done_seq == 2 * i + 2 && !scratch->r3d_events);
     }
@@ -1540,7 +1540,7 @@ static void test_core_look_and_start(void)
     open_file(e, &f);
     a = job_ro(&f);
     CHECK(engine_sched_run(&e->sched) == 1 && e->raster_job == a && e->rasters_now == 1 &&
-          !engine_queued(NULL) && scratch->r3d_events == POULSBACK_MK_R3D_FREE);
+          !engine_queued(NULL) && scratch->r3d_events == EV_DPM_3D_MEM_FREE);
     b = job_ro(&f);
     for (u32 i = 0; i < 2; i++) {
         mk_mock_r3d_quiet = true;
@@ -1558,7 +1558,7 @@ static void test_core_look_and_start(void)
             CHECK(engine_sched_run(&e->sched) == 1 && e->start_raster == b && !usse_busy_reads &&
                   e->rasters_later[ENGINE_RASTER_MK] == 1 && !scratch->r3d_events);
             CHECK(engine_run_work(NULL) == 1 && e->raster_job == b &&
-                  scratch->r3d_events == POULSBACK_MK_R3D_FREE && writes_to(from, 0x428) == 1);
+                  scratch->r3d_events == EV_DPM_3D_MEM_FREE && writes_to(from, 0x428) == 1);
             a = b;
             b = job_ro(&f);
         }
@@ -1572,7 +1572,7 @@ static void test_core_look_and_start(void)
     CHECK(looks(e, b, ENGINE_FAULT_LOOK_MS) == 1 && e->irqs_missed == 3 &&
           !(REG(REG_EVENT_STATUS) & EV_SW_EVENT) && e->raster_job == b && e->raster_next &&
           !dma_fence_is_signaled(b->done) && !writes_to(from, 0x428) &&
-          scratch->r3d_events == POULSBACK_MK_R3D_FREE);
+          scratch->r3d_events == EV_DPM_3D_MEM_FREE);
     caches_late = false;
     REG(0x138) |= 0x4aU;
     CHECK(engine_run_work(NULL) == 1 && !e->raster_next && writes_to(from, 0x428) == 1 &&
