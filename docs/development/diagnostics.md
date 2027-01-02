@@ -71,7 +71,7 @@ per-job transcript in that cache. The opt-in `mmu` category gates the
 BO, VM, context, job and hardware-fence `pr_debug` callsites, which also need dynamic debug.
 Refused requests log under `submit`. The flip timing ring fills under `display`.
 
-`/proc/sgx535_cached_lifecycle` is a root-only cached snapshot with no MMIO. The bounded ring
+`/proc/poulsback_cached_lifecycle` is a root-only cached snapshot with no MMIO. The bounded ring
 retains errors and reason records regardless of the selected mask. Its `errors` counter counts
 either a nonzero error or a nonzero reason; a reason on a successful transition is not automatically
 a GPU fault.
@@ -258,7 +258,7 @@ Counts are cumulative; a reader takes per-frame rates from `frame` and `t_us`.
 | `shadow_copies`, `shadow_copy_bytes` | A POT shadow or apron copy that a submitted job samples, copied whole into fresh storage before the written boxes are refreshed in it, and the bytes copied |
 | `texture_moves`, `texture_moved_bytes`, `texture_returns`, `texture_returned_bytes` | A laid-out texture's own storage copied into [write-combined memory](../internals/mesa/resources.md#write-combined-texture-memory) in the second picture that draws it or as a target, into a shared BO there or out of it, and back before the CPU's next use, and the storage bytes of each, also where a write of every texel spares the copy |
 | `target_copies`, `target_copy_bytes` | A colour level without target words copied into its stride image before a frame or back after it ([CPU routes](../internals/mesa/index.md#cpu-routes)), and the bytes copied |
-| `sampled_draws_fN`, `sampled_vertices_fN`, `use_filter_draws_fN`, `use_filter_vertices_fN` | Per hardware texture format N (DOUTT1 28:24, e.g. 12 B8G8R8A8), present when some accepted draw sampled it: each fragment texture unit a draw reads counts the draw and its vertices once; `use_filter_*` counts the units whose filter the USE runs (`sgx535_fs_sampler.linear`: nearest hardware reads blended by the program), a subset. Counts only |
+| `sampled_draws_fN`, `sampled_vertices_fN`, `use_filter_draws_fN`, `use_filter_vertices_fN` | Per hardware texture format N (DOUTT1 28:24, e.g. 12 B8G8R8A8), present when some accepted draw sampled it: each fragment texture unit a draw reads counts the draw and its vertices once; `use_filter_*` counts the units whose filter the USE runs (`sgx_fs_sampler.linear`: nearest hardware reads blended by the program), a subset. Counts only |
 | `region_parts`, `region_whole` | Frame parts the context asked to render as their drawn region ([region frames](../internals/mesa/frames.md#region-frames)): rendered so, and rendered at the whole extent instead: declined by the engine (the job would load depth or stencil, or belongs to a split chain) or refused by the writer before publication. Counted always; `POULSBACK_TRACE=1` names each whole one |
 | `region_declined_*` | Frame parts whose drawn box rounds to a rectangle smaller than the target that the context did not ask to render as a [region](../internals/mesa/frames.md#region-frames), by the first condition they failed ([below](#declined-regions)). Counted always; `POULSBACK_TRACE=1` names the first and every tenfold count of each |
 | `zfree_parts`, `zfree_whole` | Frame parts with a depth attachment that used no depth or stencil ([Z-free frames](../internals/mesa/frames.md#z-free-frames)): rendered with the engine's scratch as their depth, and kept on their attachment instead (a split chain held the scratch, or it was not sized). Counted always |

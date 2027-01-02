@@ -5,7 +5,7 @@
 
 #include "poulsback_mk_layout.h"
 #include "poulsback_mk_ring.h"
-#include "sgx535_engine121.h"
+#include "sgx_engine.h"
 
 #include <linux/mutex.h>
 #include <linux/seq_file.h>
@@ -123,7 +123,7 @@ int poulsback_mk_enqueue_chain_ta3d(struct poulsback_mk *state, bool engine_read
 				    const struct poulsback_mk_quad *head, u32 raster_dpm_id,
 				    u32 wait_r3d_seq, u32 id);
 int poulsback_mk_exec_spm_segment(struct poulsback_mk *state, bool engine_ready,
-				  const struct sgx535_engine121_action *src, u32 count);
+				  const struct sgx_engine_action *src, u32 count);
 void poulsback_mk_show(struct seq_file *m, struct poulsback_mk *state);
 
 #endif

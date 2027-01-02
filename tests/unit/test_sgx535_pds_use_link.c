@@ -31,7 +31,7 @@ static uint32_t bit_oracle(uint32_t bank, uint32_t offset)
     return result;
 }
 
-static int refused(struct sgx535_use_code_bank_input input)
+static int refused(struct sgx_use_code_bank_input input)
 {
     struct sgx535_pds_use_link_projection output, before;
 
@@ -45,12 +45,12 @@ static int refused(struct sgx535_use_code_bank_input input)
 int main(void)
 {
     static const uint32_t bases[] = {0, UINT32_C(0x40000000), UINT32_C(0xfff80000)};
-    struct sgx535_use_code_bank_input input = {0x40012340, 8, 0x40012340, 3, 0};
+    struct sgx_use_code_bank_input input = {0x40012340, 8, 0x40012340, 3, 0};
     struct sgx535_pds_use_link_projection output, before;
     unsigned int base, bank;
     uint32_t offset;
     union {
-        struct sgx535_use_code_bank_input input;
+        struct sgx_use_code_bank_input input;
         struct sgx535_pds_use_link_projection output;
     } overlap;
 
@@ -69,8 +69,8 @@ int main(void)
     for (base = 0; base < sizeof(bases) / sizeof(bases[0]); base++) {
         for (bank = 0; bank < 16; bank++) {
             for (offset = 0; offset < 0x80000; offset += 16) {
-                input = (struct sgx535_use_code_bank_input){bases[base] + offset, 8,
-                                                            bases[base] + offset, bank, 0};
+                input = (struct sgx_use_code_bank_input){bases[base] + offset, 8,
+                                                         bases[base] + offset, bank, 0};
                 CHECK(sgx535_pds_use_link_project(&input, &output) == SGX535_PDS_USE_LINK_OK);
                 CHECK(output.bank_selector_fields == bank);
                 CHECK(output.address_fields == bit_oracle(bank, offset));
@@ -84,14 +84,14 @@ int main(void)
         }
     }
 
-    input = (struct sgx535_use_code_bank_input){0x40000008, 24, 0x40000010, 4, 0};
+    input = (struct sgx_use_code_bank_input){0x40000008, 24, 0x40000010, 4, 0};
     CHECK(sgx535_pds_use_link_project(&input, &output) == SGX535_PDS_USE_LINK_OK);
     CHECK(output.address_fields == bit_oracle(4, 16));
     input.entry_va_bytes = 0x40000008; /* Eight-byte USE alignment is insufficient. */
     CHECK(!refused(input));
     /* The complete extent, not only the entry, must stay in the code start's
      * 32-KiB code page: the last byte at 0x7fff is inside, 0x8000 is a crossing. */
-    input = (struct sgx535_use_code_bank_input){0x40007ff0, 16, 0x40007ff0, 3, 0};
+    input = (struct sgx_use_code_bank_input){0x40007ff0, 16, 0x40007ff0, 3, 0};
     CHECK(sgx535_pds_use_link_project(&input, &output) == SGX535_PDS_USE_LINK_OK);
     CHECK(output.address_fields == bit_oracle(3, 0x7ff0));
     input.entry_va_bytes = 0x40008000;
@@ -99,13 +99,13 @@ int main(void)
     input.code_size_bytes = 32;
     input.entry_va_bytes = 0x40007ff0;
     CHECK(!refused(input)); /* Extent reaches 0x8007; the entry is before the boundary. */
-    input = (struct sgx535_use_code_bank_input){0x40007fd0, 48, 0x40007ff0, 3, 0};
+    input = (struct sgx_use_code_bank_input){0x40007fd0, 48, 0x40007ff0, 3, 0};
     CHECK(sgx535_pds_use_link_project(&input, &output) == SGX535_PDS_USE_LINK_OK);
     CHECK(output.address_fields == bit_oracle(3, 0x7ff0));
     input.code_size_bytes = 56;
     CHECK(!refused(input));
     /* A whole page is one extent; a whole bank crosses fifteen page ends. */
-    input = (struct sgx535_use_code_bank_input){0x40000000, 0x8000, 0x40007ff0, 3, 0};
+    input = (struct sgx_use_code_bank_input){0x40000000, 0x8000, 0x40007ff0, 3, 0};
     CHECK(sgx535_pds_use_link_project(&input, &output) == SGX535_PDS_USE_LINK_OK);
     CHECK(output.address_fields == bit_oracle(3, 0x7ff0));
     input.code_size_bytes = 0x8008;
@@ -114,7 +114,7 @@ int main(void)
     CHECK(!refused(input)); /* A whole bank. */
     input.code_size_bytes = 0x80008;
     CHECK(!refused(input)); /* One instruction past the bank end. */
-    input = (struct sgx535_use_code_bank_input){0x40008000, 0x8000, 0x4000fff0, 3, 0};
+    input = (struct sgx_use_code_bank_input){0x40008000, 0x8000, 0x4000fff0, 3, 0};
     CHECK(sgx535_pds_use_link_project(&input, &output) ==
           SGX535_PDS_USE_LINK_OK); /* The second page. */
     CHECK(output.address_fields == bit_oracle(3, 0xfff0));
@@ -126,9 +126,9 @@ int main(void)
     input.code_va_bytes = 0x40008008;
     input.code_size_bytes = 0x8000;
     CHECK(!refused(input)); /* A page-sized extent that starts one instruction late. */
-    input = (struct sgx535_use_code_bank_input){0x40008000, 0, 0x40008000, 3, 0};
+    input = (struct sgx_use_code_bank_input){0x40008000, 0, 0x40008000, 3, 0};
     CHECK(!refused(input)); /* Empty: refused as empty, not judged as a crossing. */
-    input = (struct sgx535_use_code_bank_input){0x40000000, 8, 0x40000000, 3, 0};
+    input = (struct sgx_use_code_bank_input){0x40000000, 8, 0x40000000, 3, 0};
     input.entry_va_bytes = 0x40000010;
     CHECK(!refused(input)); /* Aligned entry outside the complete code extent. */
     input.entry_va_bytes = 0x3ffffff0;
@@ -148,13 +148,13 @@ int main(void)
     CHECK(!refused(input));
     input.data_master = UINT32_MAX;
     CHECK(!refused(input));
-    input = (struct sgx535_use_code_bank_input){0xfffffff0, 32, 0xfffffff0, 3, 0};
+    input = (struct sgx_use_code_bank_input){0xfffffff0, 32, 0xfffffff0, 3, 0};
     CHECK(!refused(input));
-    input = (struct sgx535_use_code_bank_input){0xfffffff0, 16, 0xfffffff0, 3, 0};
+    input = (struct sgx_use_code_bank_input){0xfffffff0, 16, 0xfffffff0, 3, 0};
     CHECK(sgx535_pds_use_link_project(&input, &output) == SGX535_PDS_USE_LINK_OK);
     CHECK(output.address_fields == bit_oracle(3, 0x7fff0)); /* Exact 2^32 end. */
 
-    overlap.input = (struct sgx535_use_code_bank_input){0x40012340, 8, 0x40012340, 3, 0};
+    overlap.input = (struct sgx_use_code_bank_input){0x40012340, 8, 0x40012340, 3, 0};
     CHECK(sgx535_pds_use_link_project(&overlap.input, &overlap.output) == SGX535_PDS_USE_LINK_OK);
     CHECK(overlap.output.address_fields == 0x23423);
     printf("PDS USE link CPU checks: %u; hardware qualification: none\n", checks);

@@ -5,7 +5,7 @@
  * kref is not resurrected: the final free keeps the allocation itself; a live object gains a
  * kref. */
 #include "gem.h"
-#include "sgx535_source_epoch.h"
+#include "poulsback_source_epoch.h"
 
 #include <drm/drm_drv.h>
 #include <linux/dma-resv.h>
@@ -46,7 +46,7 @@ void poulsback_gem_hold_locked(struct psb_gem_object *pobj, int error)
 	/* The loss refuses every later external finalize (gma500's GEM, GTT and plane writers), not the
 	 * engine's claim; the held object (psb_gem_retained) also bars system sleep and teardown. No
 	 * device operation or IRQ source lock is taken while the mutex is held. */
-	sgx535_epoch_lost(dev, SGX535_EPOCH_FAULT);
+	poulsback_epoch_lost(dev, POULSBACK_EPOCH_FAULT);
 }
 
 void poulsback_gem_hold(struct psb_gem_object *pobj, int error)

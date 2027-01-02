@@ -44,8 +44,8 @@ unbound.
 | Images, the 2D class | `0xD0001000`–`0xDFFFEFFF`, what the 2D core reaches | `0xF0000000`–`0xFFFFEFFF`, what the texture unit may sample, with the depth class in it; no scratch page |
 | [Registers a job sets](../internals/kernel/engine.md#registers) | 7 for the TA, 26 for the raster | 5 and 18, and one more that it may set: the order of a raster-only job's tiles |
 | Depth and stencil planes | Depth of 16, 24 or 32 bits, the stencil beside it or apart | [32 bits of depth, 8 of stencil apart](../internals/kernel/engine.md#depth-word-of-the-sgx545) |
-| Scene memory, TA and raster programs | [`sgx535_engine121`](../hardware/3d.md#engine-plans) | [`sgx545_engine`](../hardware/3d.md#the-sgx545s-plans) |
-| Start-up words | The 17 actions of `sgx535_engine121_bootstrap` | The 40 writes of `sgx545_engine_start_up` |
+| Scene memory, TA and raster programs | [`sgx_engine`](../hardware/3d.md#engine-plans) | [`sgx545_engine`](../hardware/3d.md#the-sgx545s-plans) |
+| Start-up words | The 17 actions of `sgx535_engine_bootstrap` | The 40 writes of `sgx545_engine_start_up` |
 | USE pipes | Two: task slots `0xAA4`, `0xAA8`, pixel tasks `0xB08`, `0xB14` | Four: task slots `0xAA4`, `0xAA8`, `0xB80`, `0xB84`, pixel tasks `0xB0C`, `0xB18`, `0xB88`, `0xB94` |
 | Tiles | 16 × 16 pixels | 32 × 16 pixels |
 | Tiles of a raster-only job | A region table of the driver's | A box of tiles, `ISP_RENDER` 3, with two more bits for the order of the tiles if the job names them, and the last tile in `0x410`; no table |
@@ -114,7 +114,11 @@ In userspace the frame writer has a record of its own for the core, `struct sgx_
 The record answers for a whole frame: its lasting state, both kinds of draws, the end of a tile, the
 background and the registers. On SGX545 it refuses [these parts](../hardware/3d.md#frames-of-the-sgx545).
 
-A name with `sgx535_` in shared code is its history, not a limit.
+A name with `sgx_` serves both cores, one with `sgx535_` or `sgx545_` that core alone. The
+raster files of one core lie in `src/raster/sgx535` and `src/raster/sgx545`. In the kernel the
+driver's own names begin with `poulsback_`, as `sgx_` means another thing in Linux. The gate
+[`core-names`](../development/tests.md#quality-gates) counts what shared code still names of one
+core: a count only falls, and a new difference becomes a field of the record.
 
 ### How a program gets its core
 

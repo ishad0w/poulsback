@@ -9,7 +9,7 @@
 #include "poulsback_mk_ring.h"
 #include "poulsback_regtable.h"
 #include "poulsback_scene.h"
-#include "sgx535_engine121.h"
+#include "sgx_engine.h"
 #include "sgx545_engine.h"
 
 #include <drm/gpu_scheduler.h>
@@ -20,7 +20,7 @@
 /* The client's registers of the phase, then the kernel's TA or raster sequence (a raster-only job's
  * is built at its start). SGX545 has the longer TA sequence, SGX535 the longer raster. */
 #define POULSBACK_JOB_TA_ACTIONS (POULSBACK_REG_TA_SLOTS + SGX545_ENGINE_TA_ACTIONS)
-#define POULSBACK_JOB_RASTER_ACTIONS (POULSBACK_REG_RASTER_SLOTS + SGX535_ENGINE121_RASTER_ACTIONS)
+#define POULSBACK_JOB_RASTER_ACTIONS (POULSBACK_REG_RASTER_SLOTS + SGX535_ENGINE_RASTER_ACTIONS)
 
 struct drm_device;
 struct drm_file;
@@ -38,7 +38,7 @@ struct poulsback_job {
 	u64 number; /* among its context's 3D or 2D jobs, from 1, in the order of their pushes */
 	struct drm_gem_object **bos;
 	u32 bo_count;
-	struct sgx535_engine121_action *ta, *raster; /* in `programs` */
+	struct sgx_engine_action *ta, *raster; /* in `programs` */
 	u32 ta_count, raster_count;
 	u32 clear_start, clear_count; /* scene root pages cleared before the TA */
 	u32 region_array;	      /* the scene's region-header array its TA and raster use */
@@ -61,7 +61,7 @@ struct poulsback_job {
 	 * client's writes at the start of `raster`; state_table: the DPM state table's VA; continuation:
 	 * BGOBJTAG, 0 for none; partials: the scene's partial renders so far; nostore: its own ZLSCTL has
 	 * no store bit. */
-	struct sgx535_engine121_scene_binding binding;
+	struct sgx_engine_scene_binding binding;
 	u32 raster_client, state_table, planes, continuation, te_psg, partials;
 	bool nostore;
 	bool splits; /* it has what its partial renders need */
@@ -112,7 +112,7 @@ struct poulsback_job {
 	 * under the IRQ lock. */
 	bool waking;
 	/* 3D jobs only, allocated with the job: the TA program, the raster one, then the MK quads. */
-	struct sgx535_engine121_action programs[];
+	struct sgx_engine_action programs[];
 };
 
 /* Drops everything the job references (bo_count counts only resolved BOs) and frees it. */

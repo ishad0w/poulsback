@@ -29,7 +29,7 @@ class KernelSelection(unittest.TestCase):
             "kernel/gma500/gem.c",
             "kernel/Kbuild",
             "include/uapi/poulsback/poulsback_bo_uapi.h",
-            "src/raster/sgx535_engine121.c",
+            "src/raster/sgx_engine.c",
             "tools/build-kernel.py",
             "tools/kernel_source.py",
             "tools/build_targets.py",

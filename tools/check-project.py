@@ -306,7 +306,7 @@ def tool_documentation(root):
 
 # QC-stale: names a comment or document gives that nothing in the tree defines.
 OWN_NAME = re.compile(
-    r'\b(?:DRM_IOCTL_POULSBACK|DRM_POULSBACK|POULSBACK|SGX535|poulsback|sgx535)_\w*'
+    r'\b(?:DRM_IOCTL_POULSBACK|DRM_POULSBACK|POULSBACK|SGX(?:535|545)?|poulsback|sgx(?:535|545)?)_\w*'
 )
 COMMENT_CALL = re.compile(r'\b([a-z][a-z0-9]*_[a-z0-9_]+)\(')
 CODE_PATH = re.compile(

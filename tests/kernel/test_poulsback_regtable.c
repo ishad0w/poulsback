@@ -19,20 +19,20 @@ static unsigned checks, failures;
 /* The tables under test, by phase. */
 static const struct poulsback_reg_table *core = poulsback_registers_sgx535;
 
-static enum poulsback_reg_status one(sgx535_u32 phase, sgx535_u32 offset, sgx535_u32 value,
-                                     int has_va, sgx535_u64 va, sgx535_u32 *out)
+static enum poulsback_reg_status one(poulsback_u32 phase, poulsback_u32 offset, poulsback_u32 value,
+                                     int has_va, poulsback_u64 va, poulsback_u32 *out)
 {
-    struct poulsback_reg_request r = {offset, value, (sgx535_u32)has_va, va, 0};
-    sgx535_u32 seen = 0;
+    struct poulsback_reg_request r = {offset, value, (poulsback_u32)has_va, va, 0};
+    poulsback_u32 seen = 0;
     return poulsback_reg_resolve(&core[phase], &r, &seen, out);
 }
 
-static sgx535_u32 planes(sgx535_u32 zlsctl, sgx535_u32 stencil_store)
+static poulsback_u32 planes(poulsback_u32 zlsctl, poulsback_u32 stencil_store)
 {
     return poulsback_reg_planes(core[POULSBACK_REG_RASTER].depth, zlsctl, stencil_store, 64);
 }
 
-static sgx535_u64 plane_bytes(sgx535_u32 zlsctl, sgx535_u32 width, sgx535_u32 height)
+static poulsback_u64 plane_bytes(poulsback_u32 zlsctl, poulsback_u32 width, poulsback_u32 height)
 {
     return poulsback_reg_zls_bytes(core[POULSBACK_REG_RASTER].depth, zlsctl, width, height);
 }
@@ -40,13 +40,13 @@ static sgx535_u64 plane_bytes(sgx535_u32 zlsctl, sgx535_u32 width, sgx535_u32 he
 static void single_sample_controls(void)
 {
     static const struct {
-        sgx535_u32 phase, offset, slot;
+        poulsback_u32 phase, offset, slot;
     } controls[] = {{POULSBACK_REG_TA, 0x204, 0},
                     {POULSBACK_REG_RASTER, 0x404, 1},
                     {POULSBACK_REG_RASTER, 0x42c, 9}};
     for (unsigned i = 0; i < sizeof(controls) / sizeof(controls[0]); i++) {
         struct poulsback_reg_request r = {controls[i].offset, 0, 0, 0, 0};
-        sgx535_u32 seen = 0x80000000U, value = 0x13579bdfU;
+        poulsback_u32 seen = 0x80000000U, value = 0x13579bdfU;
         CHECK(poulsback_reg_resolve(&core[controls[i].phase], &r, &seen, &value) ==
               POULSBACK_REG_OK);
         CHECK(value == 0 && seen == (0x80000000U | (1U << controls[i].slot)));
@@ -64,7 +64,7 @@ static void single_sample_controls(void)
         CHECK(seen == 0x80000000U && value == 0x13579bdfU);
     }
     /* The centre sample positions are nonzero; they remain the producer's 0x88. */
-    sgx535_u32 value;
+    poulsback_u32 value;
     CHECK(one(POULSBACK_REG_TA, 0x250, 0x88, 0, 0, &value) == POULSBACK_REG_OK && value == 0x88);
     CHECK(one(POULSBACK_REG_RASTER, 0x4c8, 0x88, 0, 0, &value) == POULSBACK_REG_OK &&
           value == 0x88);
@@ -75,11 +75,11 @@ static void single_sample_controls(void)
 static void pixel_event_words(void)
 {
     static const struct {
-        sgx535_u32 offset, value, slot;
+        poulsback_u32 offset, value, slot;
     } words[] = {{0xa60, 4, 24}, {0xa64, 0x4fff, 25}};
     for (unsigned i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
         struct poulsback_reg_request r = {words[i].offset, words[i].value, 0, 0, 0};
-        sgx535_u32 seen = 0, value = 0x13579bdfU;
+        poulsback_u32 seen = 0, value = 0x13579bdfU;
         CHECK(poulsback_reg_resolve(&core[POULSBACK_REG_RASTER], &r, &seen, &value) ==
               POULSBACK_REG_OK);
         CHECK(value == words[i].value && seen == 1U << words[i].slot);
@@ -97,24 +97,24 @@ static void pixel_event_words(void)
 }
 
 struct word {
-    sgx535_u32 offset, value;
+    poulsback_u32 offset, value;
     int bo;
-    sgx535_u64 va;
+    poulsback_u64 va;
 };
 
 /* WORDS are taken and are the whole table of PHASE but for SPARE registers that a job may leave out;
  * with any one left out it is not complete. */
-static void whole_phase(sgx535_u32 phase, const struct word *words, sgx535_u32 count,
-                        sgx535_u32 spare)
+static void whole_phase(poulsback_u32 phase, const struct word *words, poulsback_u32 count,
+                        poulsback_u32 spare)
 {
-    sgx535_u32 i, skip, seen, v;
+    poulsback_u32 i, skip, seen, v;
 
     CHECK(core[phase].slots == count + spare);
     for (skip = 0; skip <= count; skip++) {
         seen = 0;
         for (i = 0; i < count; i++) {
             struct poulsback_reg_request r = {words[i].offset, words[i].value,
-                                              (sgx535_u32)words[i].bo, words[i].va, 0};
+                                              (poulsback_u32)words[i].bo, words[i].va, 0};
             if (i != skip)
                 CHECK(poulsback_reg_resolve(&core[phase], &r, &seen, &v) == POULSBACK_REG_OK);
         }
@@ -144,7 +144,7 @@ static void sgx545(void)
                              };
     /* The core's clocks, samples, tiles, scene, kicks, code bases and events; 0x250 is the sample
      * position of the SGX535 alone. */
-    static const sgx535_u32 kernel_only[] = {
+    static const poulsback_u32 kernel_only[] = {
         0x000, 0x004, 0x080, 0x110, 0x130, 0x200, 0x204, 0x208, 0x20c, 0x210, 0x214,
         0x21c, 0x220, 0x224, 0x230, 0x234, 0x248, 0x24c, 0x250, 0x274, 0x2a8, 0x408,
         0x40c, 0x410, 0x418, 0x428, 0x42c, 0x494, 0x4c8, 0x4e8, 0x50c, 0x520, 0x62c,
@@ -152,7 +152,7 @@ static void sgx545(void)
         0xa0c, 0xa34, 0xa74, 0xab8, 0xac8, 0xc00, 0xc70, 0xc74, 0xc78, 0xc84, 0xcac};
     /* one value of each register that takes few, and its neighbours */
     static const struct {
-        sgx535_u32 phase, offset, value, allowed;
+        poulsback_u32 phase, offset, value, allowed;
     } values[] = {
         {POULSBACK_REG_TA, 0x23c, 0xa2, 1},           {POULSBACK_REG_TA, 0x23c, 0x82, 0},
         {POULSBACK_REG_TA, 0x240, 0x358637bd, 1},     {POULSBACK_REG_TA, 0x240, 0, 0},
@@ -171,7 +171,7 @@ static void sgx545(void)
         {POULSBACK_REG_RASTER, 0x480, 0x1ffffe, 1},   {POULSBACK_REG_RASTER, 0x480, 0x200000, 0},
         {POULSBACK_REG_RASTER, 0x480, 1, 0},
     };
-    sgx535_u32 i, v = 0, known = 0, offset;
+    poulsback_u32 i, v = 0, known = 0, offset;
 
     core = poulsback_registers_sgx545;
     whole_phase(POULSBACK_REG_TA, ta, sizeof(ta) / sizeof(ta[0]), 0);
@@ -195,14 +195,14 @@ static void sgx545(void)
     /* a raster without a TA starts with another word, and only that */
     for (i = 0; i < 2; i++) {
         const struct poulsback_reg_request r = {0x4bc, i ? 0x200 : 0x300, 0, 0, 1};
-        sgx535_u32 seen = 0;
+        poulsback_u32 seen = 0;
         CHECK(poulsback_reg_resolve(&core[POULSBACK_REG_RASTER], &r, &seen, &v) ==
               (i ? POULSBACK_REG_OK : POULSBACK_REG_BAD_VALUE));
     }
     /* the order of the tiles: a raster without a TA alone may name it, and leave it out */
     for (i = 0; i < 0x200; i++) {
         struct poulsback_reg_request r = {0x404, i, 0, 0, 1};
-        sgx535_u32 seen = 0;
+        poulsback_u32 seen = 0;
         CHECK(poulsback_reg_resolve(&core[POULSBACK_REG_RASTER], &r, &seen, &v) ==
               (i == 3 || i == 0x13 || i == 0x23 || i == 0x33 ? POULSBACK_REG_OK
                                                              : POULSBACK_REG_BAD_VALUE));
@@ -228,7 +228,7 @@ static void sgx545(void)
     CHECK(one(POULSBACK_REG_RASTER, 0x480, 0x4513d0, 0, 0, &v) == POULSBACK_REG_BAD_VALUE);
     /* the planes: 16-byte steps from the base, and only a stencil has bit 31, always */
     for (i = 0; i < 4; i++) {
-        const sgx535_u32 plane = 0x484 + 4 * i, apart = i < 2 ? 0 : 0x80000000U;
+        const poulsback_u32 plane = 0x484 + 4 * i, apart = i < 2 ? 0 : 0x80000000U;
 
         CHECK(!one(POULSBACK_REG_RASTER, plane, 0, 0, 0, &v) && v == 0);
         CHECK(!one(POULSBACK_REG_RASTER, plane, apart, 1, 0x5fff0010, &v) &&
@@ -288,18 +288,18 @@ int main(void)
                                  {0x4c8, 0x88, 0, 0},       {0x4dc, 0, 0, 0},
                                  {0x800, 1, 0, 0},          {0xa5c, 0, 1, 0x200001a0},
                                  {0xa60, 4, 0, 0},          {0xa64, 0x4fff, 0, 0}};
-    static const sgx535_u32
-        forbidden[] = {0x200, 0x428, 0x080, 0x630, 0x620, 0x624, 0x694, 0xc78,
-                       0xc84, 0xc70, 0xc00, 0xa0c, 0x130, 0x134, 0x69c, 0xab8,
-                       0x220, 0x408, 0x208, 0x20c, 0x210, 0x214, 0x248}; /* + TE screen */
-    sgx535_u32 v, seen, i;
+    static const poulsback_u32 forbidden[] = {0x200, 0x428, 0x080, 0x630, 0x620, 0x624,
+                                              0x694, 0xc78, 0xc84, 0xc70, 0xc00, 0xa0c,
+                                              0x130, 0x134, 0x69c, 0xab8, 0x220, 0x408,
+                                              0x208, 0x20c, 0x210, 0x214, 0x248}; /* + TE screen */
+    poulsback_u32 v, seen, i;
 
     seen = 0;
     for (i = 0; i < sizeof(ta) / sizeof(ta[0]); i++) {
-        struct poulsback_reg_request r = {ta[i].offset, ta[i].value, (sgx535_u32)ta[i].bo, ta[i].va,
-                                          0};
+        struct poulsback_reg_request r = {ta[i].offset, ta[i].value, (poulsback_u32)ta[i].bo,
+                                          ta[i].va, 0};
         CHECK(poulsback_reg_resolve(&core[POULSBACK_REG_TA], &r, &seen, &v) == POULSBACK_REG_OK);
-        CHECK(v == (ta[i].bo ? (sgx535_u32)ta[i].va : ta[i].value));
+        CHECK(v == (ta[i].bo ? (poulsback_u32)ta[i].va : ta[i].value));
     }
     CHECK(poulsback_reg_complete(&core[POULSBACK_REG_TA], seen));
     CHECK(!poulsback_reg_complete(&core[POULSBACK_REG_TA], 0));
@@ -313,8 +313,8 @@ int main(void)
     CHECK(sizeof(raster) / sizeof(raster[0]) == POULSBACK_REG_RASTER_SLOTS);
     {
         unsigned known[2] = {0, 0};
-        for (sgx535_u32 offset = 0; offset < 0x2000; offset += 4)
-            for (sgx535_u32 phase = POULSBACK_REG_TA; phase <= POULSBACK_REG_RASTER; phase++)
+        for (poulsback_u32 offset = 0; offset < 0x2000; offset += 4)
+            for (poulsback_u32 phase = POULSBACK_REG_TA; phase <= POULSBACK_REG_RASTER; phase++)
                 known[phase] += one(phase, offset, 0, 0, 0, &v) != POULSBACK_REG_UNKNOWN;
         CHECK(known[POULSBACK_REG_TA] == POULSBACK_REG_TA_SLOTS &&
               known[POULSBACK_REG_RASTER] == POULSBACK_REG_RASTER_SLOTS);
@@ -411,7 +411,7 @@ int main(void)
     /* F32Z (a split's scratch): depth, and stencil only when the stencil store base names a
      * separate plane (E: ENABLE in 0x490); X's chain job 1 (load D24S8 0x200026, store F32Z
      * 0x4000d0, ENABLE on the scratch's 0x490 only) and job n (load F32Z, store D24S8). */
-    const sgx535_u32 E = 0x80000000U;
+    const poulsback_u32 E = 0x80000000U;
     CHECK(planes(0x00000010, 0) == POULSBACK_REG_PLANE_DEPTH);
     CHECK(planes(0x00000090, E) == (POULSBACK_REG_PLANE_DEPTH | POULSBACK_REG_PLANE_STENCIL));
     CHECK(planes(0x00000090, 0) == POULSBACK_REG_PLANE_DEPTH); /* no ENABLE */

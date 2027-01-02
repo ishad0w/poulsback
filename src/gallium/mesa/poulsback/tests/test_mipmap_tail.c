@@ -25,9 +25,9 @@
 #include "poulsback_image.h"
 #include "poulsback_nir.h"
 #include "poulsback_resource.h"
-#include "sgx535_texture_layout.h"
-#include "sgx535_texture_words.h"
-#include "sgx535_use_sim.h"
+#include "sgx_texture_layout.h"
+#include "sgx_texture_state.h"
+#include "sgx_use_sim.h"
 #include "nir_builder.h"
 #include "test_code_write_model.h"
 #include "pipe/p_screen.h"
@@ -70,13 +70,13 @@ struct job_record {
 };
 
 struct captured_draw {
-    uint32_t words[SGX535_FS_MAX_WORDS];
+    uint32_t words[SGX_FS_MAX_WORDS];
     uint32_t instruction_count;
     uint32_t constants[64];
     uint32_t constant_count;
     uint32_t texture_mask;
     struct sgx_texture_words texture_words;
-    struct sgx535_rect cover;
+    struct sgx_rect cover;
 };
 
 static int mem_fd = -1;
@@ -169,7 +169,7 @@ int __wrap_poulsback_frame_draw_gpu(struct poulsback_frame_writer *w,
     if (capture_draws && drawn_count < MAX_DRAWS && draw && draw->fragment) {
         struct captured_draw *d = &drawn[drawn_count++];
         memset(d, 0, sizeof(*d));
-        CHECK(draw->fragment->instruction_count * 2u <= SGX535_FS_MAX_WORDS);
+        CHECK(draw->fragment->instruction_count * 2u <= SGX_FS_MAX_WORDS);
         memcpy(d->words, draw->fragment->words, draw->fragment->instruction_count * 8u);
         d->instruction_count = draw->fragment->instruction_count;
         CHECK(draw->fragment->constant_count <= ARRAY_SIZE(d->constants));
@@ -603,7 +603,7 @@ static uint32_t bilinear_sample_32(void *data, unsigned sampler, unsigned plane,
 static uint32_t sim_draw_pixel(const struct captured_draw *d, const struct sim_tex32 *tex,
                                const struct sgx_texture_words *expected, float u, float v)
 {
-    struct sgx535_sim sim;
+    struct sgx_sim sim;
     memset(&sim, 0, sizeof(sim));
     sim.sample = bilinear_sample_32;
     sim.sample_data = (void *)tex;
@@ -630,12 +630,12 @@ static uint32_t sim_draw_pixel(const struct captured_draw *d, const struct sim_t
         if (d->texture_mask & 1u) {
             sim.pixel[lane].pa[0] = pre;
         } else {
-            sim.pixel[lane].pa[0] = sgx535_sim_bits(u);
-            sim.pixel[lane].pa[1] = sgx535_sim_bits(v);
+            sim.pixel[lane].pa[0] = sgx_sim_bits(u);
+            sim.pixel[lane].pa[1] = sgx_sim_bits(v);
         }
     }
-    if (!sgx535_sim_run(&sim, d->words, d->instruction_count)) {
-        fprintf(stderr, "sgx535_sim_run failed: %s (steps %u)\n", sim.error, sim.steps);
+    if (!sgx_sim_run(&sim, d->words, d->instruction_count)) {
+        fprintf(stderr, "sgx_sim_run failed: %s (steps %u)\n", sim.error, sim.steps);
         exit(1);
     }
     return sim.pixel[0].o[0];
@@ -657,19 +657,19 @@ static float sim_uv_error;
 
 static void verify_tail_simulation_once(const struct captured_draw draws[5],
                                         const struct pipe_box to[5],
-                                        const struct sgx535_texture_layout *layout, uint64_t bo_va,
+                                        const struct sgx_texture_layout *layout, uint64_t bo_va,
                                         unsigned tail_base, bool x8)
 {
     static const unsigned sizes[5] = {16u, 8u, 4u, 2u, 1u};
-    const struct sgx535_texture_sampler sampler = {
-        .wrap = {SGX535_WRAP_CLAMP_TO_EDGE, SGX535_WRAP_CLAMP_TO_EDGE, SGX535_WRAP_CLAMP_TO_EDGE},
-        .min_filter = SGX535_FILTER_LINEAR,
-        .mag_filter = SGX535_FILTER_LINEAR,
-        .mip_filter = SGX535_MIP_NONE};
-    const struct sgx535_texture_view view = {tail_base - 1u, tail_base - 1u, 0};
+    const struct sgx_texture_sampler sampler = {
+        .wrap = {SGX_WRAP_CLAMP_TO_EDGE, SGX_WRAP_CLAMP_TO_EDGE, SGX_WRAP_CLAMP_TO_EDGE},
+        .min_filter = SGX_FILTER_LINEAR,
+        .mag_filter = SGX_FILTER_LINEAR,
+        .mip_filter = SGX_MIP_NONE};
+    const struct sgx_texture_view view = {tail_base - 1u, tail_base - 1u, 0};
     struct sgx_texture_words expected;
     CHECK(sgx535_texture_words(layout, &sampler, &view, (uint32_t)bo_va, &expected) ==
-          SGX535_TEXTURE_OK);
+          SGX_TEXTURE_OK);
     struct sim_tex32 src = {.x8 = x8};
     for (unsigned y = 0; y < 32u; y++)
         for (unsigned x = 0; x < 32u; x++) {
@@ -700,7 +700,7 @@ static void verify_tail_simulation_once(const struct captured_draw draws[5],
         }
     }
 
-    /* Read back every level via sgx535_texture_layout and compare against double box oracle. */
+    /* Read back every level via sgx_texture_layout and compare against double box oracle. */
     const uint32_t base_off = layout->level_offset[tail_base];
     for (unsigned i = 0; i < 5u; i++) {
         const unsigned w = sizes[i];
@@ -743,7 +743,7 @@ static void verify_tail_simulation_once(const struct captured_draw draws[5],
  * (2^-20 in uv: 1/32768 texel of L_32). L_16 is util_blitter's own one-tap copy, as on the
  * per-level route, and keeps exact coordinates. */
 static void verify_tail_simulation(const struct captured_draw draws[5], const struct pipe_box to[5],
-                                   const struct sgx535_texture_layout *layout, uint64_t bo_va,
+                                   const struct sgx_texture_layout *layout, uint64_t bo_va,
                                    unsigned tail_base, bool x8)
 {
     static const float errors[3] = {0.0f, -0x1p-20f, 0x1p-20f};
@@ -764,10 +764,9 @@ static void lava_frame_jobs(struct pipe_screen *screen, struct pipe_context *p)
         make_tex(screen, PIPE_FORMAT_B8G8R8X8_UNORM, 512, 512, 9, binds),
         make_tex(screen, PIPE_FORMAT_B8G8R8X8_UNORM, 512, 512, 9, binds),
     };
-    struct sgx535_texture_layout layout[2];
+    struct sgx_texture_layout layout[2];
     for (unsigned k = 0; k < 2u; k++)
-        CHECK(!poulsback_resource_texture(warp[k], &layout[k]) &&
-              layout[k].type == SGX535_TEXTYPE_2D);
+        CHECK(!poulsback_resource_texture(warp[k], &layout[k]) && layout[k].type == SGX_TEXTYPE_2D);
 
     struct pipe_framebuffer_state fb = {.width = 1280, .height = 800, .nr_cbufs = 1};
     fb.cbufs[0] = (struct pipe_surface){.texture = back, .format = back->format};
@@ -830,7 +829,7 @@ static void lava_frame_jobs(struct pipe_screen *screen, struct pipe_context *p)
                   !(layout[k].level_offset[5] & 4095u) && tail->target_size == 4096u);
             /* the tail's five draws share one job: their capped loops stay within one job's
              * budget (mipmap passes skip the per-job loop split) */
-            CHECK(tail->loop_job <= SGX535_LOOP_JOB);
+            CHECK(tail->loop_job <= SGX_LOOP_JOB);
         }
         if (frame == 0u) {
             /* 4 single-level draws (L1..L4) + 5 tail draws = 9 draws captured. */
@@ -893,7 +892,7 @@ static void pot_sizes_jobs(struct pipe_screen *screen, struct pipe_context *p)
             const unsigned s = 1u << log2s;
             const unsigned tail_base = log2s - 4u;
             struct pipe_resource *r = make_tex(screen, fmts[f], s, s, log2s, binds);
-            struct sgx535_texture_layout layout;
+            struct sgx_texture_layout layout;
             CHECK(!poulsback_resource_texture(r, &layout));
 
             record_count = 0;

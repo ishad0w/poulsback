@@ -5,7 +5,7 @@
 #ifndef POULSBACK_GPU_CAPS_H
 #define POULSBACK_GPU_CAPS_H
 #include "poulsback_exec_uapi.h"
-#include "sgx535_use_encode.h"
+#include "sgx_use_encode.h"
 #include <errno.h>
 #include <stdint.h>
 #include <xf86drm.h>

@@ -681,7 +681,7 @@ level at 1920 x 1080, 0.68 at 1280 x 800 (measured on GMA 500 and 600 with 60 x 
 filtered so, with up to 4/64 of its neighbours in each pixel.
 
 A fragment read's words therefore take that distance off their LOD bias
-(`sgx535_texture_rows_bias`). The bias counts in eighths of a level, so the change is not at 0 but
+(`sgx_texture_rows_bias`). The bias counts in eighths of a level, so the change is not at 0 but
 within an eighth of it, and for a `NEAREST_MIPMAP_*` filter not at GL's 0.5. It is rounded to the
 side on which a read at LOD 0 is NEAREST:
 
@@ -1177,7 +1177,7 @@ four bones a vertex in an RGBA32F texture draws that way beside 110 dwords of un
 
 #### Program variants and state
 
-These key the shader's program variant (`struct sgx535_vertex_sampler`):
+These key the shader's program variant (`struct sgx_vertex_sampler`):
 
 - the texel class and swizzle of each unit;
 - whether its sampler is min `NEAREST_MIPMAP_*` with mag `LINEAR`. GL's magnification
@@ -1530,7 +1530,7 @@ share the verdict and the size.
 
 The unit samples a centre 1/64 texel low without the apron map's bias. So the draw's vertex program
 adds 1/(128 w) and 1/(128 h) to
-the varying: a biased IR, two MADs of two `SGX535_VERTEX_TC_BIAS` constants the draw
+the varying: a biased IR, two MADs of two `SGX_VERTEX_TC_BIAS` constants the draw
 fills. The layout keys on which coordinates carry a bias, so every texture size shares
 one program (`poulsback_vertex_shader_program_biased`).
 
@@ -1615,7 +1615,7 @@ error of a magnified or minified POT read against Mesa llvmpipe by a third to a 
 
 #### How the correction is applied
 
-Such a unit's correction is `sgx535_fs_npot_bias_steps(n)` / 1024 texel on an NPOT
+Such a unit's correction is `sgx_fs_npot_bias_steps(n)` / 1024 texel on an NPOT
 axis of n texels ((n / 64 + 1) within 14 and 16 below 1024 texels, 15 above), 0 on a
 POT axis. The driver applies it in one of two ways.
 
@@ -1636,8 +1636,8 @@ program computes (gl_FragCoord, other arithmetic on a varying, a projective read
 another use, and a biased program that does not link. A varying shared at another size and a
 varying times uniforms first take [coordinates of their own](#coordinates-of-their-own).
 
-It adds the same bias in USE before the read (the unit's form `SGX535_FS_APRON_BIAS`, one FMAD
-per axis of the apron map, `SGX535_FS_CONSTANT_APRON`), and its varyings take no words, which the
+It adds the same bias in USE before the read (the unit's form `SGX_FS_APRON_BIAS`, one FMAD
+per axis of the apron map, `SGX_FS_CONSTANT_APRON`), and its varyings take no words, which the
 map would add to.
 
 A wrapped or folded axis of the apron routes keeps 1/128.
@@ -1676,8 +1676,8 @@ The variant (`poulsback_fragment_create_twins`) reads each group at a TC slot af
 own; a slot whose reads all moved gives its place to its first group.
 
 The vertex program fills a new slot from the same output on a copy of its own
-(`SGX535_VERTEX_TWIN`), scaled by `SGX535_VERTEX_TC_SCALE` words from the draw's fragment
-constants and biased by its own words: one MAD per component (`sgx535_vertex_nir_bias`).
+(`SGX_VERTEX_TWIN`), scaled by `SGX_VERTEX_TC_SCALE` words from the draw's fragment
+constants and biased by its own words: one MAD per component (`sgx_vertex_nir_bias`).
 
 Every slot then has one size, the bias route applies as above, and the reads stay the PDS's. The
 products leave the fragment program.
@@ -1686,7 +1686,7 @@ Limits:
 
 - only texture coordinates (TEX0-TEX7) and generic varyings take slots of their own: never
   gl_PointCoord (a sprite fills slot 0 alone) nor a colour;
-- the variant needs a free TC slot per group (ten in all, `SGX535_VERTEX_TCS`) and no derivatives
+- the variant needs a free TC slot per group (ten in all, `SGX_VERTEX_TCS`) and no derivatives
   in the program;
 - a scaled variant needs a straight-line vertex program. When the variant's coordinates do not
   link with the bound vertex program (or a scale dword is past the bound constants), the program

@@ -379,7 +379,7 @@ staged depth level with a submitted job whose result is not written back yet.
 At destroy a context that met capacity writes
 `poulsback: capacity: R reclaims, S splits, K skipped, D frames dropped, L loop-budget jobs`.
 L counts jobs started early because the open frame's charge would pass
-`SGX535_LOOP_JOB`, or what a job with loops may hold
+`SGX_LOOP_JOB`, or what a job with loops may hold
 ([loop budget](../compiler/index.md#splitting-a-frame-into-jobs)). A frame with a depth
 attachment splits through the engine's F32Z scratch, which keeps its depth exact, and without that
 scratch through the attachment's own store, which rounds it once per split.
@@ -418,8 +418,8 @@ and how clears and depth readback work.
 
 ### What the writer builds
 
-`src/raster/sgx535_frame_emit.c` writes the SGX535's words of the TA stream, the target, the
-registers and the background. What the writer needs of its core for a GPU draw is in the record of
+`src/raster/sgx535/sgx535_frame_emit.c` writes the SGX535's words of the TA stream, the target, the
+registers and the background, `src/raster/sgx545/sgx545_frame_emit.c` the SGX545's. What the writer needs of its core for a GPU draw is in the record of
 `src/raster/sgx_frame_core.h`. `poulsback_frame_end`
 writes the TA stream first. Then it describes the render in the terms of
 `src/raster/poulsback_frame_desc.h`: the target and what is loaded and stored, from which the
@@ -429,7 +429,7 @@ sampled background, as its texture words. Every buffer has its GPU address when 
 written, so a word is written once, with its final value.
 
 - **Frame state:** size and depth/no-depth select a persistent state
-  (`sgx535_frame_state`). It holds what every frame of that size shares: the
+  (`sgx_frame_state`). It holds what every frame of that size shares: the
   vertex programs, the two fullscreen objects a stream can open with, the pixel
   event's programs and the scene's end. The PBE words name the target, so each frame
   writes its own (`sgx535_frame_target`), and the pixel event's data that points to
@@ -699,7 +699,7 @@ uncleared FBO or window, which st's `glInvalidate*` does not reach. Every condit
 - filled, unculled triangles without stipple or clip planes, the viewport and the scissor (when
   on) over the whole target (each clips and masks the draw);
 - the vertex program outputs one float input's x and y unchanged as the position, z and w
-  constants with w > 0 and z inside the clip volume (`sgx535_vertex_nir_position_input`);
+  constants with w > 0 and z inside the clip volume (`sgx_vertex_nir_position_input`);
 - the sub-draw is 6 triangle vertices, or 4 of a strip or fan, each a corner of one
   axis-aligned rectangle whose two triangles are the halves of one diagonal, and that
   rectangle contains the target. The corners are the vertices' window coordinates as they are,
@@ -1034,7 +1034,7 @@ it.
 
 The frame writer ORs the part's use into the [frame's use](#region-frames) from the
 words of every draw it appends: a draw's or an object's own ISP words
-(`sgx535_isp_uses_zs`). A draw uses depth or stencil when it has:
+(`sgx_isp_uses_zs`). A draw uses depth or stencil when it has:
 
 - a depth compare other than ALWAYS;
 - a depth write;
@@ -1287,7 +1287,7 @@ stores nothing. Its ISP_ZLSCTL loses its store bits, FORCEZSTORE included, as a
 discarded one's do. The store would write back the bytes the load brought in, so the
 buffer and its planes' validity stay what they were.
 
-The frame writer ORs each draw's `sgx535_isp_writes_zs` into the frame's use
+The frame writer ORs each draw's `sgx_isp_writes_zs` into the frame's use
 (`zs_written`). These count as writes:
 
 - a depth write (ISPA without NO_DEPTH_WRITE, whatever its compare);
@@ -1497,7 +1497,7 @@ Other images, a texture's included, keep the 2048 limit.
       its w the same at every vertex, and the program's other outputs affine in its inputs: moves
       and MADs by constants, a clamped colour only as a copy of an input, the same at every vertex
       or within [0, 1], as the raster colour Mesa's glDrawPixels, glBitmap and glCopyPixels quads
-      carry, `sgx535_vertex_nir_position_passed`, `sgx535_vertex_nir_clamped_inputs`;
+      carry, `sgx_vertex_nir_position_passed`, `sgx_vertex_nir_clamped_inputs`;
     - flat-shaded, the colours' inputs the same at every vertex, as util_blitter's flat state reads
       none.
 

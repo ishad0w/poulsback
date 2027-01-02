@@ -9,7 +9,7 @@
 
 #include <linux/types.h>
 
-#include "sgx535_spm.h"
+#include "sgx_spm.h"
 
 struct drm_device;
 struct poulsback_code_rules;
@@ -19,25 +19,24 @@ struct poulsback_vm_layout;
 
 /* Register writes in order. */
 struct poulsback_gpu_steps {
-	const struct sgx535_engine121_action *list;
+	const struct sgx_engine_action *list;
 	u32 count;
 };
 
 /* A scene's memory and register programs. */
 struct poulsback_gpu_programs {
-	sgx535_engine121_scene_builder *scene;
-	enum sgx535_engine121_status (*ta)(const struct sgx535_engine121_scene_binding *scene,
-					   struct sgx535_engine121_action *out, size_t capacity,
-					   size_t *written);
+	sgx_engine_scene_builder *scene;
+	enum sgx_engine_status (*ta)(const struct sgx_engine_scene_binding *scene,
+				     struct sgx_engine_action *out, size_t capacity,
+				     size_t *written);
 	bool raster_only_regions; /* a raster-only job reads headers of empty tiles */
-	size_t (*raster)(const struct sgx535_engine121_raster *raster,
-			 struct sgx535_engine121_action *out);
+	size_t (*raster)(const struct sgx_engine_raster *raster, struct sgx_engine_action *out);
 	/* A scene that runs out of memory, rendered in parts: the TA's state into the other context, and
-	 * a render (sgx535_spm.h). */
-	enum sgx535_engine121_status (*split_handoff)(u32 dpm_id, u32 context, u32 state_table,
-						      int partial, struct sgx535_spm_program *out);
-	enum sgx535_engine121_status (*split_render)(const struct sgx535_spm_render *render,
-						     struct sgx535_spm_program *out);
+	 * a render (sgx_spm.h). */
+	enum sgx_engine_status (*split_handoff)(u32 dpm_id, u32 context, u32 state_table,
+						int partial, struct sgx_spm_program *out);
+	enum sgx_engine_status (*split_render)(const struct sgx_spm_render *render,
+					       struct sgx_spm_program *out);
 	bool split_planeless;	 /* a job without a depth word may be split, too */
 	bool split_keeps_mask;	 /* the job's own depth plane holds the draw mask */
 	bool split_raises_last;	 /* the limit rises once, after a render that freed too little, and
@@ -83,11 +82,11 @@ struct poulsback_gpu {
 		u32 unused; /* the banks no task of ours names, one bit each */
 	} code_banks;
 	struct {
-		bool load_waits; /* struct sgx535_engine121_dpm */
+		bool load_waits; /* struct sgx_engine_dpm */
 		/* The table of free pages names each page's neighbours, 0xffff at the ends; else it
 		 * holds zeros, which this core takes as "the following page". */
 		bool links;
-		u32 thresholds; /* enum sgx535_engine121_thresholds */
+		u32 thresholds; /* enum sgx_engine_thresholds */
 		u32 reserve;	/* its pages that no TA gets before a raise */
 	} dpm;
 	/* The USE pipes' registers, 0 last: the task slots of the data masters, and the pixel tasks (bit

@@ -16,7 +16,7 @@ the process or module that reads it.
 | `video_replay_every` | `0`, writable at runtime; probe modules only | Exists only in a self-check probe module (`tools/build-kernel.py --selfcheck`), never in the product module: every Nth completed picture that a [bit-26 resubmit](../internals/video/va-driver.md#completion-recovery-and-hold) could replay is reset (the decoder's firmware reloaded) and decoded again, so a probe can compare the two decodes. `0` turns it off. |
 
 The [engine](../../kernel/engine/poulsback_engine.c),
-[debug control](../../kernel/debug/sgx535_debug.c),
+[debug control](../../kernel/debug/poulsback_debug.c),
 [video decoder](../../kernel/video/poulsback_video.c) and
 [CPU power control](../../kernel/cpu/poulsback_cpu_power_control.c) declare the accepted settings.
 

@@ -6,7 +6,7 @@
 #include "poulsback_bo_uapi.h"
 #include "poulsback_compat.h"
 #include "poulsback_errsite.h"
-#include "sgx535_debug.h"
+#include "poulsback_debug.h"
 #include "poulsback_file.h"
 #include "poulsback_gpu.h"
 #include "poulsback_code_check.h"
@@ -430,7 +430,7 @@ static void bo_free(struct drm_gem_object *obj)
 	list_del(&bo->link);
 	if (!ret)
 		bo_uncharge_locked(obj->size, bo->vm_class, bo->display_budget);
-	if (sgx535_debug_on(SGX535_DEBUG_MMU))
+	if (poulsback_debug_on(POULSBACK_DEBUG_MMU))
 		pr_debug("poulsback: %s obj=%px size=%llu total=%llu "
 			 "wb_error=%d mappings_empty=%u\n",
 			 __func__, obj, (unsigned long long)obj->size, bo_total_bytes, ret,
@@ -742,7 +742,7 @@ int poulsback_bo_create_ioctl(struct drm_device *dev, void *data, struct drm_fil
 	ret = bo_fill(bo, file, &args->gpu_va, &args->mmap_offset);
 	if (!ret) {
 		args->handle = handle;
-		if (sgx535_debug_on(SGX535_DEBUG_MMU))
+		if (poulsback_debug_on(POULSBACK_DEBUG_MMU))
 			pr_debug(
 				"poulsback: %s obj=%px file=%px handle=%u size=%llu class=%u flags=%x\n",
 				__func__, &bo->base, file, handle,
@@ -803,7 +803,7 @@ static int bo_code_store(struct poulsback_bo *bo, u64 offset, const void __user 
 	if (i < count) {
 		args->refused_offset = offset + i * POULSBACK_CODE_INSTRUCTION;
 		args->refused_word = words[2 * i + 1];
-		if (sgx535_debug_on(SGX535_DEBUG_SUBMIT))
+		if (poulsback_debug_on(POULSBACK_DEBUG_SUBMIT))
 			printk_ratelimited(KERN_NOTICE
 					   "poulsback: BO %u: shader code at 0x%llx refused: "
 					   "0x%08x 0x%08x\n",
@@ -833,7 +833,7 @@ int poulsback_bo_code_write_ioctl(struct drm_device *dev, void *data, struct drm
 	struct poulsback_code_page *page = poulsback_file_code_page(file);
 	const char __user *src = u64_to_user_ptr(args->data);
 	u64 offset = args->offset, left = args->size, start;
-	const bool metrics = sgx535_metrics_on();
+	const bool metrics = poulsback_debug_metrics_on();
 	struct poulsback_bo *bo;
 	int ret, idx;
 	if (args->abi != POULSBACK_BO_ABI || args->refused_offset || args->refused_word ||

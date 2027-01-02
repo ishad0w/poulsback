@@ -178,8 +178,8 @@ precision modes or instruction combinations.
 ## Fixed window programs
 
 The frame writer's own kinds of draw take their fragment programs without a compiler.
-`src/raster/sgx535_window_programs.c` encodes two fixed instruction sequences
-with `sgx535_use_encode`.
+`src/raster/sgx535/sgx535_window_programs.c` encodes two fixed instruction sequences
+with `sgx_use_encode`.
 
 | Program | Contract |
 | --- | --- |
@@ -241,7 +241,7 @@ split across jobs, and the gaps that remain open.
 ### The per-draw cap
 
 A loop program reads its round cap from one SA word the draw supplies
-(`SGX535_FS_CONSTANT_LOOP_CAP` or `SGX535_VERTEX_LOOP_CAP`).
+(`SGX_FS_CONSTANT_LOOP_CAP` or `SGX_VERTEX_LOOP_CAP`).
 
 The draw computes the cap and the price of a round from the instruction count K of the loop bodies
 and, in a fragment program, the count of their texture reads. A fragment loop's local-memory
@@ -256,16 +256,16 @@ the call's vertices as the hardware draws them, as lists (`list_vertices`: a str
 vertices runs 3 (n - 2)). The indices of a list count as if each ran the program: how many share a
 vertex the driver does not know, so a mesh is priced too high rather than too low.
 
-| Symbol (`sgx535_loop_budget.h`) | Value |
+| Symbol (`sgx_loop_budget.h`) | Value |
 | --- | --- |
 | R | 4.778e8 instance-instructions/s, the lower rate of two GMA 500 machines (`gfx.sgx.usse-inst-rate` in [Device metrics](../../development/device-metrics.md)) |
 | R_v | 1.48e8, the slowest vertex loop measured on a GMA 500, one over an array in local memory (`gfx.sgx.vertex-loop-rate`) |
 | B | 0.75 s |
-| J | `SGX535_LOOP_JOB`, a job's charges: 1.0 s at R |
-| P | the charges of a part with loops. All of their bounds [known](#known-bounds): J / 4 (`SGX535_LOOP_PART`), or J where both programs have loops. One unknown: 5/2 J (`SGX535_LOOP_LEAST`) |
-| N_occ | 16 instances (`SGX535_LOOP_N_OCC`) |
+| J | `SGX_LOOP_JOB`, a job's charges: 1.0 s at R |
+| P | the charges of a part with loops. All of their bounds [known](#known-bounds): J / 4 (`SGX_LOOP_PART`), or J where both programs have loops. One unknown: 5/2 J (`SGX_LOOP_LEAST`) |
+| N_occ | 16 instances (`SGX_LOOP_N_OCC`) |
 
-**Price.** A round costs an instance (`sgx535_loop_pixel_price`, `sgx535_loop_vertex_price`):
+**Price.** A round costs an instance (`sgx_loop_pixel_price`, `sgx_loop_vertex_price`):
 
 - a pixel 5/2 x (K + 60 x reads). Loops of pixels run 3.9e8 instructions a second, and a read that
   misses the cache takes as long as 60 of them. The driver cannot tell which reads miss, so it takes
@@ -275,31 +275,31 @@ vertex the driver does not know, so a mesh is priced too high rather than too lo
 
 That is twice the time a round takes, in instructions at R. So J holds 0.5 s of loops, or 1.0 s of
 other code, and J / 4 an eighth of a second. At least 32 pixels count
-(`SGX535_LOOP_PRICE_OCC`): a draw of few leaves the USE mostly idle and runs each round slower, and
+(`SGX_LOOP_PRICE_OCC`): a draw of few leaves the USE mostly idle and runs each round slower, and
 4 x 4 pixels take as long as 32 of a full USE (`gfx.sgx.loop-occupancy-alu` and `-tex`). Of vertices
-at least 16 count (`SGX535_LOOP_N_OCC`): 16 take no longer than their share of a draw of 4096.
+at least 16 count (`SGX_LOOP_N_OCC`): 16 take no longer than their share of a draw of 4096.
 
-**Cap** (`sgx535_loop_draw`):
+**Cap** (`sgx_loop_draw`):
 
 - A loop whose bound the driver [knows](#known-bounds) runs whole while its draw's price stays
-  within 20 J (`SGX535_LOOP_JOBS`), that is 10 s. The cap is then its rounds. Past 20 J it gets the
+  within 20 J (`SGX_LOOP_JOBS`), that is 10 s. The cap is then its rounds. Past 20 J it gets the
   rounds that they hold.
 - Any other loop, and one that never ends, gets the rounds that B holds:
-  `clamp(floor(B * R / (N' * K)), 0, 65536)` with N' = max(N, N_occ) (`sgx535_loop_cap`). For a
+  `clamp(floor(B * R / (N' * K)), 0, 65536)` with N' = max(N, N_occ) (`sgx_loop_cap`). For a
   fragment program N is at most the pixels of a band that holds B / 4 of the code outside the loops
-  and one round (`sgx535_loop_pixel_cap`): each such band has B to itself. That is 0.75 s at R, and
+  and one round (`sgx_loop_pixel_cap`): each such band has B to itself. That is 0.75 s at R, and
   up to 2.4 s of a vertex loop or more of one with reads that miss: the draw then goes in parts, by
   its price. A known bound never gets fewer rounds than this.
 - Where both programs of a draw loop, each band runs the vertex program's loops again, and each
   slice of the indices the fragment program's. So the vertex program's known bounds get no more than
   the rounds of unknown ones, up to 2.4 s, and beside vertex loops charged V the fragment program's
-  known bounds get 5 J x J / V (`sgx535_loop_room`), with which the parts together charge about 20 J.
+  known bounds get 5 J x J / V (`sgx_loop_room`), with which the parts together charge about 20 J.
 - No loop gets fewer rounds than one of an unknown bound, though. So a draw with two dear programs
   can take several times 10 s, as can one of a fragment program with much code outside its loops and
   many reads in them. Two things are not in V: the vertex program's code outside its loops, which
   each band runs again too, and the parts of a polygon pair, which goes a primitive at a time.
 - The cap is never more than the smallest part of the draw can run in 5/2 J, that is 1.25 s
-  (`SGX535_LOOP_LEAST`): a band of two rows, the fewest vertices that count, or a whole polygon of a
+  (`SGX_LOOP_LEAST`): a band of two rows, the fewest vertices that count, or a whole polygon of a
   pair, which no slice cuts. Where both programs loop, each gets half of that. The rest of the job's
   2 s is left to the code beside the loops. A vertex loop's reads have no price, so many that miss
   the cache can take the few vertices past it. Apart from loops in both programs, only this cuts a
@@ -349,7 +349,7 @@ draw cannot know the bound of all the program's loops, a register holds such a v
 (`keep_values`): 0 from in front of the outermost loop it is read behind, then what each round
 stores. The values that every whole round of the program's first outermost loop makes, outside its
 inner loops, need none, since every draw gives that loop a round: only one with more than 100 reads
-a round (`SGX535_LOOP_SURE_READS`, each texture instruction counted as the most reads it can become)
+a round (`SGX_LOOP_SURE_READS`, each texture instruction counted as the most reads it can become)
 could get a cap of 0, and it keeps them (`sure_loop`). The code behind the loop reads what the last
 round stored, or 0 where none did. That costs an instruction in front of the loop, one a round and a
 temporary for each such component; a uniform needs none, and neither do the parts of a vector that
@@ -380,8 +380,8 @@ whose rounds pass the cap meets them.
 ### Known bounds
 
 After unrolling, the NIR loop analysis of each remaining loop (`nir_loop_trips.h`) exports the
-tops it needs into the program's IR (`sgx535_loop_trips`, beside its LOOP_CAP constant). A program
-of more than 16 loops (`SGX535_LOOP_TRIPS`) has no known bound. In any other, a loop has one when:
+tops it needs into the program's IR (`sgx_loop_trips`, beside its LOOP_CAP constant). A program
+of more than 16 loops (`SGX_LOOP_TRIPS`) has no known bound. In any other, a loop has one when:
 
 - its counter starts at an integer constant and adds an integer constant each round, neither
   past 2^23, with no `continue` that could skip the add (a phi, or a register where an adapter's NIR
@@ -408,7 +408,7 @@ Sequential loops add. For each loop:
 - Anything else (a counter with another update, a limit that no uniform bounds, an indirect uniform)
   makes the whole program's bound unknown.
 
-At each draw the context evaluates the tops from the bound uniform values (`sgx535_loop_tops`;
+At each draw the context evaluates the tops from the bound uniform values (`sgx_loop_tops`;
 a limit no float compare reaches counts as endless, and so does a counter that ends past 2^23, where
 its sum with a constant may leave F32's exact integers).
 
@@ -416,7 +416,7 @@ its sum with a constant may leave F32's exact integers).
 
 A blur's radius from its width, `int(ceil(1.5 * sigma)) * 2`, is a limit that the shader computes
 and the draw can know. The adapter exports what it is computed from: at most 32 values for a
-program's loops (`SGX535_LOOP_VALUES`), each one of `enum sgx535_loop_limit` over earlier ones:
+program's loops (`SGX_LOOP_VALUES`), each one of `enum sgx_loop_limit` over earlier ones:
 
 - direct float and integer uniform dwords and constants;
 - sums, products, MIN, MAX, negation, magnitude, `fract`, reciprocals, `<`, `>=` and a choice by
@@ -424,11 +424,11 @@ program's loops (`SGX535_LOOP_VALUES`), each one of `enum sgx535_loop_limit` ove
 - "any number, or a NaN" for everything else.
 
 The limit is taken when these give the end that bounds the rounds: an upper one for a counter that
-rises, a lower one for one that falls (`sgx535_nir_trip_bounded`). So `min(u, x)` bounds a counter
+rises, a lower one for one that falls (`sgx_nir_trip_bounded`). So `min(u, x)` bounds a counter
 that rises whatever x is, and `max(u, x)` does not.
 
 The draw works the values out as ranges in which the USSE's own result lies
-(`sgx535_loop_limit.h`). The count of rounds takes the end that gives more of them:
+(`sgx_loop_limit.h`). The count of rounds takes the end that gives more of them:
 
 - A sum or product of two single numbers is the USSE's, bit for bit
   ([arithmetic](fragment.md#the-usses-arithmetic)). With ranges it is wider by four units of the
@@ -440,7 +440,7 @@ The draw works the values out as ranges in which the USSE's own result lies
 
 A limit that stays without that end is endless: the draw gets the cap of an unknown bound.
 
-How to check: `loop_limits` in `test_sgx535_fs.c` holds random expressions, with everything rolled
+How to check: `loop_limits` in `test_sgx_fs.c` holds random expressions, with everything rolled
 that is open in the USSE's result, against their ranges; `check_loop_trips` and
 `check_vertex_loop_trips` in `test_fs_nir.cpp` compare the tops with the loops' own rounds.
 
@@ -453,13 +453,13 @@ programs of the process, later ones only count). The report does not change the 
 programs stay silent (below).
 
 - A known bound counts once per call and stage, before its job runs: the context compares its tops
-  with the cap (`struct sgx535_loop_draw`, CUT). As the bound is an upper one, a loop that another
+  with the cap (`struct sgx_loop_draw`, CUT). As the bound is an upper one, a loop that another
   exit ends earlier, or that a branch skips, can be reported though nothing was cut. So can one
   whose counter passes 2^23.
 - An unknown fragment bound in uniform flow counts once per program and frame, after the frame's
   jobs end, or once for each job that a split of the frame makes. The program keeps its round count
   to the end, and when it passed the cap (rounds > C, which holds exactly when the cap ended a loop)
-  stores it with one absolute `stad` to the draw's witness dword (`SGX535_FS_CONSTANT_WITNESS`).
+  stores it with one absolute `stad` to the draw's witness dword (`SGX_FS_CONSTANT_WITNESS`).
   Every instance stores to the same address.
 
     The engine hands out one zeroed dword per program per frame (`poulsback_engine_witness`) in a
@@ -482,7 +482,7 @@ programs stay silent (below).
 
 - An unknown fragment bound in per-pixel flow stays silent, as does a program the witness's
   temporary, SA word and six words would push past a compiler limit, or past 59 SA words
-  (`SGX535_FS_OPTIONAL_CONSTANTS`). It compiles as it would without the witness.
+  (`SGX_FS_OPTIONAL_CONSTANTS`). It compiles as it would without the witness.
   The store and its fence in per-pixel flow, where instances branch apart, are not measured. Both count in `loop_unwitnessed`.
 - A draw whose frame could not make its witness BO (asked once a frame, without the kernel's
   reclaim wait) stores to a sink dword past the query slots that nothing reads; the frame's jobs
@@ -500,7 +500,7 @@ The context charges each GPU operation, in instance-instructions at R (`gpu_oper
 
 - its vertex invocations (its slice of the call's indices, twice for a polygon pair): the loops at
   their price, and the code outside them once each;
-- its fragment loops at their price (`sgx535_loop_charge`), for each pixel of its mask and each face
+- its fragment loops at their price (`sgx_loop_charge`), for each pixel of its mask and each face
   of a pair;
 - its fragment code outside the loops, once a pixel (each face's for a pair); a program unrolled to
   its loops' static bound is all such code and has no cap.
@@ -509,13 +509,13 @@ An operation too dear for a job is drawn in parts, each an operation of its own.
 the whole would, in the same order for each pixel, so blending, depth, stencil and queries stay.
 
 - **Slices of its indices**, when its vertex code outside the loops passes B / 8
-  (`SGX535_LOOP_VERTEX`) or its vertex loops pass P, or J with an unknown bound: half the indices
+  (`SGX_LOOP_VERTEX`) or its vertex loops pass P, or J with an unknown bound: half the indices
   each time, down to one primitive. One primitive whose code outside the loops still passes B / 8 is
   refused by name ("a primitive's vertex code past one draw's budget"). Loops ask for no slice of 16
   vertices or fewer, whose slices would cost as much each, nor of a polygon pair, whose primitives
   go alone already.
 - **Bands of its mask's rows** (`gpu_banded`), when its fragment code outside the loops passes B / 4
-  (`SGX535_LOOP_BAND`), or when it has fragment loops and all of its charge passes P. The bands lie
+  (`SGX_LOOP_BAND`), or when it has fragment loops and all of its charge passes P. The bands lie
   at multiples of their height: whole tiles of 16 rows where that many fit, else even rows, so no
   2 x 2 quad straddles two. Each band runs the vertex program again.
 
@@ -527,7 +527,7 @@ runs loops of the others again.
 A run of sub-draws that would band draws its parts alone, each banded on its own.
 
 The job keeps the sum of its operations' charges, the fragment code outside the loops from B / 8
-(`SGX535_LOOP_SUMMED`) and always for an unrolled program. The fragment loops of a draw with an
+(`SGX_LOOP_SUMMED`) and always for an unrolled program. The fragment loops of a draw with an
 unknown bound count half their price, the time they take. An operation that would take the sum past
 J, or past P when all its loops have known bounds, starts another job first (the sum resets as the
 frame closes). So small draws with short loops share a job.

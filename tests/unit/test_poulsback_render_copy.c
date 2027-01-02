@@ -29,8 +29,8 @@ static __attribute__((used)) void unreached(void)
 }
 #define UNREACHED(name) __asm__(".globl " #name "\n.set " #name ", unreached")
 UNREACHED(fbComposite);
-UNREACHED(sgx535_render_footprint_inside);
-UNREACHED(sgx535_render_key_inside);
+UNREACHED(sgx_render_footprint_inside);
+UNREACHED(sgx_render_key_inside);
 
 static ScreenRec screen;
 static struct poulsback pb;
@@ -53,8 +53,8 @@ static struct {
     uint32_t width, height, count, bos, source, colour;
     float quad[JOB_QUADS][6][POULSBACK_VIDEO_DRAW_FLOATS];
 } open_job;
-static struct sgx535_render_key drawn_key;
-static struct sgx535_fs_epilogue_key drawn_epilogue;
+static struct sgx_render_key drawn_key;
+static struct sgx_fs_epilogue_key drawn_epilogue;
 /* The submit that fails (from 1; 0: none), how, and how many follow it with the same result. */
 static unsigned submit_at, submit_repeats, submits, idles;
 static int submit_error;
@@ -117,48 +117,48 @@ uint32_t poulsback_frame_load_pitch(uint32_t width, uint32_t height)
     return width > 2048 || height > 2048 ? 0 : ((width + 31u) & ~31u) * 4u;
 }
 /* A texture's words name its size and address, enough to tell two apart, and the core. */
-static enum sgx535_texture_status texture_layout(struct sgx535_texture_layout *out,
-                                                 enum sgx535_texture_target kind,
-                                                 enum sgx535_texel_format format, uint32_t width,
-                                                 uint32_t height, uint32_t depth,
-                                                 uint32_t last_level, bool linear)
+static enum sgx_texture_status texture_layout(struct sgx_texture_layout *out,
+                                              enum sgx_texture_target kind,
+                                              enum sgx_texel_format format, uint32_t width,
+                                              uint32_t height, uint32_t depth, uint32_t last_level,
+                                              bool linear)
 {
-    CHECK(kind == SGX535_TEXTURE_2D && format == SGX535_TEXEL_B8G8R8A8_UNORM && depth == 1 &&
+    CHECK(kind == SGX_TEXTURE_2D && format == SGX_TEXEL_B8G8R8A8_UNORM && depth == 1 &&
           !last_level && linear);
-    *out = (struct sgx535_texture_layout){.width = width, .height = height};
+    *out = (struct sgx_texture_layout){.width = width, .height = height};
     out->level_pitch[0] = ((width + 31u) & ~31u) * 4u;
     out->size = out->level_pitch[0] * height;
-    return SGX535_TEXTURE_OK;
+    return SGX_TEXTURE_OK;
 }
 /* NV12's chroma alone, which no case draws. */
-static enum sgx535_texture_status texture_rows(struct sgx535_texture_layout *out,
-                                               enum sgx535_texel_format format, uint32_t width,
-                                               uint32_t height, uint32_t pitch)
+static enum sgx_texture_status texture_rows(struct sgx_texture_layout *out,
+                                            enum sgx_texel_format format, uint32_t width,
+                                            uint32_t height, uint32_t pitch)
 {
     (void)out, (void)format, (void)width, (void)height, (void)pitch;
     abort();
 }
-static enum sgx535_texture_status words_for(enum sgx_use_core core,
-                                            const struct sgx535_texture_layout *layout,
-                                            const struct sgx535_texture_sampler *sampler,
-                                            uint32_t gpu_va, struct sgx_texture_words *words)
+static enum sgx_texture_status words_for(enum sgx_use_core core,
+                                         const struct sgx_texture_layout *layout,
+                                         const struct sgx_texture_sampler *sampler, uint32_t gpu_va,
+                                         struct sgx_texture_words *words)
 {
-    CHECK(render.core == core && sampler->wrap[0] == SGX535_WRAP_CLAMP_TO_EDGE);
+    CHECK(render.core == core && sampler->wrap[0] == SGX_WRAP_CLAMP_TO_EDGE);
     *words = (struct sgx_texture_words){{layout->width << 16 | layout->height, gpu_va, 0, core}};
-    return SGX535_TEXTURE_OK;
+    return SGX_TEXTURE_OK;
 }
-static enum sgx535_texture_status words_535(const struct sgx535_texture_layout *layout,
-                                            const struct sgx535_texture_sampler *sampler,
-                                            const struct sgx535_texture_view *view, uint32_t gpu_va,
-                                            struct sgx_texture_words *words)
+static enum sgx_texture_status words_535(const struct sgx_texture_layout *layout,
+                                         const struct sgx_texture_sampler *sampler,
+                                         const struct sgx_texture_view *view, uint32_t gpu_va,
+                                         struct sgx_texture_words *words)
 {
     (void)view;
     return words_for(SGX_USE_SGX535, layout, sampler, gpu_va, words);
 }
-static enum sgx535_texture_status words_545(const struct sgx535_texture_layout *layout,
-                                            const struct sgx535_texture_sampler *sampler,
-                                            const struct sgx535_texture_view *view, uint32_t gpu_va,
-                                            struct sgx_texture_words *words)
+static enum sgx_texture_status words_545(const struct sgx_texture_layout *layout,
+                                         const struct sgx_texture_sampler *sampler,
+                                         const struct sgx_texture_view *view, uint32_t gpu_va,
+                                         struct sgx_texture_words *words)
 {
     (void)view;
     return words_for(SGX_USE_SGX545, layout, sampler, gpu_va, words);
@@ -170,9 +170,8 @@ const struct sgx_frame_core sgx545_frame_core = {.texture_layout = texture_layou
                                                  .texture_words = words_545,
                                                  .texture_from = REACH,
                                                  .orders_tiles = true};
-bool poulsback_video_program(enum sgx_use_core core, const struct sgx535_render_key *key,
-                             const struct sgx535_fs_epilogue_key *epilogue,
-                             struct sgx535_fs_variant *out)
+bool poulsback_video_program(enum sgx_use_core core, const struct sgx_render_key *key,
+                             const struct sgx_fs_epilogue_key *epilogue, struct sgx_fs_variant *out)
 {
     CHECK(core == render.core);
     (void)out;
@@ -180,7 +179,7 @@ bool poulsback_video_program(enum sgx_use_core core, const struct sgx535_render_
     drawn_epilogue = *epilogue;
     return true;
 }
-bool poulsback_video_fragment(const struct sgx535_fs_variant *v, uint64_t id, uint32_t generation,
+bool poulsback_video_fragment(const struct sgx_fs_variant *v, uint64_t id, uint32_t generation,
                               const struct poulsback_video_sources *src, uint32_t *constants,
                               struct poulsback_frame_fragment *f)
 {
@@ -189,7 +188,7 @@ bool poulsback_video_fragment(const struct sgx535_fs_variant *v, uint64_t id, ui
     open_job.source = src->bo_count ? src->bos[0] : 0;
     open_job.colour = 0;
     for (uint8_t c = 0; !src->bo_count && c < 4; c++) {
-        const struct sgx535_fs_constant k = {.kind = SGX535_FS_CONSTANT_UNIFORM, .value = c};
+        const struct sgx_fs_constant k = {.kind = SGX_FS_CONSTANT_UNIFORM, .value = c};
         uint32_t bits;
         float value;
         CHECK(src->constant(src->user, &k, &bits));
@@ -488,8 +487,8 @@ static void checks_copies(void)
     copies_case(1, 2, apart, 3, 0, 0, none, 3, 3, 1);
     CHECK(submits == 1 && canvases[0].priv.pending && canvases[1].priv.pending);
     /* the word whole: no blend and no forced alpha */
-    CHECK(drawn_key.source == SGX535_RENDER_ARGB && !drawn_key.target_opaque &&
-          drawn_epilogue.target == SGX535_FS_TARGET_B8G8R8A8 && !drawn_epilogue.blend &&
+    CHECK(drawn_key.source == SGX_RENDER_ARGB && !drawn_key.target_opaque &&
+          drawn_epilogue.target == SGX_FS_TARGET_B8G8R8A8 && !drawn_epilogue.blend &&
           drawn_epilogue.colormask == 15);
     CHECK(!frame.x && !frame.y && frame.width == 64 && frame.height == 64);
     CHECK(!undrawn);
@@ -584,8 +583,8 @@ static void checks_fills(void)
     CHECK(poulsback_render_fill(&pb, dst, ops, JOB_QUADS + 1, &jobs) == JOB_QUADS + 1);
     CHECK(submits == 2 && jobs == 2 && !memcmp(canvases[1].bits, want, sizeof(want)));
     CHECK(canvases[1].priv.pending && !render.submitted);
-    CHECK(drawn_key.source == SGX535_RENDER_SOLID && !drawn_key.target_opaque &&
-          drawn_epilogue.target == SGX535_FS_TARGET_B8G8R8A8 && !drawn_epilogue.blend);
+    CHECK(drawn_key.source == SGX_RENDER_SOLID && !drawn_key.target_opaque &&
+          drawn_epilogue.target == SGX_FS_TARGET_B8G8R8A8 && !drawn_epilogue.blend);
     submits = 0;
     submit_at = 1;
     submit_error = -EINVAL;
@@ -718,9 +717,9 @@ static void checks_open_job(void)
     canvas(2, COPY_W, COPY_H);
     PictureRec src = {.pDrawable = &from->drawable, .format = PICT_a8r8g8b8},
                dst = {.pDrawable = &to->drawable, .format = PICT_x8r8g8b8};
-    struct sgx535_texture_layout layout;
+    struct sgx_texture_layout layout;
     struct sgx_texture_words words;
-    CHECK(texture(&render, from, SGX535_TEXEL_B8G8R8A8_UNORM, &layout, &words));
+    CHECK(texture(&render, from, SGX_TEXEL_B8G8R8A8_UNORM, &layout, &words));
     queue_copy();
     CHECK(prepare_composite(PictOpOver, &src, NULL, &dst, from, NULL, to));
     CHECK(submits == 1 && !canvases[0].priv.queued &&
@@ -731,14 +730,14 @@ static void checks_open_job(void)
     unsigned long jobs = 0;
     const struct poulsback_video_quad quad = {0, 0, 4, 4, {{0, 0}, {4, 4}}};
     queue_copy();
-    CHECK(poulsback_render_video(&pb, SGX535_RENDER_YUV_YUY2, 0,
+    CHECK(poulsback_render_video(&pb, SGX_RENDER_YUV_YUY2, 0,
                                  (PixmapPtr[POULSBACK_VIDEO_PLANES]){from}, to, &quad, 1,
                                  &jobs) == 1);
     CHECK(submits == 2 && jobs == 1 && open_job.source == 1);
     CHECK(!frame.x && frame.width == 32);
     /* beside a 2D core a video's job keeps the target's width */
     pb.twod = TRUE;
-    CHECK(poulsback_render_video(&pb, SGX535_RENDER_YUV_YUY2, 0,
+    CHECK(poulsback_render_video(&pb, SGX_RENDER_YUV_YUY2, 0,
                                  (PixmapPtr[POULSBACK_VIDEO_PLANES]){from}, to, &quad, 1,
                                  &jobs) == 1);
     CHECK(submits == 3 && !frame.x && frame.width == COPY_W && frame.height == 32);

@@ -7,8 +7,8 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include <errno.h>
-#include "sgx535_draw_mask.h"
-#include "sgx535_use_encode.h"
+#include "sgx_draw_mask.h"
+#include "sgx_use_encode.h"
 
 struct pipe_box;
 struct pipe_scissor_state;
@@ -36,7 +36,7 @@ struct poulsback_resource_domain;
 struct poulsback_ws_render;
 struct poulsback_ws_image;
 struct poulsback_ws_depth;
-struct sgx535_texture_layout;
+struct sgx_texture_layout;
 
 /* What a depth resource is, apart from the storage of its planes. */
 #define POULSBACK_DEPTH_CAPTURE_D16 1u
@@ -104,7 +104,7 @@ void poulsback_resource_context_init(struct pipe_context *);
 /* -EINVAL for a laid-out texture, which has no one stride. */
 int poulsback_resource_layout(struct pipe_resource *, uint32_t *stride, uint64_t *size);
 /* One level and layer of an image: SPAN is one plane's stored bytes, FORMAT a pipe_format, LAYOUT
- * an sgx535_texture_type; PITCH is 0 when twiddled. No 3D slices and no imported video planes. A
+ * an sgx_texture_type; PITCH is 0 when twiddled. No 3D slices and no imported video planes. A
  * failure leaves OUT unchanged. */
 struct poulsback_resource_view {
     uint32_t width, height, pitch, format, layout, planes;
@@ -118,7 +118,7 @@ int poulsback_resource_view_get(struct pipe_resource *, unsigned level, unsigned
 int poulsback_resource_storage_size(struct pipe_resource *, uint64_t *);
 /* A texture in EMGD's layouts (poulsback_texture.h): its layout (OUT may be NULL); -ENOENT for any
  * other resource. */
-int poulsback_resource_texture(struct pipe_resource *, struct sgx535_texture_layout *out);
+int poulsback_resource_texture(struct pipe_resource *, struct sgx_texture_layout *out);
 /* A stage lease: BASE's owner renders a level through a staging image, and every other access waits
  * or refuses until stage_end. HOLD keeps the lease for good. stage_copy moves the level's face to
  * the staging image, or back with STORE; *HELD: a wait or an unmap left the outcome unknown. */
@@ -219,7 +219,7 @@ void poulsback_resource_buffer_unlock(struct pipe_resource *);
 /* A reference to the resource's image, which the caller drops with poulsback_ws_image_unref. It
  * waits for another thread's open transfer; -EBUSY when this thread has one open, other than a
  * buffer's unsynchronized map whose flushes name its writes. */
-struct sgx535_texture_layout;
+struct sgx_texture_layout;
 int poulsback_resource_image_acquire(struct pipe_resource *, struct poulsback_ws_image **);
 /* OFFSET: where the resource's texels start in the image (an imported video plane's; else 0). */
 int poulsback_resource_image_acquire_at(struct pipe_resource *, struct poulsback_ws_image **,
@@ -276,28 +276,27 @@ int poulsback_resource_shadow_retire(struct pipe_resource *, struct poulsback_ws
  * poulsback_ws_image_unref; *OUT_GEN changes with the shadow's storage. Texels written since the
  * last call are refreshed first, on the CPU. -EOPNOTSUPP: no shadow. -EAGAIN: no memory for one
  * now, as for the copies below. */
-int poulsback_resource_pot_acquire(struct pipe_resource *, struct sgx535_texture_layout *out_layout,
+int poulsback_resource_pot_acquire(struct pipe_resource *, struct sgx_texture_layout *out_layout,
                                    uint64_t *out_gen, struct poulsback_ws_image **);
 /* The POT chain with each level copied unscaled into its level's top-left corner and its edge
- * repeated into the rest; reads scale their coordinates by N/P (SGX535_FS_APRON_CONTAINER). A
+ * repeated into the rest; reads scale their coordinates by N/P (SGX_FS_APRON_CONTAINER). A
  * resource keeps one kind of shadow: -EOPNOTSUPP while it holds another, and for good once
  * poulsback_resource_pot_acquire took a container's storage. */
 int poulsback_resource_container_acquire(struct pipe_resource *,
-                                         struct sgx535_texture_layout *out_layout,
-                                         uint64_t *out_gen, struct poulsback_ws_image **);
+                                         struct sgx_texture_layout *out_layout, uint64_t *out_gen,
+                                         struct poulsback_ws_image **);
 /* For a one-level 2D BGRA8 or BGRX8 stride image with a side not a power of two: a stride copy of
  * (w + 2) x (h + 2) texels whose one-texel border holds each edge's wrapped neighbours (GL REPEAT).
  * One that is rewritten too often is given up for good. */
-int poulsback_resource_apron_acquire(struct pipe_resource *,
-                                     struct sgx535_texture_layout *out_layout, uint64_t *out_gen,
-                                     struct poulsback_ws_image **);
+int poulsback_resource_apron_acquire(struct pipe_resource *, struct sgx_texture_layout *out_layout,
+                                     uint64_t *out_gen, struct poulsback_ws_image **);
 /* For a one-level 2D BGRA8 or BGRX8 import, at most 2048 x 2048, whose pitch is not the stride
  * layout's: a copy at that layout's pitch, which ordinary texture words read. The CPU rebuilds it
  * whole at the first call for another FRAME (the sampling context's open frame), and refreshes the
  * boxes written through transfers at the next call for the same one, once the jobs on the BO, any
  * process's, are done (implicit sync). */
 int poulsback_resource_copy_acquire(struct pipe_resource *, uint64_t frame,
-                                    struct sgx535_texture_layout *out_layout, uint64_t *out_gen,
+                                    struct sgx_texture_layout *out_layout, uint64_t *out_gen,
                                     struct poulsback_ws_image **);
 /* No shadow for the resource from now on. */
 void poulsback_resource_shadow_disqualify(struct pipe_resource *);
@@ -324,7 +323,7 @@ uint32_t *poulsback_resource_depth_writes(struct pipe_resource *);
 struct poulsback_depth_history {
     uint32_t frame; /* the context's frame that CLEARED is of */
     /* one rectangle of depth and one of stencil that it cleared, every pixel of it */
-    struct sgx535_rect cleared[2];
+    struct sgx_rect cleared[2];
     bool window;  /* a swap has shown the window it belongs to */
     bool stencil; /* its stencil was cleared, tested or written */
     bool needed;  /* a frame, map or copy needed what an earlier frame had left in it */

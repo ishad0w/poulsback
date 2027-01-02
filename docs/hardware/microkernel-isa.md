@@ -332,7 +332,7 @@ It acknowledges the events it owns in `HOST_CLEAR` (`0x134`):
   refuses it. Hypothesis: such a pair misbehaves. It is a precaution, as in the
   [fragment compiler](../internals/compiler/fragment.md#branch-padding-and-comparisons).
 - The driver's `DMS_CTRL` sets 24 event task slots: with 32 or more, frames on Poulsbo page-faulted
-  ([bootstrap](../../src/raster/sgx535_engine121.c)).
+  ([bootstrap](../../src/raster/sgx_engine.c)).
 
 ### Mutex
 

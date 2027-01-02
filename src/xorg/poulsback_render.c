@@ -18,10 +18,10 @@
 #include "poulsback_video_draw.h"
 #include "poulsback_bo_uapi.h"
 #include "poulsback_exec_uapi.h"
-#include "sgx535_render.h"
-#include "sgx535_vertex.h"
-#include "sgx535_isp_words.h"
-#include "sgx535_pixel_pds.h"
+#include "sgx_render.h"
+#include "sgx_vertex.h"
+#include "sgx_isp_words.h"
+#include "sgx_pixel_pds.h"
 #include "sgx_frame_core.h"
 #include "dix.h"
 #include "picturestr.h"
@@ -36,8 +36,8 @@
 struct render_program {
     int op; /* XRender operator */
     uint8_t rounding;
-    struct sgx535_render_key key;
-    struct sgx535_fs_variant variant;
+    struct sgx_render_key key;
+    struct sgx_fs_variant variant;
     struct render_program *next;
 };
 
@@ -53,15 +53,15 @@ struct poulsback_render {
     /* The program prepare_composite chose, None's per-pixel coverage test included; inside() may
      * replace it for a run. */
     struct render_program *coverage;
-    struct sgx535_vertex_code vertex_code;
+    struct sgx_vertex_code vertex_code;
     struct poulsback_frame_gpu_program vertex;
     struct poulsback_frame_fragment fragment;
-    uint32_t constants[SGX535_FS_MAX_CONSTANTS], generation;
+    uint32_t constants[SGX_FS_MAX_CONSTANTS], generation;
     uint32_t solid; /* a solid source's a8r8g8b8 */
     enum sgx_use_core core;
     PicturePtr picture[3];
     PixmapPtr sampled[RENDER_SAMPLERS], target;
-    struct sgx535_texture_layout layout[RENDER_SAMPLERS];
+    struct sgx_texture_layout layout[RENDER_SAMPLERS];
     struct sgx_texture_words texture[RENDER_SAMPLERS];
     /* The collected rectangles, or a staged tile's parts of them while it draws. */
     struct poulsback_render_rect *rect, rects[POULSBACK_FRAME_WINDOW_DRAWS],
@@ -118,58 +118,58 @@ struct poulsback_render {
 
 /* XRender's operators on premultiplied colours. The fragment program has already multiplied the
  * source by the mask. */
-static Bool blend(int op, Bool opaque, struct sgx535_fs_epilogue_key *out)
+static Bool blend(int op, Bool opaque, struct sgx_fs_epilogue_key *out)
 {
-    struct sgx535_fs_epilogue_key key = {.target = opaque ? SGX535_FS_TARGET_RGB8
-                                                          : SGX535_FS_TARGET_B8G8R8A8,
-                                         .colormask = 15,
-                                         .blend = 1,
-                                         .rounding = SGX535_FS_ROUND_TERMS};
-    uint8_t source = SGX535_FS_ZERO, destination = SGX535_FS_ZERO;
+    struct sgx_fs_epilogue_key key = {.target =
+                                          opaque ? SGX_FS_TARGET_RGB8 : SGX_FS_TARGET_B8G8R8A8,
+                                      .colormask = 15,
+                                      .blend = 1,
+                                      .rounding = SGX_FS_ROUND_TERMS};
+    uint8_t source = SGX_FS_ZERO, destination = SGX_FS_ZERO;
     switch (op) {
     case PictOpClear:
         break;
     case PictOpSrc:
         key.blend = 0;
-        source = SGX535_FS_ONE;
+        source = SGX_FS_ONE;
         break;
     case PictOpDst:
-        destination = SGX535_FS_ONE;
+        destination = SGX_FS_ONE;
         break;
     case PictOpOver:
-        source = SGX535_FS_ONE;
-        destination = SGX535_FS_ONE_MINUS_SRC_ALPHA;
+        source = SGX_FS_ONE;
+        destination = SGX_FS_ONE_MINUS_SRC_ALPHA;
         break;
     case PictOpOverReverse:
-        source = SGX535_FS_ONE_MINUS_DST_ALPHA;
-        destination = SGX535_FS_ONE;
+        source = SGX_FS_ONE_MINUS_DST_ALPHA;
+        destination = SGX_FS_ONE;
         break;
     case PictOpIn:
-        source = SGX535_FS_DST_ALPHA;
+        source = SGX_FS_DST_ALPHA;
         break;
     case PictOpInReverse:
-        destination = SGX535_FS_SRC_ALPHA;
+        destination = SGX_FS_SRC_ALPHA;
         break;
     case PictOpOut:
-        source = SGX535_FS_ONE_MINUS_DST_ALPHA;
+        source = SGX_FS_ONE_MINUS_DST_ALPHA;
         break;
     case PictOpOutReverse:
-        destination = SGX535_FS_ONE_MINUS_SRC_ALPHA;
+        destination = SGX_FS_ONE_MINUS_SRC_ALPHA;
         break;
     case PictOpAtop:
-        source = SGX535_FS_DST_ALPHA;
-        destination = SGX535_FS_ONE_MINUS_SRC_ALPHA;
+        source = SGX_FS_DST_ALPHA;
+        destination = SGX_FS_ONE_MINUS_SRC_ALPHA;
         break;
     case PictOpAtopReverse:
-        source = SGX535_FS_ONE_MINUS_DST_ALPHA;
-        destination = SGX535_FS_SRC_ALPHA;
+        source = SGX_FS_ONE_MINUS_DST_ALPHA;
+        destination = SGX_FS_SRC_ALPHA;
         break;
     case PictOpXor:
-        source = SGX535_FS_ONE_MINUS_DST_ALPHA;
-        destination = SGX535_FS_ONE_MINUS_SRC_ALPHA;
+        source = SGX_FS_ONE_MINUS_DST_ALPHA;
+        destination = SGX_FS_ONE_MINUS_SRC_ALPHA;
         break;
     case PictOpAdd:
-        source = destination = SGX535_FS_ONE;
+        source = destination = SGX_FS_ONE;
         break;
     default:
         return FALSE;
@@ -207,17 +207,17 @@ static Bool picture_supported(PicturePtr p, Bool source, Bool mask)
 static uint8_t mask_kind(PicturePtr mask)
 {
     if (!mask)
-        return SGX535_RENDER_MASK_NONE;
+        return SGX_RENDER_MASK_NONE;
     if (mask->format == PICT_a8)
-        return SGX535_RENDER_MASK_A8;
-    return mask->format == PICT_a8r8g8b8 ? SGX535_RENDER_MASK_ARGB : SGX535_RENDER_MASK_XRGB;
+        return SGX_RENDER_MASK_A8;
+    return mask->format == PICT_a8r8g8b8 ? SGX_RENDER_MASK_ARGB : SGX_RENDER_MASK_XRGB;
 }
 
 static uint8_t repeat_mode(PicturePtr p)
 {
     if (!p || !p->repeat)
-        return SGX535_RENDER_NONE;
-    return p->repeatType == RepeatPad ? SGX535_RENDER_PAD : SGX535_RENDER_NORMAL;
+        return SGX_RENDER_NONE;
+    return p->repeatType == RepeatPad ? SGX_RENDER_PAD : SGX_RENDER_NORMAL;
 }
 
 /* The background object loads the target by its stride, hence the limits on the pitch, and through
@@ -250,7 +250,7 @@ static Bool composite_ok(int op, PicturePtr src, PicturePtr mask, PicturePtr dst
 {
     if (op == PictOpDst)
         return TRUE; /* The identity ignores every sampled picture. */
-    struct sgx535_fs_epilogue_key key;
+    struct sgx_fs_epilogue_key key;
     return picture_supported(dst, FALSE, FALSE) && blend(op, dst->format == PICT_x8r8g8b8, &key) &&
            picture_supported(src, TRUE, FALSE) && (!mask || picture_supported(mask, FALSE, TRUE));
 }
@@ -292,21 +292,21 @@ static Bool CheckComposite(int op, PicturePtr src, PicturePtr mask, PicturePtr d
  * (NV12's interleaved chroma): half as many texels, at the pixmap's own pitch. A client's buffer of
  * the general class may lie where the core's texture unit loses bits of an address: fb draws from
  * it. X's own pixmaps never do. */
-static Bool texture(struct poulsback_render *r, PixmapPtr pixmap, enum sgx535_texel_format format,
-                    struct sgx535_texture_layout *layout, struct sgx_texture_words *words)
+static Bool texture(struct poulsback_render *r, PixmapPtr pixmap, enum sgx_texel_format format,
+                    struct sgx_texture_layout *layout, struct sgx_texture_words *words)
 {
     const struct sgx_frame_core *core = sgx_frame_core_of(r->core);
     struct poulsback_pixmap *priv = exaGetPixmapDriverPrivate(pixmap);
-    const struct sgx535_texture_sampler sampler = {
-        .wrap = {SGX535_WRAP_CLAMP_TO_EDGE, SGX535_WRAP_CLAMP_TO_EDGE, SGX535_WRAP_CLAMP_TO_EDGE}};
-    const struct sgx535_texture_view view = {0};
-    const Bool pair = format == SGX535_TEXEL_U8U8;
+    const struct sgx_texture_sampler sampler = {
+        .wrap = {SGX_WRAP_CLAMP_TO_EDGE, SGX_WRAP_CLAMP_TO_EDGE, SGX_WRAP_CLAMP_TO_EDGE}};
+    const struct sgx_texture_view view = {0};
+    const Bool pair = format == SGX_TEXEL_U8U8;
     if (!priv || !priv->map || !priv->gpu_va || priv->gpu_va > UINT32_MAX || !priv->handle ||
         pixmap->devKind <= 0 || (pair && pixmap->drawable.bitsPerPixel != 8) ||
         (pair ? core->texture_rows(layout, format, pixmap->drawable.width / 2u,
                                    pixmap->drawable.height, (uint32_t)pixmap->devKind)
-              : core->texture_layout(layout, SGX535_TEXTURE_2D, format, pixmap->drawable.width,
-                                     pixmap->drawable.height, 1, 0, true)) != SGX535_TEXTURE_OK ||
+              : core->texture_layout(layout, SGX_TEXTURE_2D, format, pixmap->drawable.width,
+                                     pixmap->drawable.height, 1, 0, true)) != SGX_TEXTURE_OK ||
         layout->level_pitch[0] != (uint32_t)pixmap->devKind || layout->size > priv->size)
         return FALSE;
     if (priv->gpu_va < core->texture_from) {
@@ -319,13 +319,13 @@ static Bool texture(struct poulsback_render *r, PixmapPtr pixmap, enum sgx535_te
     }
     poulsback_exa_settle(pixmap);
     return core->texture_words(layout, &sampler, &view, (uint32_t)priv->gpu_va, words) ==
-           SGX535_TEXTURE_OK;
+           SGX_TEXTURE_OK;
 }
 
 static struct render_program *program(struct poulsback_render *r, int op,
-                                      const struct sgx535_render_key *key)
+                                      const struct sgx_render_key *key)
 {
-    struct sgx535_fs_epilogue_key epilogue;
+    struct sgx_fs_epilogue_key epilogue;
     if (!blend(op, key->target_opaque, &epilogue))
         return NULL;
     struct render_program *p;
@@ -351,17 +351,17 @@ static struct render_program *program(struct poulsback_render *r, int op,
     return p;
 }
 
-static bool render_constant(void *user, const struct sgx535_fs_constant *c, uint32_t *out)
+static bool render_constant(void *user, const struct sgx_fs_constant *c, uint32_t *out)
 {
     const struct poulsback_render *r = user;
     switch (c->kind) {
-    case SGX535_FS_CONSTANT_UNIFORM: {
+    case SGX_FS_CONSTANT_UNIFORM: {
         static const uint8_t shift[4] = {16, 8, 0, 24};
         float value = (float)(r->solid >> shift[c->value] & 0xffu) / 255.0f;
         memcpy(out, &value, sizeof(value));
         return true;
     }
-    case SGX535_FS_CONSTANT_TEXSIZE: {
+    case SGX_FS_CONSTANT_TEXSIZE: {
         /* The sampler's width in texels, for the packed video sources' luma parity. */
         if (c->value & 3u)
             return false;
@@ -449,24 +449,24 @@ static Bool prepare_composite(int op, PicturePtr src, PicturePtr mask, PicturePt
         return TRUE;
     }
     struct poulsback_pixmap *d = exaGetPixmapDriverPrivate(dst_pixmap);
-    struct sgx535_render_key key = {.op = SGX535_RENDER_SRC,
-                                    .source = !src->pDrawable                ? SGX535_RENDER_SOLID
-                                              : src->format == PICT_x8r8g8b8 ? SGX535_RENDER_XRGB
-                                              : src->format == PICT_a8       ? SGX535_RENDER_A8
-                                              : src->format == PICT_x8b8g8r8 ? SGX535_RENDER_XBGR
-                                                                             : SGX535_RENDER_ARGB,
-                                    .mask = mask_kind(mask),
-                                    .source_repeat = repeat_mode(src),
-                                    .mask_repeat = repeat_mode(mask),
-                                    .target_opaque = dst->format == PICT_x8r8g8b8};
+    struct sgx_render_key key = {.op = SGX_RENDER_SRC,
+                                 .source = !src->pDrawable                ? SGX_RENDER_SOLID
+                                           : src->format == PICT_x8r8g8b8 ? SGX_RENDER_XRGB
+                                           : src->format == PICT_a8       ? SGX_RENDER_A8
+                                           : src->format == PICT_x8b8g8r8 ? SGX_RENDER_XBGR
+                                                                          : SGX_RENDER_ARGB,
+                                 .mask = mask_kind(mask),
+                                 .source_repeat = repeat_mode(src),
+                                 .mask_repeat = repeat_mode(mask),
+                                 .target_opaque = dst->format == PICT_x8r8g8b8};
     const uint32_t now = poulsback_exa_now_ms();
     poulsback_exa_pass_client_pixels(src_pixmap, dst_pixmap, now);
     poulsback_exa_pass_client_pixels(mask_pixmap, dst_pixmap, now);
     /* Repeat None is transparent outside the source, where an Over draws nothing: the 2D core clips
      * to the source, and to a target of any size. A target with alpha stays with the 3D core and
      * fb: the 2D core's route was measured onto the front, which has none. */
-    if (pb->twod_over && op == PictOpOver && !mask && key.source == SGX535_RENDER_ARGB &&
-        key.target_opaque && key.source_repeat == SGX535_RENDER_NONE && src_pixmap &&
+    if (pb->twod_over && op == PictOpOver && !mask && key.source == SGX_RENDER_ARGB &&
+        key.target_opaque && key.source_repeat == SGX_RENDER_NONE && src_pixmap &&
         poulsback_exa_transfers(pb, src_pixmap, dst_pixmap)) {
         struct poulsback_pixmap *s = exaGetPixmapDriverPrivate(src_pixmap);
         const Bool must_gpu = (operand_busy(d) && !d->promoted) ||
@@ -516,10 +516,10 @@ static Bool prepare_composite(int op, PicturePtr src, PicturePtr mask, PicturePt
         poulsback_exa_flush(pb);
     for (unsigned t = 0; t < 2; t++)
         if (sampled[t] && !texture(r, sampled[t],
-                                   (t == 1 || key.source == SGX535_RENDER_A8) &&
+                                   (t == 1 || key.source == SGX_RENDER_A8) &&
                                            sampled[t]->drawable.bitsPerPixel == 8
-                                       ? SGX535_TEXEL_U8
-                                       : SGX535_TEXEL_B8G8R8A8_UNORM,
+                                       ? SGX_TEXEL_U8
+                                       : SGX_TEXEL_B8G8R8A8_UNORM,
                                    &r->layout[t], &r->texture[t]))
             return FALSE;
     if (!pb->accel || !(r->coverage = r->program = program(r, op, &key)))
@@ -530,7 +530,7 @@ static Bool prepare_composite(int op, PicturePtr src, PicturePtr mask, PicturePt
     r->target = dst_pixmap;
     r->staged = staged;
     r->picture[0] = src, r->picture[1] = mask, r->picture[2] = dst;
-    if (key.source == SGX535_RENDER_SOLID)
+    if (key.source == SGX_RENDER_SOLID)
         r->solid = src->pSourcePict->solidFill.color;
     if (!fragment(r))
         return FALSE;
@@ -651,7 +651,7 @@ static struct poulsback_frame_copy copy_of(const struct poulsback_render *r,
                                            struct poulsback_render_band *band)
 {
     const struct poulsback_render_rect *q = &r->rect[0];
-    const struct sgx535_texture_layout *from = &r->layout[0];
+    const struct sgx_texture_layout *from = &r->layout[0];
     const struct poulsback_pixmap *source = exaGetPixmapDriverPrivate(r->sampled[0]);
     const float w = (float)from->width, h = (float)from->height;
     *band = (struct poulsback_render_band){q->dx, q->dy, (uint32_t)q->width, (uint32_t)q->height};
@@ -724,9 +724,9 @@ static int batch(struct poulsback *pb, uint32_t first, uint32_t *count,
             r->completed++;
             r->quads += *count;
             if (r->program->op == PictOpSrc || r->program->op == PictOpOver)
-                r->op_quads[r->program->op == PictOpOver ? SGX535_RENDER_OVER
-                                                         : SGX535_RENDER_SRC] += *count;
-            r->masked += r->program->key.mask == SGX535_RENDER_MASK_A8 ? *count : 0;
+                r->op_quads[r->program->op == PictOpOver ? SGX_RENDER_OVER : SGX_RENDER_SRC] +=
+                    *count;
+            r->masked += r->program->key.mask == SGX_RENDER_MASK_A8 ? *count : 0;
             r->inside_quads += r->program != r->coverage ? *count : 0;
         }
         d->generation++;
@@ -860,9 +860,9 @@ static unsigned blend_pct(const struct poulsback_render *r, uint32_t total)
 /* The operands, source (bit 0) and mask (bit 1), whose None read has a Pad twin. */
 static unsigned twin_operands(const struct poulsback_render *r)
 {
-    const struct sgx535_render_key *k = &r->coverage->key;
+    const struct sgx_render_key *k = &r->coverage->key;
     const bool in[2] = {true, true};
-    const struct sgx535_render_key twin = sgx535_render_key_inside(k, in);
+    const struct sgx_render_key twin = sgx_render_key_inside(k, in);
     return (twin.source_repeat != k->source_repeat ? 1u : 0u) |
            (twin.mask_repeat != k->mask_repeat ? 2u : 0u);
 }
@@ -876,8 +876,8 @@ static unsigned inside_of(const struct poulsback_render *r, uint32_t i)
     unsigned in = 0;
     for (unsigned t = 0; t < 2; t++)
         if ((twins >> t & 1u) && r->sampled[t] &&
-            sgx535_render_footprint_inside(origin[t][0], origin[t][1], q->width, q->height,
-                                           r->layout[t].width, r->layout[t].height))
+            sgx_render_footprint_inside(origin[t][0], origin[t][1], q->width, q->height,
+                                        r->layout[t].width, r->layout[t].height))
             in |= 1u << t;
     return in;
 }
@@ -965,7 +965,7 @@ static uint32_t flush_gpu(struct poulsback *pb, uint32_t first, uint32_t total)
 static Bool inside(struct poulsback_render *r, unsigned in)
 {
     const bool operand[2] = {(in & 1u) != 0, (in & 2u) != 0};
-    const struct sgx535_render_key key = sgx535_render_key_inside(&r->coverage->key, operand);
+    const struct sgx_render_key key = sgx_render_key_inside(&r->coverage->key, operand);
     struct render_program *p = r->coverage;
     if (memcmp(&key, &p->key, sizeof(key)) && !(p = program(r, r->coverage->op, &key))) {
         r->inside_kept++;
@@ -1191,11 +1191,11 @@ static void DoneComposite(PixmapPtr dst)
 
 /* Sampler T's texel format: planes and NV12's luma U8, NV12's chroma U8U8, a packed frame
  * B8G8R8A8. */
-static enum sgx535_texel_format video_texel(uint8_t source, unsigned t)
+static enum sgx_texel_format video_texel(uint8_t source, unsigned t)
 {
-    if (source == SGX535_RENDER_YUV_NV12)
-        return t ? SGX535_TEXEL_U8U8 : SGX535_TEXEL_U8;
-    return source == SGX535_RENDER_YUV_PLANAR ? SGX535_TEXEL_U8 : SGX535_TEXEL_B8G8R8A8_UNORM;
+    if (source == SGX_RENDER_YUV_NV12)
+        return t ? SGX_TEXEL_U8U8 : SGX_TEXEL_U8;
+    return source == SGX_RENDER_YUV_PLANAR ? SGX_TEXEL_U8 : SGX_TEXEL_B8G8R8A8_UNORM;
 }
 
 /* Whether one job can read QUAD's pixels in SOURCE and write them in TARGET: both hold them, and no
@@ -1216,7 +1216,7 @@ static Bool copy_alone(enum sgx_use_core core, PixmapPtr source, PixmapPtr targe
  * NULL: unused), outside a composite and with no route table. X's open job must not name an operand.
  * Returns how many leading quads were drawn, as flush_gpu does. *JOBS counts the jobs accepted.
  * COPIES: the quads hand on the words of planes[0] as they are; one of them alone needs no draw. */
-static uint32_t draw_quads(struct poulsback *pb, const struct sgx535_render_key *key, Bool copies,
+static uint32_t draw_quads(struct poulsback *pb, const struct sgx_render_key *key, Bool copies,
                            PixmapPtr const planes[RENDER_SAMPLERS], PixmapPtr target,
                            const struct poulsback_video_quad *quad, uint32_t count,
                            unsigned long *jobs)
@@ -1278,11 +1278,11 @@ uint32_t poulsback_render_video(struct poulsback *pb, uint8_t source, uint8_t ma
                                 const struct poulsback_video_quad *quad, uint32_t count,
                                 unsigned long *jobs)
 {
-    const struct sgx535_render_key key = {.op = SGX535_RENDER_SRC,
-                                          .source = source,
-                                          .source_repeat = SGX535_RENDER_PAD,
-                                          .target_opaque = 1,
-                                          .matrix = matrix};
+    const struct sgx_render_key key = {.op = SGX_RENDER_SRC,
+                                       .source = source,
+                                       .source_repeat = SGX_RENDER_PAD,
+                                       .target_opaque = 1,
+                                       .matrix = matrix};
     Bool in_job = in_open_job(target);
     for (unsigned t = 0; t < RENDER_SAMPLERS; t++)
         in_job |= in_open_job(planes[t]);
@@ -1305,8 +1305,8 @@ uint32_t poulsback_render_copy(struct poulsback *pb, PixmapPtr src, PixmapPtr ds
                                unsigned long *jobs)
 {
     /* The word goes over whole: an ARGB source onto a target with alpha, whatever the depths. */
-    static const struct sgx535_render_key key = {
-        .op = SGX535_RENDER_SRC, .source = SGX535_RENDER_ARGB, .source_repeat = SGX535_RENDER_PAD};
+    static const struct sgx_render_key key = {
+        .op = SGX_RENDER_SRC, .source = SGX_RENDER_ARGB, .source_repeat = SGX_RENDER_PAD};
     struct poulsback_render *r = pb->render;
     struct poulsback_video_quad quad[POULSBACK_2D_MAX_OPS];
     uint32_t done = 0;
@@ -1348,8 +1348,7 @@ uint32_t poulsback_render_fill(struct poulsback *pb, PixmapPtr dst,
                                unsigned long *jobs)
 {
     /* The word goes over whole, as in a copy. */
-    static const struct sgx535_render_key key = {.op = SGX535_RENDER_SRC,
-                                                 .source = SGX535_RENDER_SOLID};
+    static const struct sgx_render_key key = {.op = SGX_RENDER_SRC, .source = SGX_RENDER_SOLID};
     struct poulsback_render *r = pb->render;
     struct poulsback_video_quad quad[POULSBACK_2D_MAX_OPS];
     if (!r)
@@ -1764,7 +1763,7 @@ Bool poulsback_render_init(struct poulsback *pb, ExaDriverPtr exa)
         if (!r)
             return FALSE;
         r->core = pb->core;
-        if (sgx535_vertex_passthrough(r->core, 8, &r->vertex_code) != SGX535_VERTEX_OK) {
+        if (sgx_vertex_passthrough(r->core, 8, &r->vertex_code) != SGX_VERTEX_OK) {
             free(r);
             return FALSE;
         }
@@ -1797,7 +1796,7 @@ void poulsback_render_close(struct poulsback *pb)
             "%lu GPU quads (%lu Src, %lu Over, %lu A8 masked), "
             "%lu known-unpublished fb quads; held %d\n",
             POULSBACK_NAME, r->prepared, r->submitted, r->completed, r->quads,
-            r->op_quads[SGX535_RENDER_SRC], r->op_quads[SGX535_RENDER_OVER], r->masked, r->refused,
+            r->op_quads[SGX_RENDER_SRC], r->op_quads[SGX_RENDER_OVER], r->masked, r->refused,
             r->held || error || status != 1);
     xf86Msg(X_INFO,
             "%s: Render route: %lu requests declined, %lu quads on fb by the size gate (%lu jobs "

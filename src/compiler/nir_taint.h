@@ -14,7 +14,7 @@
  * vertex_nir_adapter.c): fetches and texture reads skip the invalid pixels or instances, whose
  * stale values a task-uniform branch may take, though NIR's divergence analysis calls a read at
  * uniform coordinates uniform. True without memory. */
-static inline bool sgx535_nir_condition_reads_from(
+static inline bool sgx_nir_condition_reads_from(
     nir_function_impl *impl, bool (*seed)(const void *, const nir_intrinsic_instr *),
     bool (*tex_seed)(const void *, const nir_tex_instr *), const void *data)
 {
@@ -57,15 +57,14 @@ static inline bool sgx535_nir_condition_reads_from(
     return found;
 }
 
-static inline bool sgx535_nir_condition_reads(nir_function_impl *impl,
-                                              bool (*seed)(const void *,
-                                                           const nir_intrinsic_instr *),
-                                              const void *data)
+static inline bool sgx_nir_condition_reads(nir_function_impl *impl,
+                                           bool (*seed)(const void *, const nir_intrinsic_instr *),
+                                           const void *data)
 {
-    return sgx535_nir_condition_reads_from(impl, seed, NULL, data);
+    return sgx_nir_condition_reads_from(impl, seed, NULL, data);
 }
 
-static inline bool sgx535_nir_reach(BITSET_WORD *set, const nir_src *src)
+static inline bool sgx_nir_reach(BITSET_WORD *set, const nir_src *src)
 {
     const bool fresh = !BITSET_TEST(set, src->ssa->index);
     BITSET_SET(set, src->ssa->index);
@@ -74,7 +73,7 @@ static inline bool sgx535_nir_reach(BITSET_WORD *set, const nir_src *src)
 
 /* The converse: the definitions a branch condition is computed from through ALU operations and
  * phis, by index. NULL without memory. */
-static inline BITSET_WORD *sgx535_nir_condition_reach(nir_function_impl *impl)
+static inline BITSET_WORD *sgx_nir_condition_reach(nir_function_impl *impl)
 {
     BITSET_WORD *reach = BITSET_CALLOC(impl->ssa_alloc);
     bool progress = true;
@@ -95,22 +94,22 @@ static inline BITSET_WORD *sgx535_nir_condition_reach(nir_function_impl *impl)
                 continue;
             if (instr->type == nir_instr_type_alu)
                 for (unsigned i = 0; i < nir_op_infos[nir_instr_as_alu(instr)->op].num_inputs; i++)
-                    progress |= sgx535_nir_reach(reach, &nir_instr_as_alu(instr)->src[i].src);
+                    progress |= sgx_nir_reach(reach, &nir_instr_as_alu(instr)->src[i].src);
             else if (instr->type == nir_instr_type_phi)
                 nir_foreach_phi_src(src, nir_instr_as_phi(instr)) progress |=
-                    sgx535_nir_reach(reach, &src->src);
+                    sgx_nir_reach(reach, &src->src);
         }
     }
     return reach;
 }
 
 /* MARK sees every intrinsic of that set. Without memory it sees none, so a caller that must not
- * miss one also checks with sgx535_nir_condition_reads. */
-static inline void sgx535_nir_condition_sources(nir_function_impl *impl,
-                                                void (*mark)(void *, const nir_intrinsic_instr *),
-                                                void *data)
+ * miss one also checks with sgx_nir_condition_reads. */
+static inline void sgx_nir_condition_sources(nir_function_impl *impl,
+                                             void (*mark)(void *, const nir_intrinsic_instr *),
+                                             void *data)
 {
-    BITSET_WORD *reach = sgx535_nir_condition_reach(impl);
+    BITSET_WORD *reach = sgx_nir_condition_reach(impl);
     if (!reach)
         return;
     nir_foreach_block(block, impl) nir_foreach_instr(instr, block)

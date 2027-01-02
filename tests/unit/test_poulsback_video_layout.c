@@ -34,7 +34,7 @@ struct attributes {
     uint8_t source;
 };
 
-#define PLANAR SGX535_RENDER_YUV_PLANAR
+#define PLANAR SGX_RENDER_YUV_PLANAR
 /* The answers, derived by hand: Y pitch (w + 3) & ~3, chroma ((w / 2) + 3) & ~3, the second plane
  * in memory after the luma rows and the third after the second's rows (YV12 puts V second, I420
  * U), and a packed pitch of 2 w. */
@@ -187,7 +187,7 @@ static const struct attributes table[] = {
      8,
      {722, 722, 0},
      {482, 241, 0},
-     SGX535_RENDER_YUV_NV12},
+     SGX_RENDER_YUV_NV12},
     {POULSBACK_VIDEO_NV12,
      5,
      3,
@@ -201,7 +201,7 @@ static const struct attributes table[] = {
      8,
      {6, 6, 0},
      {4, 2, 0},
-     SGX535_RENDER_YUV_NV12},
+     SGX_RENDER_YUV_NV12},
     /* Packed: one texel of four bytes per pixel pair, pitch 2 w. */
     {POULSBACK_VIDEO_YUY2,
      64,
@@ -216,7 +216,7 @@ static const struct attributes table[] = {
      32,
      {32, 0, 0},
      {48, 0, 0},
-     SGX535_RENDER_YUV_YUY2},
+     SGX_RENDER_YUV_YUY2},
     {POULSBACK_VIDEO_UYVY,
      63,
      47,
@@ -230,7 +230,7 @@ static const struct attributes table[] = {
      32,
      {32, 0, 0},
      {48, 0, 0},
-     SGX535_RENDER_YUV_UYVY},
+     SGX_RENDER_YUV_UYVY},
     {POULSBACK_VIDEO_YUY2,
      3,
      1,
@@ -244,7 +244,7 @@ static const struct attributes table[] = {
      32,
      {2, 0, 0},
      {2, 0, 0},
-     SGX535_RENDER_YUV_YUY2},
+     SGX_RENDER_YUV_YUY2},
     {POULSBACK_VIDEO_UYVY,
      4000,
      4000,
@@ -258,7 +258,7 @@ static const struct attributes table[] = {
      32,
      {1024, 0, 0},
      {2048, 0, 0},
-     SGX535_RENDER_YUV_UYVY},
+     SGX_RENDER_YUV_UYVY},
 };
 
 static void attributes(void)

@@ -2,7 +2,7 @@
 /* SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors */
 
 /* Run metrics (docs/internals/kernel/diagnostics.md#run-metrics): debugfs poulsback/metrics. Off, a
- * hot path pays at most the branch on sgx535_metrics_on(). Error sites count whatever the
+ * hot path pays at most the branch on poulsback_debug_metrics_on(). Error sites count whatever the
  * category. */
 #ifndef POULSBACK_METRICS_H
 #define POULSBACK_METRICS_H

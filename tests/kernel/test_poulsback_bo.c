@@ -89,7 +89,7 @@ static u64 ktime_get_ns(void)
     return now;
 }
 /* The debug mask's flags, and the last line printed. */
-bool sgx535_metrics_active, sgx535_engine_active;
+bool poulsback_debug_metrics_active, poulsback_debug_engine_active;
 static unsigned gem_prints;
 static char gem_print[160];
 #define KERN_NOTICE ""
@@ -1466,8 +1466,8 @@ static void test_code_debug(void)
         const u32 calls = bo_code_calls;
         const u64 bytes = bo_code_bytes, ns = bo_code_ns;
         const bool log = mask & 1U, count = mask & 2U;
-        mock_debug_mask = log ? SGX535_DEBUG_SUBMIT : 0;
-        sgx535_metrics_active = count;
+        mock_debug_mask = log ? POULSBACK_DEBUG_SUBMIT : 0;
+        poulsback_debug_metrics_active = count;
         gem_prints = gem_clock_reads = 0;
         for (u32 i = 0; i < 2 * CODE_PAIRS; i++)
             code_words[2 * i] = 0x1234U, code_words[2 * i + 1] = CODE_NOP;
@@ -1493,7 +1493,7 @@ static void test_code_debug(void)
     }
     gem_clock_step = 0;
     mock_debug_mask = 0;
-    sgx535_metrics_active = false;
+    poulsback_debug_metrics_active = false;
     kfree(code_page.words);
     code_page.words = NULL;
     CHECK(drm_gem_handle_delete(&files[0], h) == 0);

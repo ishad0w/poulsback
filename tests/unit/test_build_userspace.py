@@ -226,21 +226,21 @@ class BuildGraphTests(unittest.TestCase):
     def test_wrapper_link_options_remain_effective(self):
         self.fixture.write_text(
             "#include <assert.h>\n#include <stdio.h>\n"
-            "int sgx535_use_append(void);\nint __real_sgx535_use_append(void);\n"
+            "int sgx_use_append(void);\nint __real_sgx_use_append(void);\n"
             "static unsigned calls;\n"
-            "int __wrap_sgx535_use_append(void){calls++;return __real_sgx535_use_append();}\n"
-            "int main(void){assert(sgx535_use_append()==5);"
+            "int __wrap_sgx_use_append(void){calls++;return __real_sgx_use_append();}\n"
+            "int main(void){assert(sgx_use_append()==5);"
             'assert(calls==1);puts("WRAPPERS=1");return 0;}\n'
         )
         (self.root / "src/compiler/append.c").write_text(
-            "int sgx535_use_append(void);\nint sgx535_use_append(void){return 5;}\n"
+            "int sgx_use_append(void);\nint sgx_use_append(void){return 5;}\n"
         )
         self.builder.COMPONENTS = {"window-programs": (["compiler/append.c"], "test_value.c")}
         rc, report = self.run_builder()
         self.assertEqual(rc, 0)
         self.assertEqual(self.values(report), ["WRAPPERS=1\n"] * 2)
         links = [r["argv"] for r in report["commands"] if r["phase"] == "link"]
-        self.assertTrue(all("-Wl,--wrap=sgx535_use_append" in a for a in links))
+        self.assertTrue(all("-Wl,--wrap=sgx_use_append" in a for a in links))
 
     def test_no_cached_pass_when_fixture_runtime_fails(self):
         marker = self.root / "refuse"

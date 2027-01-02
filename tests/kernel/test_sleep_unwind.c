@@ -66,11 +66,11 @@ static void psb_outputs_off(struct drm_device *d)
     (void)d;
     removal = removal * 10 + 2;
 }
-enum { SGX535_EPOCH_REMOVE = 7 };
-static int sgx535_epoch_quiesce(struct drm_device *d, int reason)
+enum { POULSBACK_EPOCH_REMOVE = 7 };
+static int poulsback_epoch_quiesce(struct drm_device *d, int reason)
 {
     (void)d;
-    assert(reason == SGX535_EPOCH_REMOVE);
+    assert(reason == POULSBACK_EPOCH_REMOVE);
     removal = removal * 10 + 3;
     return -5; /* a HOLD does not stop the removal */
 }
@@ -94,7 +94,7 @@ static bool poulsback_video_unload(struct drm_device *d)
 }
 /* An engine that kept its claim (a refused unload, HOLD). */
 static bool epoch_busy;
-static int sgx535_epoch_close(struct drm_device *d)
+static int poulsback_epoch_close(struct drm_device *d)
 {
     (void)d;
     return epoch_busy ? -16 : 0;
@@ -331,7 +331,7 @@ static jmp_buf exit_wait;
 #define rcu_barrier() ((void)0)
 #define poulsback_cpu_power_control_stop() (exit_steps++)
 #define poulsback_metrics_stop() (exit_steps++)
-#define sgx535_diag_stop() (exit_steps++)
+#define poulsback_diag_stop() (exit_steps++)
 #define module_refcount(module) (module_refs - 1) /* the exit has taken the module's own away */
 #define pr_err(text) (exit_waits++)
 #define MAX_SCHEDULE_TIMEOUT LONG_MAX

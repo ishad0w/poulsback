@@ -31,7 +31,7 @@ static void watched_free(void *memory)
 #define free watched_free
 #include "poulsback_exa.c"
 #undef free
-#include "../../src/raster/sgx535_2d_encoder.h"
+#include "../../src/raster/sgx535/sgx535_2d_encoder.h"
 #include <stdarg.h>
 #include <stdio.h>
 

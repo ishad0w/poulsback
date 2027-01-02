@@ -11,8 +11,9 @@ _Static_assert(POULSBACK_2D_MAX_STRIDE ==
 
 /* Surface i as the encoder sees it. The list index stands for the BO's identity: SUBMIT_2D refuses
  * an object listed twice at its reservation lock, before the job is queued. */
-static enum poulsback_twod_status surface(const struct poulsback_bo_span *bos, sgx535_u32 bo_count,
-					  const struct poulsback_2d_surface *s, sgx535_u64 base,
+static enum poulsback_twod_status surface(const struct poulsback_bo_span *bos,
+					  poulsback_u32 bo_count,
+					  const struct poulsback_2d_surface *s, poulsback_u64 base,
 					  struct sgx535_2d_raster_surface *out)
 {
 	static const enum sgx535_2d_raster_format formats[] = {
@@ -64,13 +65,13 @@ static struct sgx535_2d_raster_rect source_rect(const struct poulsback_2d_op *op
 static enum poulsback_twod_status encode(const struct sgx535_2d_raster_surface *views,
 					 const struct poulsback_2d_op *op,
 					 const struct sgx535_2d_raster_rect *clip,
-					 sgx535_u32 *words, sgx535_u32 capacity,
+					 poulsback_u32 *words, poulsback_u32 capacity,
 					 struct poulsback_twod_plan *p)
 {
 	const struct sgx535_2d_raster_rect dst = rect(&op->rect), src = source_rect(op);
 	const struct sgx535_2d_raster_surface *to = &views[op->dst], *from = &views[op->src];
 	const enum sgx535_2d_raster_rop rop = (enum sgx535_2d_raster_rop)op->rop;
-	sgx535_u32 *out = words + p->count, space = capacity - p->count;
+	poulsback_u32 *out = words + p->count, space = capacity - p->count;
 	enum sgx535_2d_raster_status ret;
 	size_t n;
 	if (op->kind == POULSBACK_2D_FILL)
@@ -85,7 +86,7 @@ static enum poulsback_twod_status encode(const struct sgx535_2d_raster_surface *
 		ret = sgx535_2d_raster_copy(from, &src, to, &dst, clip, rop, out, space, &n);
 	if (ret != SGX535_2D_RASTER_OK || !n)
 		return status(ret);
-	p->count += (sgx535_u32)n;
+	p->count += (poulsback_u32)n;
 	p->expected += POULSBACK_TWOD_COUNT_PER_OP;
 	return POULSBACK_TWOD_OK;
 }
@@ -97,13 +98,14 @@ static enum poulsback_twod_status encode(const struct sgx535_2d_raster_surface *
 static enum poulsback_twod_status encode_part(const struct sgx535_2d_raster_surface *views,
 					      const struct poulsback_2d_op *op,
 					      const struct sgx535_2d_raster_rect *part,
-					      sgx535_u32 *words, sgx535_u32 capacity,
+					      poulsback_u32 *words, poulsback_u32 capacity,
 					      struct poulsback_twod_plan *p)
 {
 	const struct sgx535_2d_raster_surface *d = &views[op->dst];
-	const sgx535_u32 bpp = d->format == SGX535_2D_RASTER_RGB565 ? 2 : 4;
-	const sgx535_u32 phase = (sgx535_u32)(d->offset_bytes + (sgx535_u64)part->x * bpp) & 63U;
-	const sgx535_u32 head = phase ? (64 - phase) / bpp : 0;
+	const poulsback_u32 bpp = d->format == SGX535_2D_RASTER_RGB565 ? 2 : 4;
+	const poulsback_u32 phase =
+		(poulsback_u32)(d->offset_bytes + (poulsback_u64)part->x * bpp) & 63U;
+	const poulsback_u32 head = phase ? (64 - phase) / bpp : 0;
 	struct sgx535_2d_raster_rect parts[2] = {*part, *part};
 	enum poulsback_twod_status ret;
 	int body_first;
@@ -125,9 +127,9 @@ static enum poulsback_twod_status encode_part(const struct sgx535_2d_raster_surf
  * Inside one surface, a copy toward larger y runs from the bottom, so that no strip overwrites what
  * a later one reads. */
 static enum poulsback_twod_status encode_op(const struct sgx535_2d_raster_surface *views,
-					    const struct poulsback_2d_op *op, sgx535_u32 *words,
-					    sgx535_u32 capacity, struct poulsback_twod_plan *p,
-					    sgx535_u32 most, sgx535_u64 *pixels)
+					    const struct poulsback_2d_op *op, poulsback_u32 *words,
+					    poulsback_u32 capacity, struct poulsback_twod_plan *p,
+					    poulsback_u32 most, poulsback_u64 *pixels)
 {
 	const struct sgx535_2d_raster_surface *d = &views[op->dst], *s = &views[op->src];
 	const int reads = op->kind != POULSBACK_2D_FILL;
@@ -136,7 +138,7 @@ static enum poulsback_twod_status encode_op(const struct sgx535_2d_raster_surfac
 					   *clipped = op->flags & POULSBACK_2D_CLIP ? &clip : NULL;
 	struct sgx535_2d_raster_rect drawn, strip;
 	enum poulsback_twod_status ret;
-	sgx535_u32 size, rows, done;
+	poulsback_u32 size, rows, done;
 	int from_bottom;
 	if (!sgx535_2d_raster_clipped(reads ? s : NULL, &src, turned(op), d, &dst, clipped, &drawn))
 		return encode(views, op, clipped, words, capacity, p); /* its checks */
@@ -152,7 +154,7 @@ static enum poulsback_twod_status encode_op(const struct sgx535_2d_raster_surfac
 		ret = encode_part(views, op, &strip, words, capacity, p);
 		if (ret)
 			return ret;
-		*pixels += (sgx535_u64)strip.width * strip.height;
+		*pixels += (poulsback_u64)strip.width * strip.height;
 		/* An Over and a turn have a limit of their own: about a millisecond a command. */
 		if (*pixels > POULSBACK_2D_MAX_PIXELS ||
 		    (size > POULSBACK_2D_MAX_SLOW_PIXELS &&
@@ -163,7 +165,7 @@ static enum poulsback_twod_status encode_op(const struct sgx535_2d_raster_surfac
 }
 
 /* The fields an operation's kind does not use are 0. */
-static int op_ok(const struct poulsback_2d_op *op, sgx535_u32 surface_count)
+static int op_ok(const struct poulsback_2d_op *op, poulsback_u32 surface_count)
 {
 	if (op->flags & ~(POULSBACK_2D_CLIP | POULSBACK_2D_TURN_180) ||
 	    op->rop > SGX535_2D_RASTER_SET || op->dst >= surface_count)
@@ -189,12 +191,12 @@ static int op_ok(const struct poulsback_2d_op *op, sgx535_u32 surface_count)
  * any is over a command's pixels. */
 static enum poulsback_twod_status
 encode_ops(const struct sgx535_2d_raster_surface *views,
-	   const struct poulsback_2d_surface *surfaces, sgx535_u32 surface_count,
-	   const struct poulsback_2d_op *ops, sgx535_u32 op_count, sgx535_u32 total,
-	   sgx535_u32 *words, sgx535_u32 capacity, struct poulsback_twod_plan *p, int *large)
+	   const struct poulsback_2d_surface *surfaces, poulsback_u32 surface_count,
+	   const struct poulsback_2d_op *ops, poulsback_u32 op_count, poulsback_u32 total,
+	   poulsback_u32 *words, poulsback_u32 capacity, struct poulsback_twod_plan *p, int *large)
 {
-	sgx535_u32 i, start, whole = 0;
-	sgx535_u64 pixels = 0, before;
+	poulsback_u32 i, start, whole = 0;
+	poulsback_u64 pixels = 0, before;
 	struct poulsback_twod_plan q;
 	enum poulsback_twod_status ret;
 	*p = (struct poulsback_twod_plan){0};
@@ -227,10 +229,10 @@ encode_ops(const struct sgx535_2d_raster_surface *views,
 }
 
 enum poulsback_twod_status
-poulsback_twod_plan(const struct poulsback_bo_span *bos, sgx535_u32 bo_count,
-		    const struct poulsback_2d_surface *surfaces, sgx535_u32 surface_count,
-		    const struct poulsback_2d_op *ops, sgx535_u32 op_count, sgx535_u32 *words,
-		    sgx535_u32 capacity, struct poulsback_twod_plan *plan)
+poulsback_twod_plan(const struct poulsback_bo_span *bos, poulsback_u32 bo_count,
+		    const struct poulsback_2d_surface *surfaces, poulsback_u32 surface_count,
+		    const struct poulsback_2d_op *ops, poulsback_u32 op_count, poulsback_u32 *words,
+		    poulsback_u32 capacity, struct poulsback_twod_plan *plan)
 {
 	/* Its storage_id matches no BO surface (1-16). */
 	static const struct sgx535_2d_raster_surface scratch = {
@@ -245,9 +247,9 @@ poulsback_twod_plan(const struct poulsback_bo_span *bos, sgx535_u32 bo_count,
 	static const struct sgx535_2d_raster_rect pixel = {0, 0, 1, 1};
 	struct sgx535_2d_raster_surface views[POULSBACK_2D_MAX_SURFACES];
 	struct poulsback_twod_plan p = {0};
-	sgx535_u64 base = POULSBACK_VM_TWOD_REQ_BASE;
+	poulsback_u64 base = POULSBACK_VM_TWOD_REQ_BASE;
 	enum poulsback_twod_status ret;
-	sgx535_u32 i, total;
+	poulsback_u32 i, total;
 	size_t n;
 	int large;
 	for (i = 0; i < bo_count; i++)
@@ -277,7 +279,7 @@ poulsback_twod_plan(const struct poulsback_bo_span *bos, sgx535_u32 bo_count,
 						   words + p.count, capacity - p.count, &n));
 		if (ret || !n)
 			return POULSBACK_TWOD_INVALID;
-		p.count += (sgx535_u32)n;
+		p.count += (poulsback_u32)n;
 		p.expected += POULSBACK_TWOD_COUNT_PER_OP;
 	}
 	*plan = p;

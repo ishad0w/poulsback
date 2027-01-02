@@ -15,7 +15,7 @@
 #include "poulsback_frame.h"
 #include "poulsback_bo_uapi.h"
 #include "test_code_write_model.h"
-#include "sgx535_vertex.h"
+#include "sgx_vertex.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -170,24 +170,24 @@ static inline struct poulsback_frame_shape shape(enum poulsback_frame_shade shad
 }
 
 /* o0..o3 = pa0..pa3 (and with COLOR o4..o7 = pa4..pa7 × sa3): moves and MADs. */
-static struct sgx535_vertex_code code[2];
+static struct sgx_vertex_code code[2];
 static inline struct poulsback_frame_gpu_program program(bool color, uint64_t id)
 {
-    struct sgx535_vertex_instruction in[8];
+    struct sgx_vertex_instruction in[8];
     unsigned n = 0;
     for (unsigned c = 0; c < 4; c++)
-        in[n++] = (struct sgx535_vertex_instruction){
-            .opcode = SGX535_VERTEX_MOV,
-            .output = (int8_t)c,
-            .source = {{SGX535_VERTEX_ATTRIBUTE, 0, 0, (uint16_t)c}}};
+        in[n++] =
+            (struct sgx_vertex_instruction){.opcode = SGX_VERTEX_MOV,
+                                            .output = (int8_t)c,
+                                            .source = {{SGX_VERTEX_ATTRIBUTE, 0, 0, (uint16_t)c}}};
     for (unsigned c = 0; color && c < 4; c++)
-        in[n++] = (struct sgx535_vertex_instruction){
-            .opcode = SGX535_VERTEX_MAD,
+        in[n++] = (struct sgx_vertex_instruction){
+            .opcode = SGX_VERTEX_MAD,
             .output = (int8_t)(4 + c),
-            .source = {{SGX535_VERTEX_ATTRIBUTE, 0, 0, (uint16_t)(4 + c)},
-                       {SGX535_VERTEX_CONSTANT, 0, 0, 3},
-                       {SGX535_VERTEX_CONSTANT, 0, 0, 1}}};
-    CHECK(sgx535_vertex_encode(in, n, color ? 8 : 4, &code[color]) == SGX535_VERTEX_OK);
+            .source = {{SGX_VERTEX_ATTRIBUTE, 0, 0, (uint16_t)(4 + c)},
+                       {SGX_VERTEX_CONSTANT, 0, 0, 3},
+                       {SGX_VERTEX_CONSTANT, 0, 0, 1}}};
+    CHECK(sgx535_vertex_encode(in, n, color ? 8 : 4, &code[color]) == SGX_VERTEX_OK);
     return (struct poulsback_frame_gpu_program){.id = id,
                                                 .words = code[color].words,
                                                 .instruction_count = code[color].instruction_count,

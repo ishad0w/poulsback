@@ -7,7 +7,7 @@
 #ifndef POULSBACK_RENDER_ROUTE_H
 #define POULSBACK_RENDER_ROUTE_H
 
-#include "sgx535_render.h"
+#include "sgx_render.h"
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -28,7 +28,7 @@ enum poulsback_route_class {
     POULSBACK_ROUTE_OVER_TILE,
     POULSBACK_ROUTE_BLEND, /* Over of an A8 source, Atop of an ARGB one */
     /* The classes above for a job whose every None read stays inside its operand
-     * (sgx535_render_key_inside): the same fb cost at the twin program's GPU cost. */
+     * (sgx_render_key_inside): the same fb cost at the twin program's GPU cost. */
     POULSBACK_ROUTE_OVER_ARGB_INSIDE,
     POULSBACK_ROUTE_OVER_SOLID_A8_INSIDE,
     POULSBACK_ROUTE_BLEND_INSIDE,
@@ -40,7 +40,7 @@ enum poulsback_route_class {
  * is not used. opaque_solid: a solid source of alpha one, which pixman fills without reading the
  * target. */
 enum poulsback_route_class poulsback_route_class_of(enum poulsback_route_op, bool opaque_solid,
-                                                    const struct sgx535_render_key *);
+                                                    const struct sgx_render_key *);
 
 /* The _INSIDE class of CLS where it has one, else CLS. */
 enum poulsback_route_class poulsback_route_inside(enum poulsback_route_class);

@@ -53,7 +53,7 @@ struct poulsback_resource {
     uint64_t storage_bytes;
     enum pipe_format format;
     /* a texture in EMGD's layouts (poulsback_texture.h): IMAGE holds its bytes */
-    struct sgx535_texture_layout *texture;
+    struct sgx_texture_layout *texture;
     struct poulsback_depth_capture_description depth_capture;
     struct poulsback_slab_entry *storage; /* a buffer's; cpu is its address */
     uint8_t *cpu;
@@ -97,7 +97,7 @@ struct poulsback_resource {
     bool shadow_disqualified;
     uint32_t shadow_dirty_mask;
     uint64_t shadow_gen;
-    struct sgx535_texture_layout shadow_texture;
+    struct sgx_texture_layout shadow_texture;
     struct poulsback_ws_image *shadow_image;
     /* Shadows that rebuilds gave up, the oldest first, each with its allocation. A job may still
      * sample one. */
@@ -131,7 +131,7 @@ struct poulsback_resource {
     bool damaged;
     /* level 0's texels written since the shadow's last build, while its dirty bit is set */
     uint8_t shadow_dirty_count;
-    struct sgx535_texture_box shadow_dirty[SHADOW_BOXES];
+    struct sgx_texture_box shadow_dirty[SHADOW_BOXES];
 };
 static atomic_uint_fast64_t next_resource_serial = 1;
 uint32_t poulsback_resource_layouts;
@@ -512,7 +512,7 @@ static int drop_shadow_storage(struct poulsback_resource *r)
 /* The domain's lock is held. */
 static void dirty_whole(struct poulsback_resource *r)
 {
-    r->shadow_dirty[0] = (struct sgx535_texture_box){0, 0, 0, r->base.width0, r->base.height0, 1};
+    r->shadow_dirty[0] = (struct sgx_texture_box){0, 0, 0, r->base.width0, r->base.height0, 1};
     r->shadow_dirty_count = 1;
 }
 static void mark_shadow_dirty_locked(struct poulsback_resource *r, unsigned first_level,
@@ -526,19 +526,19 @@ static void mark_shadow_dirty_locked(struct poulsback_resource *r, unsigned firs
     for (unsigned lv = first_level; lv <= last_level && lv < 31u; lv++)
         r->shadow_dirty_mask |= (1u << lv);
 }
-static uint64_t box_texels(const struct sgx535_texture_box *b)
+static uint64_t box_texels(const struct sgx_texture_box *b)
 {
     return (uint64_t)b->width * b->height;
 }
-static struct sgx535_texture_box boxes_joined(const struct sgx535_texture_box *a,
-                                              const struct sgx535_texture_box *b)
+static struct sgx_texture_box boxes_joined(const struct sgx_texture_box *a,
+                                           const struct sgx_texture_box *b)
 {
     const uint32_t x = MIN2(a->x, b->x), y = MIN2(a->y, b->y);
-    return (struct sgx535_texture_box){.x = x,
-                                       .y = y,
-                                       .width = MAX2(a->x + a->width, b->x + b->width) - x,
-                                       .height = MAX2(a->y + a->height, b->y + b->height) - y,
-                                       .depth = 1};
+    return (struct sgx_texture_box){.x = x,
+                                    .y = y,
+                                    .width = MAX2(a->x + a->width, b->x + b->width) - x,
+                                    .height = MAX2(a->y + a->height, b->y + b->height) - y,
+                                    .depth = 1};
 }
 /* As above for one box. Level 0 keeps up to SHADOW_BOXES of them: two are joined where the box
  * around both has no more texels than the two together, so writes side by side stay one, and past
@@ -552,8 +552,8 @@ static void mark_shadow_box_locked(struct poulsback_resource *r, unsigned level,
         mark_shadow_dirty_locked(r, level, level);
         return;
     }
-    struct sgx535_texture_box b = {(uint32_t)box->x,     (uint32_t)box->y,      0,
-                                   (uint32_t)box->width, (uint32_t)box->height, 1};
+    struct sgx_texture_box b = {(uint32_t)box->x,     (uint32_t)box->y,      0,
+                                (uint32_t)box->width, (uint32_t)box->height, 1};
     r->shadow_changed = true;
     if (!(r->shadow_dirty_mask & 1u))
         r->shadow_dirty_count = 0;
@@ -561,7 +561,7 @@ static void mark_shadow_box_locked(struct poulsback_resource *r, unsigned level,
         int64_t least = INT64_MAX;
         unsigned at = 0;
         for (unsigned i = 0; i < r->shadow_dirty_count; i++) {
-            const struct sgx535_texture_box *o = &r->shadow_dirty[i], both = boxes_joined(o, &b);
+            const struct sgx_texture_box *o = &r->shadow_dirty[i], both = boxes_joined(o, &b);
             const int64_t added =
                 (int64_t)box_texels(&both) - (int64_t)(box_texels(o) + box_texels(&b));
             if (added < least)
@@ -837,7 +837,7 @@ static bool plane_import(const struct pipe_resource *t, const struct winsys_hand
 }
 static int plane_layout(enum sgx_use_core core, const struct pipe_resource *t,
                         const struct winsys_handle *h, unsigned usage,
-                        struct sgx535_texture_layout *out, uint64_t *bytes)
+                        struct sgx_texture_layout *out, uint64_t *bytes)
 {
     const uint32_t element = util_format_get_blocksize(t->format);
     const bool lowered = util_format_is_yuv(h->format) && h->plane < 3u;
@@ -852,7 +852,7 @@ static int plane_layout(enum sgx_use_core core, const struct pipe_resource *t,
         h->array_stride || h->image_stride || (h->offset & 3u) || !h->stride)
         return -EINVAL;
     if (sgx_frame_core_of(core)->texture_rows(out, poulsback_texture_texel(t->format), t->width0,
-                                              t->height0, h->stride) != SGX535_TEXTURE_OK)
+                                              t->height0, h->stride) != SGX_TEXTURE_OK)
         return -EINVAL;
     /* the last row needs its texels only */
     *bytes = (uint64_t)h->offset + (uint64_t)h->stride * (t->height0 - 1u) +
@@ -864,7 +864,7 @@ static struct pipe_resource *import_plane(struct pipe_screen *screen,
                                           const struct pipe_resource *t,
                                           const struct winsys_handle *h, unsigned usage)
 {
-    struct sgx535_texture_layout layout;
+    struct sgx_texture_layout layout;
     struct poulsback_ws_storage_info storage;
     struct poulsback_resource *r;
     uint64_t bytes;
@@ -914,8 +914,7 @@ static struct pipe_resource *import_plane(struct pipe_screen *screen,
 /* T's texture layout and storage bytes, within a shared image's bound or, with PRIVATE, the winsys
  * budget. */
 static bool texture_storage_plan(enum sgx_use_core core, const struct pipe_resource *t,
-                                 bool private, struct sgx535_texture_layout *texture,
-                                 uint32_t *bytes)
+                                 bool private, struct sgx_texture_layout *texture, uint32_t *bytes)
 {
     if (!poulsback_texture_layout(core, t, texture))
         return false;
@@ -933,7 +932,7 @@ static struct pipe_resource *construct(struct pipe_screen *screen, const struct 
 {
     struct poulsback_resource_domain *d = domain(screen);
     struct poulsback_ws_layout image_layout;
-    struct sgx535_texture_layout texture;
+    struct sgx_texture_layout texture;
     struct poulsback_resource *r;
     bool laid_out = false;
     uint32_t storage_bytes = 0;
@@ -1184,7 +1183,7 @@ static struct pipe_resource *create_resource(struct pipe_screen *screen,
 static bool can_create_resource(struct pipe_screen *screen, const struct pipe_resource *t)
 {
     const enum sgx_use_core core = poulsback_resource_core(screen);
-    struct sgx535_texture_layout texture;
+    struct sgx_texture_layout texture;
     uint32_t bytes;
     if (t->target == PIPE_BUFFER)
         return t->width0 <= POULSBACK_BUFFER_MAX_BYTES;
@@ -1656,7 +1655,7 @@ static void *map_texture_internal(struct pipe_context *ctx, struct pipe_resource
             layer_stride = (uintptr_t)stride * (unsigned)box->height;
             result = t->staging = malloc((size_t)layer_stride);
             if (result && reads)
-                depth16_read((uint8_t *)address + sgx535_texture_offset(r->texture, 0, 0, level),
+                depth16_read((uint8_t *)address + sgx_texture_offset(r->texture, 0, 0, level),
                              r->texture->level_pitch[level], box, t->staging);
         } else if (size >= r->texture->size &&
                    (result = poulsback_texture_rows(r->texture, address, level, box, &stride))) {
@@ -1742,7 +1741,7 @@ static int unmap_texture_internal(struct pipe_context *ctx, struct pipe_transfer
                 depth16_write(t->storage, t->planes_stride, &t->base.box, t->staging);
             else if (t->owner->base.format == PIPE_FORMAT_Z16_UNORM)
                 depth16_write((uint8_t *)t->storage +
-                                  sgx535_texture_offset(t->owner->texture, 0, 0, t->base.level),
+                                  sgx_texture_offset(t->owner->texture, 0, 0, t->base.level),
                               t->owner->texture->level_pitch[t->base.level], &t->base.box,
                               t->staging);
             else {
@@ -2230,7 +2229,7 @@ int poulsback_resource_view_get(struct pipe_resource *base, unsigned level, unsi
     pthread_mutex_unlock(&d->lock);
     return ret;
 }
-int poulsback_resource_texture(struct pipe_resource *base, struct sgx535_texture_layout *out)
+int poulsback_resource_texture(struct pipe_resource *base, struct sgx_texture_layout *out)
 {
     struct poulsback_resource_domain *d;
     struct poulsback_resource *r;
@@ -2856,14 +2855,14 @@ static int twiddle(struct poulsback_resource_domain *d, struct poulsback_resourc
 {
     const struct pipe_box all = {
         .width = (int)r->base.width0, .height = (int16_t)r->base.height0, .depth = 1};
-    struct sgx535_texture_layout *layout = malloc(sizeof(*layout));
+    struct sgx_texture_layout *layout = malloc(sizeof(*layout));
     struct poulsback_ws_image *fresh = NULL;
     struct poulsback_ws_storage_info storage = {0};
     uint32_t bytes = 0;
     int ret = layout ? 0 : -ENOMEM;
-    if (!ret && (sgx535_texture_layout_init(layout, SGX535_TEXTURE_2D,
+    if (!ret && (sgx535_texture_layout_init(layout, SGX_TEXTURE_2D,
                                             poulsback_texture_texel(r->base.format), r->base.width0,
-                                            r->base.height0, 1, 0, false) != SGX535_TEXTURE_OK ||
+                                            r->base.height0, 1, 0, false) != SGX_TEXTURE_OK ||
                  !poulsback_texture_storage_bytes(layout, &bytes)))
         ret = -EINVAL;
     if (!ret) {
@@ -3224,7 +3223,7 @@ static int apron_stage(const struct poulsback_resource *r, const void *src_map, 
  * also where the parts have as many texels. An apron has one part, the rows around all boxes. Its
  * rows 0 and h + 1 repeat rows h - 1 and 0, so a box on an edge row is not enough. */
 static unsigned shadow_parts(const struct poulsback_resource *r, bool apron,
-                             struct sgx535_texture_box out[SHADOW_BOXES])
+                             struct sgx_texture_box out[SHADOW_BOXES])
 {
     const uint32_t w = r->base.width0, h = r->base.height0;
     unsigned count = r->shadow_dirty_count;
@@ -3233,12 +3232,12 @@ static unsigned shadow_parts(const struct poulsback_resource *r, bool apron,
         r->shadow_texture.levels != 1u)
         return 0;
     if (apron) {
-        struct sgx535_texture_box b = r->shadow_dirty[0];
+        struct sgx_texture_box b = r->shadow_dirty[0];
         for (unsigned i = 1; i < count; i++)
             b = boxes_joined(&b, &r->shadow_dirty[i]);
         if (!b.y || b.y + b.height >= h)
             return 0;
-        out[0] = (struct sgx535_texture_box){0, b.y + 1u, 0, w + 2u, b.height, 1};
+        out[0] = (struct sgx_texture_box){0, b.y + 1u, 0, w + 2u, b.height, 1};
         count = 1;
     } else {
         if (r->shadow_texture.width != w || r->shadow_texture.height != h)
@@ -3301,8 +3300,8 @@ static bool shadow_other_kind(const struct poulsback_resource *r, bool apron, bo
 }
 
 static int shadow_acquire(struct pipe_resource *base, bool apron, bool copy, bool container,
-                          uint64_t frame, struct sgx535_texture_layout *out_layout,
-                          uint64_t *out_gen, struct poulsback_ws_image **out)
+                          uint64_t frame, struct sgx_texture_layout *out_layout, uint64_t *out_gen,
+                          struct poulsback_ws_image **out)
 {
     struct poulsback_resource_domain *d;
     struct poulsback_resource *r;
@@ -3338,27 +3337,26 @@ static int shadow_acquire(struct pipe_resource *base, bool apron, bool copy, boo
         h && r->info.width == w && r->info.height == h && r->info.stride >= w * 4u &&
         (uint64_t)(h - 1u) * r->info.stride + (uint64_t)w * 4u <= r->storage_bytes;
     const bool pot_sides = !(w & (w - 1u)) && !(h & (h - 1u));
-    const bool linear_2d = image_2d && (pot_sides || any_size) && w <= SGX535_TEXTURE_MAX_SIZE &&
-                           h <= SGX535_TEXTURE_MAX_SIZE;
-    const bool apron_eligible = image_2d && !pot_sides && w + 2u <= SGX535_TEXTURE_MAX_SIZE &&
-                                h + 2u <= SGX535_TEXTURE_MAX_SIZE;
+    const bool linear_2d = image_2d && (pot_sides || any_size) && w <= SGX_TEXTURE_MAX_SIZE &&
+                           h <= SGX_TEXTURE_MAX_SIZE;
+    const bool apron_eligible =
+        image_2d && !pot_sides && w + 2u <= SGX_TEXTURE_MAX_SIZE && h + 2u <= SGX_TEXTURE_MAX_SIZE;
     /* No texture words take an import at another pitch than the stride layout's (width padded to 32
      * texels). Its producer may write it at any time, so its copy ignores the binds and the
      * disqualification that rule out other shadows. */
     const bool copy_eligible = copy && image_2d && r->external && !r->plane &&
-                               w <= SGX535_TEXTURE_MAX_SIZE && h <= SGX535_TEXTURE_MAX_SIZE &&
+                               w <= SGX_TEXTURE_MAX_SIZE && h <= SGX_TEXTURE_MAX_SIZE &&
                                r->info.stride != ((w * 4u + 127u) & ~127u);
     const bool refused = copy ? !copy_eligible : r->shadow_disqualified;
     const bool texture_eligible =
-        !apron && r->texture && r->texture->target == SGX535_TEXTURE_2D &&
-        r->texture->levels >= 1u && r->texture->depth == 1u &&
-        r->texture->type == SGX535_TEXTYPE_STRIDE && r->texture->levels <= 30u &&
-        (r->texture->format == SGX535_TEXEL_R8G8B8A8_UNORM ||
-         poulsback_texture_filters(r->texture)) &&
+        !apron && r->texture && r->texture->target == SGX_TEXTURE_2D && r->texture->levels >= 1u &&
+        r->texture->depth == 1u && r->texture->type == SGX_TEXTYPE_STRIDE &&
+        r->texture->levels <= 30u &&
+        (r->texture->format == SGX_TEXEL_R8G8B8A8_UNORM || poulsback_texture_filters(r->texture)) &&
         ((any_size || ((r->texture->width & (r->texture->width - 1u)) == 0u &&
                        (r->texture->height & (r->texture->height - 1u)) == 0u))
-             ? (r->texture->levels == 1u && r->texture->width <= SGX535_TEXTURE_MAX_SIZE &&
-                r->texture->height <= SGX535_TEXTURE_MAX_SIZE)
+             ? (r->texture->levels == 1u && r->texture->width <= SGX_TEXTURE_MAX_SIZE &&
+                r->texture->height <= SGX_TEXTURE_MAX_SIZE)
              : (r->texture->levels > 1u));
     /* A container and a resampled shadow share the storage. A filtered read resamples it for good,
      * and nearest reads then take that one, so that the two kinds never rebuild it in turn. */
@@ -3459,7 +3457,7 @@ static int shadow_acquire(struct pipe_resource *base, bool apron, bool copy, boo
                 goto fail;
             /* The jobs that sample it keep it. The rebuild takes fresh storage: a copy when only
              * boxes of level 0 changed. A write-combined one is given up in any case. */
-            struct sgx535_texture_box parts[SHADOW_BOXES];
+            struct sgx_texture_box parts[SHADOW_BOXES];
             if ((poulsback_ws_image_write_combined(r->shadow_image) ||
                  (busy && (!shadow_parts(r, apron, parts) || shadow_copy_forward(d, r, apron)))) &&
                 (ret = drop_shadow_storage(r)))
@@ -3468,29 +3466,29 @@ static int shadow_acquire(struct pipe_resource *base, bool apron, bool copy, boo
         const uint32_t src_w = r->texture ? r->texture->width : r->base.width0;
         const uint32_t src_h = r->texture ? r->texture->height : r->base.height0;
         const uint32_t src_levels = r->texture ? r->texture->levels : 1u;
-        const enum sgx535_texel_format src_fmt = r->texture ? r->texture->format
-                                                 : r->format == PIPE_FORMAT_B8G8R8X8_UNORM
-                                                     ? SGX535_TEXEL_B8G8R8X8_UNORM
-                                                     : SGX535_TEXEL_B8G8R8A8_UNORM;
+        const enum sgx_texel_format src_fmt = r->texture ? r->texture->format
+                                              : r->format == PIPE_FORMAT_B8G8R8X8_UNORM
+                                                  ? SGX_TEXEL_B8G8R8X8_UNORM
+                                                  : SGX_TEXEL_B8G8R8A8_UNORM;
         const uint32_t shadow_w = any_size ? src_w : next_pot(src_w);
         const uint32_t shadow_h = any_size ? src_h : next_pot(src_h);
         if (!r->has_shadow) {
             const struct sgx_frame_core *const core = sgx_frame_core_of(d->core);
             /* DOUTT names no pitch: the unit derives it from the width, align(width * 4, 128)
              * bytes. An apron and a copy must have it. */
-            if ((copy ? core->texture_layout(&r->shadow_texture, SGX535_TEXTURE_2D, src_fmt, src_w,
-                                             src_h, 1u, 0u, true) != SGX535_TEXTURE_OK ||
-                            r->shadow_texture.type != SGX535_TEXTYPE_STRIDE ||
+            if ((copy ? core->texture_layout(&r->shadow_texture, SGX_TEXTURE_2D, src_fmt, src_w,
+                                             src_h, 1u, 0u, true) != SGX_TEXTURE_OK ||
+                            r->shadow_texture.type != SGX_TEXTYPE_STRIDE ||
                             r->shadow_texture.level_pitch[0] != (src_w * 4u + 127u) / 128u * 128u
-                 : apron ? core->texture_layout(&r->shadow_texture, SGX535_TEXTURE_2D, src_fmt,
-                                                src_w + 2u, src_h + 2u, 1u, 0u,
-                                                true) != SGX535_TEXTURE_OK ||
-                               r->shadow_texture.type != SGX535_TEXTYPE_STRIDE ||
-                               r->shadow_texture.level_pitch[0] !=
-                                   ((src_w + 2u) * 4u + 127u) / 128u * 128u
-                         : core->texture_layout(&r->shadow_texture, SGX535_TEXTURE_2D, src_fmt,
-                                                shadow_w, shadow_h, 1u, src_levels - 1u,
-                                                false) != SGX535_TEXTURE_OK) ||
+                 : apron
+                     ? core->texture_layout(&r->shadow_texture, SGX_TEXTURE_2D, src_fmt, src_w + 2u,
+                                            src_h + 2u, 1u, 0u, true) != SGX_TEXTURE_OK ||
+                           r->shadow_texture.type != SGX_TEXTYPE_STRIDE ||
+                           r->shadow_texture.level_pitch[0] !=
+                               ((src_w + 2u) * 4u + 127u) / 128u * 128u
+                     : core->texture_layout(&r->shadow_texture, SGX_TEXTURE_2D, src_fmt, shadow_w,
+                                            shadow_h, 1u, src_levels - 1u,
+                                            false) != SGX_TEXTURE_OK) ||
                 !r->shadow_texture.size || r->shadow_texture.levels > 30u ||
                 r->shadow_texture.levels < src_levels) {
                 r->shadow_disqualified = true;
@@ -3524,7 +3522,7 @@ static int shadow_acquire(struct pipe_resource *base, bool apron, bool copy, boo
             pthread_mutex_unlock(&d->lock);
             return -EOPNOTSUPP;
         }
-        struct sgx535_texture_box part[SHADOW_BOXES];
+        struct sgx_texture_box part[SHADOW_BOXES];
         const unsigned parts = dirty ? shadow_parts(r, apron, part) : 0;
         if (dirty) {
             void *src_map = NULL, *shadow_map = NULL;
@@ -3632,14 +3630,14 @@ static int shadow_acquire(struct pipe_resource *base, bool apron, bool copy, boo
                     if (!from)
                         continue;
                     for (unsigned i = 0; !ret && i < (!lv && parts ? parts : 1u); i++) {
-                        const struct sgx535_texture_box whole = {
+                        const struct sgx_texture_box whole = {
                             0,
                             0,
                             0,
                             u_minify(r->shadow_texture.width, lv),
                             u_minify(r->shadow_texture.height, lv),
                             1};
-                        const struct sgx535_texture_box *b = !lv && parts ? &part[i] : &whole;
+                        const struct sgx_texture_box *b = !lv && parts ? &part[i] : &whole;
                         const struct pipe_box to = {.x = (int)b->x,
                                                     .y = (int)b->y,
                                                     .width = (int)b->width,
@@ -3716,28 +3714,28 @@ fail:
 }
 
 int poulsback_resource_pot_acquire(struct pipe_resource *base,
-                                   struct sgx535_texture_layout *out_layout, uint64_t *out_gen,
+                                   struct sgx_texture_layout *out_layout, uint64_t *out_gen,
                                    struct poulsback_ws_image **out)
 {
     return shadow_acquire(base, false, false, false, 0, out_layout, out_gen, out);
 }
 
 int poulsback_resource_container_acquire(struct pipe_resource *base,
-                                         struct sgx535_texture_layout *out_layout,
-                                         uint64_t *out_gen, struct poulsback_ws_image **out)
+                                         struct sgx_texture_layout *out_layout, uint64_t *out_gen,
+                                         struct poulsback_ws_image **out)
 {
     return shadow_acquire(base, false, false, true, 0, out_layout, out_gen, out);
 }
 
 int poulsback_resource_apron_acquire(struct pipe_resource *base,
-                                     struct sgx535_texture_layout *out_layout, uint64_t *out_gen,
+                                     struct sgx_texture_layout *out_layout, uint64_t *out_gen,
                                      struct poulsback_ws_image **out)
 {
     return shadow_acquire(base, true, false, false, 0, out_layout, out_gen, out);
 }
 
 int poulsback_resource_copy_acquire(struct pipe_resource *base, uint64_t frame,
-                                    struct sgx535_texture_layout *out_layout, uint64_t *out_gen,
+                                    struct sgx_texture_layout *out_layout, uint64_t *out_gen,
                                     struct poulsback_ws_image **out)
 {
     return shadow_acquire(base, false, true, false, frame, out_layout, out_gen, out);

@@ -79,7 +79,7 @@ static void send(enum mesa_prim mode, unsigned face)
 {
     const struct pipe_viewport_state before = c->viewport;
     const struct pipe_draw_info info = {.mode = mode};
-    struct poulsback_fragment_texture none[SGX535_FS_MAX_SAMPLERS];
+    struct poulsback_fragment_texture none[SGX_FS_MAX_SAMPLERS];
     const char *refusal = NULL;
     uint8_t wants = 0;
     bool dirty;

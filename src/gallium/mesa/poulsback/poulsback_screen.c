@@ -22,8 +22,8 @@
 #include "util/u_screen.h"
 #include "util/xmlconfig.h"
 #include "util/format/u_format.h"
-#include "sgx535_fs.h"
-#include "sgx535_vertex.h"
+#include "sgx_fs.h"
+#include "sgx_vertex.h"
 #include "poulsback_refuse.h"
 #include <errno.h>
 #include <stdio.h>
@@ -37,7 +37,7 @@
  * program's fixed code and for the instructions that take more than four. The extensions' minimums
  * are 128 vertex and 72 fragment instructions. */
 #define ARB_VERTEX_INSTRUCTIONS 192u
-#define ARB_FRAGMENT_INSTRUCTIONS (SGX535_FS_MAX_INSTRUCTIONS / 4u - 128u)
+#define ARB_FRAGMENT_INSTRUCTIONS (SGX_FS_MAX_INSTRUCTIONS / 4u - 128u)
 _Static_assert(ARB_VERTEX_INSTRUCTIONS >= 128u && ARB_FRAGMENT_INSTRUCTIONS >= 72u,
                "the ARB limits keep their minimums");
 #include <stdlib.h>
@@ -238,7 +238,7 @@ static void init_caps(struct pipe_screen *screen)
     c->device_type = PIPE_DEVICE_TYPE_INTEGRATED_GPU;
     /* a job's fence is exported as a kernel sync-file (EGL_ANDROID_native_fence_sync) */
     c->native_fence_fd = true;
-    c->max_vertex_buffers = SGX535_VERTEX_INPUTS;
+    c->max_vertex_buffers = SGX_VERTEX_INPUTS;
     /* copied into the draw stream before the draw returns */
     c->user_vertex_buffers = true;
     c->ignores_index_bounds = true; /* it scans the indices itself: index_range */
@@ -317,7 +317,7 @@ static void init_caps(struct pipe_screen *screen)
     c->max_texture_cube_levels = 10;
     c->generate_mipmap = true;
     c->max_texture_array_layers = 0;
-    /* DOUTT0 carries the LOD bias as 31 + eighths of a level in six bits (sgx535_texture_words.c):
+    /* DOUTT0 carries the LOD bias as 31 + eighths of a level in six bits (sgx_texture_state.c):
      * -3.875 to +4. GL has one magnitude for both signs, so the smaller; GL 2.1 needs 2.0. */
     c->max_texture_lod_bias = 31.0f / 8.0f;
     c->rasterizer_subpixel_bits = 4;
@@ -342,7 +342,7 @@ static void init_caps(struct pipe_screen *screen)
      * backend allocates its registers by liveness. The constant buffer is the whole one a context
      * binds. */
     vs->max_instructions = vs->max_alu_instructions = ARB_VERTEX_INSTRUCTIONS;
-    vs->max_temps = SGX535_VERTEX_TEMPS;
+    vs->max_temps = SGX_VERTEX_TEMPS;
     vs->supported_irs = 1 << PIPE_SHADER_IR_NIR;
     vs->max_const_buffer0_size = POULSBACK_VERTEX_UNIFORM_BYTES;
     /* temporaries: memory words or if-else trees; uniforms: the draw's copy of the buffer */
@@ -357,7 +357,7 @@ static void init_caps(struct pipe_screen *screen)
     vs->max_hw_atomic_counters = vs->max_hw_atomic_counter_buffers = 0;
     vs->max_texture_samplers = vs->max_sampler_views = POULSBACK_VERTEX_TEXTURE_UNITS;
     vs->max_const_buffers = 1;
-    _Static_assert(2u * POULSBACK_FRAGMENT_UNIFORM_BYTES == 4u * SGX535_FS_UNIFORM_DWORDS,
+    _Static_assert(2u * POULSBACK_FRAGMENT_UNIFORM_BYTES == 4u * SGX_FS_UNIFORM_DWORDS,
                    "the fragment adapter reads what the screen reports and state behind it");
     /* ARB_fragment_program needs at least 24 texture instructions, 4 indirections and 10
      * attributes. A texture read costs only instructions and constants, so the program's size
@@ -368,7 +368,7 @@ static void init_caps(struct pipe_screen *screen)
                                     .max_tex_instructions = ARB_FRAGMENT_INSTRUCTIONS,
                                     .max_tex_indirections = 8,
                                     .max_control_flow_depth = 0,
-                                    .max_inputs = SGX535_FS_MAX_VARYINGS,
+                                    .max_inputs = SGX_FS_MAX_VARYINGS,
                                     .max_outputs = 1,
                                     .max_const_buffer0_size = POULSBACK_FRAGMENT_UNIFORM_BYTES,
                                     .max_const_buffers = 1,

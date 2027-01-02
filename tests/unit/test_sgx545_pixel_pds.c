@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-/* The SGX545's iterate words, pixel PDS programs and pixel state (src/raster/sgx545_pixel_pds.c)
+/* The SGX545's iterate words, pixel PDS programs and pixel state (src/raster/sgx545/sgx545_pixel_pds.c)
  * against worked examples, and the refusals. CPU only. */
-#include "sgx535_fs.h"
+#include "sgx_fs.h"
 #include "sgx545_pixel_pds.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,21 +26,21 @@ static unsigned long checks;
 static void iterate_words(void)
 {
     static const struct {
-        struct sgx535_fs_iteration iteration;
+        struct sgx_fs_iteration iteration;
         uint32_t word;
     } cases[] = {
-        {{.source = SGX535_FS_FROM_TC, .components = 2}, 0x27400800u},
-        {{.source = SGX535_FS_FROM_TC, .components = 3}, 0x27800800u},
-        {{.source = SGX535_FS_FROM_TC, .components = 4}, 0x27c00800u},
-        {{.source = SGX535_FS_FROM_TC, .components = 4, .interp = SGX535_FS_FLAT}, 0x25c00800u},
-        {{.source = SGX535_FS_FROM_TC + 9, .components = 1}, 0x27005000u},
-        {{.source = SGX535_FS_FROM_PACKED_V0, .components = 4}, 0x27c10000u},
-        {{.source = SGX535_FS_FROM_PACKED_V1, .components = 4}, 0x27c10800u},
-        {{.source = SGX535_FS_FROM_POSITION, .components = 4}, 0x27c00000u},
-        {{.source = SGX535_FS_FROM_ZABS, .components = 3}, 0x27811000u},
+        {{.source = SGX_FS_FROM_TC, .components = 2}, 0x27400800u},
+        {{.source = SGX_FS_FROM_TC, .components = 3}, 0x27800800u},
+        {{.source = SGX_FS_FROM_TC, .components = 4}, 0x27c00800u},
+        {{.source = SGX_FS_FROM_TC, .components = 4, .interp = SGX_FS_FLAT}, 0x25c00800u},
+        {{.source = SGX_FS_FROM_TC + 9, .components = 1}, 0x27005000u},
+        {{.source = SGX_FS_FROM_PACKED_V0, .components = 4}, 0x27c10000u},
+        {{.source = SGX_FS_FROM_PACKED_V1, .components = 4}, 0x27c10800u},
+        {{.source = SGX_FS_FROM_POSITION, .components = 4}, 0x27c00000u},
+        {{.source = SGX_FS_FROM_ZABS, .components = 3}, 0x27811000u},
         /* a texture read: the program takes nothing, and the other list's end is not set here */
-        {{.source = SGX535_FS_FROM_TC, .texture = 1}, 0x06012201u},
-        {{.source = SGX535_FS_FROM_TC + 3, .texture = 1, .sampler = 2}, 0x06012204u},
+        {{.source = SGX_FS_FROM_TC, .texture = 1}, 0x06012201u},
+        {{.source = SGX_FS_FROM_TC + 3, .texture = 1, .sampler = 2}, 0x06012204u},
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         const uint32_t mark = cases[i].iteration.texture ? 0u : LAST;
@@ -53,12 +53,12 @@ static void iterate_words(void)
 static void program(uint32_t temps, uint32_t per_instance, uint32_t iterations,
                     const uint32_t *words, uint32_t data_words, uint32_t word_count)
 {
-    struct sgx535_pixel_pds_request r = {.link = LINK,
-                                         .temps = temps,
-                                         .phase2 = 2,
-                                         .iteration_count = iterations,
-                                         .per_instance = per_instance};
-    struct sgx535_pixel_pds p;
+    struct sgx_pixel_pds_request r = {.link = LINK,
+                                      .temps = temps,
+                                      .phase2 = 2,
+                                      .iteration_count = iterations,
+                                      .per_instance = per_instance};
+    struct sgx_pixel_pds p;
     for (uint32_t i = 0; i < iterations; i++)
         r.iteration[i] = 0x07000000u | (i + 1u) << 11;
     CHECK(sgx545_pixel_pds_build(&r, &p));
@@ -82,8 +82,8 @@ static void programs(void)
                                0x070838a2, 0x07084de2, 0xaf000000},
             12, 18);
     /* the most, inside the 48 constants of each bank */
-    struct sgx535_pixel_pds_request r = {.iteration_count = SGX535_PIXEL_PDS_MAX_ITERATIONS};
-    struct sgx535_pixel_pds p;
+    struct sgx_pixel_pds_request r = {.iteration_count = SGX_PIXEL_PDS_MAX_ITERATIONS};
+    struct sgx_pixel_pds p;
     CHECK(sgx545_pixel_pds_build(&r, &p) && p.data_words == 28 && p.word_count == 42);
     r.iteration_count++;
     CHECK(!sgx545_pixel_pds_build(&r, &p));
@@ -100,12 +100,12 @@ static void programs(void)
 static void reads(void)
 {
     enum { TEXTURE = 0x06012201, VALUE = 0x07401000, WORD = 0x00000803, ONE = 0x00800000 };
-    struct sgx535_pixel_pds_request r = {.link = LINK,
-                                         .iteration_count = 1,
-                                         .iteration = {TEXTURE},
-                                         .texture_mask = 1,
-                                         .texture = {{{1, 2, 3, WORD}}, {{4, 5, 6, WORD}}}};
-    struct sgx535_pixel_pds p;
+    struct sgx_pixel_pds_request r = {.link = LINK,
+                                      .iteration_count = 1,
+                                      .iteration = {TEXTURE},
+                                      .texture_mask = 1,
+                                      .texture = {{{1, 2, 3, WORD}}, {{4, 5, 6, WORD}}}};
+    struct sgx_pixel_pds p;
     static const uint32_t alone[] = {
         LINK,       0x02000004, 0, TEXTURE | 0x40000000, 0,          0,          1,         2, 3,
         WORD | ONE, 0,          0, 0x07000365,           0x070418a2, 0x07083624, 0xaf000000};
@@ -122,7 +122,7 @@ static void reads(void)
     CHECK(sgx545_pixel_pds_build(&r, &p) && p.data_words == 20 && p.word_count == COUNT(mixed));
     CHECK(!memcmp(p.words, mixed, sizeof(mixed)));
     /* the most, inside the 48 constants of each bank */
-    r.iteration_count = SGX535_PIXEL_PDS_MAX_ITERATIONS, r.texture_mask = 0x7ff;
+    r.iteration_count = SGX_PIXEL_PDS_MAX_ITERATIONS, r.texture_mask = 0x7ff;
     CHECK(sgx545_pixel_pds_build(&r, &p) && p.data_words <= 96 &&
           p.word_count == p.data_words + 25u);
     r.texture_mask = 0xfff;
@@ -131,10 +131,10 @@ static void reads(void)
 /* The place in a point: the second word of its iteration alone, wherever it stands. */
 static void point_places(void)
 {
-    struct sgx535_pixel_pds_request r = {.link = LINK,
-                                         .iteration_count = 1,
-                                         .iteration = {0x07400800u | SGX545_PIXEL_PDS_POINT_PLACE}};
-    struct sgx535_pixel_pds p;
+    struct sgx_pixel_pds_request r = {.link = LINK,
+                                      .iteration_count = 1,
+                                      .iteration = {0x07400800u | SGX545_PIXEL_PDS_POINT_PLACE}};
+    struct sgx_pixel_pds p;
     static const uint32_t alone[] = {LINK, 0x01000004, 0,          0x27400800, 0x10,      0,
                                      0,    0,          0x07000365, 0x070418a2, 0xaf000000};
     CHECK(sgx545_pixel_pds_build(&r, &p) && p.data_words == 8 && p.word_count == COUNT(alone));

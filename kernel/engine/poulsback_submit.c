@@ -4,7 +4,7 @@
 #include "poulsback_bo.h"
 #include "poulsback_engine.h"
 #include "poulsback_errsite.h"
-#include "sgx535_debug.h"
+#include "poulsback_debug.h"
 #include "poulsback_exec_uapi.h"
 #include "poulsback_job.h"
 #include "poulsback_transition.h"
@@ -43,7 +43,7 @@ struct submit_zls {
  * range, and a store base's BO not listed WRITE would get only a read fence. */
 static int submit_regs(const struct poulsback_reg_table *table, const struct poulsback_submit *args,
 		       u64 user, u32 count, const struct poulsback_submit_bo *bos,
-		       const struct poulsback_bo_span *spans, struct sgx535_engine121_action *out,
+		       const struct poulsback_bo_span *spans, struct sgx_engine_action *out,
 		       u32 *written, struct submit_zls *zls, struct poulsback_mk_packer *packer,
 		       u32 *out_te_psg)
 {
@@ -93,8 +93,7 @@ static int submit_regs(const struct poulsback_reg_table *table, const struct pou
 		}
 		if (poulsback_reg_resolve(table, &r, &seen, &value))
 			return POULSBACK_REFUSE(-EINVAL);
-		out[i] = (struct sgx535_engine121_action){SGX535_ENGINE121_WRITE, regs[i].offset,
-							  value, 0};
+		out[i] = (struct sgx_engine_action){SGX_ENGINE_WRITE, regs[i].offset, value, 0};
 		if (packer)
 			(void)poulsback_mk_packer_write(packer, regs[i].offset, value, 0);
 		if (regs[i].offset == REG_ISP_ZLSCTL)
@@ -218,7 +217,7 @@ static int submit_raster_only(const struct poulsback_reg_table *raster, struct p
 			      const struct poulsback_submit *args,
 			      const struct poulsback_submit_bo *bos,
 			      const struct poulsback_bo_span *spans,
-			      const struct sgx535_engine121_scene_binding *binding)
+			      const struct sgx_engine_scene_binding *binding)
 {
 	struct submit_zls zls = {0};
 	u32 n = 0, i;
@@ -254,7 +253,7 @@ void poulsback_job_release(struct poulsback_job *job)
 	kvfree(job->words);
 	poulsback_scene_put(job->scene);
 	poulsback_vm_put(job->vm);
-	if (sgx535_debug_on(SGX535_DEBUG_MMU))
+	if (poulsback_debug_on(POULSBACK_DEBUG_MMU))
 		pr_debug("poulsback: %s job=%px vm=%px bos=%u held=%u "
 			 "fence=%px context=%llu seqno=%llu\n",
 			 __func__, job, job->vm, job->bo_count, (u32)job->held, job->done,
@@ -429,9 +428,9 @@ int poulsback_submit_ioctl(struct drm_device *dev, void *data, struct drm_file *
 {
 	struct poulsback_submit *args = data;
 	struct poulsback_submit_bo *bos = NULL;
-	struct sgx535_engine121_scene_binding binding;
-	struct sgx535_engine121_raster tail = {0};
-	struct sgx535_engine121_scene sizes;
+	struct sgx_engine_scene_binding binding;
+	struct sgx_engine_raster tail = {0};
+	struct sgx_engine_scene sizes;
 	const struct poulsback_gpu *gpu = poulsback_sgx_gpu(dev);
 	const struct poulsback_gpu_programs *programs = gpu->programs;
 	const struct poulsback_reg_table *registers = gpu->registers;
@@ -465,9 +464,9 @@ int poulsback_submit_ioctl(struct drm_device *dev, void *data, struct drm_file *
 		return POULSBACK_REFUSE(-EINVAL);
 	if (!drm_dev_enter(dev, &idx))
 		return POULSBACK_ERRSITE(-ENODEV);
-	BUILD_BUG_ON(sizeof(struct sgx535_engine121_action) % sizeof(struct poulsback_mk_quad));
-	BUILD_BUG_ON(SGX545_ENGINE_TA_ACTIONS < SGX535_ENGINE121_TA_ACTIONS ||
-		     SGX535_ENGINE121_RASTER_ACTIONS < SGX545_ENGINE_RASTER_ACTIONS);
+	BUILD_BUG_ON(sizeof(struct sgx_engine_action) % sizeof(struct poulsback_mk_quad));
+	BUILD_BUG_ON(SGX545_ENGINE_TA_ACTIONS < SGX535_ENGINE_TA_ACTIONS ||
+		     SGX535_ENGINE_RASTER_ACTIONS < SGX545_ENGINE_RASTER_ACTIONS);
 	job = job_begin(dev, file, args->context,
 			struct_size(job, programs,
 				    POULSBACK_JOB_TA_ACTIONS + POULSBACK_JOB_RASTER_ACTIONS) +
@@ -521,7 +520,7 @@ int poulsback_submit_ioctl(struct drm_device *dev, void *data, struct drm_file *
 	/* without TA_NO_TEXTURES the TA may read what rasters ahead write */
 	job->ta_samples = !raster_only && !(args->flags & POULSBACK_SUBMIT_TA_NO_TEXTURES);
 	job->region_array = raster_only ? 0 : (u32)atomic_inc_return(&job->scene->arrays) & 1;
-	binding = (struct sgx535_engine121_scene_binding){
+	binding = (struct sgx_engine_scene_binding){
 		.storage = 1,
 		.gpu_va_bytes = job->scene->node.start,
 		.allocation_bytes = job->scene->node.size,
@@ -563,7 +562,7 @@ int poulsback_submit_ioctl(struct drm_device *dev, void *data, struct drm_file *
 	job->raster_client = n;
 	/* The TA's DPM context stays loaded for the 3D, which frees its pages. The full raster program
 	 * would load a state table this TA never stored, and the pages would leak. */
-	if (!ret && sgx535_engine121_regions(programs->scene, &binding, &tail))
+	if (!ret && sgx_engine_regions(programs->scene, &binding, &tail))
 		ret = POULSBACK_REFUSE(-EINVAL);
 	if (!ret) {
 		built = programs->raster(&tail, job->raster + n);
@@ -644,7 +643,7 @@ int poulsback_submit_2d_ioctl(struct drm_device *dev, void *data, struct drm_fil
 		goto exit;
 	}
 	job->twod = true;
-	if (sgx535_debug_on(SGX535_DEBUG_MMU))
+	if (poulsback_debug_on(POULSBACK_DEBUG_MMU))
 		pr_debug("poulsback: %s job=%px file=%px vm=%px\n", __func__, job, file, job->vm);
 	capacity = POULSBACK_TWOD_WORDS(args->op_count);
 	ops = kvmalloc_array(args->op_count, sizeof(*ops), GFP_KERNEL);

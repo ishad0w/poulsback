@@ -893,7 +893,7 @@ static void test_edge_sources(void)
     vs.ir.output_count = 1;
     vs.ir.output[0].location = VARYING_SLOT_EDGE;
     vs.ir.output[0].written = 1;
-    vs.ir.output[0].source[0] = (struct sgx535_vertex_source){SGX535_VERTEX_ATTRIBUTE, 0, 0, 0};
+    vs.ir.output[0].source[0] = (struct sgx_vertex_source){SGX_VERTEX_ATTRIBUTE, 0, 0, 0};
     states[1].u.ve.count = 1;
     states[1].u.ve.element[0] = (struct pipe_vertex_element){
         .src_format = PIPE_FORMAT_R8_USCALED, .src_stride = 2, .src_offset = 1};
@@ -976,7 +976,7 @@ static void test_edge_index_pipeline(void)
     vs.ir.output_count = 1;
     vs.ir.output[0].location = VARYING_SLOT_EDGE;
     vs.ir.output[0].written = 1;
-    vs.ir.output[0].source[0] = (struct sgx535_vertex_source){SGX535_VERTEX_ATTRIBUTE, 0, 0, 0};
+    vs.ir.output[0].source[0] = (struct sgx_vertex_source){SGX_VERTEX_ATTRIBUTE, 0, 0, 0};
     states[1].u.ve.count = 1;
     states[1].u.ve.element[0] =
         (struct pipe_vertex_element){.src_format = PIPE_FORMAT_R8_USCALED, .src_stride = 1};
@@ -1083,7 +1083,7 @@ static void test_quad_edge_pipeline(void)
     vs.ir.output_count = 1;
     vs.ir.output[0].location = VARYING_SLOT_EDGE;
     vs.ir.output[0].written = 1;
-    vs.ir.output[0].source[0] = (struct sgx535_vertex_source){SGX535_VERTEX_ATTRIBUTE, 0, 0, 0};
+    vs.ir.output[0].source[0] = (struct sgx_vertex_source){SGX_VERTEX_ATTRIBUTE, 0, 0, 0};
     states[1].u.ve.count = 1;
     states[1].u.ve.element[0] =
         (struct pipe_vertex_element){.src_format = PIPE_FORMAT_R8_USCALED, .src_stride = 1};
@@ -1212,7 +1212,7 @@ static void test_polygon_edge_pipeline(void)
     vs.ir.output_count = 1;
     vs.ir.output[0].location = VARYING_SLOT_EDGE;
     vs.ir.output[0].written = 1;
-    vs.ir.output[0].source[0] = (struct sgx535_vertex_source){SGX535_VERTEX_ATTRIBUTE, 0, 0, 0};
+    vs.ir.output[0].source[0] = (struct sgx_vertex_source){SGX_VERTEX_ATTRIBUTE, 0, 0, 0};
     states[1].u.ve.count = 1;
     states[1].u.ve.element[0] =
         (struct pipe_vertex_element){.src_format = PIPE_FORMAT_R8_USCALED, .src_stride = 1};
@@ -1341,7 +1341,7 @@ static void test_edge_viewports(void)
     vs.ir.output_count = 1;
     vs.ir.output[0].location = VARYING_SLOT_EDGE;
     vs.ir.output[0].written = 1;
-    vs.ir.output[0].source[0] = (struct sgx535_vertex_source){SGX535_VERTEX_ATTRIBUTE, 0, 0, 0};
+    vs.ir.output[0].source[0] = (struct sgx_vertex_source){SGX_VERTEX_ATTRIBUTE, 0, 0, 0};
     states[1].u.ve.count = 1;
     states[1].u.ve.element[0] =
         (struct pipe_vertex_element){.src_format = PIPE_FORMAT_R8_USCALED, .src_stride = 1};
@@ -2041,32 +2041,32 @@ static uint32_t facts_random(void)
 }
 static void test_shader_facts(void)
 {
-    static struct sgx535_vertex_nir_program ir;
+    static struct sgx_vertex_nir_program ir;
     for (unsigned round = 0; round < 2000; round++) {
         uint32_t samplers = 0, loop_cap = 0;
         struct poulsback_local_area local = {0};
         bool fits = true;
         memset(&ir, 0, sizeof(ir));
-        ir.constant_count = facts_random() % SGX535_VERTEX_CONSTANTS;
+        ir.constant_count = facts_random() % SGX_VERTEX_CONSTANTS;
         for (uint32_t k = 0; k < ir.constant_count; k++) {
-            uint32_t kind = facts_random() % (SGX535_VERTEX_TC_BIAS + 1u), value;
-            if (kind == SGX535_VERTEX_TEXTURE)
-                value = (facts_random() % SGX535_VERTEX_SAMPLERS) << 2 | facts_random() % 3u;
-            else if (kind == SGX535_VERTEX_LOCAL)
+            uint32_t kind = facts_random() % (SGX_VERTEX_TC_BIAS + 1u), value;
+            if (kind == SGX_VERTEX_TEXTURE)
+                value = (facts_random() % SGX_VERTEX_SAMPLERS) << 2 | facts_random() % 3u;
+            else if (kind == SGX_VERTEX_LOCAL)
                 value = 4u * (facts_random() % 80u); /* zero and too wide strides too */
             else
                 value = facts_random() % 4096u;
-            ir.constant[k] = (struct sgx535_vertex_constant){kind, value};
+            ir.constant[k] = (struct sgx_vertex_constant){kind, value};
         }
         /* the scans as the draw made them */
         for (uint32_t k = 0; k < ir.constant_count; k++)
-            if (ir.constant[k].kind == SGX535_VERTEX_TEXTURE)
+            if (ir.constant[k].kind == SGX_VERTEX_TEXTURE)
                 samplers |= 1u << (ir.constant[k].value >> 2);
         for (uint32_t k = 0; k < ir.constant_count; k++)
-            if (ir.constant[k].kind == SGX535_VERTEX_LOOP_CAP)
+            if (ir.constant[k].kind == SGX_VERTEX_LOOP_CAP)
                 loop_cap = ir.constant[k].value;
         for (uint32_t k = 0; k < ir.constant_count; k++)
-            if (ir.constant[k].kind == SGX535_VERTEX_LOCAL &&
+            if (ir.constant[k].kind == SGX_VERTEX_LOCAL &&
                 !poulsback_local_area_add(&local, ir.core, k, ir.constant[k].value)) {
                 fits = false;
                 break;
@@ -2081,22 +2081,22 @@ static void test_shader_facts(void)
         uint64_t mask = 0;
         const unsigned set = round % 4u ? facts_random() % 5u : 0u;
         for (unsigned n = 0; n < set; n++) {
-            const uint32_t t = facts_random() % SGX535_VERTEX_TCS, c = facts_random() % 4u;
+            const uint32_t t = facts_random() % SGX_VERTEX_TCS, c = facts_random() % 4u;
             bias.word[t][c] = facts_random() | 1u;
         }
-        for (uint32_t t = 0; t < SGX535_VERTEX_TCS; t++)
+        for (uint32_t t = 0; t < SGX_VERTEX_TCS; t++)
             for (uint32_t c = 0; c < 4u; c++)
                 mask |= (uint64_t)(bias.word[t][c] != 0) << (4u * t + c);
         CHECK(bias_mask(&bias) == mask);
     }
     /* the facts a draw reads are those of the program it was given last */
     struct poulsback_vertex_shader *vs = calloc(1, sizeof(*vs));
-    struct sgx535_vertex_nir_program *scratch = calloc(1, sizeof(*scratch));
+    struct sgx_vertex_nir_program *scratch = calloc(1, sizeof(*scratch));
     CHECK(vs && scratch);
     vs->ir.constant_count = 1;
-    vs->ir.constant[0] = (struct sgx535_vertex_constant){SGX535_VERTEX_LOOP_CAP, 7};
+    vs->ir.constant[0] = (struct sgx_vertex_constant){SGX_VERTEX_LOOP_CAP, 7};
     scratch->constant_count = 1;
-    scratch->constant[0] = (struct sgx535_vertex_constant){SGX535_VERTEX_LOOP_CAP, 9};
+    scratch->constant[0] = (struct sgx_vertex_constant){SGX_VERTEX_LOOP_CAP, 9};
     vs->scratch = scratch;
     vs->ir_facts = facts_of(&vs->ir);
     vs->scratch_facts = facts_of(scratch);
@@ -2111,30 +2111,30 @@ static void test_shader_facts(void)
     vs->biased = NULL;
     vs->use_scratch = false;
     /* The cap of an unknown bound is that of a fragment program's loops. A known bound runs whole
-     * while SGX535_LOOP_JOBS jobs hold it, its last top the one that ends it; past them it
+     * while SGX_LOOP_JOBS jobs hold it, its last top the one that ends it; past them it
      * gets the rounds that they hold. */
     const uint32_t vertices = 40000, cap = 0x43df8000u; /* 447.0 */
-    uint32_t word[SGX535_VERTEX_CONSTANTS], slot;
+    uint32_t word[SGX_VERTEX_CONSTANTS], slot;
     vs->ir.constant[0].value = vs->ir_facts.loop_cap = 20;
     CHECK(poulsback_vertex_shader_constants(
               vs, NULL, 0, poulsback_vertex_shader_loops(vs, NULL, 0, vertices, 0, false).cap, word,
               &slot) == 1 &&
           word[0] == cap);
-    const uint32_t whole = (uint32_t)((uint64_t)SGX535_LOOP_JOBS * SGX535_LOOP_JOB /
-                                      (sgx535_loop_vertex_price(20) * vertices));
+    const uint32_t whole =
+        (uint32_t)((uint64_t)SGX_LOOP_JOBS * SGX_LOOP_JOB / (sgx_loop_vertex_price(20) * vertices));
     CHECK(whole > 447u);
     for (unsigned over = 0; over < 2; over++) {
-        vs->ir.trips = (struct sgx535_loop_trips){.count = 1,
-                                                  .known = true,
-                                                  .loop[0] = {.top = 1,
-                                                              .compare = SGX535_LOOP_GE,
-                                                              .step = 1.0f,
-                                                              .limit = (float)(whole - 1u + over)}};
-        const struct sgx535_loop_draw l =
+        vs->ir.trips = (struct sgx_loop_trips){.count = 1,
+                                               .known = true,
+                                               .loop[0] = {.top = 1,
+                                                           .compare = SGX_LOOP_GE,
+                                                           .step = 1.0f,
+                                                           .limit = (float)(whole - 1u + over)}};
+        const struct sgx_loop_draw l =
             poulsback_vertex_shader_loops(vs, NULL, 0, vertices, 0, false);
         CHECK(l.cut == (bool)over && l.cap == whole - over && l.passes == whole);
         /* fewer than 16 vertices are charged as 16 */
-        CHECK(sgx535_loop_charge(&l, 1u) == 16u * l.passes * l.price);
+        CHECK(sgx_loop_charge(&l, 1u) == 16u * l.passes * l.price);
     }
     poulsback_vertex_shader_destroy(vs);
 }

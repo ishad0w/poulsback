@@ -79,6 +79,8 @@ def draw_options(raster_lib):
         raise FileNotFoundError(f"Missing raster archive: {raster}")
     compile_options = [
         "-I" + str(ROOT / "src/raster"),
+        "-I" + str(ROOT / "src/raster/sgx535"),
+        "-I" + str(ROOT / "src/raster/sgx545"),
         "-I" + str(ROOT / "src/compiler"),
         "-I" + str(ROOT / "src/gallium/mesa/poulsback"),
         *(str(ROOT / src) for src in DRAW_SOURCES),

@@ -6,8 +6,8 @@
 #include "poulsback_job.h"
 #include "poulsback_sgx_regs.h"
 #include "poulsback_vm_layout.h"
-#include "sgx535_engine_irq.h"
-#include "sgx535_spm.h"
+#include "poulsback_engine_irq.h"
+#include "sgx_spm.h"
 
 #include <asm/cacheflush.h>
 #include <linux/io.h>
@@ -155,9 +155,9 @@ int poulsback_mk_rearm(struct poulsback_mk *state)
 
 	/* A loss may come between the engine's HOST_ENABLE and here: then no write reaches the SGX. A
 	 * later one is found by the check after the wait. */
-	irq = sgx535_engine_irq_lock();
+	irq = poulsback_engine_irq_lock();
 	if (state->lost) {
-		sgx535_engine_irq_unlock(irq);
+		poulsback_engine_irq_unlock(irq);
 		ret = -EIO;
 		goto unlock;
 	}
@@ -171,7 +171,7 @@ int poulsback_mk_rearm(struct poulsback_mk *state)
 	writel(0U, regs + POULSBACK_MK_REG_EVENT_PDS_ENABLE);
 	(void)readl(regs + POULSBACK_MK_REG_EVENT_PDS_ENABLE);
 	writel(1U, regs + POULSBACK_MK_REG_EVENT_KICK);
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 
 	spin_end = ktime_get_ns() + NSEC_PER_MSEC;
 	while (READ_ONCE(ctrl->init_done) != 1U && ktime_get_ns() < spin_end)
@@ -184,7 +184,7 @@ int poulsback_mk_rearm(struct poulsback_mk *state)
 		goto unlock;
 	}
 	rmb();
-	irq = sgx535_engine_irq_lock();
+	irq = poulsback_engine_irq_lock();
 	if (state->lost) {
 		ret = -EIO;
 	} else {
@@ -192,7 +192,7 @@ int poulsback_mk_rearm(struct poulsback_mk *state)
 		(void)readl(regs + POULSBACK_MK_REG_EVENT_PDS_ENABLE);
 		state->ready = true;
 	}
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 unlock:
 	mutex_unlock(&state->lock);
 	return ret;
@@ -381,9 +381,9 @@ static int mk_ring_kick_locked(struct poulsback_mk *state, struct poulsback_mk_c
 	slot->arg0 = arg0;
 	slot->arg1 = arg1;
 	clflush_cache_range(slot, sizeof(*slot));
-	irq = sgx535_engine_irq_lock();
+	irq = poulsback_engine_irq_lock();
 	if (!state->ready) {
-		sgx535_engine_irq_unlock(irq);
+		poulsback_engine_irq_unlock(irq);
 		return -EIO;
 	}
 	ctrl->ring.write_idx = target;
@@ -395,7 +395,7 @@ static int mk_ring_kick_locked(struct poulsback_mk *state, struct poulsback_mk_c
 	clflush_cache_range(&ctrl->ring, 64U);
 	wmb();
 	writel(1U, state->regs + POULSBACK_MK_REG_EVENT_KICK);
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	if (out_target)
 		*out_target = target;
 	return 0;
@@ -633,7 +633,7 @@ unlock:
 }
 
 int poulsback_mk_exec_spm_segment(struct poulsback_mk *state, bool engine_ready,
-				  const struct sgx535_engine121_action *src, u32 count)
+				  const struct sgx_engine_action *src, u32 count)
 {
 	struct poulsback_mk_ctrl_page *ctrl;
 	struct poulsback_mk_quad *quads;

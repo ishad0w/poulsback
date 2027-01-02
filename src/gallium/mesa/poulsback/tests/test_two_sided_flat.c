@@ -20,8 +20,8 @@
  * usage: poulsback-two-sided-flat */
 #include "poulsback_context.c"
 #include "nir_builder.h"
-#include "sgx535_fs_nir.h"
-#include "sgx535_vertex_nir.h"
+#include "sgx_fs_nir.h"
+#include "sgx_vertex_nir.h"
 #include <math.h>
 
 static unsigned checks;
@@ -104,7 +104,7 @@ static uint32_t words[SLOTS];                          /* shade_of's iteration w
 static void shade_of(struct poulsback_context *c, bool flat, unsigned shade[SLOTS])
 {
     const struct pipe_draw_info info = {.mode = draw_mode};
-    struct poulsback_fragment_texture textures[SGX535_FS_MAX_SAMPLERS];
+    struct poulsback_fragment_texture textures[SGX_FS_MAX_SAMPLERS];
     const struct poulsback_frame_fragment *f;
     const char *refusal = NULL;
     uint8_t wants = 0;
@@ -155,7 +155,7 @@ static bool form_invariant(unsigned form)
 static struct poulsback_vertex_shader *vertex(unsigned form, bool *branches)
 {
     static const nir_shader_compiler_options options = {0};
-    static struct sgx535_vertex_nir_program p;
+    static struct sgx_vertex_nir_program p;
     nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &options, "invariant");
     nir_variable *in = nir_variable_create(b.shader, nir_var_shader_in, glsl_vec4_type(), "in");
     nir_variable *pos = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "pos");
@@ -235,10 +235,10 @@ static struct poulsback_vertex_shader *vertex(unsigned form, bool *branches)
     /* whether the adapter's program branches (a BR): an if whose sides are straight code
      * becomes selects (vertex_nir_adapter.c optimize), a loop with a uniform or attribute
      * bound stays and its value reaches the output through a register */
-    CHECK(sgx535_nir_vertex_ir(SGX_USE_SGX535, b.shader, &p) == SGX535_VERTEX_OK);
+    CHECK(sgx_nir_vertex_ir(SGX_USE_SGX535, b.shader, &p) == SGX_VERTEX_OK);
     *branches = false;
     for (uint32_t k = 0; k < p.count; k++)
-        *branches |= p.instruction[k].opcode == SGX535_VERTEX_BR;
+        *branches |= p.instruction[k].opcode == SGX_VERTEX_BR;
     const char *refusal = NULL;
     struct poulsback_vertex_shader *vs =
         poulsback_vertex_shader_create(SGX_USE_SGX535, b.shader, &refusal);

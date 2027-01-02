@@ -8,7 +8,7 @@
 #include "poulsback_file.h"
 #include "poulsback_framebuffer.h"
 #include "poulsback_gpu.h"
-#include "sgx535_debug.h"
+#include "poulsback_debug.h"
 #include "poulsback_job.h"
 #include "poulsback_transition.h"
 #include "poulsback_mk.h"
@@ -23,11 +23,11 @@
 #include "poulsback_vm.h"
 #include "poulsback_vm_layout.h"
 #include "psb_drv.h"
-#include "sgx535_engine121.h"
-#include "sgx535_engine_irq.h"
+#include "sgx_engine.h"
+#include "poulsback_engine_irq.h"
 #include "sgx545_spm.h"
-#include "sgx535_source_epoch.h"
-#include "sgx535_use_code_bank.h"
+#include "poulsback_source_epoch.h"
+#include "sgx_use_code_bank.h"
 
 #include <asm/cacheflush.h>
 #include <linux/bitmap.h>
@@ -357,7 +357,7 @@ struct poulsback_engine {
 	u32 mask_partials, mask_noscratch, nostore_partials;
 	/* Idle aborts, page searches ended, the pages those moved; the global list's limits lowered. */
 	u32 idles, finds, reissues, globals;
-	struct sgx535_spm_program spm_program;
+	struct sgx_spm_program spm_program;
 	u32 jobs, raster_only_jobs, oom_resumes, submits;
 	/* The scene root before a TA (engine_root_reason), counted once the start goes on: clears skipped,
 	 * clears by reason, skips POULSBACK_SELFCHECK found a word in. root_epoch advances at each program
@@ -478,7 +478,7 @@ static int engine_hp_state = -1;
 
 static inline void engine_metrics_ta(struct poulsback_engine *e, struct poulsback_job *job)
 {
-	if (sgx535_metrics_on())
+	if (poulsback_debug_metrics_on())
 		e->metrics.ta_busy_ns += ktime_get_ns() - job->ta_start_ns;
 }
 
@@ -515,13 +515,13 @@ static inline void engine_metrics_job(struct poulsback_job *job)
 	struct poulsback_engine_latency *latency;
 	unsigned long irq;
 	u64 end, ns;
-	if (!sgx535_metrics_on() || !e || job->held || !job->done || job->done->error ||
+	if (!poulsback_debug_metrics_on() || !e || job->held || !job->done || job->done->error ||
 	    !test_bit(DMA_FENCE_FLAG_TIMESTAMP_BIT, &job->done->flags))
 		return;
 	end = ktime_to_ns(job->done->timestamp);
 	ns = end - job->submit_ns;
 	latency = job->twod ? &e->metrics.fence2d : &e->metrics.fence3d;
-	irq = sgx535_engine_irq_lock();
+	irq = poulsback_engine_irq_lock();
 	latency->count++;
 	latency->sum_ns += ns;
 	latency->max_ns = max(latency->max_ns, ns);
@@ -535,7 +535,7 @@ static inline void engine_metrics_job(struct poulsback_job *job)
 	if (!job->twod)
 		engine_metrics_core3d(&e->metrics,
 				      job->ta_start_ns ? job->ta_start_ns : job->run_start_ns, end);
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 }
 
 /* Software state only: no register, no power reference. */
@@ -556,7 +556,7 @@ void poulsback_engine_metrics(struct seq_file *m)
 		seq_puts(m, "gpu.state none\n");
 		goto unlock;
 	}
-	irq = sgx535_engine_irq_lock();
+	irq = poulsback_engine_irq_lock();
 	t = e->metrics;
 	jobs = e->jobs;
 	raster_only_jobs = e->raster_only_jobs;
@@ -582,7 +582,7 @@ void poulsback_engine_metrics(struct seq_file *m)
 	}
 	for (i = 0; i < POULSBACK_MK_BUF_SLOTS; i++)
 		wait2d += e->wait2d[i] != NULL;
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	p = to_drm_psb_private(e->dev);
 	seq_printf(m,
 		   "gpu.state %s\ngpu.error %d\ngpu.held %u\ngpu.jobs_3d %u\n"
@@ -643,22 +643,22 @@ static bool engine_poll(struct poulsback_engine *e, struct engine_wait *w,
 }
 
 /* SPIN is ENGINE_ACTION_SPIN_READS for the TA list, else 0. */
-static int engine_actions_spin(void __iomem *regs, const struct sgx535_engine121_action *a,
-			       size_t n, u32 spin)
+static int engine_actions_spin(void __iomem *regs, const struct sgx_engine_action *a, size_t n,
+			       u32 spin)
 {
 	bool hit;
 	u32 v, i;
 
 	for (; n; n--, a++) {
 		switch (a->kind) {
-		case SGX535_ENGINE121_WRITE:
+		case SGX_ENGINE_WRITE:
 			writel(a->value, regs + a->offset);
 			break;
-		case SGX535_ENGINE121_READBACK:
+		case SGX_ENGINE_READBACK:
 			(void)readl(regs + a->offset);
 			break;
-		case SGX535_ENGINE121_WAIT_SET:
-		case SGX535_ENGINE121_WAIT_CLEAR:
+		case SGX_ENGINE_WAIT_SET:
+		case SGX_ENGINE_WAIT_CLEAR:
 			for (i = 0, hit = false, v = 0; i < spin && !hit; i++) {
 				v = readl(regs + a->offset);
 				hit = (v & a->mask) == a->value;
@@ -680,7 +680,7 @@ static int engine_actions_spin(void __iomem *regs, const struct sgx535_engine121
 	return 0;
 }
 
-static int engine_actions(void __iomem *regs, const struct sgx535_engine121_action *a, size_t n)
+static int engine_actions(void __iomem *regs, const struct sgx_engine_action *a, size_t n)
 {
 	return engine_actions_spin(regs, a, n, 0);
 }
@@ -707,7 +707,7 @@ static void engine_fence_release(struct dma_fence *fence)
 		atomic_dec(&e->fences);
 		(void)cmpxchg(&e->last2d, fence, NULL);
 	}
-	if (sgx535_debug_on(SGX535_DEBUG_MMU))
+	if (poulsback_debug_on(POULSBACK_DEBUG_MMU))
 		pr_debug("poulsback: %s fence=%px engine=%px context=%llu seqno=%llu\n", __func__,
 			 fence, e, fence->context, fence->seqno);
 	call_rcu(&fence->rcu, engine_fence_free);
@@ -848,10 +848,10 @@ static void engine_qos_relax(struct work_struct *work)
 {
 	struct poulsback_engine *e =
 		container_of(to_delayed_work(work), struct poulsback_engine, qos_relax);
-	unsigned long irq = sgx535_engine_irq_lock();
+	unsigned long irq = poulsback_engine_irq_lock();
 	bool busy = engine_busy_locked(e);
 	int ms;
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	if (busy)
 		return; /* its completion queues this again */
 	mutex_lock(&e->qos_lock);
@@ -1062,9 +1062,9 @@ int poulsback_engine_hang_show(struct seq_file *m, void *unused)
 	(void)unused;
 	if (!copy)
 		return -ENOMEM;
-	irq = sgx535_engine_irq_lock();
+	irq = poulsback_engine_irq_lock();
 	*copy = engine_hangs;
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	if (copy->losses) {
 		seq_printf(m, "schema %u\nt_ns %llu\nlosses %u\n", ENGINE_HANG_SCHEMA,
 			   ktime_get_ns(), copy->losses);
@@ -1291,9 +1291,9 @@ static void engine_start_lost_locked(struct poulsback_engine *e, struct poulsbac
 
 static void engine_wedge(struct poulsback_engine *e, int error)
 {
-	unsigned long irq = sgx535_engine_irq_lock();
+	unsigned long irq = poulsback_engine_irq_lock();
 	engine_wedge_locked(e, error);
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 }
 
 /* INVALDC with readback; never FLUSH on SGX535 core 1.2.1. */
@@ -1310,9 +1310,9 @@ static int engine_invaldc(void __iomem *regs)
  * a loss. */
 static int engine_invaldc_ready(struct poulsback_engine *e)
 {
-	unsigned long irq = sgx535_engine_irq_lock();
+	unsigned long irq = poulsback_engine_irq_lock();
 	int ret = e->state == ENGINE_READY ? engine_invaldc(e->regs) : POULSBACK_ERRSITE(-EIO);
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	return ret;
 }
 
@@ -1346,7 +1346,7 @@ int poulsback_engine_vm_unmapped(struct poulsback_vm *vm)
 	u32 i;
 	if (!e)
 		return 0;
-	irq = sgx535_engine_irq_lock();
+	irq = poulsback_engine_irq_lock();
 	on_gpu[0] = e->ta_job;
 	on_gpu[1] = e->start_raster;
 	on_gpu[2] = e->raster_job;
@@ -1361,7 +1361,7 @@ int poulsback_engine_vm_unmapped(struct poulsback_vm *vm)
 			engine_wedge_locked(e, ret);
 		break;
 	}
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	return ret;
 }
 
@@ -1515,9 +1515,9 @@ static bool engine_ta_oom_now_locked(struct poulsback_engine *e, struct poulsbac
 
 static void engine_add_ns(u64 *sum, u64 start)
 {
-	unsigned long irq = sgx535_engine_irq_lock();
+	unsigned long irq = poulsback_engine_irq_lock();
 	*sum += ktime_get_ns() - start;
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 }
 
 static void engine_done3d_locked(struct poulsback_engine *e, struct poulsback_job *job)
@@ -1769,7 +1769,7 @@ static int engine_ta_end(struct poulsback_engine *e, struct poulsback_job *job, 
 		if (ret)
 			return ret;
 	}
-	irq = sgx535_engine_irq_lock();
+	irq = poulsback_engine_irq_lock();
 	if (e->state == ENGINE_READY && e->ta_ending == job && e->ta_job == job &&
 	    !(whole && engine_fault_silent_lose_locked(e))) {
 		e->ta_ending = NULL;
@@ -1780,17 +1780,17 @@ static int engine_ta_end(struct poulsback_engine *e, struct poulsback_job *job, 
 		if (whole)
 			engine_whole_done_locked(e, job);
 	}
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	return 0;
 }
 
 static void engine_ta_end_work(struct work_struct *work)
 {
 	struct poulsback_engine *e = container_of(work, struct poulsback_engine, ta_end_work);
-	unsigned long irq = sgx535_engine_irq_lock();
+	unsigned long irq = poulsback_engine_irq_lock();
 	struct poulsback_job *job = e->state == ENGINE_READY ? e->ta_ending : NULL;
 	int ret;
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	if (!job)
 		return;
 	ret = engine_ta_end(e, job, false);
@@ -1800,7 +1800,7 @@ static void engine_ta_end_work(struct work_struct *work)
 
 /* Partial renders (docs/internals/kernel/engine.md#out-of-memory). The interrupt records events and
  * moves the phase; oom_work, on the ordered queue, runs the register programs of
- * src/raster/sgx535_spm.h with no raster running. The letters used below: T a TE step, A the
+ * src/raster/sgx_spm.h with no raster running. The letters used below: T a TE step, A the
  * ABORTALL, M the page the MTE held when both requesters were denied, B the TA's DPM state into the
  * other context, C a partial render, D its end and the TA's restart, E the whole scene rendered at
  * a TA end after TE steps, F the scene's own raster after partial renders.
@@ -1851,8 +1851,8 @@ enum engine_spm {
 	SPM_TA_END
 };
 
-static_assert(SGX535_SPM_DEPTH == POULSBACK_REG_PLANE_DEPTH &&
-	      SGX535_SPM_STENCIL == POULSBACK_REG_PLANE_STENCIL);
+static_assert(SGX_SPM_DEPTH == POULSBACK_REG_PLANE_DEPTH &&
+	      SGX_SPM_STENCIL == POULSBACK_REG_PLANE_STENCIL);
 static_assert((typeof(((struct poulsback_engine *)0)->spm_seen))EV_DONE == EV_DONE);
 
 static u32 engine_zls_base(const struct poulsback_engine *e)
@@ -1890,24 +1890,24 @@ static void engine_spm_set_locked(struct poulsback_engine *e, enum engine_spm ph
  * MASK keep their value. */
 static int engine_dpm_write(struct poulsback_engine *e, u32 offset, u32 mask, u32 value)
 {
-	unsigned long irq = sgx535_engine_irq_lock();
+	unsigned long irq = poulsback_engine_irq_lock();
 	bool ready = e->state == ENGINE_READY;
 	if (ready)
 		writel(mask == ~0U ? value : (readl(e->regs + offset) & ~mask) | value,
 		       e->regs + offset);
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	return ready ? 0 : POULSBACK_ERRSITE(-EIO);
 }
 
-static bool engine_action_waits(const struct sgx535_engine121_action *a)
+static bool engine_action_waits(const struct sgx_engine_action *a)
 {
-	return a->kind == SGX535_ENGINE121_WAIT_SET || a->kind == SGX535_ENGINE121_WAIT_CLEAR;
+	return a->kind == SGX_ENGINE_WAIT_SET || a->kind == SGX_ENGINE_WAIT_CLEAR;
 }
-/* An engine121 program outside a locked READY check: each run of writes and readbacks in one
+/* An sgx_engine program outside a locked READY check: each run of writes and readbacks in one
  * IRQ-lock section, only while ready, the waits between them outside it (SPIN as
  * engine_actions_spin's). -EIO after a loss, nothing more written. */
-static int engine_actions_ready_spin(struct poulsback_engine *e,
-				     const struct sgx535_engine121_action *a, size_t n, u32 spin)
+static int engine_actions_ready_spin(struct poulsback_engine *e, const struct sgx_engine_action *a,
+				     size_t n, u32 spin)
 {
 	while (n) {
 		unsigned long irq;
@@ -1920,10 +1920,10 @@ static int engine_actions_ready_spin(struct poulsback_engine *e,
 		} else {
 			while (k < n && !engine_action_waits(&a[k]))
 				k++;
-			irq = sgx535_engine_irq_lock();
+			irq = poulsback_engine_irq_lock();
 			ret = e->state == ENGINE_READY ? engine_actions(e->regs, a, k)
 						       : POULSBACK_ERRSITE(-EIO);
-			sgx535_engine_irq_unlock(irq);
+			poulsback_engine_irq_unlock(irq);
 		}
 		if (ret)
 			return ret;
@@ -1932,7 +1932,7 @@ static int engine_actions_ready_spin(struct poulsback_engine *e,
 	}
 	return 0;
 }
-static int engine_actions_ready(struct poulsback_engine *e, const struct sgx535_engine121_action *a,
+static int engine_actions_ready(struct poulsback_engine *e, const struct sgx_engine_action *a,
 				size_t n)
 {
 	return engine_actions_ready_spin(e, a, n, 0);
@@ -1991,7 +1991,7 @@ static int engine_dpm_load(struct poulsback_engine *e, const struct engine_dpm_v
 			   u32 previous, u32 counts, bool share)
 {
 	void __iomem *regs = e->regs;
-	unsigned long irq = sgx535_engine_irq_lock();
+	unsigned long irq = poulsback_engine_irq_lock();
 	bool ready = e->state == ENGINE_READY;
 	if (ready) {
 		writel(list, regs + v->list);
@@ -2002,7 +2002,7 @@ static int engine_dpm_load(struct poulsback_engine *e, const struct engine_dpm_v
 		wmb();
 		writel(1, regs + v->task);
 	}
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	if (!ready)
 		return POULSBACK_ERRSITE(-EIO);
 	if (!engine_poll(e, &e->dpm_wait, engine_status2_set, v->done, ENGINE_WAIT_US))
@@ -2105,7 +2105,7 @@ static void engine_spm_irq_locked(struct poulsback_engine *e, u32 status1)
 
 static int engine_spm_render_build(struct poulsback_engine *e, struct poulsback_job *job, u32 kind)
 {
-	const struct sgx535_spm_render render = {
+	const struct sgx_spm_render render = {
 		.kind = kind,
 		.client = job->raster,
 		.client_count = job->raster_client,
@@ -2122,20 +2122,20 @@ static int engine_spm_render_build(struct poulsback_engine *e, struct poulsback_
 /* One host write action of a program, under engine_dpm_write's rule. A loss can follow
  * engine_spm_run_on's own check. The final raster's actions always come here, the other programs'
  * without the MK or after a stale mk.ready read. */
-static int engine_spm_write(struct poulsback_engine *e, const struct sgx535_engine121_action *a)
+static int engine_spm_write(struct poulsback_engine *e, const struct sgx_engine_action *a)
 {
 	void __iomem *reg = e->regs + a->offset;
-	unsigned long irq = sgx535_engine_irq_lock();
+	unsigned long irq = poulsback_engine_irq_lock();
 	bool ready = e->state == ENGINE_READY;
 	if (ready) {
-		if (a->kind == SGX535_SPM_SET_BITS)
+		if (a->kind == SGX_SPM_SET_BITS)
 			writel(readl(reg) | a->value, reg);
-		else if (a->kind == SGX535_SPM_CLEAR_BITS)
+		else if (a->kind == SGX_SPM_CLEAR_BITS)
 			writel(readl(reg) & ~a->value, reg);
 		else
 			writel(a->value, reg);
 	}
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	return ready ? 0 : POULSBACK_ERRSITE(-EIO);
 }
 
@@ -2144,20 +2144,19 @@ static int engine_spm_write(struct poulsback_engine *e, const struct sgx535_engi
  * off the GPU (a TA runs): the feed of a long one holds the MK for longer than that wait. */
 static int engine_spm_run_on(struct poulsback_engine *e, bool on_mk)
 {
-	const struct sgx535_spm_program *p = &e->spm_program;
+	const struct sgx_spm_program *p = &e->spm_program;
 	void __iomem *regs = e->regs;
 	int ret = 0;
 	u32 i = 0;
 	while (!ret && i < p->count) {
-		const struct sgx535_engine121_action *a = &p->actions[i];
+		const struct sgx_engine_action *a = &p->actions[i];
 		if (READ_ONCE(e->state) != ENGINE_READY)
 			return -EIO;
-		if (on_mk && e->mk.ready && a->kind != SGX535_SPM_PAUSE &&
-		    a->kind != SGX535_SPM_RELOAD) {
+		if (on_mk && e->mk.ready && a->kind != SGX_SPM_PAUSE && a->kind != SGX_SPM_RELOAD) {
 			u32 end = i + 1U;
 			while (end < p->count && end - i < POULSBACK_MK_ACT_MAX &&
-			       p->actions[end].kind != SGX535_SPM_PAUSE &&
-			       p->actions[end].kind != SGX535_SPM_RELOAD)
+			       p->actions[end].kind != SGX_SPM_PAUSE &&
+			       p->actions[end].kind != SGX_SPM_RELOAD)
 				end++;
 			ret = poulsback_mk_exec_spm_segment(&e->mk, e->state == ENGINE_READY,
 							    &p->actions[i], end - i);
@@ -2165,15 +2164,15 @@ static int engine_spm_run_on(struct poulsback_engine *e, bool on_mk)
 			continue;
 		}
 		switch (a->kind) {
-		case SGX535_SPM_SET_BITS:
-		case SGX535_SPM_CLEAR_BITS:
-		case SGX535_ENGINE121_WRITE:
+		case SGX_SPM_SET_BITS:
+		case SGX_SPM_CLEAR_BITS:
+		case SGX_ENGINE_WRITE:
 			ret = engine_spm_write(e, a);
 			break;
-		case SGX535_SPM_PAUSE:
+		case SGX_SPM_PAUSE:
 			ret = engine_dpm_pause(e);
 			break;
-		case SGX535_SPM_RELOAD:
+		case SGX_SPM_RELOAD:
 			ret = engine_dpm_reload(e);
 			break;
 		default:
@@ -2192,13 +2191,13 @@ static int engine_spm_run(struct poulsback_engine *e)
 /* Moves to the phase the program's events expect; false after a loss or a phase change. */
 static bool engine_spm_enter(struct poulsback_engine *e, enum engine_spm from, enum engine_spm to)
 {
-	unsigned long irq = sgx535_engine_irq_lock();
+	unsigned long irq = poulsback_engine_irq_lock();
 	bool ok = e->state == ENGINE_READY && e->spm == from;
 	if (ok) {
 		engine_spm_set_locked(e, to);
 		e->spm_seen = 0;
 	}
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	return ok;
 }
 
@@ -2265,7 +2264,7 @@ struct engine_word {
 };
 static int engine_mem_write_ready(struct poulsback_engine *e, const struct engine_word *w, u32 n)
 {
-	unsigned long irq = sgx535_engine_irq_lock();
+	unsigned long irq = poulsback_engine_irq_lock();
 	bool ready = e->state == ENGINE_READY;
 	u32 i;
 	if (ready) {
@@ -2273,7 +2272,7 @@ static int engine_mem_write_ready(struct poulsback_engine *e, const struct engin
 			engine_mem_write(w[i].p, w[i].v);
 		wmb();
 	}
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	return ready ? 0 : POULSBACK_ERRSITE(-EIO);
 }
 
@@ -2294,7 +2293,7 @@ static int engine_spm_state(struct poulsback_engine *e, u32 op)
  * MTE's page. */
 static int engine_mte_find(struct poulsback_engine *e, struct poulsback_job *job)
 {
-	u32 *table = engine_mte_table(job), words[2 * SGX535_SPM_RGNS], id, i;
+	u32 *table = engine_mte_table(job), words[2 * SGX_SPM_RGNS], id, i;
 	int ret;
 	if (!table)
 		return POULSBACK_ERRSITE(-EPROTO);
@@ -2306,7 +2305,7 @@ static int engine_mte_find(struct poulsback_engine *e, struct poulsback_job *job
 	if (!ret)
 		ret = engine_dpm_write(e, REG_DPM_STATE_TABLE, ~0U, job->state_table);
 	if (!ret)
-		ret = engine_spm_state(e, SGX535_SPM_STATE_STORE);
+		ret = engine_spm_state(e, SGX_SPM_STATE_STORE);
 	if (ret)
 		return ret;
 	for (i = 0; i < ARRAY_SIZE(words); i++)
@@ -2324,11 +2323,11 @@ static void engine_spm_tails(struct poulsback_engine *e, struct poulsback_job *j
 {
 	u32 *table = engine_mte_table(job), *page, w0, w1, tail, last, j, tw[4];
 	unsigned int r, k;
-	if (!table || !sgx535_debug_on(SGX535_DEBUG_SPM))
+	if (!table || !poulsback_debug_on(POULSBACK_DEBUG_SPM))
 		return;
 	drm_info(e->dev, "spm tails: partial %u steps %u requesting %x both %u idle %u\n",
 		 job->partials, e->spm_steps, e->spm_requesting, both, idle);
-	for (r = 0; r < SGX535_SPM_RGNS; r++) {
+	for (r = 0; r < SGX_SPM_RGNS; r++) {
 		w0 = engine_mem_read(&table[2 * r]);
 		w1 = engine_mem_read(&table[2 * r + 1]);
 		tail = w1 & 0xffffU;
@@ -2359,13 +2358,13 @@ static int engine_mte_move(struct poulsback_engine *e, struct poulsback_job *job
 	*found = false;
 	if (!table || readl(e->regs + REG_DPM_TA_TABLE_BASE) != POULSBACK_VM_TABLE_VA)
 		return POULSBACK_ERRSITE(-EPROTO);
-	if (r >= SGX535_SPM_RGNS || page >= ENGINE_DPM_PAGES)
+	if (r >= SGX_SPM_RGNS || page >= ENGINE_DPM_PAGES)
 		return 0;
 	ret = engine_dpm_write(e, REG_DPM_PARTIAL_CONTEXT, ~0U, 0);
 	if (!ret)
 		ret = engine_dpm_write(e, REG_DPM_STATE_TABLE, ~0U, job->state_table);
 	if (!ret)
-		ret = engine_spm_state(e, SGX535_SPM_STATE_STORE);
+		ret = engine_spm_state(e, SGX_SPM_STATE_STORE);
 	if (ret)
 		return ret;
 	rgn[0] = engine_mem_read(&table[2 * r]);
@@ -2374,8 +2373,8 @@ static int engine_mte_move(struct poulsback_engine *e, struct poulsback_job *job
 		return 0;
 	*found = true;
 	id = engine_mte_pt_read(e, page);
-	if ((id >> 16 != SGX535_SPM_NO_PAGE && id >> 16 >= ENGINE_DPM_PAGES) ||
-	    ((id & 0xffffU) != SGX535_SPM_NO_PAGE && (id & 0xffffU) >= ENGINE_DPM_PAGES))
+	if ((id >> 16 != SGX_SPM_NO_PAGE && id >> 16 >= ENGINE_DPM_PAGES) ||
+	    ((id & 0xffffU) != SGX_SPM_NO_PAGE && (id & 0xffffU) >= ENGINE_DPM_PAGES))
 		return POULSBACK_ERRSITE(-EPROTO);
 	u.word = id;
 	u.prev_word = id >> 16 < ENGINE_DPM_PAGES ? engine_mte_pt_read(e, id >> 16) : 0;
@@ -2384,10 +2383,10 @@ static int engine_mte_move(struct poulsback_engine *e, struct poulsback_job *job
 	u.rgn[1] = rgn[1];
 	sgx535_spm_mte_unlink(&u);
 	w[n++] = (struct engine_word){engine_mte_pt(e, page), u.word};
-	if (id >> 16 != SGX535_SPM_NO_PAGE)
+	if (id >> 16 != SGX_SPM_NO_PAGE)
 		w[n++] = (struct engine_word){engine_mte_pt(e, id >> 16), u.prev_word};
 	w[n++] = (struct engine_word){&table[2 * r], u.rgn[0]};
-	if ((id & 0xffffU) != SGX535_SPM_NO_PAGE)
+	if ((id & 0xffffU) != SGX_SPM_NO_PAGE)
 		w[n++] = (struct engine_word){engine_mte_pt(e, id & 0xffffU), u.next_word};
 	else
 		w[n++] = (struct engine_word){&table[2 * r + 1], u.rgn[1]};
@@ -2399,15 +2398,15 @@ static int engine_mte_move(struct poulsback_engine *e, struct poulsback_job *job
 	id = readl(e->regs + REG_DPM_CONTEXT_ID);
 	ret = engine_dpm_write(e, REG_DPM_CONTEXT_ID, ~0U, id ^ 1U);
 	if (!ret)
-		ret = engine_spm_state(e, SGX535_SPM_STATE_LOAD);
+		ret = engine_spm_state(e, SGX_SPM_STATE_LOAD);
 	if (!ret)
 		ret = engine_dpm_write(e, REG_DPM_CONTEXT_ID, ~0U, id);
 	if (ret)
 		return ret;
 	if (!readl(e->regs + REG_DPM_PARTIAL_CONTEXT)) {
-		ret = engine_spm_state(e, SGX535_SPM_STATE_CLEAR);
+		ret = engine_spm_state(e, SGX_SPM_STATE_CLEAR);
 		if (!ret)
-			ret = engine_spm_state(e, SGX535_SPM_STATE_STORE);
+			ret = engine_spm_state(e, SGX_SPM_STATE_STORE);
 		if (ret)
 			return ret;
 	}
@@ -2415,7 +2414,7 @@ static int engine_mte_move(struct poulsback_engine *e, struct poulsback_job *job
 	w[1] = (struct engine_word){&table[2 * r + 1], page};
 	ret = engine_mem_write_ready(e, w, 2);
 	if (!ret)
-		ret = engine_spm_state(e, SGX535_SPM_STATE_LOAD);
+		ret = engine_spm_state(e, SGX_SPM_STATE_LOAD);
 	return ret ? ret : engine_dpm_write(e, REG_DPM_PARTIAL_CONTEXT, ~0U, 0);
 }
 
@@ -2424,11 +2423,11 @@ static int engine_mte_move(struct poulsback_engine *e, struct poulsback_job *job
 static int engine_mte_none(struct poulsback_engine *e)
 {
 	u32 id = readl(e->regs + REG_DPM_CONTEXT_ID);
-	int ret = engine_spm_state(e, SGX535_SPM_STATE_CLEAR);
+	int ret = engine_spm_state(e, SGX_SPM_STATE_CLEAR);
 	if (!ret)
 		ret = engine_dpm_write(e, REG_DPM_CONTEXT_ID, ~0U, id ^ 1U);
 	if (!ret)
-		ret = engine_spm_state(e, SGX535_SPM_STATE_LOAD);
+		ret = engine_spm_state(e, SGX_SPM_STATE_LOAD);
 	if (!ret)
 		ret = engine_dpm_write(e, REG_DPM_CONTEXT_ID, ~0U, id);
 	return ret ? ret : engine_dpm_write(e, REG_DPM_PARTIAL_CONTEXT, ~0U, 0);
@@ -2441,7 +2440,7 @@ static int engine_mte_none(struct poulsback_engine *e)
 static void engine_idle_work(struct work_struct *work)
 {
 	struct poulsback_engine *e = container_of(work, struct poulsback_engine, idle_work.work);
-	unsigned long irq = sgx535_engine_irq_lock();
+	unsigned long irq = poulsback_engine_irq_lock();
 	if (e->state == ENGINE_READY && e->spm == SPM_NONE && e->spm_steps && e->ta_job &&
 	    !(readl(e->regs + REG_EVENT_STATUS) & (EV_OOM_MT | EV_OOM_GBL | EV_TA_FINISHED))) {
 		writel(DPM_OOM_ABORTALL, e->regs + REG_DPM_OUTOFMEM);
@@ -2450,7 +2449,7 @@ static void engine_idle_work(struct work_struct *work)
 		e->spm_idle = true;
 		e->idles++;
 	}
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 }
 
 /* The deferred search: the CSM flushed to
@@ -2458,20 +2457,20 @@ static void engine_idle_work(struct work_struct *work)
 static int engine_csm_find(struct poulsback_engine *e, struct poulsback_job *job, u32 *rgn,
 			   u32 *page)
 {
-	u32 *table = engine_mte_table(job), csm[SGX535_SPM_RGNS], i;
-	struct engine_word w[SGX535_SPM_RGNS];
+	u32 *table = engine_mte_table(job), csm[SGX_SPM_RGNS], i;
+	struct engine_word w[SGX_SPM_RGNS];
 	int ret;
 	if (!table ||
 	    sgx535_spm_csm_flush_build(job->state_table + ENGINE_CSM_OFFSET, &e->spm_program))
 		return POULSBACK_ERRSITE(-EPROTO);
-	for (i = 0; i < SGX535_SPM_RGNS; i++)
+	for (i = 0; i < SGX_SPM_RGNS; i++)
 		w[i] = (struct engine_word){&table[ENGINE_CSM_OFFSET / 4U + i], 0};
-	ret = engine_mem_write_ready(e, w, SGX535_SPM_RGNS);
+	ret = engine_mem_write_ready(e, w, SGX_SPM_RGNS);
 	if (!ret)
 		ret = engine_spm_run(e);
 	if (ret)
 		return ret;
-	for (i = 0; i < SGX535_SPM_RGNS; i++)
+	for (i = 0; i < SGX_SPM_RGNS; i++)
 		csm[i] = engine_mem_read(&table[ENGINE_CSM_OFFSET / 4U + i]);
 	*rgn = sgx535_spm_csm_find(csm, page);
 	return 0;
@@ -2498,7 +2497,7 @@ static int engine_mte_reissue(struct poulsback_engine *e, struct poulsback_job *
 	u32 n = 0;
 	int ret;
 	*moved = false;
-	if (!table || rgn >= SGX535_SPM_RGNS || page >= ENGINE_DPM_PAGES)
+	if (!table || rgn >= SGX_SPM_RGNS || page >= ENGINE_DPM_PAGES)
 		return POULSBACK_ERRSITE(-EPROTO);
 	id = readl(e->regs + REG_DPM_CONTEXT_ID);
 	ret = engine_dpm_write(e, REG_DPM_PARTIAL_CONTEXT, ~0U, 0);
@@ -2507,7 +2506,7 @@ static int engine_mte_reissue(struct poulsback_engine *e, struct poulsback_job *
 	if (!ret)
 		ret = engine_dpm_write(e, REG_DPM_STATE_TABLE, ~0U, job->state_table);
 	if (!ret)
-		ret = engine_spm_state(e, SGX535_SPM_STATE_STORE);
+		ret = engine_spm_state(e, SGX_SPM_STATE_STORE);
 	if (ret)
 		return ret;
 	r.rgn[0] = engine_mem_read(&table[2 * rgn]);
@@ -2522,9 +2521,9 @@ static int engine_mte_reissue(struct poulsback_engine *e, struct poulsback_job *
 	r.word = engine_mte_pt_read(e, page);
 	prev = r.word >> 16;
 	next = r.word & 0xffffU;
-	if ((prev != SGX535_SPM_NO_PAGE && prev >= ENGINE_DPM_PAGES) ||
-	    (next != SGX535_SPM_NO_PAGE && next >= ENGINE_DPM_PAGES) ||
-	    (prev == SGX535_SPM_NO_PAGE && next == SGX535_SPM_NO_PAGE))
+	if ((prev != SGX_SPM_NO_PAGE && prev >= ENGINE_DPM_PAGES) ||
+	    (next != SGX_SPM_NO_PAGE && next >= ENGINE_DPM_PAGES) ||
+	    (prev == SGX_SPM_NO_PAGE && next == SGX_SPM_NO_PAGE))
 		return POULSBACK_ERRSITE(-EPROTO);
 	fl = readl(e->regs + REG_DPM_FREE_STATUS1);
 	r.head = fl & 0xffffU;
@@ -2532,19 +2531,19 @@ static int engine_mte_reissue(struct poulsback_engine *e, struct poulsback_job *
 	r.previous = readl(e->regs + REG_DPM_FREE_STATUS2) & 0xffffU;
 	counts = ((readl(e->regs + REG_DPM_PAGE_STATUS) >> 16) + 1U) |
 		 ((readl(e->regs + REG_DPM_GLOBAL_STATUS) & 0xffff0000U) +
-		  (rgn == SGX535_SPM_RGNS - 1U ? 1U << 16 : 0U));
-	if (prev != SGX535_SPM_NO_PAGE)
+		  (rgn == SGX_SPM_RGNS - 1U ? 1U << 16 : 0U));
+	if (prev != SGX_SPM_NO_PAGE)
 		r.prev_word = engine_mte_pt_read(e, prev);
-	if (next != SGX535_SPM_NO_PAGE)
+	if (next != SGX_SPM_NO_PAGE)
 		r.next_word = engine_mte_pt_read(e, next);
 	if (count && tail >= ENGINE_DPM_PAGES)
 		return POULSBACK_ERRSITE(-EPROTO);
 	if (count)
 		r.tail_word = engine_mte_pt_read(e, tail);
 	sgx535_spm_reissue(&r);
-	if (prev != SGX535_SPM_NO_PAGE)
+	if (prev != SGX_SPM_NO_PAGE)
 		w[n++] = (struct engine_word){engine_mte_pt(e, prev), r.prev_word};
-	if (next != SGX535_SPM_NO_PAGE)
+	if (next != SGX_SPM_NO_PAGE)
 		w[n++] = (struct engine_word){engine_mte_pt(e, next), r.next_word};
 	list = r.head | r.tail << 16;
 	ret = engine_mem_write_ready(e, w, n);
@@ -2562,7 +2561,7 @@ static int engine_mte_reissue(struct poulsback_engine *e, struct poulsback_job *
 	w[n++] = (struct engine_word){&table[2 * rgn + 1], r.rgn[1]};
 	ret = engine_mem_write_ready(e, w, n);
 	if (!ret)
-		ret = engine_spm_state(e, SGX535_SPM_STATE_LOAD);
+		ret = engine_spm_state(e, SGX_SPM_STATE_LOAD);
 	if (!ret)
 		ret = engine_dpm_write(e, REG_DPM_CONTEXT_ID, ~0U, id);
 	if (ret)
@@ -2575,7 +2574,7 @@ static int engine_mte_reissue(struct poulsback_engine *e, struct poulsback_job *
  * back, RESTART. */
 static int engine_spm_find(struct poulsback_engine *e, struct poulsback_job *job)
 {
-	u32 rgn, page = SGX535_SPM_NO_PAGE;
+	u32 rgn, page = SGX_SPM_NO_PAGE;
 	unsigned long irq;
 	bool moved = false;
 	int ret;
@@ -2583,7 +2582,7 @@ static int engine_spm_find(struct poulsback_engine *e, struct poulsback_job *job
 	ret = engine_csm_find(e, job, &rgn, &page);
 	if (!ret)
 		ret = engine_dpm_pause(e);
-	if (!ret && rgn != SGX535_SPM_NO_PAGE)
+	if (!ret && rgn != SGX_SPM_NO_PAGE)
 		ret = engine_mte_reissue(e, job, rgn, page, &moved);
 	if (!ret) {
 		ret = engine_dpm_write(e, REG_DPM_ZLS_THRESHOLD, ~0U, e->zls_saved);
@@ -2592,7 +2591,7 @@ static int engine_spm_find(struct poulsback_engine *e, struct poulsback_job *job
 	}
 	if (ret)
 		return ret;
-	irq = sgx535_engine_irq_lock();
+	irq = poulsback_engine_irq_lock();
 	if (e->state == ENGINE_READY && e->spm == SPM_SETTLE) {
 		engine_spm_set_locked(e, SPM_NONE);
 		e->finds++;
@@ -2600,7 +2599,7 @@ static int engine_spm_find(struct poulsback_engine *e, struct poulsback_job *job
 		writel(readl(e->regs + REG_DMS_CTRL) & ~REG_DMS_VERTEX, e->regs + REG_DMS_CTRL);
 		writel(DPM_OOM_RESTART, e->regs + REG_DPM_OUTOFMEM);
 	}
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	return 0;
 }
 
@@ -2611,7 +2610,7 @@ static int engine_zls(struct poulsback_engine *e, u32 zls);
 static int engine_spm_ta_end(struct poulsback_engine *e, struct poulsback_job *job,
 			     enum engine_spm phase)
 {
-	unsigned long irq = sgx535_engine_irq_lock();
+	unsigned long irq = poulsback_engine_irq_lock();
 	bool ready = e->state == ENGINE_READY && e->spm == phase && e->ta_job == job;
 	if (ready) {
 		engine_spm_set_locked(e, SPM_NONE);
@@ -2621,7 +2620,7 @@ static int engine_spm_ta_end(struct poulsback_engine *e, struct poulsback_job *j
 			e->mte_find = false;
 		engine_ta_flush_locked(e, job);
 	}
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	return ready ? engine_ta_end(e, job, phase == SPM_END) : 0;
 }
 
@@ -2647,7 +2646,7 @@ static int engine_spm_step(struct poulsback_engine *e, u32 steps)
 	ret = engine_spm_run(e);
 	if (ret)
 		return ret;
-	irq = sgx535_engine_irq_lock();
+	irq = poulsback_engine_irq_lock();
 	if (e->state == ENGINE_READY && e->spm == SPM_STEP) {
 		engine_spm_set_locked(e, SPM_NONE);
 		e->spm_steps += steps;
@@ -2658,7 +2657,7 @@ static int engine_spm_step(struct poulsback_engine *e, u32 steps)
 			mod_delayed_work(e->wq, &e->idle_work,
 					 msecs_to_jiffies(ENGINE_IDLE_ABORT_MS));
 	}
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	return 0;
 }
 
@@ -2681,10 +2680,10 @@ static int engine_spm_te_step(struct poulsback_engine *e, struct poulsback_job *
 	if ((e->spm_requesting & 3U) == 3U) {
 		/* both denied: the free list's head, region unknown */
 		e->mte_page = (u16)(readl(e->regs + REG_DPM_FREE_STATUS1) & 0xffffU);
-		e->mte_rgn = SGX535_SPM_NO_PAGE;
+		e->mte_rgn = SGX_SPM_NO_PAGE;
 		e->mte_both = true;
 		e->boths++;
-	} else if (e->mte_both && e->mte_rgn == SGX535_SPM_NO_PAGE) {
+	} else if (e->mte_both && e->mte_rgn == SGX_SPM_NO_PAGE) {
 		ret = engine_dpm_write(e, 0xc74, 0x200U, 0);
 		if (!ret)
 			ret = engine_mte_find(e, job);
@@ -2729,7 +2728,7 @@ static int engine_spm_global(struct poulsback_engine *e, struct poulsback_job *j
 {
 	const u32 limit = job->global_limit;
 
-	if (sgx535_spm_global_build(limit ? limit
+	if (sgx545_spm_global_build(limit ? limit
 					  : readl(e->regs + REG_DPM_GLOBAL_STATUS) >> 16 | 0x10000U,
 				    !limit, &e->spm_program))
 		return POULSBACK_ERRSITE(-EPROTO);
@@ -2784,7 +2783,7 @@ static int engine_spm_abort(struct poulsback_engine *e, struct poulsback_job *jo
 		if (ret || job->global_limit)
 			return ret;
 	}
-	if (sgx535_spm_abort_build(&e->spm_program))
+	if (sgx_spm_abort_build(&e->spm_program))
 		return POULSBACK_ERRSITE(-EPROTO);
 	if (!engine_spm_enter(e, SPM_SETTLE, SPM_ABORTING))
 		return 0;
@@ -2795,10 +2794,10 @@ static int engine_spm_abort(struct poulsback_engine *e, struct poulsback_job *jo
 static int engine_spm_kick(struct poulsback_engine *e, struct poulsback_job *job, u32 kind,
 			   enum engine_spm from)
 {
-	unsigned long irq = sgx535_engine_irq_lock();
+	unsigned long irq = poulsback_engine_irq_lock();
 	int ret;
-	e->dpm_id = SGX535_SPM_HANDOFF_DPM_ID(e->dpm_id, job->dpm);
-	sgx535_engine_irq_unlock(irq);
+	e->dpm_id = SGX_SPM_HANDOFF_DPM_ID(e->dpm_id, job->dpm);
+	poulsback_engine_irq_unlock(irq);
 	ret = engine_spm_render_build(e, job, kind);
 	if (ret)
 		return ret;
@@ -2825,7 +2824,7 @@ static int engine_spm_render(struct poulsback_engine *e, struct poulsback_job *j
 							  &e->spm_program))
 		return POULSBACK_ERRSITE(-EPROTO);
 	ret = engine_spm_run(e);
-	if (!ret && e->mte_both && e->mte_rgn == SGX535_SPM_NO_PAGE)
+	if (!ret && e->mte_both && e->mte_rgn == SGX_SPM_NO_PAGE)
 		ret = engine_mte_find(e, job);
 	if (!ret && e->mte_both) {
 		ret = engine_mte_move(e, job, &found);
@@ -2844,7 +2843,7 @@ static int engine_spm_render(struct poulsback_engine *e, struct poulsback_job *j
 		return ret;
 	if (!found) /* a move printed its own, before the TA's state replaced it */
 		engine_spm_tails(e, job, both, idle);
-	return engine_spm_kick(e, job, SGX535_SPM_RENDER_PARTIAL, SPM_HANDOFF);
+	return engine_spm_kick(e, job, SGX_SPM_RENDER_PARTIAL, SPM_HANDOFF);
 }
 
 /* Route E's start (with STATE_FREE_ABORT): ZLS back to its base with every data master on (on a core
@@ -2866,18 +2865,18 @@ static int engine_spm_whole(struct poulsback_engine *e, struct poulsback_job *jo
 		if (ret)
 			return ret;
 	}
-	irq = sgx535_engine_irq_lock();
+	irq = poulsback_engine_irq_lock();
 	e->spm_steps = 0;
 	e->zls_raised = raised;
 	e->mte_both = false;
 	e->spm_whole = 1;
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	cancel_delayed_work(&e->idle_work);
 	if (e->gpu->programs->split_handoff(e->dpm_id, job->dpm, job->state_table, 0,
 					    &e->spm_program))
 		return POULSBACK_ERRSITE(-EPROTO);
 	ret = engine_spm_run(e);
-	return ret ? ret : engine_spm_kick(e, job, SGX535_SPM_RENDER_WHOLE, SPM_TA_END);
+	return ret ? ret : engine_spm_kick(e, job, SGX_SPM_RENDER_WHOLE, SPM_TA_END);
 }
 
 /* Route E's end (state-free: the TA's state,
@@ -2888,8 +2887,8 @@ static int engine_spm_whole(struct poulsback_engine *e, struct poulsback_job *jo
 static int engine_spm_whole_end(struct poulsback_engine *e, struct poulsback_job *job)
 {
 	int ret;
-	if (sgx535_spm_end_build(SGX535_SPM_END_WHOLE, 0, engine_zls_base(e), job->te_psg,
-				 &e->spm_program))
+	if (sgx_spm_end_build(SGX_SPM_END_WHOLE, 0, engine_zls_base(e), job->te_psg,
+			      &e->spm_program))
 		return POULSBACK_ERRSITE(-EPROTO);
 	ret = engine_spm_run(e);
 	return ret ? ret : engine_spm_ta_end(e, job, SPM_END);
@@ -2908,10 +2907,10 @@ static bool engine_spm_freed(struct poulsback_engine *e, struct poulsback_job *j
 		job->split_little = little;
 		return true;
 	}
-	irq = sgx535_engine_irq_lock();
+	irq = poulsback_engine_irq_lock();
 	if (e->state == ENGINE_READY)
 		engine_oom_lose_locked(e);
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	return false;
 }
 
@@ -2928,13 +2927,13 @@ static int engine_spm_end(struct poulsback_engine *e, struct poulsback_job *job)
 	if (e->spm_whole)
 		return engine_spm_whole_end(e, job);
 	if (job->partials == ENGINE_SPM_PARTS_MAX) {
-		irq = sgx535_engine_irq_lock();
+		irq = poulsback_engine_irq_lock();
 		if (e->state == ENGINE_READY) {
 			drm_err(e->dev, "GPU: a scene goes on after %u partial renders: lost\n",
 				job->partials);
 			engine_lose_locked(e, POULSBACK_ERRSITE(-ETIMEDOUT));
 		}
-		sgx535_engine_irq_unlock(irq);
+		poulsback_engine_irq_unlock(irq);
 		return 0;
 	}
 	if (stays && !engine_spm_freed(e, job))
@@ -2942,12 +2941,12 @@ static int engine_spm_end(struct poulsback_engine *e, struct poulsback_job *job)
 	/* The render freed too little for the TA to go on below the base. */
 	if (!stays && e->spm_pages >= ENGINE_ZLS_BASE)
 		return POULSBACK_ERRSITE(-ENOSPC);
-	if (sgx535_spm_end_build(find ? SGX535_SPM_END_PARTIAL : SGX535_SPM_END_RESTART, steps,
-				 engine_zls_base(e), job->te_psg, &e->spm_program))
+	if (sgx_spm_end_build(find ? SGX_SPM_END_PARTIAL : SGX_SPM_END_RESTART, steps,
+			      engine_zls_base(e), job->te_psg, &e->spm_program))
 		return POULSBACK_ERRSITE(-EPROTO);
-	irq = sgx535_engine_irq_lock();
+	irq = poulsback_engine_irq_lock();
 	if (e->state != ENGINE_READY || e->spm != SPM_END) {
-		sgx535_engine_irq_unlock(irq);
+		poulsback_engine_irq_unlock(irq);
 		return 0;
 	}
 	engine_spm_set_locked(e, SPM_NONE);
@@ -2971,7 +2970,7 @@ static int engine_spm_end(struct poulsback_engine *e, struct poulsback_job *job)
 	/* Ours: EMGD's release keeps both-denied set until an idle abort, so a
 	 * later handoff would move the stale page again. */
 	e->mte_both = false;
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	cancel_delayed_work(&e->idle_work);
 	/* The job's 2 s timeout counts again from this render's end: each fill and render has 2 s. */
 	drm_sched_resume_timeout(&e->sched, e->sched.timeout);
@@ -2992,12 +2991,12 @@ static int engine_spm_end(struct poulsback_engine *e, struct poulsback_job *job)
  * is written. */
 static bool engine_spm_work(struct poulsback_engine *e)
 {
-	unsigned long irq = sgx535_engine_irq_lock();
+	unsigned long irq = poulsback_engine_irq_lock();
 	bool ready = e->state == ENGINE_READY;
 	enum engine_spm phase = ready ? e->spm : SPM_NONE;
 	struct poulsback_job *job = e->ta_job;
 	int ret = 0;
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	if (!ready)
 		return true;
 	if (phase == SPM_NONE)
@@ -3020,7 +3019,7 @@ static bool engine_spm_work(struct poulsback_engine *e)
 /* F. */
 static int engine_spm_final(struct poulsback_engine *e, struct poulsback_job *job)
 {
-	int ret = engine_spm_render_build(e, job, SGX535_SPM_RENDER_FINAL);
+	int ret = engine_spm_render_build(e, job, SGX_SPM_RENDER_FINAL);
 	return ret ? ret : engine_spm_run_on(e, false);
 }
 
@@ -3101,7 +3100,7 @@ static bool engine_job_known(struct poulsback_engine *e, struct poulsback_job *j
 /* JOB's timeout: the loss, unless JOB completed meanwhile (then false). */
 static bool engine_spm_timeout(struct poulsback_engine *e, struct poulsback_job *job)
 {
-	unsigned long irq = sgx535_engine_irq_lock();
+	unsigned long irq = poulsback_engine_irq_lock();
 	bool known = engine_job_known(e, job), split = false;
 	u32 snap[ENGINE_SPM_SNAP_ALL], spm = e->spm, steps = e->spm_steps;
 	if (!known) {
@@ -3109,7 +3108,7 @@ static bool engine_spm_timeout(struct poulsback_engine *e, struct poulsback_job 
 		memcpy(snap, e->spm_snap, sizeof(snap));
 		engine_lose_locked(e, -ETIMEDOUT);
 	}
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	if (split) {
 		char text[ENGINE_SPM_SNAP_TEXT];
 		engine_spm_snap_text(snap, text);
@@ -3132,10 +3131,10 @@ static void engine_spm_show(struct seq_file *m, const struct poulsback_engine *e
 		e->moves, e->wholes, e->idles, e->finds, e->reissues);
 	seq_printf(m, " globals %u mask_partials %u mask_noscratch %u nostore_partials %u\n",
 		   e->globals, e->mask_partials, e->mask_noscratch, e->nostore_partials);
-	irq = sgx535_engine_irq_lock();
+	irq = poulsback_engine_irq_lock();
 	snapped = e->spm_snapped;
 	memcpy(snap, e->spm_snap, sizeof(snap));
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	if (!snapped)
 		return;
 	engine_spm_snap_text(snap, text);
@@ -3401,11 +3400,11 @@ static bool engine_scene_empty_write(struct poulsback_engine *e, const struct po
 	u32 w = job->binding.width, h = job->binding.height, box, page, offset, n;
 	n = poulsback_scene_empty_pages(scene, w, h, &box, &page, &offset);
 	for (; n; n--, page++) {
-		unsigned long irq = sgx535_engine_irq_lock();
+		unsigned long irq = poulsback_engine_irq_lock();
 		void *v = NULL;
 		if (e->state == ENGINE_READY)
 			v = poulsback_scene_empty_page(scene, box, offset, page);
-		sgx535_engine_irq_unlock(irq);
+		poulsback_engine_irq_unlock(irq);
 		if (!v)
 			return false;
 		clflush_cache_range(v, PAGE_SIZE);
@@ -3421,10 +3420,10 @@ static bool engine_scene_empty_write(struct poulsback_engine *e, const struct po
 static bool engine_raster_only_build(struct poulsback_engine *e, struct poulsback_job *job,
 				     bool beside_ta)
 {
-	struct sgx535_engine121_raster tail = {.no_ta = true,
-					       .beside_ta = beside_ta,
-					       .width = job->binding.width,
-					       .height = job->binding.height};
+	struct sgx_engine_raster tail = {.no_ta = true,
+					 .beside_ta = beside_ta,
+					 .width = job->binding.width,
+					 .height = job->binding.height};
 	u32 i;
 	if (e->gpu->programs->raster_only_regions) {
 		if (!engine_scene_empty_write(e, job, &tail.regions))
@@ -3532,8 +3531,8 @@ engine_raster_later_locked(struct poulsback_engine *e, const struct poulsback_jo
 
 /* Runs A up to the kick at its end, or to a wait that is not over after ENGINE_ACTION_SPIN_READS
  * late reads in the whole list. The steps done. */
-static u32 engine_actions_locked(struct poulsback_engine *e,
-				 const struct sgx535_engine121_action *a, u32 n)
+static u32 engine_actions_locked(struct poulsback_engine *e, const struct sgx_engine_action *a,
+				 u32 n)
 {
 	u32 i, late = 0;
 
@@ -3609,7 +3608,7 @@ static void engine_raster_work(struct work_struct *work)
 {
 	struct poulsback_engine *e = container_of(work, struct poulsback_engine, raster_work);
 	u64 start = ktime_get_ns();
-	unsigned long irq = sgx535_engine_irq_lock();
+	unsigned long irq = poulsback_engine_irq_lock();
 	struct poulsback_job *job = e->start_raster;
 	u32 serial, left, next = e->raster_next;
 	bool beside_ta = false, partials;
@@ -3625,13 +3624,13 @@ static void engine_raster_work(struct work_struct *work)
 		if (beside_ta && !job->raster_only && e->state == ENGINE_READY)
 			engine_wedge_locked(e, POULSBACK_ERRSITE(-EPROTO));
 		job = engine_raster_take_locked(e, beside_ta, start);
-		sgx535_engine_irq_unlock(irq);
+		poulsback_engine_irq_unlock(irq);
 		if (!job || (job->raster_only && !engine_raster_only_build(e, job, beside_ta)))
 			return;
-		irq = sgx535_engine_irq_lock();
+		irq = poulsback_engine_irq_lock();
 	}
 	if (e->state != ENGINE_READY) {
-		sgx535_engine_irq_unlock(irq);
+		poulsback_engine_irq_unlock(irq);
 		return;
 	}
 	serial = job->serial;
@@ -3639,7 +3638,7 @@ static void engine_raster_work(struct work_struct *work)
 	left = job->raster_count - next;
 	if (!next)
 		left -= engine_raster_begin_locked(e, job, beside_ta);
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	/* with nothing left the raster runs, and the job may be gone */
 	if (left) {
 		ret = partials ? engine_spm_final(e, job)
@@ -3666,10 +3665,10 @@ static int engine_start2d(struct poulsback_engine *e, struct poulsback_job *job,
 	if (readl(regs + REG_TWOD_SOCIF) != TWOD_SOCIF_EMPTY ||
 	    (readl(regs + REG_TWOD_BLIT_STATUS) & TWOD_BUSY))
 		ret = POULSBACK_ERRSITE(-EIO);
-	irq = sgx535_engine_irq_lock();
+	irq = poulsback_engine_irq_lock();
 	if (ret || e->state != ENGINE_READY) {
 		engine_start_lost_locked(e, job, &e->job2d, ret);
-		sgx535_engine_irq_unlock(irq);
+		poulsback_engine_irq_unlock(irq);
 		return -EIO;
 	}
 	writel(poulsback_vm_directory(job->vm), regs + REG_BIF_BASE1);
@@ -3689,7 +3688,7 @@ static int engine_start2d(struct poulsback_engine *e, struct poulsback_job *job,
 	engine_route_locked(e);
 	poulsback_transition(POULSBACK_TRANSITION_TWOD_START, job->serial,
 			     mk_feed ? POULSBACK_TRANSITION_MK : POULSBACK_TRANSITION_HOST);
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	return 0;
 }
 
@@ -3700,13 +3699,13 @@ static bool engine_feed_twod_mk(struct poulsback_engine *e, struct poulsback_job
 
 	if (!poulsback_mk_enqueue_twod(&e->mk, e->state == ENGINE_READY, due->words, count,
 				       due->expected)) {
-		irq = sgx535_engine_irq_lock();
+		irq = poulsback_engine_irq_lock();
 		e->twod_words += count;
 		e->twod_ns += ktime_get_ns() - start;
-		sgx535_engine_irq_unlock(irq);
+		poulsback_engine_irq_unlock(irq);
 		return true;
 	}
-	irq = sgx535_engine_irq_lock();
+	irq = poulsback_engine_irq_lock();
 	if (e->job2d == due) {
 		due->fed = 0;
 		e->mk.twod_active = false;
@@ -3715,7 +3714,7 @@ static bool engine_feed_twod_mk(struct poulsback_engine *e, struct poulsback_job
 			writel(engine_host_enable_mask(e), e->regs + REG_HOST_ENABLE);
 		}
 	}
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	return false;
 }
 
@@ -3734,7 +3733,7 @@ static void engine_twod_drain_waiters(struct poulsback_engine *e)
 		u64 start = ktime_get_ns();
 		u32 c = 0, count = 0;
 
-		irq = sgx535_engine_irq_lock();
+		irq = poulsback_engine_irq_lock();
 		if (e->state == ENGINE_READY && e->mk.twod_active && e->job2d && !e->start2d &&
 		    !e->wait3d[0] && e->wait2d[0] && e->wait2d[0]->vm == e->job2d->vm &&
 		    engine_twod_mk_eligible(e, e->wait2d[0])) {
@@ -3751,7 +3750,7 @@ static void engine_twod_drain_waiters(struct poulsback_engine *e)
 		if (!next && e->state == ENGINE_READY && e->mk.twod_active && e->job2d &&
 		    !e->start2d && !e->wait2d[0])
 			e->mk.twod_chain_ready = true;
-		sgx535_engine_irq_unlock(irq);
+		poulsback_engine_irq_unlock(irq);
 		if (!next)
 			break;
 		mb();
@@ -3760,10 +3759,10 @@ static void engine_twod_drain_waiters(struct poulsback_engine *e)
 			engine_wedge(e, POULSBACK_ERRSITE(-EIO));
 			break;
 		}
-		irq = sgx535_engine_irq_lock();
+		irq = poulsback_engine_irq_lock();
 		e->twod_words += count;
 		e->twod_ns += ktime_get_ns() - start;
-		sgx535_engine_irq_unlock(irq);
+		poulsback_engine_irq_unlock(irq);
 	}
 }
 
@@ -3776,11 +3775,11 @@ static void engine_twod_work(struct work_struct *work)
 	struct poulsback_engine *e = container_of(work, struct poulsback_engine, twod_work);
 	void __iomem *regs = e->regs;
 	u64 start = ktime_get_ns(), end = start + ENGINE_WAIT_NS;
-	unsigned long irq = sgx535_engine_irq_lock();
+	unsigned long irq = poulsback_engine_irq_lock();
 	struct poulsback_job *due = e->start2d;
 	bool waited = false, mk_feed;
 	e->start2d = NULL;
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	mk_feed = due && engine_twod_mk_eligible(e, due);
 	if (due)
 		due->run_start_ns = start;
@@ -3794,12 +3793,12 @@ static void engine_twod_work(struct work_struct *work)
 		enum twod_state state = TWOD_RUNNING;
 		struct poulsback_job *job;
 		u32 room = 0, from, i;
-		irq = sgx535_engine_irq_lock();
+		irq = poulsback_engine_irq_lock();
 		job = e->job2d;
 		/* An MK-fed job's words and completion are the MK's: a run queued for an earlier host-fed job
 		 * ends here. */
 		if (!job || e->mk.twod_active || e->state != ENGINE_READY) {
-			sgx535_engine_irq_unlock(irq);
+			poulsback_engine_irq_unlock(irq);
 			break;
 		}
 		if (job->fed < job->count) {
@@ -3820,16 +3819,16 @@ static void engine_twod_work(struct work_struct *work)
 				e->twod_busy_waits++;
 			}
 		}
-		sgx535_engine_irq_unlock(irq);
+		poulsback_engine_irq_unlock(irq);
 		if (room)
 			continue;
 		if (state != TWOD_BUSY_DONE)
 			break;
 		if (ktime_get_ns() > end) {
 			/* a blit that never completes: a job timeout */
-			irq = sgx535_engine_irq_lock();
+			irq = poulsback_engine_irq_lock();
 			engine_lose_locked(e, POULSBACK_ERRSITE(-ETIMEDOUT));
-			sgx535_engine_irq_unlock(irq);
+			poulsback_engine_irq_unlock(irq);
 			break;
 		}
 		usleep_range(5, 20);
@@ -3837,7 +3836,7 @@ static void engine_twod_work(struct work_struct *work)
 	engine_add_ns(&e->twod_ns, start);
 }
 
-/* Under the engine IRQ lock, at a TA start: whether its scene root (the engine121 scene clear
+/* Under the engine IRQ lock, at a TA start: whether its scene root (the sgx_engine scene clear
  * pages, the TA's tail-pointer area) needs the CPU clear, and why; the scene's root is then the
  * TA's until it ends. The root stays zero across ordinary TA ends, so
  * one clear serves them (docs/internals/kernel/engine.md#jobs). */
@@ -3920,11 +3919,11 @@ static bool engine_clear_root(struct poulsback_engine *e, struct poulsback_job *
 	}
 	for (i = job->clear_start; i < job->clear_start + job->clear_count; i++) {
 		void *v = page_address(job->scene->pages[i]);
-		unsigned long irq = sgx535_engine_irq_lock();
+		unsigned long irq = poulsback_engine_irq_lock();
 		bool ready = e->state == ENGINE_READY;
 		if (ready)
 			memset(v, 0, PAGE_SIZE);
-		sgx535_engine_irq_unlock(irq);
+		poulsback_engine_irq_unlock(irq);
 		if (!ready)
 			break;
 		clflush_cache_range(v, PAGE_SIZE);
@@ -3982,7 +3981,7 @@ static int engine_ta_program_setup(struct poulsback_engine *e, const struct poul
 						ENGINE_ACTION_SPIN_READS);
 	if (ret)
 		return ret;
-	irq = sgx535_engine_irq_lock();
+	irq = poulsback_engine_irq_lock();
 	if (e->state == ENGINE_READY) {
 		writel(1, regs + REG_USE_CACHE);
 		(void)readl(regs + REG_USE_CACHE);
@@ -3991,7 +3990,7 @@ static int engine_ta_program_setup(struct poulsback_engine *e, const struct poul
 	} else {
 		ret = POULSBACK_ERRSITE(-EIO);
 	}
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	return ret;
 }
 
@@ -4154,7 +4153,7 @@ static void engine_chain_arm(struct poulsback_engine *e)
 		struct poulsback_mk_quad head[POULSBACK_MK_CHAIN_HEAD_QUADS];
 		struct poulsback_job *job;
 		u32 raster_dpm_id = 0, id = 0, wait = 0, serial = 0;
-		unsigned long irq = sgx535_engine_irq_lock();
+		unsigned long irq = poulsback_engine_irq_lock();
 		int ret;
 		job = engine_chain_reserve_locked(e, head, &raster_dpm_id);
 		if (job) {
@@ -4162,13 +4161,13 @@ static void engine_chain_arm(struct poulsback_engine *e)
 			wait = job->chain_wait;
 			serial = job->serial;
 		}
-		sgx535_engine_irq_unlock(irq);
+		poulsback_engine_irq_unlock(irq);
 		if (!job)
 			return;
 		/* chain_inflight keeps JOB in the engine until its entry is decided. */
 		ret = poulsback_mk_enqueue_chain_ta3d(&e->mk, READ_ONCE(e->state) == ENGINE_READY,
 						      job, head, raster_dpm_id, wait, id);
-		irq = sgx535_engine_irq_lock();
+		irq = poulsback_engine_irq_lock();
 		e->chain_inflight = NULL;
 		if (ret) {
 			/* Never sent: the job waits as before, with the hand-off doorbell back for it. */
@@ -4186,7 +4185,7 @@ static void engine_chain_arm(struct poulsback_engine *e)
 			e->mk.chain_armed++;
 			poulsback_transition(POULSBACK_TRANSITION_CHAIN_ARM, serial, wait);
 		}
-		sgx535_engine_irq_unlock(irq);
+		poulsback_engine_irq_unlock(irq);
 		if (ret)
 			return;
 	}
@@ -4285,10 +4284,10 @@ static void engine_chain_take_locked(struct poulsback_engine *e, struct poulsbac
  * holds it with that id. */
 static bool engine_chain_decided(struct poulsback_engine *e, struct poulsback_job *job, u32 id)
 {
-	unsigned long irq = sgx535_engine_irq_lock();
+	unsigned long irq = poulsback_engine_irq_lock();
 	bool decided = e->state != ENGINE_READY || e->start_ta != job || job->chain_id != id ||
 		       poulsback_mk_chain_result(&e->mk, id);
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	return decided;
 }
 
@@ -4323,23 +4322,23 @@ static struct poulsback_job *engine_chain_settle(struct poulsback_engine *e,
 	int r;
 	(void)wait_event_timeout(e->mk.wait, engine_chain_decided(e, job, id),
 				 msecs_to_jiffies(POULSBACK_MK_TIMEOUT_MS));
-	irq = sgx535_engine_irq_lock();
+	irq = poulsback_engine_irq_lock();
 	/* Settled or held meanwhile, or the slot holds another job: not ours. */
 	if (e->state != ENGINE_READY || e->start_ta != job ||
 	    (job->chain_id && job->chain_id != id)) {
-		sgx535_engine_irq_unlock(irq);
+		poulsback_engine_irq_unlock(irq);
 		return NULL;
 	}
 	r = job->chain_id ? poulsback_mk_chain_result(&e->mk, job->chain_id) : -1;
 	if (!r) {
 		engine_wedge_locked(e, POULSBACK_ERRSITE(-ETIMEDOUT));
-		sgx535_engine_irq_unlock(irq);
+		poulsback_engine_irq_unlock(irq);
 		return NULL;
 	}
 	job = engine_chain_settle_locked(e, job, r);
 	if (job)
 		e->start_ta = NULL;
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	return job;
 }
 
@@ -4356,8 +4355,8 @@ static void engine_chain_settle_irq_locked(struct poulsback_engine *e)
 		(void)engine_chain_settle_locked(e, job, r);
 }
 
-static int engine_dpm_build(const struct poulsback_gpu *gpu,
-			    struct sgx535_engine121_action *actions, size_t *n);
+static int engine_dpm_build(const struct poulsback_gpu *gpu, struct sgx_engine_action *actions,
+			    size_t *n);
 
 /* Page I of the loaded list's table as before a list's first load; the caller flushes it. */
 static void *engine_table_page(struct poulsback_engine *e, u32 i)
@@ -4380,18 +4379,18 @@ static void *engine_table_page(struct poulsback_engine *e, u32 i)
  * as the root's clear; a loss keeps the rest. */
 static int engine_links_make(struct poulsback_engine *e)
 {
-	struct sgx535_engine121_action actions[SGX535_ENGINE121_DPM_ACTIONS];
+	struct sgx_engine_action actions[SGX_ENGINE_DPM_ACTIONS];
 	unsigned long irq;
 	size_t n;
 	int ret;
 	u32 i;
 	for (i = 0; i < ENGINE_TABLE_LIVE_PAGES; i++) {
 		bool ready;
-		irq = sgx535_engine_irq_lock();
+		irq = poulsback_engine_irq_lock();
 		ready = e->state == ENGINE_READY;
 		if (ready)
 			(void)engine_table_page(e, i);
-		sgx535_engine_irq_unlock(irq);
+		poulsback_engine_irq_unlock(irq);
 		if (!ready)
 			return POULSBACK_ERRSITE(-EIO);
 		clflush_cache_range(page_address(engine_links_page(e, i)), PAGE_SIZE);
@@ -4518,7 +4517,7 @@ static int engine_links_take(struct poulsback_engine *e, struct poulsback_vm *vm
 	start = ktime_get_ns();
 	if (before)
 		engine_links_note(e, poulsback_vm_links(before));
-	irq = sgx535_engine_irq_lock();
+	irq = poulsback_engine_irq_lock();
 	if (e->state == ENGINE_READY) {
 		if (before != vm) {
 			e->links_vm = poulsback_vm_get(vm);
@@ -4535,7 +4534,7 @@ static int engine_links_take(struct poulsback_engine *e, struct poulsback_vm *vm
 		if (before)
 			poulsback_vm_links(before)->whole = false;
 	}
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	if (before != e->links_vm)
 		poulsback_vm_put(before);
 	whole = l->whole;
@@ -4616,11 +4615,11 @@ static void engine_start_ta(struct poulsback_engine *e, struct poulsback_job *jo
 	/* the job may be done and freed once its kick is written or sent */
 	u32 dirty_at = 0, dirty_value = 0, serial = job->serial, dpm_next, dpm_id;
 	int ret = 0;
-	irq = sgx535_engine_irq_lock();
+	irq = poulsback_engine_irq_lock();
 	ready = e->state == ENGINE_READY;
 	alone = !e->ready3d[0] && !e->start_raster && !e->raster_job;
 	root = engine_root_reason_locked(e, job);
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	if (alone && ready)
 		ret = engine_links_take(e, job->vm);
 	/* Back from the reserve only while the TA is idle and no raster frees pages into the list. */
@@ -4629,10 +4628,10 @@ static void engine_start_ta(struct poulsback_engine *e, struct poulsback_job *jo
 		e->zls_raised = ret != 0;
 	}
 	dirty = engine_clear_root(e, job, root, &dirty_at, &dirty_value);
-	irq = sgx535_engine_irq_lock();
+	irq = poulsback_engine_irq_lock();
 	if (ret || e->state != ENGINE_READY) {
 		engine_start_lost_locked(e, job, &e->ta_job, ret);
-		sgx535_engine_irq_unlock(irq);
+		poulsback_engine_irq_unlock(irq);
 		return;
 	}
 	engine_root_count_locked(e, root, dirty, dirty_at, dirty_value);
@@ -4663,16 +4662,16 @@ static void engine_start_ta(struct poulsback_engine *e, struct poulsback_job *jo
 		u32 raster_dpm_id, ta3d_expect, expect_r3d_seq = e->mk.r3d_seen_seq + 1U;
 		bool notify_waiter;
 		engine_mk_arm_ta3d_locked(e, job, &raster_dpm_id, &ta3d_expect, &notify_waiter);
-		sgx535_engine_irq_unlock(irq);
+		poulsback_engine_irq_unlock(irq);
 		if (mk_pipe)
 			ret = engine_ta_program_setup(e, job, true);
 		if (!ret) {
 			/* Only while the arm still owns the MK TA (a loss clears mk.ready). */
 			if (notify_waiter) {
-				irq = sgx535_engine_irq_lock();
+				irq = poulsback_engine_irq_lock();
 				if (e->ta_job == job && e->mk.ta3d_active)
 					(void)poulsback_mk_request_ta_notify(&e->mk, ta3d_expect);
-				sgx535_engine_irq_unlock(irq);
+				poulsback_engine_irq_unlock(irq);
 			}
 			if (!(mk_pipe ? poulsback_mk_enqueue_pipe_ta3d(
 						&e->mk, READ_ONCE(e->state) == ENGINE_READY, job,
@@ -4686,24 +4685,24 @@ static void engine_start_ta(struct poulsback_engine *e, struct poulsback_job *jo
 				return;
 			}
 		}
-		irq = sgx535_engine_irq_lock();
+		irq = poulsback_engine_irq_lock();
 		if (e->state != ENGINE_READY) {
-			sgx535_engine_irq_unlock(irq);
+			poulsback_engine_irq_unlock(irq);
 			return;
 		}
 		if (ret == ENGINE_DRAIN_LATE) {
 			engine_ta_defer_locked(e, job, true, dpm_next, dpm_id, beside_ro);
-			sgx535_engine_irq_unlock(irq);
+			poulsback_engine_irq_unlock(irq);
 			return;
 		}
 		if (ret) {
 			engine_wedge_locked(e, ret);
-			sgx535_engine_irq_unlock(irq);
+			poulsback_engine_irq_unlock(irq);
 			return;
 		}
 		engine_mk_abort_ta3d_locked(e);
 		if (mk_pipe) {
-			sgx535_engine_irq_unlock(irq);
+			poulsback_engine_irq_unlock(irq);
 			ret = engine_actions_ready(e, job->ta + job->ta_count - 1, 1);
 			if (ret)
 				engine_wedge(e, ret);
@@ -4713,12 +4712,12 @@ static void engine_start_ta(struct poulsback_engine *e, struct poulsback_job *jo
 			return;
 		}
 	}
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	ret = engine_ta_program(e, job, holder != NULL);
 	if (ret == ENGINE_DRAIN_LATE) {
-		irq = sgx535_engine_irq_lock();
+		irq = poulsback_engine_irq_lock();
 		engine_ta_defer_locked(e, job, false, dpm_next, dpm_id, beside_ro);
-		sgx535_engine_irq_unlock(irq);
+		poulsback_engine_irq_unlock(irq);
 	} else if (ret)
 		engine_wedge(e, ret);
 	else
@@ -4729,20 +4728,20 @@ static void engine_start_ta(struct poulsback_engine *e, struct poulsback_job *jo
 static void engine_start_work(struct work_struct *work)
 {
 	struct poulsback_engine *e = container_of(work, struct poulsback_engine, start_work);
-	unsigned long irq = sgx535_engine_irq_lock();
+	unsigned long irq = poulsback_engine_irq_lock();
 	struct poulsback_job *job = e->start_ta;
 	u64 start = ktime_get_ns();
 	u32 chain_id = job ? job->chain_id : 0;
 	/* Queued before raster_work got the rest of a raster's program: behind it. */
 	if (e->raster_next) {
 		queue_work(e->wq, &e->start_work);
-		sgx535_engine_irq_unlock(irq);
+		poulsback_engine_irq_unlock(irq);
 		return;
 	}
 	/* A chained job keeps its slot (and BANK0.TA) until its decision. */
 	if (!chain_id)
 		e->start_ta = NULL;
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	if (chain_id)
 		job = engine_chain_settle(e, job, chain_id);
 	if (job)
@@ -4842,7 +4841,7 @@ static struct dma_fence *engine_run_job(struct drm_sched_job *sched_job)
 	 * recovery lost every job in the engine. */
 	if (e->power_wakes != wakes || e->recoveries != recoveries)
 		drm_sched_resume_timeout(sched_job->sched, sched_job->sched->timeout);
-	irq = sgx535_engine_irq_lock();
+	irq = poulsback_engine_irq_lock();
 	WRITE_ONCE(job->waking, false);
 	if (e->state == ENGINE_READY && e->mk.ready)
 		engine_mk_complete_locked(e);
@@ -4937,7 +4936,7 @@ static struct dma_fence *engine_run_job(struct drm_sched_job *sched_job)
 	/* What follows writes registers and MK words outside the lock: a recovery's reset waits for it. */
 	tail = e->state == ENGINE_READY;
 	e->tails += tail;
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	mutex_unlock(&e->power_lock);
 	if (chain_twod) {
 		u64 start = ktime_get_ns();
@@ -4947,10 +4946,10 @@ static struct dma_fence *engine_run_job(struct drm_sched_job *sched_job)
 					      chain_twod->words, count, chain_twod->expected)) {
 			engine_wedge(e, POULSBACK_ERRSITE(-EIO));
 		} else {
-			irq = sgx535_engine_irq_lock();
+			irq = poulsback_engine_irq_lock();
 			e->twod_words += count;
 			e->twod_ns += ktime_get_ns() - start;
-			sgx535_engine_irq_unlock(irq);
+			poulsback_engine_irq_unlock(irq);
 		}
 	} else if (direct_twod) {
 		u64 start = ktime_get_ns();
@@ -4970,9 +4969,9 @@ static struct dma_fence *engine_run_job(struct drm_sched_job *sched_job)
 	if (!job->twod)
 		engine_chain_arm(e);
 	if (tail) {
-		irq = sgx535_engine_irq_lock();
+		irq = poulsback_engine_irq_lock();
 		e->tails--;
-		sgx535_engine_irq_unlock(irq);
+		poulsback_engine_irq_unlock(irq);
 		if (READ_ONCE(e->state) == ENGINE_RECOVERING)
 			wake_up_all(&e->recover_wait);
 	}
@@ -5053,19 +5052,19 @@ static enum drm_gpu_sched_stat engine_timedout_job(struct drm_sched_job *sched_j
 	struct poulsback_engine *e = READ_ONCE(engine);
 	bool waits = false, known;
 	if (e) {
-		unsigned long irq = sgx535_engine_irq_lock();
+		unsigned long irq = poulsback_engine_irq_lock();
 		if (engine_event_stands_locked(e)) {
 			/* Leaves one whose handler is on its way to the handler. */
-			sgx535_engine_irq_unlock(irq);
+			poulsback_engine_irq_unlock(irq);
 			usleep_range(1000, 2000);
-			irq = sgx535_engine_irq_lock();
+			irq = poulsback_engine_irq_lock();
 		}
 		waits = engine_mk_answer_locked(e) &&
 			(engine_look_early_locked(e, job) || engine_irq_missed_locked(e, job));
 		known = engine_job_known(e, job);
 		waits = waits || (job->twod && e->state == ENGINE_READY && e->job2d != job) ||
 			READ_ONCE(job->waking);
-		sgx535_engine_irq_unlock(irq);
+		poulsback_engine_irq_unlock(irq);
 	} else {
 		known = engine_job_known(NULL, job);
 	}
@@ -5123,7 +5122,7 @@ static int engine_show(struct seq_file *m, void *unused)
 	unsigned long irq;
 	mutex_lock(&engine_lock);
 	mutex_lock(&e->power_lock);
-	irq = sgx535_engine_irq_lock();
+	irq = poulsback_engine_irq_lock();
 	submits = e->submits;
 	submit_ns = e->submit_ns;
 	run_ns = e->run_ns;
@@ -5133,7 +5132,7 @@ static int engine_show(struct seq_file *m, void *unused)
 	twod_submits = e->twod_submits;
 	twod_submit_ns = e->twod_submit_ns;
 	twod_ns = e->twod_ns;
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	seq_printf(m, "jobs %u oom_resumes %u zls_raised %u ta_pages %u max %u\n", e->jobs,
 		   e->oom_resumes, e->zls_raised, e->ta_pages, e->ta_pages_max);
 	engine_spm_show(m, e);
@@ -5243,9 +5242,9 @@ static int engine_show(struct seq_file *m, void *unused)
 	seq_printf(m, "dpm context_id %08x (shadow %08x, next TA %u) pb_base %08x pages %08x\n",
 		   readl(regs + REG_DPM_CONTEXT_ID), e->dpm_id, e->dpm_next,
 		   readl(regs + REG_DPM_CONTEXT_PB_BASE), readl(regs + REG_DPM_PAGE_STATUS));
-	irq = sgx535_engine_irq_lock(); /* the loaded list's space may change and go */
+	irq = poulsback_engine_irq_lock(); /* the loaded list's space may change and go */
 	engine_pt_read(e, pt);
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	seq_printf(
 		m,
 		"diag isp_depthsort %08x dpm_pt 0 1 %u %u %u %u boot %08x %08x %08x %08x %08x %08x "
@@ -5332,15 +5331,15 @@ static int engine_code_banks(const struct poulsback_gpu *gpu, void __iomem *regs
 			writel(0, regs + REG_USE_CODE_BASE0 + 4 * w);
 	for (w = 0; w < gpu->code_banks.windows; w++)
 		for (dm = 0; dm < 2; dm++) {
-			struct sgx535_use_code_bank_input in = {
+			struct sgx_use_code_bank_input in = {
 				.bank_index = poulsback_gpu_code_bank(gpu, w, dm),
 				.data_master = dm,
 				.code_va_bytes = POULSBACK_VM_CODE_VA + w * POULSBACK_VM_CODE_BANK,
 				.code_size_bytes = 8,
 				.entry_va_bytes = POULSBACK_VM_CODE_VA + w * POULSBACK_VM_CODE_BANK,
 			};
-			struct sgx535_use_code_bank_projection bank;
-			if (sgx535_use_code_bank_project(&in, &bank) != SGX535_USE_CODE_BANK_OK)
+			struct sgx_use_code_bank_projection bank;
+			if (sgx_use_code_bank_project(&in, &bank) != SGX_USE_CODE_BANK_OK)
 				return POULSBACK_ERRSITE(-EINVAL);
 			writel(bank.register_word, regs + bank.register_offset_bytes);
 		}
@@ -5421,10 +5420,10 @@ static int engine_route_idle(struct poulsback_engine *e, u32 base_reg, u32 base)
 	return engine_invaldc(e->regs);
 }
 
-static int engine_dpm_build(const struct poulsback_gpu *gpu,
-			    struct sgx535_engine121_action *actions, size_t *n)
+static int engine_dpm_build(const struct poulsback_gpu *gpu, struct sgx_engine_action *actions,
+			    size_t *n)
 {
-	const struct sgx535_engine121_dpm dpm = {
+	const struct sgx_engine_dpm dpm = {
 		.table_storage = 1,
 		.table_gpu_va_bytes = POULSBACK_VM_TABLE_VA,
 		.table_allocation_bytes = (u64)ENGINE_TABLE_PAGES * PAGE_SIZE,
@@ -5435,7 +5434,7 @@ static int engine_dpm_build(const struct poulsback_gpu *gpu,
 		.thresholds = gpu->dpm.thresholds,
 		.load_waits = gpu->dpm.load_waits,
 	};
-	if (sgx535_engine121_dpm_build(&dpm, actions, SGX535_ENGINE121_DPM_ACTIONS, n))
+	if (sgx_engine_dpm_build(&dpm, actions, SGX_ENGINE_DPM_ACTIONS, n))
 		return POULSBACK_ERRSITE(-EINVAL);
 	return 0;
 }
@@ -5443,7 +5442,7 @@ static int engine_dpm_build(const struct poulsback_gpu *gpu,
 /* Needs allocated memory, no job in the engine and the SGX as probe or psb_sgx_restore left it. */
 static int engine_program(struct poulsback_engine *e)
 {
-	struct sgx535_engine121_action actions[SGX535_ENGINE121_DPM_ACTIONS];
+	struct sgx_engine_action actions[SGX_ENGINE_DPM_ACTIONS];
 	struct poulsback_vm *held = NULL;
 	void __iomem *regs = e->regs;
 	unsigned long irq;
@@ -5458,13 +5457,13 @@ static int engine_program(struct poulsback_engine *e)
 	e->root_epoch++;
 	e->dpm_id = e->dpm_next = 0;
 	/* The list made here is that of the space that ran last, unless a loss took it. */
-	irq = sgx535_engine_irq_lock();
+	irq = poulsback_engine_irq_lock();
 	if (e->links_vm && poulsback_vm_held(e->links_vm)) {
 		held = e->links_vm;
 		e->links_vm = NULL;
 	}
 	engine_links_show_locked(e, e->links_vm);
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	poulsback_vm_put(held);
 	e->zls_raised = e->mte_both = e->spm_idle = e->mte_find = false;
 	if (e->programmed || e->gpu->dpm.links) /* new pages are zeros */
@@ -5492,9 +5491,9 @@ static int engine_program(struct poulsback_engine *e)
 	if (e->gpu->start_up_events2)
 		writel(e->gpu->start_up_events2, regs + REG_HOST_CLEAR2);
 	engine_pt_read(e, e->pt_boot);
-	irq = sgx535_engine_irq_lock();
+	irq = poulsback_engine_irq_lock();
 	if (!e->routed) {
-		ret = sgx535_engine_irq_bind_executor_locked(e->dev, engine_irq);
+		ret = poulsback_engine_irq_bind_executor_locked(e->dev, engine_irq);
 		e->routed = !ret;
 	}
 	if (!ret) {
@@ -5505,7 +5504,7 @@ static int engine_program(struct poulsback_engine *e)
 		e->programmed = true;
 		e->recover_armed = true;
 	}
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	e->rearm_ns = 0;
 	if (!ret && mk) {
 		u64 start = ktime_get_ns();
@@ -5695,11 +5694,11 @@ static void engine_recover_work(struct work_struct *work)
 	flush_workqueue(e->wq);
 	flush_workqueue(e->wq2d);
 	mutex_lock(&e->power_lock);
-	irq = sgx535_engine_irq_lock();
+	irq = poulsback_engine_irq_lock();
 	if (e->state != ENGINE_RECOVERING) {
 		/* A quiesce at its limit may put a new loss in HOLD before this work runs. */
 		WARN_ON(e->state != ENGINE_WEDGED);
-		sgx535_engine_irq_unlock(irq);
+		poulsback_engine_irq_unlock(irq);
 		mutex_unlock(&e->power_lock);
 		wake_up_all(&e->recover_wait);
 		return;
@@ -5718,7 +5717,7 @@ static void engine_recover_work(struct work_struct *work)
 	ret = engine_reset_locked(e);
 	if (!ret)
 		engine_recover_clear_locked(e);
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	e->recover_reset_ns = ktime_get_ns() - start;
 	if (!ret) {
 		clears = dev_priv->bif_reset_fault_clears;
@@ -5731,7 +5730,7 @@ static void engine_recover_work(struct work_struct *work)
 		writel(readl(e->regs + REG_EVENT_STATUS2), e->regs + REG_HOST_CLEAR2);
 		ret = engine_program(e);
 	}
-	irq = sgx535_engine_irq_lock();
+	irq = poulsback_engine_irq_lock();
 	if (!ret && e->recover_late)
 		ret = e->recover_late;
 	if (!ret && (e->mk.lost || (mk && !e->mk.ready)))
@@ -5754,7 +5753,7 @@ static void engine_recover_work(struct work_struct *work)
 	total = e->recover_total_ns;
 	drained = e->recover_drain;
 	recoveries = e->recoveries;
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	mutex_unlock(&e->power_lock);
 	wake_up_all(&e->recover_wait);
 	if (ret)
@@ -5800,17 +5799,17 @@ static void engine_power_work(struct work_struct *work)
 	unsigned long irq;
 	int ret;
 	mutex_lock(&e->power_lock);
-	irq = sgx535_engine_irq_lock();
+	irq = poulsback_engine_irq_lock();
 	/* A job between its slots (start_work, twod_work) is in no slot, but its scheduler counts it until
 	 * its hardware fence signals. */
 	if (e->off || e->power_closed || e->state != ENGINE_READY || engine_busy_locked(e) ||
 	    poulsback_sched_running(&e->sched) || poulsback_sched_running(&e->sched2d) ||
 	    engine_idle_off_ms(e) <= 0 || engine_hp_failed) {
-		sgx535_engine_irq_unlock(irq);
+		poulsback_engine_irq_unlock(irq);
 		goto unlock;
 	}
 	if (!bitmap_empty(engine_cpus_down, NR_CPUS)) {
-		sgx535_engine_irq_unlock(irq);
+		poulsback_engine_irq_unlock(irq);
 		if (!engine_hp_noted)
 			drm_info(
 				e->dev,
@@ -5825,12 +5824,12 @@ static void engine_power_work(struct work_struct *work)
 	idle = engine_idle_readout(e);
 	if (poulsback_teardown_idle(&idle)) {
 		e->power_refusals++;
-		sgx535_engine_irq_unlock(irq);
+		poulsback_engine_irq_unlock(irq);
 		goto unlock;
 	}
 	engine_deinit_writes(e);
 	e->off = true;
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	ret = psb_sgx_power(e->dev, false);
 	if (ret)
 		engine_wedge(e, POULSBACK_ERRSITE(ret));
@@ -5994,11 +5993,11 @@ unlock:
  * engine_program reads it. */
 static int engine_bringup(struct poulsback_engine *e, bool *untouched)
 {
-	int ret = sgx535_epoch_executor_claim(e->dev);
+	int ret = poulsback_epoch_executor_claim(e->dev);
 	if (!ret) {
 		ret = engine_alloc(e);
 		if (ret)
-			sgx535_epoch_executor_release(e->dev);
+			poulsback_epoch_executor_release(e->dev);
 	}
 	*untouched = ret != 0;
 	if (ret)
@@ -6009,7 +6008,7 @@ static int engine_bringup(struct poulsback_engine *e, bool *untouched)
 
 static struct poulsback_teardown_engine engine_teardown_state(struct poulsback_engine *e)
 {
-	unsigned long irq = sgx535_engine_irq_lock();
+	unsigned long irq = poulsback_engine_irq_lock();
 	u32 i;
 	struct poulsback_teardown_engine s = {
 		.ready = e->state == ENGINE_READY,
@@ -6019,7 +6018,7 @@ static struct poulsback_teardown_engine engine_teardown_state(struct poulsback_e
 	};
 	for (i = 0; i < ENGINE_SLOTS; i++)
 		s.slots += e->slots[i] != NULL;
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	return s;
 }
 
@@ -6105,9 +6104,9 @@ static int engine_quiesce(struct drm_device *dev, bool sleep)
 			moved = now;
 		}
 		if (now - moved >= (u64)ENGINE_QUIESCE_MS * NSEC_PER_MSEC) {
-			unsigned long irq = sgx535_engine_irq_lock();
+			unsigned long irq = poulsback_engine_irq_lock();
 			engine_hold_all_locked(e, POULSBACK_ERRSITE(-ETIMEDOUT));
-			sgx535_engine_irq_unlock(irq);
+			poulsback_engine_irq_unlock(irq);
 			break;
 		}
 		late = sleep && now - start >= (u64)ENGINE_SLEEP_DRAIN_MS * NSEC_PER_MSEC;
@@ -6149,9 +6148,9 @@ static int engine_power_down(struct drm_device *dev)
 	e = engine;
 	if (!e || e->dev != dev)
 		goto unlock;
-	irq = sgx535_engine_irq_lock();
+	irq = poulsback_engine_irq_lock();
 	if (!e->quiesced || e->state != ENGINE_READY || e->held) {
-		sgx535_engine_irq_unlock(irq);
+		poulsback_engine_irq_unlock(irq);
 		ret = POULSBACK_ERRSITE(-EBUSY);
 		goto unlock;
 	}
@@ -6165,7 +6164,7 @@ static int engine_power_down(struct drm_device *dev)
 		else
 			engine_deinit_writes(e);
 	}
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 unlock:
 	mutex_unlock(&engine_lock);
 	return ret;
@@ -6299,9 +6298,9 @@ static void engine_stop(struct poulsback_engine *e, bool release)
 	poulsback_sched_fini(&e->sched, release);
 	poulsback_sched_fini(&e->sched2d, release);
 	flush_work(&e->recover_work); /* a recovery programs host enables: before the unbind */
-	irq = sgx535_engine_irq_lock();
-	sgx535_engine_irq_unbind_executor_locked(e->dev);
-	sgx535_engine_irq_unlock(irq);
+	irq = poulsback_engine_irq_lock();
+	poulsback_engine_irq_unbind_executor_locked(e->dev);
+	poulsback_engine_irq_unlock(irq);
 	cancel_work_sync(&e->start_work);
 	cancel_work_sync(&e->raster_work);
 	cancel_work_sync(&e->oom_work);
@@ -6315,7 +6314,7 @@ static void engine_stop(struct poulsback_engine *e, bool release)
 	cancel_delayed_work_sync(&e->power_work);
 	cpu_latency_qos_remove_request(&e->cpu_qos);
 	if (release && !e->off && e->state == ENGINE_READY)
-		sgx535_epoch_executor_release(e->dev);
+		poulsback_epoch_executor_release(e->dev);
 	WRITE_ONCE(engine, NULL);
 }
 
@@ -6405,7 +6404,7 @@ struct poulsback_engine *poulsback_engine_get(struct drm_device *dev)
 	/* A failed bring-up keeps everything it allocated or wrote (HOLD). An interrupt that lost the
 	 * engine during bring-up (the route is bound before the MK init) has already frozen, pinned and
 	 * recorded its cause. */
-	irq = sgx535_engine_irq_lock();
+	irq = poulsback_engine_irq_lock();
 	lost = e->state == ENGINE_WEDGED;
 	if (lost) {
 		ret = e->error;
@@ -6415,7 +6414,7 @@ struct poulsback_engine *poulsback_engine_get(struct drm_device *dev)
 		e->state = ret ? ENGINE_WEDGED : ENGINE_READY;
 		e->error = ret;
 	}
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	if (ret && !lost) {
 		poulsback_bo_freeze();
 		__module_get(THIS_MODULE);
@@ -6449,7 +6448,7 @@ unlock:
 void poulsback_engine_account_submit(struct poulsback_engine *e,
 				     const u64 ns[POULSBACK_SUBMIT_PHASES], u32 bos)
 {
-	unsigned long irq = sgx535_engine_irq_lock();
+	unsigned long irq = poulsback_engine_irq_lock();
 	u32 i;
 	for (i = 0; i < POULSBACK_SUBMIT_PHASES; i++) {
 		e->submit_phase_ns[i] += ns[i];
@@ -6457,15 +6456,15 @@ void poulsback_engine_account_submit(struct poulsback_engine *e,
 	}
 	e->submit_bos += bos;
 	e->submits++;
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 }
 
 void poulsback_engine_account_submit_2d(struct poulsback_engine *e, u64 ns)
 {
-	unsigned long irq = sgx535_engine_irq_lock();
+	unsigned long irq = poulsback_engine_irq_lock();
 	e->twod_submit_ns += ns;
 	e->twod_submits++;
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 }
 
 struct drm_gpu_scheduler *poulsback_engine_scheduler(struct poulsback_engine *e, bool twod)
@@ -6517,9 +6516,9 @@ bool poulsback_engine_vm_lost(const struct poulsback_engine *e, const struct pou
 	/* A hold marks the space before it lists it, and never clears the mark. */
 	if (!poulsback_vm_held(vm))
 		return false;
-	irq = sgx535_engine_irq_lock();
+	irq = poulsback_engine_irq_lock();
 	lost = engine_recover_held_locked(e, vm);
-	sgx535_engine_irq_unlock(irq);
+	poulsback_engine_irq_unlock(irq);
 	return lost;
 }
 

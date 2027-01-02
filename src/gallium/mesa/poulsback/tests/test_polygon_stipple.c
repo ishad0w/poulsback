@@ -17,8 +17,8 @@
  * usage: poulsback-polygon-stipple */
 #include "poulsback_context.c"
 #include "nir_builder.h"
-#include "sgx535_fs_nir.h"
-#include "sgx535_texture_words.h"
+#include "sgx_fs_nir.h"
+#include "sgx_texture_state.h"
 
 static unsigned checks;
 #define CHECK(x)                                                                                   \
@@ -236,12 +236,12 @@ static unsigned intrinsics_of(const nir_shader *nir, nir_intrinsic_op op)
 /* The backend's IR of a program: its reads, its discards and its sampler units. */
 static void backend_of(const nir_shader *nir, unsigned *reads, unsigned *kills, uint32_t *units)
 {
-    struct sgx535_fs_nir *ir = calloc(1, sizeof(*ir));
-    CHECK(ir && sgx535_fs_from_nir_reserved(SGX_USE_SGX535, nir, 0, ir) == SGX535_FS_OK);
+    struct sgx_fs_nir *ir = calloc(1, sizeof(*ir));
+    CHECK(ir && sgx_fs_from_nir_reserved(SGX_USE_SGX535, nir, 0, ir) == SGX_FS_OK);
     *reads = *kills = 0;
     for (uint32_t i = 0; i < ir->count; i++) {
-        *reads += ir->ir[i].op == SGX535_FS_TEX;
-        *kills += ir->ir[i].op == SGX535_FS_KILL;
+        *reads += ir->ir[i].op == SGX_FS_TEX;
+        *kills += ir->ir[i].op == SGX_FS_KILL;
     }
     *units = ir->sampler_mask;
     free(ir);
@@ -252,30 +252,30 @@ static void backend_of(const nir_shader *nir, unsigned *reads, unsigned *kills, 
 static void bind_units(uint32_t units, struct poulsback_fragment_texture *texture,
                        struct poulsback_fragment_state *state)
 {
-    struct sgx535_texture_layout layout;
-    const struct sgx535_texture_sampler repeat = {
-        .wrap = {SGX535_WRAP_REPEAT, SGX535_WRAP_REPEAT, SGX535_WRAP_CLAMP_TO_EDGE}};
-    const struct sgx535_texture_view view = {0};
+    struct sgx_texture_layout layout;
+    const struct sgx_texture_sampler repeat = {
+        .wrap = {SGX_WRAP_REPEAT, SGX_WRAP_REPEAT, SGX_WRAP_CLAMP_TO_EDGE}};
+    const struct sgx_texture_view view = {0};
     *state = (struct poulsback_fragment_state){
         .height = 32,
-        .key = {.target = SGX535_FS_TARGET_B8G8R8A8, .colormask = 15},
+        .key = {.target = SGX_FS_TARGET_B8G8R8A8, .colormask = 15},
         .isp = {.front_ccw = 1, .colormask = 15}};
-    memset(texture, 0, SGX535_FS_MAX_SAMPLERS * sizeof(*texture));
-    CHECK(sgx535_texture_layout_init(&layout, SGX535_TEXTURE_2D, SGX535_TEXEL_U8, 32, 32, 1, 0,
-                                     false) == SGX535_TEXTURE_OK);
-    for (unsigned unit = 0; unit < SGX535_FS_MAX_SAMPLERS; unit++) {
+    memset(texture, 0, SGX_FS_MAX_SAMPLERS * sizeof(*texture));
+    CHECK(sgx535_texture_layout_init(&layout, SGX_TEXTURE_2D, SGX_TEXEL_U8, 32, 32, 1, 0, false) ==
+          SGX_TEXTURE_OK);
+    for (unsigned unit = 0; unit < SGX_FS_MAX_SAMPLERS; unit++) {
         if (!(units >> unit & 1u))
             continue;
         texture[unit] = (struct poulsback_fragment_texture){
-            .form = {.result = SGX535_FS_RESULT_U8,
-                     .swizzle = {SGX535_FS_SWIZZLE_ZERO, SGX535_FS_SWIZZLE_ZERO,
-                                 SGX535_FS_SWIZZLE_ZERO, SGX535_FS_SWIZZLE_R}},
+            .form = {.result = SGX_FS_RESULT_U8,
+                     .swizzle = {SGX_FS_SWIZZLE_ZERO, SGX_FS_SWIZZLE_ZERO, SGX_FS_SWIZZLE_ZERO,
+                                 SGX_FS_SWIZZLE_R}},
             .level0 = true,
             .handle = 100 + unit,
             .width = 32,
             .height = 32};
         CHECK(sgx535_texture_words(&layout, &repeat, &view, 0x50000000, &texture[unit].words) ==
-              SGX535_TEXTURE_OK);
+              SGX_TEXTURE_OK);
         state->texture[unit] = &texture[unit];
     }
 }
@@ -283,7 +283,7 @@ static void bind_units(uint32_t units, struct poulsback_fragment_texture *textur
 /* A draw of F with the textures of UNITS: its USE instructions, and its temporaries in *TEMPS. */
 static unsigned draw_cost(struct poulsback_fragment *f, uint32_t units, unsigned *temps)
 {
-    struct poulsback_fragment_texture texture[SGX535_FS_MAX_SAMPLERS];
+    struct poulsback_fragment_texture texture[SGX_FS_MAX_SAMPLERS];
     struct poulsback_fragment_state state;
     const char *why = NULL;
     bind_units(units, texture, &state);
@@ -523,7 +523,7 @@ static void costs(void)
  * turn; a draw with the same ones is the last draw again. */
 static void every_unit(void)
 {
-    struct poulsback_fragment_texture texture[SGX535_FS_MAX_SAMPLERS];
+    struct poulsback_fragment_texture texture[SGX_FS_MAX_SAMPLERS];
     struct poulsback_fragment_state state;
     const struct poulsback_frame_fragment *bound;
     const char *why = NULL;
@@ -1169,7 +1169,7 @@ static void unproj_texcoords(void)
     const unsigned proj_words = draw_cost(f_proj, 0x1u, &proj_temps);
     const unsigned unproj_words = draw_cost(f_unproj, 0x1u, &unproj_temps);
     CHECK(unproj_words < proj_words);
-    struct sgx535_vertex_tc tc[SGX535_VERTEX_TCS];
+    struct sgx_vertex_tc tc[SGX_VERTEX_TCS];
     CHECK(poulsback_fragment_tcs(f_unproj, tc) == 1u && tc[0].location == VARYING_SLOT_TEX0);
 
     poulsback_fragment_destroy(f_unproj);

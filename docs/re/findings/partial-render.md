@@ -33,7 +33,7 @@ TA for a partial raster leaves the scene live.
 A partial raster needs its
 scene and DPM state, plus the selected depth and stencil load/store state.
 Prepare those inputs before the raster kick. The [SPM builder
-fixture](../../../tests/unit/test_sgx535_spm.c) exercises the render state,
+fixture](../../../tests/unit/test_sgx_spm.c) exercises the render state,
 requester admission and saved plane choices on the host (S).
 
 The whole-scene and partial paths have different completion handling. An
@@ -62,7 +62,7 @@ choices. Record both, along with the specific action that produced each event.
 
 A threshold step can resume TA without a raster. An abort starts a separate completion path and
 keeps the scene reachable. One restored image does not qualify all requester combinations, retries
-or final release. [Driver builder fixture](../../../tests/unit/test_sgx535_spm.c)
+or final release. [Driver builder fixture](../../../tests/unit/test_sgx_spm.c)
 
 ## Limits
 

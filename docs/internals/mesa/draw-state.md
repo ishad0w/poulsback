@@ -61,7 +61,7 @@ hardware has no coverage, so the disc is a sprite with a program for its edge:
   draw goes the way of [point sprites](#point-sprite-coordinates) and no other draw has a test for
   it.
 - The square is one pixel larger than the point and holds each pixel that the disc touches. The
-  vertex link adds the pixel to the program's size or to the default (`SGX535_VERTEX_LARGER`). The
+  vertex link adds the pixel to the program's size or to the default (`SGX_VERTEX_LARGER`). The
   greatest square has 17 pixels; the hardware was measured to draw up to 40.
 - The variant (`poulsback_nir_sprite_fragment`) takes the distance d of the pixel from the centre,
   in pixels: the square's side is one over the sprite coordinate's derivative, so a size from the
@@ -377,7 +377,7 @@ A call takes a kept draw when all of these are the same:
 - the fragment constants by value, up to 256 bytes; past that only while nobody has set them again;
 - the number of vertex buffers, and both programs, which still hold the linked forms that the kept
   draw names;
-- of each texture its form ([`sgx535_fs_sampler`](../../../src/compiler/sgx535_fs.h)) and, where the
+- of each texture its form ([`sgx_fs_sampler`](../../../src/compiler/sgx_fs.h)) and, where the
   vertex program carries the
   [bias of its coordinates](resources.md#linear-coordinate-bias), its size.
 
@@ -564,7 +564,7 @@ colour gives every corner the provoking vertex's colour inputs instead:
     The CPU knows it for triangles without user clip planes whose position is a
     matrix of constants times one float input (Mesa's fixed function,
     `ftransform()`, `gl_ModelViewProjectionMatrix * gl_Vertex`;
-    `sgx535_vertex_nir_position_matrix`): it bounds the rows' positions by a box
+    `sgx_vertex_nir_position_matrix`): it bounds the rows' positions by a box
     and by a ball about its centre (a turned wheel's box is far wider than the
     wheel), keeps both with the shape, and takes their least distance from each of
     the six planes. The distance is affine in the position, so it is least at a
@@ -722,7 +722,7 @@ order, at most six.
 - A GLSL vertex shader tests its eye planes against `gl_ClipVertex`.
 - The driver sees only the distances, and `set_clip_state` is never called.
 
-Vertex link. The vertex link (`sgx535_vertex_nir_link_clip`'s `clip_planes` mask, the
+Vertex link. The vertex link (`sgx_vertex_nir_link_clip`'s `clip_planes` mask, the
 rasterizer's `clip_plane_enable`) adds one dword per enabled plane after the texture coordinates
 and the point size, in plane order. On SGX545 the point size stands behind them.
 
@@ -999,7 +999,7 @@ An alpha test that passes for every pixel is no test. That is the case:
 - when the program's alpha is 1.0 and the function passes 255 against the 8-bit
   reference.
 
-The program's alpha is 1.0 per `sgx535_fs_alpha_one`: one alpha output outside
+The program's alpha is 1.0 per `sgx_fs_alpha_one`: one alpha output outside
 flow, from the constant 1.0, texel channels its view reads as 1, an RGB texture's
 alpha outside a border read, and float uniforms whose dword is 1.0 in the draw's
 constant buffer, Mesa's current colour under GL_REPLACE of an RGB texture,
@@ -1240,7 +1240,7 @@ of its band inside the range (`range_draw`):
   viewport, and one at the range's edge lies 1024 pixels outside every target: the edges which the
   clip gives an outline do not show.
 - The vertex program places the vertices for it: x becomes a x + b w, and y as well
-  (`sgx535_vertex_nir_narrow`), with the four factors as draw constants (`SGX535_VERTEX_NARROW`). z,
+  (`sgx_vertex_nir_narrow`), with the four factors as draw constants (`SGX_VERTEX_NARROW`). z,
   w and the varyings stay, so the clipper cuts a primitive at the range's edge, varyings included.
 - The program is made at the shader's first such draw and kept beside it
   (`poulsback_vertex_shader_narrowed`): at most four instructions and four constants more. A program
@@ -1333,7 +1333,7 @@ Cost per stippled fragment, from the backend's words on small programs:
 - for a program with no texture read of its own, three more temporaries;
 - with a texture read of its own the temporaries are unchanged.
 
-The discard is the backend's ordinary one (`SGX535_FS_KILL`,
+The discard is the backend's ordinary one (`SGX_FS_KILL`,
 [compiler](../compiler/fragment.md#fragment-backend)).
 
 ### Pattern upload and orientation
@@ -1457,7 +1457,7 @@ alias programs are examples: `UseAlphaTest`, `UseOverbright`,
 `UseFullbrightTex`, `gl_Fog.density`.
 
 At creation the program's IR names up to eight such dwords
-(`poulsback_fragment_folds`, `SGX535_FS_FOLDS`), also for a program that is
+(`poulsback_fragment_folds`, `SGX_FS_FOLDS`), also for a program that is
 [refused there](#programs-refused-at-their-creation). A program without them, as every internal
 program and the fixed-function ones without exponential fog, costs one compare per draw.
 
@@ -1718,7 +1718,7 @@ On SGX545 the counters leave out an object whose program answers the test in pas
 they count an object without a tag. Pass type 2 is taken to be left out as well; that was not
 measured. A draw that discards, tests alpha or writes depth is two objects there while a query counts (`counts_apart` in the core's frame record):
 
-- The first counts (`sgx535_isp_counting`): the draw's vertices, culling, offset, mask, depth test
+- The first counts (`sgx545_isp_counting`): the draw's vertices, culling, offset, mask, depth test
   and stencil test in pass type 0, without a tag or a pixel program. It writes no colour, depth or
   stencil.
 - The second is the draw as it is without a query, but for an alpha test without any effect: without

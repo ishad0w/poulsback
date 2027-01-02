@@ -88,7 +88,7 @@ static const uint8_t *pds_program(uint64_t va, uint32_t data, uint32_t halts)
     uint32_t n = data;
     CHECK(fake_bytes(va, 4u * data + 4u));
     for (; halts; n++) {
-        CHECK(n < SGX535_PIXEL_PDS_MAX_WORDS);
+        CHECK(n < SGX_PIXEL_PDS_MAX_WORDS);
         halts -= at(fake_bytes(va, 4u * (n + 1u)), n) == PDS_HALT;
     }
     if (first('p', va))

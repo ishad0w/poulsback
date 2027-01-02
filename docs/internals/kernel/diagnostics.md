@@ -63,11 +63,11 @@ section lists the categories, then describes the lifecycle log they control.
 ### The `debug` parameter
 
 `debug` is the module's logging/metrics parameter
-([`sgx535_debug.c`](../../../kernel/debug/sgx535_debug.c)):
+([`poulsback_debug.c`](../../../kernel/debug/poulsback_debug.c)):
 
 | Property | Value |
 | --- | --- |
-| Type | a mask of the categories in [`sgx535_debug.h`](../../../kernel/debug/sgx535_debug.h) |
+| Type | a mask of the categories in [`poulsback_debug.h`](../../../kernel/debug/poulsback_debug.h) |
 | Default | 0 |
 | Mode | `0600`, writable at runtime by `CAP_SYS_ADMIN` |
 | Set | `/sys/module/poulsback/parameters/debug`, or `poulsback.debug=` at load |
@@ -108,19 +108,19 @@ establish physical slab or page-cache reclaim.
 
 ### Lifecycle log
 
-The source epoch ([`sgx535_source_epoch.c`](../../../kernel/source/sgx535_source_epoch.c))
+The source epoch ([`poulsback_source_epoch.c`](../../../kernel/source/poulsback_source_epoch.c))
 is the lifecycle log's only producer.
 
 - Bind, unbind, PM entry, quiesce and loss produce epoch records.
-- The engine's claim (`sgx535_epoch_executor_claim`) and its release
-  (`sgx535_epoch_executor_release`) produce a lease record each.
+- The engine's claim (`poulsback_epoch_executor_claim`) and its release
+  (`poulsback_epoch_executor_release`) produce a lease record each.
 - A record carries the epoch, the claimed flag (as `state`), the error and the loss
   reason.
 - Records with an error or a reason are delivered whatever the mask.
 - Module load starts the log and module exit stops it.
 
 **Removal records.** On an ordinary removal of a bound device, the epoch records
-(`kind=1`) with reason 4 (`SGX535_EPOCH_REMOVE`) describe quiesce, loss and unbind. With
+(`kind=1`) with reason 4 (`POULSBACK_EPOCH_REMOVE`) describe quiesce, loss and unbind. With
 `debug=0x20` they appear as `poulsback: diag seq=… kind=1 … reason=4` lines.
 
 | Record | Ordinary removal |
@@ -135,13 +135,13 @@ unbind; do not expect the ordinary three-record sequence. See
 [unload and retention](engine.md#p3-engine).
 
 **Delivery and the cache.** Delivered records enter a 64-entry ring and leave it from a
-worker, outside the producer's locks, to the `sgx535:sgx535_cached_lifecycle` tracepoint
+worker, outside the producer's locks, to the `poulsback:poulsback_cached_lifecycle` tracepoint
 and, with `dmesg`, to dmesg.
 
-While the module is loaded, `/proc/sgx535_cached_lifecycle` (`CAP_SYS_ADMIN`) prints a
+While the module is loaded, `/proc/poulsback_cached_lifecycle` (`CAP_SYS_ADMIN`) prints a
 snapshot of the cache without MMIO:
 
-1. a header line (`schema=sgx535-cached-lifecycle-v3`, the parameter as `debug=0x…`, and
+1. a header line (`schema=poulsback-cached-lifecycle-v3`, the parameter as `debug=0x…`, and
    the seen, ring, delivered, dropped and error counts);
 2. the last record of each kind;
 3. the last error record;

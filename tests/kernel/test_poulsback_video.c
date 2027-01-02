@@ -1122,7 +1122,7 @@ static void test_route_open_line(void)
     unsigned mask;
 
     for (mask = 0; mask < 2; mask++) {
-        mock_debug_mask = mask ? SGX535_DEBUG_DMESG : 0;
+        mock_debug_mask = mask ? POULSBACK_DEBUG_DMESG : 0;
         reboot();
         v = failed_then_next(&a, &b);
         route_raise = MSVDX_IRQ_MTX;
@@ -3601,7 +3601,7 @@ static void oaktrail_note_case(int which)
     memset(regs, 0, sizeof(regs));
     REG(MSVDX_CORE_ID) = 0x0303807fU;
     mock_dev_priv.ops = &mock_oaktrail_ops;
-    mock_debug_mask = SGX535_DEBUG_DMESG;
+    mock_debug_mask = POULSBACK_DEBUG_DMESG;
     mock_dev_priv.vdc_reg = &mock_dev_priv;
     mock_dev_priv.ospm_base = which == 4 ? 0 : 0x1000;
     mock_dev_priv.apm_base = which == 4 ? 0 : 0x2000;
@@ -3634,7 +3634,7 @@ static void test_tunnel_creek(void)
     memset(regs, 0, sizeof(regs));
     REG(MSVDX_CORE_ID) = 0x0303807fU;
     mock_dev_priv.ops = &mock_tunnel_creek_ops;
-    mock_debug_mask = SGX535_DEBUG_DMESG;
+    mock_debug_mask = POULSBACK_DEBUG_DMESG;
     mock_dev_priv.vdc_reg = &mock_dev_priv;
     CHECK(!mock_dev_priv.ospm_base && !mock_dev_priv.apm_base);
     mock_vdc_clockgating = 0;

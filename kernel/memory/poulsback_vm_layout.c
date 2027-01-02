@@ -13,7 +13,7 @@
 #define DEPTH_RANGE 0x50000000ULL, 0x60000000ULL - GUARD
 #define IMAGE_RANGE POULSBACK_VM_2D_SCRATCH_VA + POULSBACK_VM_PAGE, 0xE0000000ULL - GUARD
 static const struct {
-	sgx535_u64 start, end, max_bytes;
+	poulsback_u64 start, end, max_bytes;
 } classes[POULSBACK_VM_CLASSES] = {
 	[POULSBACK_VM_GENERAL] = {0x60000000ULL, 0xD0000000ULL - GUARD, 64ULL << 20},
 	[POULSBACK_VM_PDS] = {POULSBACK_VM_PDS_EXEC_BASE, POULSBACK_VM_3D_REQ_BASE - GUARD,
@@ -44,8 +44,8 @@ const struct poulsback_vm_layout poulsback_vm_sgx545 = {
 };
 
 enum poulsback_vm_status poulsback_vm_core_range(const struct poulsback_vm_layout *core,
-						 sgx535_u32 vm_class, sgx535_u64 *start,
-						 sgx535_u64 *end)
+						 poulsback_u32 vm_class, poulsback_u64 *start,
+						 poulsback_u64 *end)
 {
 	const struct poulsback_vm_range *range;
 	if (vm_class != POULSBACK_VM_DEPTH && vm_class != POULSBACK_VM_2D)
@@ -56,8 +56,8 @@ enum poulsback_vm_status poulsback_vm_core_range(const struct poulsback_vm_layou
 	return POULSBACK_VM_OK;
 }
 
-enum poulsback_vm_status poulsback_vm_class_range(sgx535_u32 vm_class, sgx535_u64 *start,
-						  sgx535_u64 *end)
+enum poulsback_vm_status poulsback_vm_class_range(poulsback_u32 vm_class, poulsback_u64 *start,
+						  poulsback_u64 *end)
 {
 	if (vm_class >= POULSBACK_VM_CLASSES)
 		return POULSBACK_VM_BAD_CLASS;
@@ -66,10 +66,10 @@ enum poulsback_vm_status poulsback_vm_class_range(sgx535_u32 vm_class, sgx535_u6
 	return POULSBACK_VM_OK;
 }
 
-enum poulsback_vm_status poulsback_vm_check_bo(sgx535_u32 vm_class, sgx535_u64 size,
-					       sgx535_u64 *rounded, sgx535_u64 *alignment)
+enum poulsback_vm_status poulsback_vm_check_bo(poulsback_u32 vm_class, poulsback_u64 size,
+					       poulsback_u64 *rounded, poulsback_u64 *alignment)
 {
-	sgx535_u64 pages, align = POULSBACK_VM_PAGE;
+	poulsback_u64 pages, align = POULSBACK_VM_PAGE;
 	if (vm_class >= POULSBACK_VM_CLASSES)
 		return POULSBACK_VM_BAD_CLASS;
 	if (!size)
@@ -85,20 +85,20 @@ enum poulsback_vm_status poulsback_vm_check_bo(sgx535_u32 vm_class, sgx535_u64 s
 	return POULSBACK_VM_OK;
 }
 
-int poulsback_vm_scanout_ok(sgx535_u32 vm_class, sgx535_u64 size)
+int poulsback_vm_scanout_ok(poulsback_u32 vm_class, poulsback_u64 size)
 {
 	return (vm_class == POULSBACK_VM_GENERAL || vm_class == POULSBACK_VM_2D) && size &&
 	       size <= POULSBACK_VM_SCANOUT_MAX_BYTES;
 }
 
-int poulsback_vm_scanout_view_ok(sgx535_u32 width, sgx535_u32 height, sgx535_u32 pitch,
-				 sgx535_u64 bo_size)
+int poulsback_vm_scanout_view_ok(poulsback_u32 width, poulsback_u32 height, poulsback_u32 pitch,
+				 poulsback_u64 bo_size)
 {
-	return width && height && !(pitch % 64) && pitch >= (sgx535_u64)width * 4 &&
-	       (sgx535_u64)pitch * height <= bo_size;
+	return width && height && !(pitch % 64) && pitch >= (poulsback_u64)width * 4 &&
+	       (poulsback_u64)pitch * height <= bo_size;
 }
 
-int poulsback_vm_span_ok(sgx535_u32 vm_class, sgx535_u64 va, sgx535_u64 size)
+int poulsback_vm_span_ok(poulsback_u32 vm_class, poulsback_u64 va, poulsback_u64 size)
 {
 	if (vm_class >= POULSBACK_VM_CLASSES || !size || (va % POULSBACK_VM_PAGE) ||
 	    va < classes[vm_class].start || va >= classes[vm_class].end ||
@@ -110,18 +110,19 @@ int poulsback_vm_span_ok(sgx535_u32 vm_class, sgx535_u64 va, sgx535_u64 size)
 	return 1;
 }
 
-enum poulsback_vm_status poulsback_vm_pte(sgx535_u64 phys, sgx535_u32 bits, sgx535_u32 *word)
+enum poulsback_vm_status poulsback_vm_pte(poulsback_u64 phys, poulsback_u32 bits,
+					  poulsback_u32 *word)
 {
 	if ((phys % POULSBACK_VM_PAGE) || phys >> 32)
 		return POULSBACK_VM_BAD_ADDRESS;
-	*word = (sgx535_u32)phys | POULSBACK_VM_PTE_VALID | bits;
+	*word = (poulsback_u32)phys | POULSBACK_VM_PTE_VALID | bits;
 	return POULSBACK_VM_OK;
 }
 
-enum poulsback_vm_status poulsback_vm_pde(sgx535_u64 phys, sgx535_u32 *word)
+enum poulsback_vm_status poulsback_vm_pde(poulsback_u64 phys, poulsback_u32 *word)
 {
 	if ((phys % POULSBACK_VM_PAGE) || phys >> 32)
 		return POULSBACK_VM_BAD_ADDRESS;
-	*word = (sgx535_u32)phys | POULSBACK_VM_PTE_VALID;
+	*word = (poulsback_u32)phys | POULSBACK_VM_PTE_VALID;
 	return POULSBACK_VM_OK;
 }

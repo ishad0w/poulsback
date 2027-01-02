@@ -38,7 +38,7 @@
 #include "poulsback_overlay_regs.h"
 #include "poulsback_vm_layout.h"
 #include "psb_intel_reg.h"
-#include "sgx535_source_epoch.h"
+#include "poulsback_source_epoch.h"
 
 #define OVL_OVADD 0x30000
 #define OVL_DOVSTA 0x30008
@@ -504,11 +504,11 @@ static int ovl_session(struct poulsback_overlay *o)
 {
 	struct drm_device *dev = o->plane.dev;
 	struct drm_psb_private *p = to_drm_psb_private(dev);
-	struct sgx535_epoch_snapshot epoch;
+	struct poulsback_epoch_snapshot epoch;
 	u32 offset;
 	int ret;
 
-	sgx535_epoch_snapshot(&epoch);
+	poulsback_epoch_snapshot(&epoch);
 	if (!epoch.bound || epoch.loss)
 		return POULSBACK_ERRSITE(-ESTALE);
 	ret = gma_display_get(dev);

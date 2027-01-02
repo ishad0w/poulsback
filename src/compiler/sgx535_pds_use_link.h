@@ -4,7 +4,7 @@
 #ifndef POULSBACK_SGX535_PDS_USE_LINK_H
 #define POULSBACK_SGX535_PDS_USE_LINK_H
 
-#include "sgx535_use_code_bank.h"
+#include "sgx_use_code_bank.h"
 
 enum sgx535_pds_use_link_status {
     SGX535_PDS_USE_LINK_OK = 0,
@@ -24,7 +24,7 @@ struct sgx535_pds_use_link_projection {
  * aligned, and the whole code extent must lie in one 32-KiB code page. OUTPUT is unchanged on
  * refusal and may overlap the input. */
 enum sgx535_pds_use_link_status
-sgx535_pds_use_link_project(const struct sgx535_use_code_bank_input *,
+sgx535_pds_use_link_project(const struct sgx_use_code_bank_input *,
                             struct sgx535_pds_use_link_projection *);
 
 #endif

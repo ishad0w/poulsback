@@ -12,32 +12,31 @@
  *
  * usage: poulsback-fragment-bodies */
 #include "poulsback_frame.h"
-#include "sgx535_fs.h"
+#include "sgx_fs.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-static enum sgx535_fs_status fixture_compile(const struct sgx535_fs_instruction *ir, uint32_t count,
-                                             const struct sgx535_fs_key *key,
-                                             struct sgx535_fs_program *out);
-static enum sgx535_fs_status fixture_link(const struct sgx535_fs_program *body,
-                                          const struct sgx535_fs_epilogue_key *key,
-                                          struct sgx535_fs_variant *out);
-static bool fixture_compute(const struct sgx535_fs_work *work, uint32_t *value);
-static void fixture_frame(const struct sgx535_fs_variant *v, uint64_t id, const uint32_t *sa,
+static enum sgx_fs_status fixture_compile(const struct sgx_fs_instruction *ir, uint32_t count,
+                                          const struct sgx_fs_key *key, struct sgx_fs_program *out);
+static enum sgx_fs_status fixture_link(const struct sgx_fs_program *body,
+                                       const struct sgx_fs_epilogue_key *key,
+                                       struct sgx_fs_variant *out);
+static bool fixture_compute(const struct sgx_fs_work *work, uint32_t *value);
+static void fixture_frame(const struct sgx_fs_variant *v, uint64_t id, const uint32_t *sa,
                           struct poulsback_frame_fragment *out);
 static void *fixture_malloc(size_t bytes);
 static void fixture_free(void *p);
-#define sgx535_fs_compile fixture_compile
-#define sgx535_fs_link fixture_link
-#define sgx535_fs_compute fixture_compute
+#define sgx_fs_compile fixture_compile
+#define sgx_fs_link fixture_link
+#define sgx_fs_compute fixture_compute
 #define poulsback_frame_fragment_init fixture_frame
 #define malloc fixture_malloc
 #define free fixture_free
 #include "poulsback_fragment.c"
-#undef sgx535_fs_compile
-#undef sgx535_fs_link
-#undef sgx535_fs_compute
+#undef sgx_fs_compile
+#undef sgx_fs_link
+#undef sgx_fs_compute
 #undef poulsback_frame_fragment_init
 #undef malloc
 #undef free
@@ -68,42 +67,41 @@ static unsigned compiles[2];
 static bool refuse_body, refuse_dead_body, refuse_dead_link, refuse_form_memory,
     refuse_variant_memory;
 /* the last alpha-dead program compiled */
-static const struct sgx535_fs_program *dead_program;
+static const struct sgx_fs_program *dead_program;
 
-static enum sgx535_fs_status fixture_compile(const struct sgx535_fs_instruction *ir, uint32_t count,
-                                             const struct sgx535_fs_key *key,
-                                             struct sgx535_fs_program *out)
+static enum sgx_fs_status fixture_compile(const struct sgx_fs_instruction *ir, uint32_t count,
+                                          const struct sgx_fs_key *key, struct sgx_fs_program *out)
 {
-    const enum sgx535_fs_status status = sgx535_fs_compile(ir, count, key, out);
+    const enum sgx_fs_status status = sgx_fs_compile(ir, count, key, out);
     compiles[key->alpha_dead]++;
     if (key->alpha_dead)
         dead_program = out;
     if (key->alpha_dead ? !refuse_dead_body : !refuse_body)
         return status;
     out->reason = "the fixture";
-    return SGX535_FS_ERR_LIMIT;
+    return SGX_FS_ERR_LIMIT;
 }
 static unsigned links;
-static enum sgx535_fs_status fixture_link(const struct sgx535_fs_program *body,
-                                          const struct sgx535_fs_epilogue_key *key,
-                                          struct sgx535_fs_variant *out)
+static enum sgx_fs_status fixture_link(const struct sgx_fs_program *body,
+                                       const struct sgx_fs_epilogue_key *key,
+                                       struct sgx_fs_variant *out)
 {
-    const enum sgx535_fs_status status = sgx535_fs_link(body, key, out);
+    const enum sgx_fs_status status = sgx_fs_link(body, key, out);
     links++;
     if (!refuse_dead_link || body != dead_program)
         return status;
     out->reason = "the fixture";
-    return SGX535_FS_ERR_UNSUPPORTED;
+    return SGX_FS_ERR_UNSUPPORTED;
 }
 static unsigned computes;
-static bool fixture_compute(const struct sgx535_fs_work *work, uint32_t *value)
+static bool fixture_compute(const struct sgx_fs_work *work, uint32_t *value)
 {
     computes++;
-    return sgx535_fs_compute(work, value);
+    return sgx_fs_compute(work, value);
 }
 /* the draws whose words were all made */
 static unsigned frames;
-static void fixture_frame(const struct sgx535_fs_variant *v, uint64_t id, const uint32_t *sa,
+static void fixture_frame(const struct sgx_fs_variant *v, uint64_t id, const uint32_t *sa,
                           struct poulsback_frame_fragment *out)
 {
     frames++;
@@ -380,8 +378,8 @@ static const struct poulsback_fragment_state *state(struct draw *d, unsigned epi
         .unorm = colour & 1u ? UINT64_C(1) << VARYING_SLOT_VAR0 : 0,
         .frag_x = epilogue == WINDOW_X ? 512 : 0,
         .key = {.target = epilogue == BGRA8 || epilogue == RGB_MASK || epilogue == ALPHA_MASK
-                              ? SGX535_FS_TARGET_B8G8R8A8
-                              : SGX535_FS_TARGET_RGB8,
+                              ? SGX_FS_TARGET_B8G8R8A8
+                              : SGX_FS_TARGET_RGB8,
                 .colormask = 15},
         .feedback = {.depth_func = 7, .stencil_func = 7, .back_func = 7, .alpha_func = 7},
         .cb0 = d->cb,
@@ -401,10 +399,9 @@ static const struct poulsback_fragment_state *state(struct draw *d, unsigned epi
     case BLEND:
     case BLEND_NOTHING:
         s->key.blend = 1;
-        s->key.rgb_src = s->key.alpha_src =
-            epilogue == BLEND ? SGX535_FS_SRC_ALPHA : SGX535_FS_ZERO;
+        s->key.rgb_src = s->key.alpha_src = epilogue == BLEND ? SGX_FS_SRC_ALPHA : SGX_FS_ZERO;
         s->key.rgb_dst = s->key.alpha_dst =
-            epilogue == BLEND ? SGX535_FS_ONE_MINUS_SRC_ALPHA : SGX535_FS_ONE;
+            epilogue == BLEND ? SGX_FS_ONE_MINUS_SRC_ALPHA : SGX_FS_ONE;
         break;
     case LOGIC:
     case LOGIC_NOOP:
@@ -444,27 +441,27 @@ static struct poulsback_fragment *create_reduced(enum program program)
 
 struct want {
     bool drawn, dead, bytes, packed; /* DEAD: without the alpha, there in BYTES or COL0 PACKED */
-    struct sgx535_fs_variant linked;
+    struct sgx_fs_variant linked;
 };
 /* What PROGRAM must draw with in S, worked out on a program object of its own: both forms compiled,
  * the rule applied, the form linked. */
 static void want(enum program program, const struct poulsback_fragment_state *s, struct want *w)
 {
-    static const struct sgx535_fs_epilogue_key opaque = {.target = SGX535_FS_TARGET_RGB8,
-                                                         .colormask = 15};
-    static struct sgx535_fs_variant with, without;
+    static const struct sgx_fs_epilogue_key opaque = {.target = SGX_FS_TARGET_RGB8,
+                                                      .colormask = 15};
+    static struct sgx_fs_variant with, without;
     static struct body whole, dead;
     struct poulsback_fragment *f = create_reduced(program);
     struct poulsback_fragment_state copy;
     const struct poulsback_fragment_state *t =
         tested_state(&f->reduction[reduction(f, s)], s, &copy);
-    const struct sgx535_fs_epilogue_key *key = &t->key;
+    const struct sgx_fs_epilogue_key *key = &t->key;
     const char *why = NULL;
     poulsback_fragment_draw(f, s, &why);
     CHECK(f->body[0].id && !f->body[1].id);
     whole = f->body[0];
     whole.unorm = 0;
-    for (unsigned v = 0; v < SGX535_FS_MAX_VARYINGS; v++)
+    for (unsigned v = 0; v < SGX_FS_MAX_VARYINGS; v++)
         if ((s->clamped && f->ir.varying_location[v] == VARYING_SLOT_COL0) ||
             (s->unorm && program != WEIGHTED && f->ir.varying_location[v] == VARYING_SLOT_VAR0))
             whole.unorm |= (uint16_t)(1u << v);
@@ -482,24 +479,23 @@ static void want(enum program program, const struct poulsback_fragment_state *s,
      * a target with R and B exchanged has no such form */
     if (program == BYTES || program == BYTES_LIT) {
         const bool combines = whole.unorm && !s->swap_rb;
-        CHECK((dead.program.color_form != SGX535_FS_COLOR_FLOAT) == combines);
-        CHECK((whole.program.color_form != SGX535_FS_COLOR_FLOAT) ==
-              (combines && program == BYTES));
+        CHECK((dead.program.color_form != SGX_FS_COLOR_FLOAT) == combines);
+        CHECK((whole.program.color_form != SGX_FS_COLOR_FLOAT) == (combines && program == BYTES));
     }
     CHECK(!link_variant(&whole, &opaque, &with) && !link_variant(&dead, &opaque, &without));
-    const bool reads_alpha =
-        key->alpha_test || (key->blend && key->rgb_src == SGX535_FS_SRC_ALPHA) || key->logic ||
-        key->stencil_pt || (key->target != SGX535_FS_TARGET_RGB8 && key->colormask & 8u);
+    const bool reads_alpha = key->alpha_test || (key->blend && key->rgb_src == SGX_FS_SRC_ALPHA) ||
+                             key->logic || key->stencil_pt ||
+                             (key->target != SGX_FS_TARGET_RGB8 && key->colormask & 8u);
     const bool shorter = without.instruction_count < with.instruction_count;
-    w->dead = !reads_alpha &&
-              (whole.program.alpha_dead_bytes ||
-               (whole.program.alpha_values && shorter && !sgx535_fs_epilogue_no_color(key)));
+    w->dead =
+        !reads_alpha && (whole.program.alpha_dead_bytes ||
+                         (whole.program.alpha_values && shorter && !sgx_fs_epilogue_no_color(key)));
     w->bytes = w->dead && whole.program.alpha_dead_bytes;
     w->packed = w->dead && dead.packed && !whole.packed;
     w->drawn = !link_variant(w->dead ? &dead : &whole, key, &w->linked);
     poulsback_fragment_destroy(f);
 }
-static bool linked_same(const struct sgx535_fs_variant *a, const struct sgx535_fs_variant *b)
+static bool linked_same(const struct sgx_fs_variant *a, const struct sgx_fs_variant *b)
 {
     bool same = a->instruction_count == b->instruction_count && a->temps == b->temps &&
                 a->primary == b->primary && a->iteration_count == b->iteration_count &&
@@ -699,16 +695,16 @@ static void refused_body(void)
  * counters leave such a program out: under a query an object of the same kind counts for it. */
 static void visibility_of_lines(void)
 {
-    for (unsigned n = 0; n < 2u * 2u * 4u * (SGX535_ISP_POINTTRI + 1u); n++) {
+    for (unsigned n = 0; n < 2u * 2u * 4u * (SGX_ISP_POINTTRI + 1u); n++) {
         const unsigned kills = n & 1u, query = n >> 1 & 1u, test = n >> 2 & 3u, object = n >> 4;
         struct poulsback_fragment *f = create(kills ? KILL : REPLACE);
         struct poulsback_frame_fragment count;
         struct draw d;
         const char *why = NULL;
         const bool visible = kills || test & 1u, back = test & 2u,
-                   line = object != SGX535_ISP_TRIANGLES;
+                   line = object != SGX_ISP_TRIANGLES;
         /* a polygon's edges or corners: the frame has no words for them yet */
-        const bool edges = object >= SGX535_ISP_LINETRI;
+        const bool edges = object >= SGX_ISP_LINETRI;
         const char *const refused = !visible || !line ? NULL
                                     : back            ? "one face filled"
                                     : edges           ? "with a polygon mode"
@@ -758,11 +754,11 @@ static void flat_colours(void)
                 {THREE, UNCLAMPED, true, 0, 0},
                 {SIDES, BGRA8, false, 0, 0},
                 {SIDES, UNCLAMPED, false, 0, 0},
-                {THREE, RGB8, true, 0, 0, SGX535_ISP_SPRITES},
-                {POINT, RGB8, true, 0, 0, SGX535_ISP_SPRITE01UV},
-                {SPOTS, RGB8, true, 0, 0, SGX535_ISP_SPRITE01UV},
+                {THREE, RGB8, true, 0, 0, SGX_ISP_SPRITES},
+                {POINT, RGB8, true, 0, 0, SGX_ISP_SPRITE01UV},
+                {SPOTS, RGB8, true, 0, 0, SGX_ISP_SPRITE01UV},
                 {POINT, RGB8, true, 0, 0},
-                {SPOTS, RGB8, true, 0, 0, SGX535_ISP_LINES},
+                {SPOTS, RGB8, true, 0, 0, SGX_ISP_LINES},
                 {SPOTS, RGB8, false, 0, 0}};
     for (unsigned r = 0; r < ARRAY_SIZE(rows); r++) {
         struct poulsback_fragment *f = create(rows[r].program);
@@ -770,8 +766,8 @@ static void flat_colours(void)
         const char *why = NULL;
         f->ir.key.core = SGX_USE_SGX545;
         state(&d, rows[r].state, 0);
-        const bool flat = rows[r].flat && (rows[r].object == SGX535_ISP_TRIANGLES ||
-                                           rows[r].object == SGX535_ISP_LINES);
+        const bool flat = rows[r].flat &&
+                          (rows[r].object == SGX_ISP_TRIANGLES || rows[r].object == SGX_ISP_LINES);
         d.state.flat = rows[r].flat;
         d.state.isp.object = rows[r].object;
         const struct poulsback_frame_fragment *drawn = poulsback_fragment_draw(f, &d.state, &why);
@@ -781,11 +777,11 @@ static void flat_colours(void)
         } else {
             unsigned colours = 0;
             for (uint32_t i = 0; i < f->last_variant->iteration_count; i++) {
-                const struct sgx535_fs_iteration *it = &f->last_variant->iteration[i];
-                if (it->varying == SGX535_FS_NO_VARYING || it->source > SGX535_FS_FROM_PACKED_V1)
+                const struct sgx_fs_iteration *it = &f->last_variant->iteration[i];
+                if (it->varying == SGX_FS_NO_VARYING || it->source > SGX_FS_FROM_PACKED_V1)
                     continue;
-                CHECK(it->source == SGX535_FS_FROM_PACKED_V0 + it->varying && it->dwords == 1);
-                CHECK(flat && it->interp == SGX535_FS_FLAT);
+                CHECK(it->source == SGX_FS_FROM_PACKED_V0 + it->varying && it->dwords == 1);
+                CHECK(flat && it->interp == SGX_FS_FLAT);
                 colours++;
             }
             CHECK(colours == rows[r].read && drawn->base == rows[r].base);
@@ -820,7 +816,7 @@ static void oldest_slot(void)
     for (unsigned n = 0; n < VARIANTS + 2u; n++) {
         const unsigned at = n == VARIANTS ? 0 : n;
         state(&d, at < 8 ? BGRA8 : at < VARIANTS ? BLEND : ALPHA_TEST, 0);
-        d.state.key.target = SGX535_FS_TARGET_B8G8R8A8;
+        d.state.key.target = SGX_FS_TARGET_B8G8R8A8;
         d.state.isp.colormask = d.state.key.colormask = (uint8_t)(8u + at % 8u);
         CHECK(poulsback_fragment_draw(f, &d.state, &why) && !why);
         for (unsigned i = 0; n < VARIANTS && i < VARIANTS; i++)
@@ -1059,7 +1055,7 @@ static void kept_words(void)
         CHECK(drawn && !why);
         unsigned sizes = 0;
         for (unsigned i = 0; f->work && i < f->work->inputs; i++)
-            sizes += f->work->input[i].kind == SGX535_FS_CONSTANT_TEXSIZE;
+            sizes += f->work->input[i].kind == SGX_FS_CONSTANT_TEXSIZE;
         CHECK(!f->work == (programs[p].program == MODULATE) && !sizes == programs[p].kept);
         CHECK(poulsback_fragment_keep(f, drawn, 7, &kept) == programs[p].kept);
         if (programs[p].kept)

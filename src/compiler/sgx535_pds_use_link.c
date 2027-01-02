@@ -4,11 +4,11 @@
 #include "sgx535_pds_use_link.h"
 
 enum sgx535_pds_use_link_status
-sgx535_pds_use_link_project(const struct sgx535_use_code_bank_input *input,
+sgx535_pds_use_link_project(const struct sgx_use_code_bank_input *input,
                             struct sgx535_pds_use_link_projection *output)
 {
-    struct sgx535_use_code_bank_input request;
-    struct sgx535_use_code_bank_projection bank;
+    struct sgx_use_code_bank_input request;
+    struct sgx_use_code_bank_projection bank;
     struct sgx535_pds_use_link_projection result;
     uint32_t entry_units;
 
@@ -16,7 +16,7 @@ sgx535_pds_use_link_project(const struct sgx535_use_code_bank_input *input,
         return SGX535_PDS_USE_LINK_ERR_ARGUMENT;
     request = *input;
     /* The bank projection already refuses an extent that crosses a 32-KiB code page. */
-    if (sgx535_use_code_bank_project(&request, &bank) != SGX535_USE_CODE_BANK_OK ||
+    if (sgx_use_code_bank_project(&request, &bank) != SGX_USE_CODE_BANK_OK ||
         (bank.entry_offset_bytes & 15u) ||
         (request.code_va_bytes >> 15) != (request.entry_va_bytes >> 15))
         return SGX535_PDS_USE_LINK_ERR_RANGE;

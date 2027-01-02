@@ -10,10 +10,10 @@
 #ifndef POULSBACK_TEARDOWN_H
 #define POULSBACK_TEARDOWN_H
 
-#include "sgx535_types.h"
+#include "poulsback_types.h"
 
 struct poulsback_teardown_write {
-	sgx535_u32 offset, value;
+	poulsback_u32 offset, value;
 };
 
 #define POULSBACK_TEARDOWN_POWER_DOWN_WRITES 8U
@@ -37,7 +37,7 @@ enum poulsback_teardown_refusal {
 
 struct poulsback_teardown_engine {
 	int ready, quiesced;
-	sgx535_u32 slots, held, fences;
+	poulsback_u32 slots, held, fences;
 };
 
 /* EVENT_STATUS bit 31 (the master bit) reads 1 at idle. use_busy: what the pipes' USE_DM_SLOT
@@ -45,7 +45,7 @@ struct poulsback_teardown_engine {
  * mk_pending is its ring's unconsumed commands. clocks: those that run on a core whose clocks all
  * stop at rest. */
 struct poulsback_teardown_idle {
-	sgx535_u32 event1, event2, blit_status, bif_int_stat, use_busy, mk_pending, clocks;
+	poulsback_u32 event1, event2, blit_status, bif_int_stat, use_busy, mk_pending, clocks;
 };
 
 /* Before the idle reads: refused when lost, holding or not drained. */

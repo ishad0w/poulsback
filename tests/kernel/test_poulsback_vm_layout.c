@@ -16,9 +16,9 @@ static unsigned checks, failures;
         }                                                                                          \
     } while (0)
 
-static int in_class(sgx535_u64 va)
+static int in_class(poulsback_u64 va)
 {
-    for (sgx535_u32 c = 0; c < POULSBACK_VM_CLASSES; c++)
+    for (poulsback_u32 c = 0; c < POULSBACK_VM_CLASSES; c++)
         if (poulsback_vm_span_ok(c, va, POULSBACK_VM_PAGE))
             return 1;
     return 0;
@@ -27,8 +27,8 @@ static int in_class(sgx535_u64 va)
 int main(void)
 {
     static const struct {
-        sgx535_u32 vm_class;
-        sgx535_u64 start, end;
+        poulsback_u32 vm_class;
+        poulsback_u64 start, end;
     } ranges[] = {{POULSBACK_VM_GENERAL, 0x60000000, 0xcffff000},
                   {POULSBACK_VM_PDS, 0x20000000, 0x2ffff000},
                   {POULSBACK_VM_CODE, 0x40000000, 0x40300000},
@@ -37,11 +37,12 @@ int main(void)
                   {POULSBACK_VM_PARAMETER, 0x34000000, 0x3ff00000}};
     /* the device ranges, below and above, and the guard after GENERAL, PDS, DEPTH,
      * and 2D and the megabyte after PARAMETER */
-    static const sgx535_u64 device[] = {0x30000000, 0x33fff000, 0x48000000, 0x49fff000, 0x4c000000,
-                                        0x4ffff000, 0x1ffff000, 0xe0000000, 0,          0xcffff000,
-                                        0x2ffff000, 0x5ffff000, 0x3ff00000, 0x3ffff000, 0xdffff000};
-    sgx535_u64 start, end, size, align;
-    sgx535_u32 word;
+    static const poulsback_u64 device[] = {0x30000000, 0x33fff000, 0x48000000, 0x49fff000,
+                                           0x4c000000, 0x4ffff000, 0x1ffff000, 0xe0000000,
+                                           0,          0xcffff000, 0x2ffff000, 0x5ffff000,
+                                           0x3ff00000, 0x3ffff000, 0xdffff000};
+    poulsback_u64 start, end, size, align;
+    poulsback_u32 word;
 
     for (unsigned i = 0; i < sizeof(ranges) / sizeof(ranges[0]); i++) {
         CHECK(!poulsback_vm_class_range(ranges[i].vm_class, &start, &end));
@@ -72,7 +73,7 @@ int main(void)
           POULSBACK_VM_BAD_CLASS);
     /* The page after every class is in no class and no device range (unmapped). */
     for (unsigned i = 0; i < sizeof(ranges) / sizeof(ranges[0]); i++) {
-        sgx535_u64 next = ranges[i].end;
+        poulsback_u64 next = ranges[i].end;
         CHECK(!in_class(next) && next != POULSBACK_VM_2D_SCRATCH_VA &&
               !(next >= POULSBACK_VM_PARAM_VA && next < 0x34000000) &&
               !(next >= POULSBACK_VM_TABLE_VA && next < 0x4a000000) &&
@@ -95,13 +96,13 @@ int main(void)
     /* What an SGX545 task can fetch as code beside checked code: a relative branch goes 1 MiB down
      * from the first window, a start 2 MiB up from a window's base or from an unused one, 0. A page
      * there is in no class, and every device range starts above. */
-    for (sgx535_u64 va = 0x3ff00000; va < 0x40000000; va += POULSBACK_VM_PAGE)
+    for (poulsback_u64 va = 0x3ff00000; va < 0x40000000; va += POULSBACK_VM_PAGE)
         CHECK(!in_class(va));
-    for (sgx535_u64 va = 0x40300000; va < 0x40480000; va += POULSBACK_VM_PAGE)
+    for (poulsback_u64 va = 0x40300000; va < 0x40480000; va += POULSBACK_VM_PAGE)
         CHECK(!in_class(va));
     CHECK(POULSBACK_VM_START >= 0x200000 && POULSBACK_VM_PARAM_VA + 0x4000000 <= 0x3ff00000 &&
           POULSBACK_VM_TABLE_VA >= 0x40480000);
-    for (sgx535_u64 va = POULSBACK_VM_SCENE_VA; va < POULSBACK_VM_SCENE_END;
+    for (poulsback_u64 va = POULSBACK_VM_SCENE_VA; va < POULSBACK_VM_SCENE_END;
          va += POULSBACK_VM_SCENE_SLOT)
         CHECK(!in_class(va) && !in_class(va + POULSBACK_VM_SCENE_SLOT - POULSBACK_VM_PAGE));
 
@@ -168,7 +169,7 @@ int main(void)
     CHECK(poulsback_vm_scanout_ok(POULSBACK_VM_2D, 16u << 20));
     CHECK(!poulsback_vm_scanout_ok(POULSBACK_VM_GENERAL, (16u << 20) + 4096));
     CHECK(!poulsback_vm_scanout_ok(POULSBACK_VM_GENERAL, 0));
-    for (sgx535_u32 c = 0; c < POULSBACK_VM_CLASSES + 1; c++)
+    for (poulsback_u32 c = 0; c < POULSBACK_VM_CLASSES + 1; c++)
         if (c != POULSBACK_VM_GENERAL && c != POULSBACK_VM_2D)
             CHECK(!poulsback_vm_scanout_ok(c, 4096));
     /* Framebuffer views over a 1280x800 BO of 4,096,000 bytes. */

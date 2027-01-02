@@ -15,7 +15,7 @@
 #ifndef POULSBACK_OVERLAP_H
 #define POULSBACK_OVERLAP_H
 
-#include "sgx535_types.h"
+#include "poulsback_types.h"
 #ifndef __KERNEL__
 #include <stdbool.h>
 #endif
@@ -32,9 +32,9 @@ struct poulsback_overlap {
 	bool raster_ctx; /* the running raster's job holds a DPM context (not raster-only) */
 	bool run2d;
 	bool wait2d;
-	sgx535_u8 wait3d;
-	sgx535_u8 ready;      /* the raster queue */
-	sgx535_u32 ready_ctx; /* bit i: its i-th job holds a DPM context */
+	poulsback_u8 wait3d;
+	poulsback_u8 ready;	 /* the raster queue */
+	poulsback_u32 ready_ctx; /* bit i: its i-th job holds a DPM context */
 };
 
 /* What the caller does after an event, in this order: move READY_RO raster-only jobs from the head
@@ -42,7 +42,7 @@ struct poulsback_overlap {
  * job or the first waiting 3D job's TA (never both, and no TA when READY_RO). */
 struct poulsback_overlap_start {
 	bool raster, ta, twod;
-	sgx535_u8 ready_ro;
+	poulsback_u8 ready_ro;
 };
 
 #define POULSBACK_OVERLAP_BANK0_IDLE 0x000fffffU
@@ -58,10 +58,10 @@ enum poulsback_overlap_event {
 	POULSBACK_OVERLAP_TA_DEFERRED
 };
 
-sgx535_u32 poulsback_overlap_bank0(const struct poulsback_overlap *);
+poulsback_u32 poulsback_overlap_bank0(const struct poulsback_overlap *);
 /* JOINS: the first waiting 3D job may start its TA beside the 3D jobs queued for or in their raster
  * after the event. RO: bit i, the i-th waiting 3D job is raster-only. False, changing nothing, when
  * the event does not fit the state (an engine bug: the caller wedges). */
 bool poulsback_overlap_event(struct poulsback_overlap *, enum poulsback_overlap_event event,
-			     bool joins, sgx535_u32 ro, struct poulsback_overlap_start *);
+			     bool joins, poulsback_u32 ro, struct poulsback_overlap_start *);
 #endif

@@ -31,7 +31,7 @@ LICENSE_PATHS = (
 # The files of kernel/ besides the sources that the module's directory takes.
 BUILD_FILES = ("Kbuild", "Kconfig")
 # Indirect calls the aggregate follows: the IRQ route's executor handler.
-STACK_CALLBACKS = {"sgx535_engine_irq_route_locked": ("engine_irq",)}
+STACK_CALLBACKS = {"poulsback_engine_irq_route_locked": ("engine_irq",)}
 # Functions that call themselves, with how often at most: hdmi_cycle's refused begin ends the cycle.
 STACK_RECURSION = {"poulsback_hdmi_cycle": 1}
 # Retpoline thunks and static-call trampolines (tracepoints) jump through a pointer: indirect calls.
@@ -696,12 +696,12 @@ def project_sources(*, root=ROOT):
     for name in ("poulsback_bo_uapi.h", "poulsback_exec_uapi.h", "poulsback_video_uapi.h"):
         yield root / "include/uapi/poulsback" / name
     for name in (
-        "raster/sgx535_engine121",
-        "raster/sgx545_engine",
-        "raster/sgx545_spm",
-        "raster/sgx535_2d_encoder",
-        "compiler/sgx535_use_code_bank",
-        "raster/sgx535_spm",
+        "raster/sgx_engine",
+        "raster/sgx545/sgx545_engine",
+        "raster/sgx545/sgx545_spm",
+        "raster/sgx535/sgx535_2d_encoder",
+        "compiler/sgx_use_code_bank",
+        "raster/sgx_spm",
         "video/msvdx_proto",
         "video/msvdx_s3",
         "video/msvdx_validate",
@@ -709,10 +709,10 @@ def project_sources(*, root=ROOT):
         yield root / "src" / (name + ".c")
         yield root / "src" / (name + ".h")
     # What the programs of both cores share.
-    yield root / "src/raster/sgx535_engine121_internal.h"
-    yield root / "src/raster/sgx535_spm_internal.h"
-    # sgx535_spm.c includes this header-only owner of the ZLS bits.
-    yield root / "src/raster/sgx535_zls.h"
+    yield root / "src/raster/sgx_engine_internal.h"
+    yield root / "src/raster/sgx_spm_internal.h"
+    # sgx_spm.c includes this header-only owner of the ZLS bits.
+    yield root / "src/raster/sgx535/sgx535_zls.h"
     # msvdx_validate.c includes the command-stream opcodes and limits and the firmware's memory
     # map (header only).
     yield root / "src/video/msvdx_cmd.h"

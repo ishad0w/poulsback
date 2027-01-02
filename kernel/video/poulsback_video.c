@@ -19,7 +19,7 @@
 #include "poulsback_vm_layout.h"
 #include "psb_drv.h"
 #include "psb_intel_reg.h"
-#include "sgx535_debug.h"
+#include "poulsback_debug.h"
 
 #include <drm/drm_device.h>
 #include <drm/drm_drv.h>
@@ -515,7 +515,7 @@ static void video_route_service(struct poulsback_video *v)
 
 	spin_lock_irqsave(&v->irq_lock, flags);
 	/* Diagnostic only: an event the route's opening absorbed. */
-	if (sgx535_debug_on(SGX535_DEBUG_DMESG) && v->hw.mapped && v->hw.power_on &&
+	if (poulsback_debug_on(POULSBACK_DEBUG_DMESG) && v->hw.mapped && v->hw.power_on &&
 	    v->state != VIDEO_WEDGED) {
 		stat = readl(v->hw.regs + MSVDX_INTERRUPT_STATUS);
 		if (stat & MSVDX_IRQ_ENABLE_MASK)
@@ -1493,7 +1493,7 @@ static void video_service_locked(struct drm_device *dev, struct poulsback_video 
 						if (!video_state_ok_locked(v, stat, false))
 							return;
 						if (!v->first_job_logged &&
-						    sgx535_debug_on(SGX535_DEBUG_DMESG)) {
+						    poulsback_debug_on(POULSBACK_DEBUG_DMESG)) {
 							v->first_job_logged = true;
 							drm_info(dev,
 								 "MSVDX first completion: epoch=%u "
@@ -1741,7 +1741,7 @@ static int video_ioctl_enter(struct drm_device *dev, int *idx, struct poulsback_
 		return POULSBACK_ERRSITE(-ENODEV);
 	/* Pins power that is already on, before video_lock, for the first load behind the clock gate
 	 * and INFO's sample. */
-	note_vdc = info && platform->power_islands && sgx535_debug_on(SGX535_DEBUG_DMESG);
+	note_vdc = info && platform->power_islands && poulsback_debug_on(POULSBACK_DEBUG_DMESG);
 	pin_vdc = note_vdc;
 	if (!pin_vdc && platform->vdc_clock_gate) {
 		rcu_read_lock();

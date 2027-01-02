@@ -481,6 +481,23 @@ class TextGates(Tree):
         self.assertEqual(hits["src/two.c"][0], 1)
         self.assertNotIn("src/other.c", hits)
 
+    def test_names_of_one_core_count_in_shared_code_only(self):
+        text = (
+            '/* SGX535 */\n#include "sgx545_spm.h"\n#include "sgx_spm.h"\n'
+            'int a(void) { return sgx535_spm() + SGX_USE_SGX545; } /* sgx545 */ char b[] = "SGX535";\n'
+            "int c(void) { return sgx535_2d_raster_fill(); }\n"
+        )
+        names = (
+            "src/raster/x.c",
+            "src/raster/sgx545/y.c",
+            "src/compiler/sgx535_z.c",
+            "kernel/engine/poulsback_gpu.c",
+        )
+        hits = QUALITY.gate_core_names(dict.fromkeys(names, text))
+        self.assertEqual({name: count for name, (count, _) in hits.items()}, {"src/raster/x.c": 3})
+        for name in QUALITY.CORE_TABLES:
+            self.assertTrue((ROOT / name).is_file(), name)
+
     def test_clone_windows_compare_equal_after_a_hash_collision(self):
         class Operator(str):
             def __hash__(self):
@@ -940,7 +957,7 @@ class SizeLiterals(Tree):
             QUALITY.load_debts(self.root)
 
     def test_original_comparison_keys_survive_line_moves_but_not_added_checks(self):
-        relative = "src/raster/sgx535_frame_emit.c"
+        relative = "src/raster/sgx535/sgx535_frame_emit.c"
         text = "int construct_words(void) {\nif (width == 64u && height == 64u) return 1;\nreturn 0;\n}\n"
         hits = self.hits(text, relative)
         subject = relative + ":construct_words:width==64u,height==64u"
@@ -1123,7 +1140,7 @@ class DebtList(Tree):
         self.assertEqual(code, 1)
         self.assertIn("rose from 2 to 3", errors)
 
-    def test_ratchet_clone_file_moves_require_identical_removed_source(self):
+    def test_ratchet_clone_file_moves_require_the_tokens_of_a_removed_source(self):
         import argparse
 
         subprocess.run(["git", "init", "-q", str(self.root)], check=True)
@@ -1164,8 +1181,10 @@ class DebtList(Tree):
         original.write_bytes(moved.read_bytes())
         self.assertEqual(ratchet(), 1)  # A copy while the old source remains is new.
         original.unlink()
-        moved.write_text("int different_source;\n")
+        moved.write_text("int different_source(void);\n")
         self.assertEqual(ratchet(), 1)  # Same basename/count is insufficient.
+        moved.write_text('#include "new.h"\n/* moved */\nint new_name;\n')
+        self.assertEqual(ratchet(), 0)  # New names make no clone.
         moved.write_text("int original_source;\n")
         self.assertEqual(ratchet(), 0)
 
@@ -1376,8 +1395,8 @@ class Coverage(Tree):
                 bus_get_dev_root poulsback_i2c_class_ddc poulsback_plane_blend_modes
                 poulsback_set_pages poulsback_shrinker shrinker_free vm_flags_set""",
             "kernel/debug/poulsback_metrics.c": "metrics_open poulsback_engine_hang_open",
-            "kernel/debug/sgx535_debug.c": "__SCT__tp_func_sgx535_cached_lifecycle",
-            "kernel/debug/sgx535_trace.h": "trace_sgx535_cached_lifecycle",
+            "kernel/debug/poulsback_debug.c": "__SCT__tp_func_poulsback_cached_lifecycle",
+            "kernel/debug/poulsback_trace.h": "trace_poulsback_cached_lifecycle",
             "kernel/display/poulsback_hdmi.c": "hdmi_connector_destroy hdmi_ddc_functionality",
             "kernel/display/poulsback_overlay.c": "ovl_debugfs_open",
             "kernel/gma500/framebuffer.c": "psb_fbdev_clear",

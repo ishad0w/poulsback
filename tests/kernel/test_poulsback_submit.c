@@ -4,7 +4,7 @@
 /* SUBMIT and SUBMIT_2D (kernel/engine/poulsback_submit.c) at their trust
  * boundary, on CPU stand-ins (submit-mocks/ over vm-mocks/) for the device,
  * file, GEM, syncobj, reservation and scheduler calls, with the real register
- * table, engine121 programs, 2D planner and encoder. From a valid request, one
+ * table, sgx_engine programs, 2D planner and encoder. From a valid request, one
  * row per validation rule changes one field and expects its errno; then
  * random combinations of those edits and random field values must return an
  * errno of the documented set, queue a job exactly when the ioctl returns 0,
@@ -91,7 +91,7 @@ bool poulsback_engine_mk_enabled(const struct poulsback_engine *e)
 }
 /* The engine transition records: SUBMIT's one per queued job, with the
  * file's id; the ring's allocation before it. */
-bool sgx535_engine_active = true;
+bool poulsback_debug_engine_active = true;
 static unsigned transitions_noted, transition_allocs;
 static u32 transition_kind, transition_job, transition_aux;
 void poulsback_transitions_alloc(void)
@@ -1316,25 +1316,24 @@ static u32 quad_write(struct quad_reader *r, u32 offset, u32 value)
     r->at += 2U;
     return r->at - 1U;
 }
-static void quad_actions(struct quad_reader *r, const struct sgx535_engine121_action *a, u32 count)
+static void quad_actions(struct quad_reader *r, const struct sgx_engine_action *a, u32 count)
 {
     for (u32 i = 0; i < count; i++) {
-        if (a[i].kind == SGX535_ENGINE121_WRITE && a[i].offset == REG_USE_CACHE) {
+        if (a[i].kind == SGX_ENGINE_WRITE && a[i].offset == REG_USE_CACHE) {
             /* never a bare write; the SGX545's list names no readback */
             quad_ext(r, POULSBACK_MK_PKT_OP_USE_INV, REG_USE_CACHE, 1U, 0U);
             if (gpu.twod)
-                CHECK(i + 1U < count && a[i + 1U].kind == SGX535_ENGINE121_READBACK &&
+                CHECK(i + 1U < count && a[i + 1U].kind == SGX_ENGINE_READBACK &&
                       a[i + 1U].offset == REG_USE_CACHE);
             i += gpu.twod;
-        } else if (a[i].kind == SGX535_ENGINE121_WRITE) {
+        } else if (a[i].kind == SGX_ENGINE_WRITE) {
             quad_write(r, a[i].offset, a[i].value);
-        } else if (a[i].kind == SGX535_ENGINE121_READBACK) {
+        } else if (a[i].kind == SGX_ENGINE_READBACK) {
             quad_ext(r, POULSBACK_MK_PKT_OP_READ, a[i].offset, 0U, 0U);
         } else {
-            CHECK(a[i].kind == SGX535_ENGINE121_WAIT_SET ||
-                  a[i].kind == SGX535_ENGINE121_WAIT_CLEAR);
+            CHECK(a[i].kind == SGX_ENGINE_WAIT_SET || a[i].kind == SGX_ENGINE_WAIT_CLEAR);
             quad_ext(r, POULSBACK_MK_PKT_OP_WAIT_EQ, a[i].offset, a[i].mask,
-                     a[i].kind == SGX535_ENGINE121_WAIT_SET ? a[i].mask : 0U);
+                     a[i].kind == SGX_ENGINE_WAIT_SET ? a[i].mask : 0U);
         }
     }
 }
@@ -1470,7 +1469,7 @@ static void raster_only(void)
           pushed_client == s.a.raster_reg_count && !pushed_tail);
     sub_base(&s);
     CHECK(!sub_call(&s) && !pushed_ro && pushed_ta && pushed_samples &&
-          pushed_client == s.a.raster_reg_count && pushed_tail == SGX535_ENGINE121_RASTER_ACTIONS &&
+          pushed_client == s.a.raster_reg_count && pushed_tail == SGX535_ENGINE_RASTER_ACTIONS &&
           pushed_dealloc == 3 && pushed_rgn == pushed_te_rgn);
     sub_base(&s);
     s_no_textures(&s);

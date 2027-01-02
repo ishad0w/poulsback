@@ -24,7 +24,7 @@
 
 /* The writer's copy of the kernel's per-file SGX VA layout (poulsback_vm_layout.h, which the Mesa
  * build does not carry) is the kernel's; vm_layout covers the code windows. */
-_Static_assert(SGX535_FRAME_PDS_EXEC_BASE == POULSBACK_VM_PDS_EXEC_BASE, "PDS_EXEC_BASE");
+_Static_assert(SGX_FRAME_PDS_EXEC_BASE == POULSBACK_VM_PDS_EXEC_BASE, "PDS_EXEC_BASE");
 /* SUBMIT_2D's published surface limits are the 2D encoder's (this is the raster suite built with the
  * UAPI headers). */
 _Static_assert(POULSBACK_2D_MAX_DIM == SGX535_2D_RASTER_MAX_EXTENT, "2D surface extent");
@@ -291,30 +291,30 @@ static void misplaced_parts(void)
     static uint8_t memory[2][BYTES];
     const struct poulsback_frame_bo pds = {.gpu_va = 0x20000000u, .size = BYTES, .map = memory[0]};
     const struct poulsback_frame_bo code = {.gpu_va = 0x40000000u, .size = BYTES, .map = memory[1]};
-    const struct sgx535_frame_state state = {.copy = 1, .draw_emit = 1, .halt = 1};
+    const struct sgx_frame_state state = {.copy = 1, .draw_emit = 1, .halt = 1};
     struct poulsback_frame_shape shape = window_shape(0);
-    struct sgx535_frame_place at[SGX535_FRAME_PARTS] = {{0}}, moved[SGX535_FRAME_PARTS];
-    struct sgx535_frame_kind kind;
-    for (uint32_t i = 0; i < SGX535_FRAME_PARTS; i++) {
-        enum sgx535_frame_memory which;
+    struct sgx_frame_place at[SGX_FRAME_PARTS] = {{0}}, moved[SGX_FRAME_PARTS];
+    struct sgx_frame_kind kind;
+    for (uint32_t i = 0; i < SGX_FRAME_PARTS; i++) {
+        enum sgx_frame_memory which;
         uint32_t bytes, alignment;
         if (sgx_frame_part(&sgx535_frame_core, i, false, false, &which, &bytes, &alignment))
-            at[i] = (struct sgx535_frame_place){which == SGX535_FRAME_PDS ? &pds : &code, 256u * i};
+            at[i] = (struct sgx_frame_place){which == SGX_FRAME_PDS ? &pds : &code, 256u * i};
     }
     CHECK(sgx535_frame_core.kind(&state, &shape, at, &kind));
     shape.cull = POULSBACK_FRAME_CULL_CCW + 1;
     CHECK(!sgx535_frame_core.kind(&state, &shape, at, &kind));
     shape.cull = POULSBACK_FRAME_CULL_CCW;
     CHECK(sgx535_frame_core.kind(&state, &shape, at, &kind));
-    const uint32_t wrong[] = {at[SGX535_FRAME_TASK].offset + 96u, /* inside the task */
-                              at[SGX535_FRAME_RECORD].offset + 8u, BYTES - 16u};
+    const uint32_t wrong[] = {at[SGX_FRAME_TASK].offset + 96u, /* inside the task */
+                              at[SGX_FRAME_RECORD].offset + 8u, BYTES - 16u};
     for (unsigned i = 0; i < sizeof(wrong) / sizeof(wrong[0]); i++) {
         memcpy(moved, at, sizeof(moved));
-        moved[SGX535_FRAME_RECORD].offset = wrong[i];
+        moved[SGX_FRAME_RECORD].offset = wrong[i];
         CHECK(!sgx535_frame_core.kind(&state, &shape, moved, &kind));
     }
     memcpy(moved, at, sizeof(moved));
-    moved[SGX535_FRAME_PROGRAM].bo = NULL;
+    moved[SGX_FRAME_PROGRAM].bo = NULL;
     CHECK(!sgx535_frame_core.kind(&state, &shape, moved, &kind));
 }
 
@@ -457,7 +457,7 @@ static void vm_layout(void)
         for (uint32_t dm = 0; dm < 2; dm++) {
             const uint64_t va = POULSBACK_VM_CODE_VA + (uint64_t)(k + 1u) * POULSBACK_VM_CODE_BANK;
             const struct poulsback_frame_bo bo = {.gpu_va = va - 4096u, .size = 4096u};
-            const struct sgx535_use_code_bank_input code = {
+            const struct sgx_use_code_bank_input code = {
                 (uint32_t)bo.gpu_va, 4096u, (uint32_t)bo.gpu_va + 48u, 3u + 2u * k + dm, dm};
             struct sgx535_pds_use_link_projection link;
             CHECK(sgx535_pds_use_link_project(&code, &link) == SGX535_PDS_USE_LINK_OK);

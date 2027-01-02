@@ -6,7 +6,7 @@
 #include "poulsback_engine.h"
 #include "poulsback_errsite.h"
 #include "poulsback_gpu.h"
-#include "sgx535_debug.h"
+#include "poulsback_debug.h"
 #include "poulsback_vm.h"
 
 #include <drm/drm_device.h>
@@ -52,7 +52,7 @@ int poulsback_file_open(struct drm_device *dev, struct drm_file *file)
 	mutex_init(&pf->code.lock);
 	pf->id = atomic_inc_return(&file_ids);
 	file->driver_priv = pf;
-	if (sgx535_debug_on(SGX535_DEBUG_MMU))
+	if (poulsback_debug_on(POULSBACK_DEBUG_MMU))
 		pr_debug("poulsback: %s file=%px vm=%px pid=%d\n", __func__, file, pf->vm,
 			 pid_nr(file->pid));
 	return 0;

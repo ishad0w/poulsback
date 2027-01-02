@@ -44,14 +44,14 @@ const uint32_t poulsback_template_uniforms[4] = {0, 0, 0, 0x3f800000u};
  * default. */
 static int rect_object(struct poulsback_context *c, const struct poulsback_rect_object *o)
 {
-    const struct sgx535_rect *r = &o->rect;
+    const struct sgx_rect *r = &o->rect;
     const float z = o->z;
     const float w = (float)c->fb.width, h = (float)c->fb.height;
     const float x0 = 2.0f * (float)r->x0 / w - 1.0f, x1 = 2.0f * (float)r->x1 / w - 1.0f;
     const float top = 1.0f - 2.0f * (float)r->y0 / h, bottom = 1.0f - 2.0f * (float)r->y1 / h;
     const float quad[6][4] = {{x0, bottom, z, 1}, {x1, bottom, z, 1}, {x1, top, z, 1},
                               {x0, bottom, z, 1}, {x1, top, z, 1},    {x0, top, z, 1}};
-    static const struct sgx535_rect none;
+    static const struct sgx_rect none;
     uint32_t words[6][4];
     memcpy(words, quad, sizeof(words));
     return poulsback_ws_render_draw(
@@ -75,8 +75,8 @@ static void object_plan_begin(struct poulsback_context *c, struct poulsback_obje
     p->stencil_value = c->stencil_value;
 }
 static int object_plan_rect(struct poulsback_context *c, struct poulsback_object_plan *p,
-                            const struct sgx535_rect *r, float z, const uint32_t *colour,
-                            const struct sgx535_isp_words *isp, uint32_t groups)
+                            const struct sgx_rect *r, float z, const uint32_t *colour,
+                            const struct sgx_isp_words *isp, uint32_t groups)
 {
     if (p->count == ARRAY_SIZE(p->object))
         return -E2BIG;
@@ -88,17 +88,17 @@ static int object_plan_rect(struct poulsback_context *c, struct poulsback_object
 }
 /* A plan cuts the mask last, so one that is cut before it has the context's box. */
 static int object_plan_mask_change(struct poulsback_context *c, struct poulsback_object_plan *p,
-                                   const struct sgx535_rect *to)
+                                   const struct sgx_rect *to)
 {
-    struct sgx535_mask_object o[SGX535_MASK_OBJECTS];
-    const struct sgx535_draw_mask from = {p->mask, c->mask_box};
-    struct sgx535_draw_mask next = {to ? *to : p->mask, c->mask_reach};
-    const int n = sgx535_draw_mask_objects(p->mask_cut ? &from : NULL, to ? &next : NULL,
-                                           c->fb.width, c->fb.height, o);
+    struct sgx_mask_object o[SGX_MASK_OBJECTS];
+    const struct sgx_draw_mask from = {p->mask, c->mask_box};
+    struct sgx_draw_mask next = {to ? *to : p->mask, c->mask_reach};
+    const int n = sgx_draw_mask_objects(p->mask_cut ? &from : NULL, to ? &next : NULL, c->fb.width,
+                                        c->fb.height, o);
     if (n < 0)
         return -EOPNOTSUPP;
     for (int i = 0; i < n; ++i) {
-        const struct sgx535_isp_words isp = {o[i].ispa, o[i].ispb, o[i].ispc};
+        const struct sgx_isp_words isp = {o[i].ispa, o[i].ispb, o[i].ispc};
         int e = object_plan_rect(c, p, &o[i].rect, 0.0f, NULL, &isp, 7);
         if (e)
             return e;
@@ -111,7 +111,7 @@ static int object_plan_mask_change(struct poulsback_context *c, struct poulsback
 }
 /* The draw mask becomes TO, NULL being the whole target: nothing for the draws after the first. */
 static int object_plan_mask(struct poulsback_context *c, struct poulsback_object_plan *p,
-                            const struct sgx535_rect *to)
+                            const struct sgx_rect *to)
 {
     const bool same = p->mask_cut ? to && !memcmp(&p->mask, to, sizeof(*to)) &&
                                         poulsback_rect_holds(&c->mask_box, &c->mask_reach)
@@ -119,11 +119,11 @@ static int object_plan_mask(struct poulsback_context *c, struct poulsback_object
     return same ? 0 : object_plan_mask_change(c, p, to);
 }
 static int object_plan_full(struct poulsback_context *c, struct poulsback_object_plan *p,
-                            const struct sgx535_isp_state *state, uint32_t groups)
+                            const struct sgx_isp_state *state, uint32_t groups)
 {
-    const struct sgx535_rect all = {0, 0, (int32_t)c->fb.width, (int32_t)c->fb.height};
-    struct sgx535_isp_words words;
-    return sgx535_isp_words(c->core, state, &words)
+    const struct sgx_rect all = {0, 0, (int32_t)c->fb.width, (int32_t)c->fb.height};
+    struct sgx_isp_words words;
+    return sgx_isp_words(c->core, state, &words)
                ? object_plan_rect(c, p, &all, 0.0f, NULL, &words, groups)
                : -EINVAL;
 }
@@ -133,7 +133,7 @@ static int object_plan_full(struct poulsback_context *c, struct poulsback_object
 static int object_plan_offset(struct poulsback_context *c, struct poulsback_object_plan *p)
 {
     const struct pipe_rasterizer_state *r = &c->bound[RASTER]->u.raster;
-    const struct sgx535_rect all = {0, 0, (int32_t)c->fb.width, (int32_t)c->fb.height};
+    const struct sgx_rect all = {0, 0, (int32_t)c->fb.width, (int32_t)c->fb.height};
     uint32_t *w = p->offset;
     sgx545_isp_offset(r->offset_scale, r->offset_units, w);
     if (c->offset_set && !memcmp(c->offset, w, sizeof(c->offset)) &&
@@ -142,7 +142,7 @@ static int object_plan_offset(struct poulsback_context *c, struct poulsback_obje
     p->changes |= POULSBACK_PLAN_OFFSET;
     if (!c->offset_set)
         return 0;
-    const struct sgx535_isp_words isp = {sgx545_isp_offset_object(w), w[1], w[2]};
+    const struct sgx_isp_words isp = {sgx545_isp_offset_object(w), w[1], w[2]};
     const int e = object_plan_rect(c, p, &all, 0.0f, NULL, &isp, 7);
     if (!e)
         p->object[p->count - 1u].offset = true;
@@ -150,13 +150,13 @@ static int object_plan_offset(struct poulsback_context *c, struct poulsback_obje
 }
 static int object_plan_inert(struct poulsback_context *c, struct poulsback_object_plan *p)
 {
-    const struct sgx535_isp_state state = {.front_ccw = 1, .no_color = 1};
+    const struct sgx_isp_state state = {.front_ccw = 1, .no_color = 1};
     return object_plan_full(c, p, &state, 3);
 }
 static int object_plan_stencil(struct poulsback_context *c, struct poulsback_object_plan *p)
 {
-    const struct sgx535_isp_stencil s = {PIPE_FUNC_ALWAYS, p->stencil_value, 0xff, 0xff, 0, 0, 2};
-    const struct sgx535_isp_state state = {
+    const struct sgx_isp_stencil s = {PIPE_FUNC_ALWAYS, p->stencil_value, 0xff, 0xff, 0, 0, 2};
+    const struct sgx_isp_state state = {
         .stencil_test = 1, .front = s, .back = s, .front_ccw = 1, .no_color = 1};
     int e = object_plan_mask(c, p, NULL);
     if (!e)
@@ -171,7 +171,7 @@ static int32_t rect_coord(unsigned value)
     return value <= INT32_MAX ? (int32_t)value : (int32_t)((int64_t)value - INT64_C(4294967296));
 }
 /* The pixels whose centres the viewport, and the scissor when SCISSOR, holds. */
-static void draw_mask_rect(const struct poulsback_context *c, bool scissor, struct sgx535_rect *to)
+static void draw_mask_rect(const struct poulsback_context *c, bool scissor, struct sgx_rect *to)
 {
     int32_t edge[4];
     for (unsigned axis = 0; axis < 2; axis++) {
@@ -182,7 +182,7 @@ static void draw_mask_rect(const struct poulsback_context *c, bool scissor, stru
         edge[axis] = (int32_t)ceilf(lo - .5f);
         edge[axis + 2u] = (int32_t)ceilf(hi - .5f);
     }
-    *to = (struct sgx535_rect){edge[0], edge[1], edge[2], edge[3]};
+    *to = (struct sgx_rect){edge[0], edge[1], edge[2], edge[3]};
     if (scissor) {
         to->x0 = rect_coord(MAX2((unsigned)to->x0, c->scissor.minx));
         to->y0 = rect_coord(MAX2((unsigned)to->y0, c->scissor.miny));
@@ -194,21 +194,21 @@ static void draw_mask_rect(const struct poulsback_context *c, bool scissor, stru
         to->x1 = MIN2(to->x1, c->band.x1), to->y1 = MIN2(to->y1, c->band.y1);
     }
     if (to->x1 <= to->x0 || to->y1 <= to->y0)
-        *to = (struct sgx535_rect){0};
+        *to = (struct sgx_rect){0};
 }
-static bool draw_mask_cut(const struct poulsback_context *c, bool scissor, struct sgx535_rect *to)
+static bool draw_mask_cut(const struct poulsback_context *c, bool scissor, struct sgx_rect *to)
 {
-    const struct sgx535_rect all = {0, 0, (int32_t)c->fb.width, (int32_t)c->fb.height};
+    const struct sgx_rect all = {0, 0, (int32_t)c->fb.width, (int32_t)c->fb.height};
     draw_mask_rect(c, scissor, to);
     return memcmp(to, &all, sizeof(*to)) != 0;
 }
-void poulsback_context_draw_mask(const struct poulsback_context *c, struct sgx535_rect *to)
+void poulsback_context_draw_mask(const struct poulsback_context *c, struct sgx_rect *to)
 {
     draw_mask_rect(c, c->bound[RASTER]->u.raster.scissor, to);
 }
 uint64_t poulsback_context_draw_pixels(const struct poulsback_context *c)
 {
-    struct sgx535_rect to;
+    struct sgx_rect to;
     draw_mask_rect(c, c->bound[RASTER]->u.raster.scissor, &to);
     if (c->wide.active && c->wide.replay) {
         /* A replayed tile's fan covers its tile alone, and is charged for that. */
@@ -222,13 +222,13 @@ uint64_t poulsback_context_draw_pixels(const struct poulsback_context *c)
 }
 bool poulsback_context_draw_mask_cut(const struct poulsback_context *c, bool scissor)
 {
-    struct sgx535_rect to;
+    struct sgx_rect to;
     return draw_mask_cut(c, scissor, &to);
 }
 int poulsback_context_objects_draw_prepare(struct poulsback_context *c, uint8_t wants, bool scissor,
                                            bool loaded, struct poulsback_object_plan *p)
 {
-    struct sgx535_rect to;
+    struct sgx_rect to;
     object_plan_begin(c, p);
     if (loaded) {
         p->mask_cut = false, p->stencil_ready = true;
@@ -276,7 +276,7 @@ static void plan_changes(struct poulsback_context *c, const struct poulsback_obj
         uint64_t pixels = 0;
         for (uint32_t i = 0; i < p->count; ++i)
             if (p->object[i].mask) {
-                const struct sgx535_rect *r = &p->object[i].rect;
+                const struct sgx_rect *r = &p->object[i].rect;
                 objects++, pixels += (uint64_t)(r->x1 - r->x0) * (uint64_t)(r->y1 - r->y0);
             }
         poulsback_metrics_mask(mask_changes, objects, pixels);
@@ -324,24 +324,24 @@ static int object_plan_clear(struct poulsback_context *c, unsigned buffers, uint
                d = zs && (buffers & PIPE_CLEAR_DEPTH),
                st = zs && c->fb.zsbuf.format == PIPE_FORMAT_Z24_UNORM_S8_UINT &&
                     (buffers & PIPE_CLEAR_STENCIL) && stencil_mask;
-    const struct sgx535_isp_stencil face = {
+    const struct sgx_isp_stencil face = {
         PIPE_FUNC_ALWAYS, (uint8_t)stencil, 0xff, stencil_mask, 0, 0, 2};
-    const struct sgx535_isp_state state = {.depth_test = d,
-                                           .depth_func = PIPE_FUNC_ALWAYS,
-                                           .depth_write = d,
-                                           .stencil_test = st,
-                                           .front = face,
-                                           .back = face,
-                                           .front_ccw = 1,
-                                           .colormask = colour ? 15 : 0,
-                                           .no_color = !colour};
-    const struct sgx535_rect r = poulsback_scissor_rect(s, c->fb.width, c->fb.height);
+    const struct sgx_isp_state state = {.depth_test = d,
+                                        .depth_func = PIPE_FUNC_ALWAYS,
+                                        .depth_write = d,
+                                        .stencil_test = st,
+                                        .front = face,
+                                        .back = face,
+                                        .front_ccw = 1,
+                                        .colormask = colour ? 15 : 0,
+                                        .no_color = !colour};
+    const struct sgx_rect r = poulsback_scissor_rect(s, c->fb.width, c->fb.height);
     uint32_t words[4] = {0};
-    struct sgx535_isp_words w;
+    struct sgx_isp_words w;
     if (!c->frame || (!c->frame_cleared && !loaded) ||
         (colour && (!value || (colors & PIPE_MASK_RGBA) != PIPE_MASK_RGBA)) ||
         (buffers & ~(0u | PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTHSTENCIL)) ||
-        (d && !(depth >= 0.0 && depth <= 1.0)) || !sgx535_isp_words(c->core, &state, &w)) {
+        (d && !(depth >= 0.0 && depth <= 1.0)) || !sgx_isp_words(c->core, &state, &w)) {
         c->refusal = "a clear the frame objects do not take";
         return -EOPNOTSUPP;
     }
@@ -465,7 +465,7 @@ static int load_program(struct poulsback_context *c)
 {
     if (c->load_program.id)
         return 0;
-    if (sgx535_vertex_passthrough(c->core, 6, &c->load_code) != SGX535_VERTEX_OK)
+    if (sgx_vertex_passthrough(c->core, 6, &c->load_code) != SGX_VERTEX_OK)
         return -EINVAL;
     /* apart from the shaders' identities (poulsback_vertex.c) */
     c->load_program = (struct poulsback_frame_gpu_program){
@@ -514,8 +514,8 @@ int poulsback_context_load_prepare(struct poulsback_context *c,
         .height = c->fb.height,
         .isp = {.front_ccw = 1, .colormask = 15},
         .key = {.target = poulsback_scene_color_opaque(c->fb.cbufs[0].format)
-                              ? SGX535_FS_TARGET_RGB8
-                              : SGX535_FS_TARGET_B8G8R8A8,
+                              ? SGX_FS_TARGET_RGB8
+                              : SGX_FS_TARGET_B8G8R8A8,
                 .colormask = 15},
         .swap_rb = poulsback_scene_color_swap_rb(c->fb.cbufs[0].format),
         .texture = {&texture}};

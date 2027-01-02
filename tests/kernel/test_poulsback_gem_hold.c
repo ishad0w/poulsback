@@ -127,11 +127,11 @@ __attribute__((format(printf, 2, 3))) static void dev_err(struct device *device,
     va_end(arguments);
     logged++;
 }
-#include "sgx535_source_epoch.h"
-void sgx535_epoch_lost(struct drm_device *dev, u32 reason)
+#include "poulsback_source_epoch.h"
+void poulsback_epoch_lost(struct drm_device *dev, u32 reason)
 {
     /* The source's loss takes its own locks: never under the holds mutex. */
-    CHECK(reason == SGX535_EPOCH_FAULT && !mutexes_held);
+    CHECK(reason == POULSBACK_EPOCH_FAULT && !mutexes_held);
     fault_dev = dev;
     faults++;
 }

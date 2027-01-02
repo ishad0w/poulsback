@@ -205,13 +205,13 @@ __wrap_poulsback_fragment_draw(struct poulsback_fragment *f,
 }
 struct poulsback_fragment *
 __real_poulsback_fragment_create_twins(const struct poulsback_fragment *,
-                                       const uint8_t[SGX535_FS_MAX_SAMPLERS]);
+                                       const uint8_t[SGX_FS_MAX_SAMPLERS]);
 struct poulsback_fragment *
 __wrap_poulsback_fragment_create_twins(const struct poulsback_fragment *,
-                                       const uint8_t[SGX535_FS_MAX_SAMPLERS]);
+                                       const uint8_t[SGX_FS_MAX_SAMPLERS]);
 struct poulsback_fragment *
 __wrap_poulsback_fragment_create_twins(const struct poulsback_fragment *f,
-                                       const uint8_t group[SGX535_FS_MAX_SAMPLERS])
+                                       const uint8_t group[SGX_FS_MAX_SAMPLERS])
 {
     count.twins++;
     return __real_poulsback_fragment_create_twins(f, group);
@@ -223,7 +223,7 @@ static const char vertex[] = "#version 120\n"
 static const char plain[] = "#version 120\n"
                             "varying vec4 at;\n"
                             "void main() { gl_FragColor = at; }\n";
-/* The reads make its rounds dear: 20 of them over the target pass SGX535_LOOP_JOBS jobs. */
+/* The reads make its rounds dear: 20 of them over the target pass SGX_LOOP_JOBS jobs. */
 static const char loop[] =
     "#version 120\n"
     "uniform int value; uniform sampler2D still; varying vec4 at;\n"

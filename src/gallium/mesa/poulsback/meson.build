@@ -9,7 +9,7 @@ poulsback_selfcheck = '-DPOULSBACK_SELFCHECK=0'
 if get_option('poulsback-selfcheck')
   poulsback_selfcheck = '-DPOULSBACK_SELFCHECK=1'
 endif
-inc_poulsback = include_directories('.', 'compiler', 'raster', 'uapi')
+inc_poulsback = include_directories('.', 'compiler', 'raster', 'raster/sgx535', 'raster/sgx545', 'uapi')
 # No function's frame passes 64 KiB: a GL call may run on a musl thread's 128 KiB default stack.
 poulsback_frames = '-Werror=frame-larger-than=65536'
 # The driver's files are compiled as one piece when libgallium is linked
@@ -52,31 +52,31 @@ poulsback_sources = files(
   'compiler/vertex.c',
   'compiler/vertex_nir_adapter.c',
   'compiler/vertex_texture.c',
-  'raster/sgx535_draw_mask.c',
-  'raster/sgx535_engine121.c',
-  'raster/sgx535_pixel_event.c',
-  'compiler/sgx535_vertex_dma.c',
-  'compiler/sgx535_vertex_pds.c',
-  'compiler/sgx535_vertex_use.c',
+  'raster/sgx_draw_mask.c',
+  'raster/sgx_engine.c',
+  'raster/sgx535/sgx535_pixel_event.c',
+  'compiler/sgx_vertex_dma.c',
+  'compiler/sgx_vertex_pds.c',
+  'compiler/sgx_vertex_use.c',
   'compiler/sgx535_pds_use_link.c',
-  'compiler/sgx535_use_code_bank.c',
-  'raster/sgx535_window_programs.c',
-  'raster/sgx535_frame_emit.c',
-  'raster/sgx535_isp_words.c',
-  'raster/sgx535_texture_layout.c',
+  'compiler/sgx_use_code_bank.c',
+  'raster/sgx535/sgx535_window_programs.c',
+  'raster/sgx535/sgx535_frame_emit.c',
+  'raster/sgx_isp_words.c',
+  'raster/sgx_texture_layout.c',
   'compiler/use_encode.c',
   'compiler/fs_emit.c',
   'compiler/fs_epilogue.c',
   'compiler/fs_flow.c',
-  'raster/sgx535_render.c',
+  'raster/sgx_render.c',
   'raster/poulsback_video_draw.c',
   'compiler/fs_nir.c',
-  'raster/sgx535_texture_words.c',
-  'raster/sgx545_texture_words.c',
-  'raster/sgx535_pixel_pds.c',
-  'raster/sgx545_frame_emit.c',
-  'raster/sgx545_pixel_pds.c',
-  'raster/sgx535_mte_state.c',
+  'raster/sgx_texture_state.c',
+  'raster/sgx545/sgx545_texture_words.c',
+  'raster/sgx535/sgx535_pixel_pds.c',
+  'raster/sgx545/sgx545_frame_emit.c',
+  'raster/sgx545/sgx545_pixel_pds.c',
+  'raster/sgx_mte_state.c',
   'poulsback_context_query.c',
 )
 libpoulsback = static_library(

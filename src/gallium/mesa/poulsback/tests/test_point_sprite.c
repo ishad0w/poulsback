@@ -18,8 +18,8 @@
  * usage: poulsback-point-sprite */
 #include "poulsback_context.c"
 #include "nir_builder.h"
-#include "sgx535_fs_nir.h"
-#include "sgx535_texture_words.h"
+#include "sgx_fs_nir.h"
+#include "sgx_texture_state.h"
 #include "sgx545_pixel_pds.h"
 #include <math.h>
 
@@ -99,7 +99,7 @@ static unsigned object_of(struct poulsback_context *c, enum mesa_prim mode, bool
                           enum pipe_sprite_coord_mode origin)
 {
     struct pipe_draw_info info = {.mode = mode};
-    struct poulsback_fragment_texture textures[SGX535_FS_MAX_SAMPLERS];
+    struct poulsback_fragment_texture textures[SGX_FS_MAX_SAMPLERS];
     const struct poulsback_frame_fragment *f;
     const char *refusal = NULL;
     uint8_t wants = 0;
@@ -116,7 +116,7 @@ static unsigned object_of(struct poulsback_context *c, enum mesa_prim mode, bool
     /* the SGX545's program asks for the pixel's place in the point, of a sprite alone */
     if (c->core == SGX_USE_SGX545)
         CHECK(!(f->iteration[0] & SGX545_PIXEL_PDS_POINT_PLACE) ==
-              (object != SGX535_ISP_SPRITE01UV && object != SGX535_ISP_SPRITE10UV));
+              (object != SGX_ISP_SPRITE01UV && object != SGX_ISP_SPRITE10UV));
     return object;
 }
 
@@ -134,21 +134,21 @@ static void objects(enum sgx_use_core core)
           !poulsback_fragment_reads_point_coord(plain));
     /* a sprite that reads gl_PointCoord: the origin picks the object, draw after draw on the one
      * program (the cached ISP words follow the state) */
-    CHECK(object_of(c, MESA_PRIM_POINTS, true, upper) == SGX535_ISP_SPRITE01UV);
-    CHECK(object_of(c, MESA_PRIM_POINTS, true, lower) == SGX535_ISP_SPRITE10UV);
-    CHECK(object_of(c, MESA_PRIM_POINTS, true, upper) == SGX535_ISP_SPRITE01UV);
-    CHECK(SGX535_ISP_SPRITE01UV == 4 && SGX535_ISP_SPRITE10UV == 2);
+    CHECK(object_of(c, MESA_PRIM_POINTS, true, upper) == SGX_ISP_SPRITE01UV);
+    CHECK(object_of(c, MESA_PRIM_POINTS, true, lower) == SGX_ISP_SPRITE10UV);
+    CHECK(object_of(c, MESA_PRIM_POINTS, true, upper) == SGX_ISP_SPRITE01UV);
+    CHECK(SGX_ISP_SPRITE01UV == 4 && SGX_ISP_SPRITE10UV == 2);
     /* without GL_POINT_SPRITE: the plain point object, whichever the origin */
-    CHECK(object_of(c, MESA_PRIM_POINTS, false, upper) == SGX535_ISP_SPRITES);
-    CHECK(object_of(c, MESA_PRIM_POINTS, false, lower) == SGX535_ISP_SPRITES);
+    CHECK(object_of(c, MESA_PRIM_POINTS, false, upper) == SGX_ISP_SPRITES);
+    CHECK(object_of(c, MESA_PRIM_POINTS, false, lower) == SGX_ISP_SPRITES);
     /* lines and triangles keep theirs, a sprite state or not */
-    CHECK(object_of(c, MESA_PRIM_LINES, true, upper) == SGX535_ISP_LINES);
-    CHECK(object_of(c, MESA_PRIM_TRIANGLES, true, lower) == SGX535_ISP_TRIANGLES);
+    CHECK(object_of(c, MESA_PRIM_LINES, true, upper) == SGX_ISP_LINES);
+    CHECK(object_of(c, MESA_PRIM_TRIANGLES, true, lower) == SGX_ISP_TRIANGLES);
     /* a program that does not read gl_PointCoord: the plain point object, sprite on */
     states[FS].u.fs.backend = plain;
     states[FS].u.fs.nir = plain_nir;
-    CHECK(object_of(c, MESA_PRIM_POINTS, true, upper) == SGX535_ISP_SPRITES);
-    CHECK(object_of(c, MESA_PRIM_POINTS, true, lower) == SGX535_ISP_SPRITES);
+    CHECK(object_of(c, MESA_PRIM_POINTS, true, upper) == SGX_ISP_SPRITES);
+    CHECK(object_of(c, MESA_PRIM_POINTS, true, lower) == SGX_ISP_SPRITES);
     free(c);
     poulsback_fragment_destroy(sprite);
     poulsback_fragment_destroy(plain);
@@ -160,7 +160,7 @@ static void objects(enum sgx_use_core core)
 static uint32_t ispa_of(struct poulsback_context *c, enum mesa_prim mode, float line_width)
 {
     struct pipe_draw_info info = {.mode = mode};
-    struct poulsback_fragment_texture textures[SGX535_FS_MAX_SAMPLERS];
+    struct poulsback_fragment_texture textures[SGX_FS_MAX_SAMPLERS];
     const struct poulsback_frame_fragment *f;
     const char *refusal = NULL;
     uint8_t wants = 0;
@@ -313,9 +313,9 @@ static unsigned loads_of(const nir_shader *nir, unsigned location, unsigned *com
 }
 /* Whether F's slots, as the vertex stage is asked for them, are WANT: locations and widths. */
 static bool slots_are(const struct poulsback_fragment *f, unsigned count,
-                      const struct sgx535_vertex_tc *want)
+                      const struct sgx_vertex_tc *want)
 {
-    struct sgx535_vertex_tc tc[SGX535_VERTEX_TCS];
+    struct sgx_vertex_tc tc[SGX_VERTEX_TCS];
     if (poulsback_fragment_tcs(f, tc) != count)
         return false;
     for (unsigned k = 0; k < count; k++)
@@ -359,7 +359,7 @@ static void variant_nir(void)
     }
     struct poulsback_fragment *f = backend_of(v);
     CHECK(poulsback_fragment_reads_point_coord(f) &&
-          slots_are(f, 1, (struct sgx535_vertex_tc[]){{VARYING_SLOT_PNTC, 2}}));
+          slots_are(f, 1, (struct sgx_vertex_tc[]){{VARYING_SLOT_PNTC, 2}}));
     poulsback_fragment_destroy(f);
     ralloc_free(v);
     ralloc_free(nir);
@@ -367,7 +367,7 @@ static void variant_nir(void)
      * location order */
     static const struct {
         unsigned mask, count;
-        struct sgx535_vertex_tc slot[3];
+        struct sgx_vertex_tc slot[3];
     } rows[] = {
         {0x1, 3, {{VARYING_SLOT_PNTC, 2}, {TEX(1), 4}, {TEX(2), 4}}},
         {0x2, 3, {{VARYING_SLOT_PNTC, 2}, {TEX(0), 4}, {TEX(2), 4}}},
@@ -465,7 +465,7 @@ static void masks(void)
 static unsigned prepared_object(struct poulsback_context *c, enum pipe_sprite_coord_mode origin)
 {
     struct pipe_draw_info info = {.mode = MESA_PRIM_POINTS};
-    struct poulsback_fragment_texture textures[SGX535_FS_MAX_SAMPLERS];
+    struct poulsback_fragment_texture textures[SGX_FS_MAX_SAMPLERS];
     const struct poulsback_frame_fragment *f;
     const char *refusal = NULL;
     uint8_t wants = 0;
@@ -490,8 +490,8 @@ static void variant_draws(void)
     const enum pipe_sprite_coord_mode upper = PIPE_SPRITE_COORD_UPPER_LEFT,
                                       lower = PIPE_SPRITE_COORD_LOWER_LEFT;
     struct state *fs = &states[FS];
-    const struct sgx535_vertex_tc one[3] = {{VARYING_SLOT_PNTC, 2}, {TEX(1), 4}, {TEX(2), 4}},
-                                  two[3] = {{VARYING_SLOT_PNTC, 2}, {TEX(0), 4}, {TEX(2), 4}};
+    const struct sgx_vertex_tc one[3] = {{VARYING_SLOT_PNTC, 2}, {TEX(1), 4}, {TEX(2), 4}},
+                               two[3] = {{VARYING_SLOT_PNTC, 2}, {TEX(0), 4}, {TEX(2), 4}};
     bind_program(nir, f);
     variants = 0;
     /* nothing replaced: the program itself, no variant made, whatever the draws */
@@ -515,8 +515,8 @@ static void variant_draws(void)
     CHECK(sprite_prepare(c, MESA_PRIM_POINTS) && sprite_prepare(c, MESA_PRIM_TRIANGLES) &&
           variants == 1 && fs->u.fs.sprite == first);
     /* the variant takes the sprite object of the origin; the plain program does not */
-    CHECK(prepared_object(c, upper) == SGX535_ISP_SPRITE01UV);
-    CHECK(prepared_object(c, lower) == SGX535_ISP_SPRITE10UV);
+    CHECK(prepared_object(c, upper) == SGX_ISP_SPRITE01UV);
+    CHECK(prepared_object(c, lower) == SGX_ISP_SPRITE10UV);
     CHECK(variants == 1);
     /* other bits of the state, GL's other units and a draw of another primitive leave it */
     raster(c, true, 0x101, lower);
@@ -530,7 +530,7 @@ static void variant_draws(void)
     raster(c, true, 0x2, upper);
     CHECK(sprite_prepare(c, MESA_PRIM_POINTS) && variants == 2 && fs->u.fs.sprite_mask == 0x2);
     CHECK(draw_fragment(c, MESA_PRIM_POINTS) == fs->u.fs.sprite &&
-          slots_are(fs->u.fs.sprite, 3, two) && prepared_object(c, upper) == SGX535_ISP_SPRITE01UV);
+          slots_are(fs->u.fs.sprite, 3, two) && prepared_object(c, upper) == SGX_ISP_SPRITE01UV);
     raster(c, true, 0x1, upper);
     CHECK(sprite_prepare(c, MESA_PRIM_POINTS) && variants == 3 &&
           slots_are(fs->u.fs.sprite, 3, one));
@@ -569,20 +569,19 @@ static void variant_draws(void)
 static void layout(void)
 {
     static const unsigned tc_of_unit[3] = {1, 0, 2};
-    struct sgx535_texture_layout texture_layout;
-    const struct sgx535_texture_sampler clamp = {
-        .wrap = {SGX535_WRAP_CLAMP_TO_EDGE, SGX535_WRAP_CLAMP_TO_EDGE}};
-    const struct sgx535_texture_view view = {0};
+    struct sgx_texture_layout texture_layout;
+    const struct sgx_texture_sampler clamp = {
+        .wrap = {SGX_WRAP_CLAMP_TO_EDGE, SGX_WRAP_CLAMP_TO_EDGE}};
+    const struct sgx_texture_view view = {0};
     struct poulsback_fragment_texture texture[3];
-    CHECK(sgx535_texture_layout_init(&texture_layout, SGX535_TEXTURE_2D,
-                                     SGX535_TEXEL_B8G8R8A8_UNORM, 4, 4, 1, 0,
-                                     false) == SGX535_TEXTURE_OK);
+    CHECK(sgx535_texture_layout_init(&texture_layout, SGX_TEXTURE_2D, SGX_TEXEL_B8G8R8A8_UNORM, 4,
+                                     4, 1, 0, false) == SGX_TEXTURE_OK);
     for (unsigned u = 0; u < 3; u++) {
         texture[u] = (struct poulsback_fragment_texture){
-            .form = {.result = SGX535_FS_RESULT_U8X4}, .handle = 42 + u, .width = 4, .height = 4};
+            .form = {.result = SGX_FS_RESULT_U8X4}, .handle = 42 + u, .width = 4, .height = 4};
         /* each unit's words carry its own base address */
         CHECK(sgx535_texture_words(&texture_layout, &clamp, &view, 0x50000000u + 0x1000u * u,
-                                   &texture[u].words) == SGX535_TEXTURE_OK);
+                                   &texture[u].words) == SGX_TEXTURE_OK);
     }
     /* the vertex program: the position and each coordinate a copy of the one input */
     static const nir_shader_compiler_options options = {0};
@@ -607,13 +606,13 @@ static void layout(void)
          * vec4 and its w (an ARB TXP) divides by the replaced unit's w of 1, which folds away
          * for it alone */
         const unsigned width = form == SAMPLE ? 2 : 4;
-        const struct sgx535_vertex_tc want[3] = {
+        const struct sgx_vertex_tc want[3] = {
             {VARYING_SLOT_PNTC, 2}, {TEX(0), width}, {TEX(2), width}};
         nir_shader *nir = program(form, 0x7), *replaced = poulsback_nir_sprite_fragment(nir, 0x2);
         struct poulsback_fragment *f = backend_of(replaced);
         struct poulsback_fragment_state state = {
             .height = 32,
-            .key = {.target = SGX535_FS_TARGET_B8G8R8A8, .colormask = 15},
+            .key = {.target = SGX_FS_TARGET_B8G8R8A8, .colormask = 15},
             .isp = {.front_ccw = 1, .colormask = 15}};
         const char *why = NULL;
         CHECK(slots_are(f, 3, want) && poulsback_fragment_samplers(f) == 0x7);
@@ -655,8 +654,8 @@ static void layout(void)
     static uint8_t cb0[64];
     const struct pipe_draw_info info = {.mode = MESA_PRIM_POINTS};
     const struct pipe_draw_start_count_bias none = {.count = 0};
-    struct sgx535_vertex_tc tc[SGX535_VERTEX_LINK_TCS], other[SGX535_VERTEX_LINK_TCS];
-    uint8_t components[SGX535_VERTEX_INPUTS];
+    struct sgx_vertex_tc tc[SGX_VERTEX_LINK_TCS], other[SGX_VERTEX_LINK_TCS];
+    uint8_t components[SGX_VERTEX_INPUTS];
     memset(components, 4, sizeof(components));
     bind_program(nir, plain);
     states[VS].u.vs.gpu = vs;
@@ -676,7 +675,7 @@ static void layout(void)
           tc[1].location == TEX(0) && tc[2].location == TEX(2) && other[0].location == TEX(0));
     for (unsigned k = 0; k < 3; k++)
         tc[k].unclamped = other[k].unclamped = 1;
-    tc[3] = other[3] = (struct sgx535_vertex_tc){SGX535_VERTEX_POINT_SIZE, 1, 0};
+    tc[3] = other[3] = (struct sgx_vertex_tc){SGX_VERTEX_POINT_SIZE, 1, 0};
     /* the one the draw made is already there, so the program of the other layout is the newer */
     const struct poulsback_frame_gpu_program *made = poulsback_vertex_shader_program_biased(
                                                  vs, components, tc, 4, 0, NULL, NULL),
@@ -804,7 +803,7 @@ static void smooth_alpha(void)
     CHECK(edge > 500 && full > 500 && none > 500 && met > 10);
     struct poulsback_fragment *f = backend_of(v);
     CHECK(poulsback_fragment_reads_point_coord(f) &&
-          slots_are(f, 1, (struct sgx535_vertex_tc[]){{VARYING_SLOT_PNTC, 2}}));
+          slots_are(f, 1, (struct sgx_vertex_tc[]){{VARYING_SLOT_PNTC, 2}}));
     poulsback_fragment_destroy(f);
     ralloc_free(v);
     ralloc_free(b.shader);

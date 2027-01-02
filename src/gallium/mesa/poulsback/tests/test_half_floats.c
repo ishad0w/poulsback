@@ -7,7 +7,7 @@
  * with the user's own "+" for the name, or with no override at all, as under a driver that hides
  * nothing (es-half-float-vertex.patch), it lists and takes it. An OpenGL context lists its names,
  * and there the driver takes every draw with the layout that unpacks halves
- * (tests/unit/test_sgx535_vertex.c runs its words), and what its elements name for each corner has
+ * (tests/unit/test_sgx_vertex.c runs its words), and what its elements name for each corner has
  * the value of the application's half floats. That is every one of the 65536 (a NaN stays one),
  * and one to four components at even and odd offsets and strides, from a buffer and from the
  * client's memory, without indices, with near ones and with ones far apart. A function of
@@ -105,7 +105,7 @@ static void spy_draw(struct pipe_context *p, const struct pipe_draw_info *info, 
         CHECK(e->vertex_buffer_index < c->vb_count);
         /* the vertex program unpacks the halves; Mesa converts nothing */
         CHECK(ve->u.ve.components[i] ==
-              (expected[i].components | (expected[i].type == GL_FLOAT ? 0u : SGX535_VERTEX_HALF)));
+              (expected[i].components | (expected[i].type == GL_FLOAT ? 0u : SGX_VERTEX_HALF)));
         CHECK(vb->is_user_buffer ||
               !poulsback_resource_buffer_borrow(vb->buffer.resource, &data, &bytes));
         for (unsigned corner = 0; corner < corners; corner++) {

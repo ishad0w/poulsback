@@ -567,7 +567,7 @@ required change, and its component guide defines the applicable interface or int
 
 | Where | Command | Gates |
 | --- | --- | --- |
-| `make check` (every commit) | `tools/quality.py check`; QC-stale in `tools/check-project.py` | `sources`, `test-only`, `tools`, `static`, `warning`, `clones`, `size`, `size-literals`, `vendor-strings`, `fs-pins`, `stale` |
+| `make check` (every commit) | `tools/quality.py check`; QC-stale in `tools/check-project.py` | `sources`, `test-only`, `tools`, `static`, `warning`, `clones`, `core-names`, `size`, `size-literals`, `vendor-strings`, `fs-pins`, `stale` |
 | `make check-reach` (integration checkpoints) | `tools/quality.py reach` | `dead`, `test-reach`, `never-runs` |
 | `make coverage` (coverage checkpoints) | `tools/coverage.py check` | the reach gates and `coverage` |
 
@@ -579,11 +579,12 @@ required change, and its component guide defines the applicable interface or int
 | `static` | a global no other translation unit of any build references, that no Gallium fixture names and the VA driver does not [use](#what-the-va-driver-uses) |
 | `warning` | `-Wmissing-prototypes`, `-Wmissing-declarations`, `-Wunused*` or `-Wshadow` in product files, in the module, the Mesa archive, the DDX and the strict host TUs (counted per file and flag) |
 | `clones` | windows of 50 tokens equal after identifiers and literals are normalized, counted per file as maximal regions; constant tables are skipped ([details](#clones-gate)) |
+| `core-names` | `sgx535` or `sgx545` in the code or an include of a product file that serves both [cores](../architecture/gpu-cores.md), counted per file; free are the files of one core, the tables that hold the cores side by side (`CORE_TABLES` in `tools/quality.py`), comments, strings and `sgx535_2d_` |
 | `size` | never fails: `check` reports a product file over 1,500 lines or a function over 200 |
 | `size-literals` | any unqualified hardware constant ([details](#size-literals-gate)) |
 | `vendor-strings` | a C string literal in `kernel/`, `src/` or `include/` that names the vendor driver, one hit per literal; comments, tests and docs are outside it, and the list holds no `vendor-strings` entry |
 | `fs-pins` | a shader in `tests/compiler/` whose run of the `poulsback-fs-nir` fixture fails: a difference from NIR, GLSL the fixture cannot take, a refusal it does not state, a misspelt statement, or a count outside the one a fragment shader states (`instructions-at-most N`, `instructions-at-least N`, `waits-at-most N`, `alpha-dead-saves-at-least N` or `compare-marks MARKED PLAIN`, [test_fs_nir.cpp](../../tests/unit/test_fs_nir.cpp)) or a vertex shader does (`vertex-instructions-at-most N`, `vertex-fetches-at-least N`); `reserved-constants N` compiles a fragment shader as for a draw that wants N more constant words; a pair of random integer arithmetic that differs from NIR or is refused ([details](#fs-pins-gate)) |
-| `stale` | a `poulsback_`/`sgx535_`/`POULSBACK_`/`SGX535_` name in a comment, document or JSON file, or a `name()` in a C comment, that no code, string or file defines; a backticked driver path that does not exist (the RE book `docs/re/` is exempt from the path rule) |
+| `stale` | a `poulsback_`, `sgx_`, `sgx535_` or `sgx545_` name, in capitals too, in a comment, document or JSON file, or a `name()` in a C comment, that no code, string or file defines; a backticked driver path that does not exist (the RE book `docs/re/` is exempt from the path rule) |
 | `dead` | a product function the real link drops: libgallium (the SDK's link line with this archive: members it never extracts count) and the DDX with `--gc-sections`, or a module function unreachable through relocations from the loader's sections (`.gnu.linkonce.this_module`, `__param`, tracepoints; metadata such as `__mcount_loc` lists code without calling it). A function the VA driver [uses](#what-the-va-driver-uses) counts as used: that driver is not linked here |
 | `test-reach` | such a function a test names, or one a test-named such function reaches through the relocation graph (its hit names that caller, whose ENDS it takes) |
 | `never-runs` | a function those links keep but an LTO link of the component from its roots drops: the product's constant arguments make it unreachable (functions are told apart by name and file, so statics of one name in two files are two) |
@@ -914,8 +915,9 @@ label (`quality.py ratchet`). The exceptions:
   unchanged;
 - an entry may move with its function: it must continue exactly one entry the commit removes, of the
   same gate and ENDS, whose name it equals or contains;
-- a `clones` entry may move only with its file, unchanged byte for byte, or one new file may replace
-  the entries of two or more removed files if its count does not pass their sum;
+- a `clones` entry may move only with its file, whose tokens as the gate compares them are
+  unchanged, or one new file may replace the entries of two or more removed files if its count does
+  not pass their sum;
 - once, when `kernel/gma500/` replaced the kernel patches: its functions that no host test runs entered
   the list as `display-fixtures`. Most are Linux's own, some carry changes of this project. From then
   on these entries only go away.
@@ -1453,7 +1455,7 @@ Their host results do not establish that an operation is connected to Mesa or
 has passed on the GPU. Use the [compiler](../internals/compiler/index.md) and
 [3D status](../hardware/3d.md#verification) boundaries when selecting device cases.
 
-The USE simulator (`tests/unit/sgx535_use_sim.c`) leaves a sample result pending until its wait
+The USE simulator (`tests/unit/sgx_use_sim.c`) leaves a sample result pending until its wait
 instruction. An eighth outstanding read, a branch or the program's end with a read in flight stop
 the program ([FMAD fusion and reads](../internals/compiler/index.md)).
 
@@ -1473,7 +1475,7 @@ the original one within 2^-11 per texel.
 
 `unit_clamp_bias` checks the clamped form: every read of such a unit (an unchanged smooth varying,
 a computed coordinate, a packed p and q, a flat varying) is a USE sample without `.skipinv` that
-reaches the unit `sgx535_fs_npot_bias_steps(n)` / 1024 texel higher on an NPOT axis of n texels
+reaches the unit `sgx_fs_npot_bias_steps(n)` / 1024 texel higher on an NPOT axis of n texels
 (14 to 16, pinned at 37, 832, 900, 1000, 1280 and 2047) and unchanged on a POT one.
 
 ### External API test selection

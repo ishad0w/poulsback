@@ -64,7 +64,7 @@ two pages (observed on one Poulsbo machine).
 The retail Windows reference uses its own policy to assign bank ranges
 and data masters.
 [Windows source profile](../re/sources.md#windows-retail-2030) and
-[project bank projection](../../src/compiler/sgx535_use_code_bank.c)
+[project bank projection](../../src/compiler/sgx_use_code_bank.c)
 
 ### PDS task entry
 
@@ -88,9 +88,9 @@ A program with all its phases and branch targets therefore fits in one window: a
 instructions.
 
 Every program the driver links lies in one window from its first to its
-last byte: the [bank projection](../../src/compiler/sgx535_use_code_bank.c)
+last byte: the [bank projection](../../src/compiler/sgx_use_code_bank.c)
 refuses an extent whose last byte is in another window, and its
-[unit test](../../tests/unit/test_sgx535_use_code_bank.c) covers a last byte
+[unit test](../../tests/unit/test_sgx_use_code_bank.c) covers a last byte
 at a window's end and one past it. A program ends with its own last
 instruction, so no fetch passes a window end; what the USE would fetch there
 is never exercised ([HW-LINK-H001](../re/register.md#hw-link-h001)).
@@ -314,7 +314,7 @@ A texture request reaches the USE in one of two ways:
 - A dependent texture instruction consumes its state operands directly
   and uses a separate wait.
 
-[Pixel PDS construction](../../src/raster/sgx535_pixel_pds.c),
+[Pixel PDS construction](../../src/raster/sgx535/sgx535_pixel_pds.c),
 [its test](../../tests/unit/test_sgx535_pixel_pds.c) and
 [interpolation boundary](../re/findings/interpolation-pack-contract.md)
 
@@ -385,7 +385,7 @@ at a multiple of 4 bytes.
 - A 16×16 L8 chain uses a packed 341-byte step.
 - The checked 16×16 two- and four-byte cases use 2048-byte alignment.
 
-The [texture layout encoder](../../src/raster/sgx535_texture_layout.c)
+The [texture layout encoder](../../src/raster/sgx_texture_layout.c)
 packs mipmapped DXT cube faces through 16×16 and aligns larger faces to
 2048 bytes. A packed 16×16 DXT1/DXT5 chain sampled level 0 correctly
 on Poulsbo. Not measured: its levels 1 and 4.

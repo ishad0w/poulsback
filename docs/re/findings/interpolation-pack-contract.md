@@ -41,7 +41,7 @@ MTE state words.
 The selected Linux capture shows generic coordinates and primary colour following different paths
 (B).
 
-[Frame emitter](../../../src/raster/sgx535_frame_emit.c) and
+[Frame emitter](../../../src/raster/sgx535/sgx535_frame_emit.c) and
 [bounded varying transport](../../internals/compiler/index.md#bounded-fragment-transport)
 
 ## Five different numerical responsibilities
@@ -99,7 +99,7 @@ established here; adding one is a separate contract, not an assumed capability.
 
 The project's pixel epilogue constructs a pack operation from source and
 destination formats, register operands, a write mask and scale control (S).
-The [fragment fixture](../../../tests/unit/test_sgx535_fs.c) checks the
+The [fragment fixture](../../../tests/unit/test_sgx_fs.c) checks the
 supported host model. The [epilogue implementation](../../../src/compiler/fs_epilogue.c)
 owns the encodings it emits.
 

@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
-// Integer division (nir_lowering.h sgx535_nir_lower_idiv, the one lowering both stages run):
+// Integer division (nir_lowering.h sgx_nir_lower_idiv, the one lowering both stages run):
 // exact quotients truncated toward zero for either sign, against NIR, over the fixture's random
 // varyings; 49 / 7 and -49 / 7 are the reciprocal's worst cases.
 // instructions-at-most 200

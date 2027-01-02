@@ -11,10 +11,10 @@
 #include "poulsback_resource.h"
 #include "poulsback_texture.h"
 #include "poulsback_vertex.h"
-#include "sgx535_fs.h"
-#include "sgx535_texture_words.h"
-#include "sgx535_vertex.h"
-#include "sgx535_vertex_nir.h"
+#include "sgx_fs.h"
+#include "sgx_texture_state.h"
+#include "sgx_vertex.h"
+#include "sgx_vertex_nir.h"
 #include "test_ledger_dump.h"
 #include "main/formats.h"
 #include "state_tracker/st_context.h"
@@ -302,7 +302,7 @@ static unsigned caps_layouts(struct pipe_screen *screen)
     for (unsigned f = 1; f < PIPE_FORMAT_COUNT; f++)
         for (unsigned k = 0; k < 8; k++) {
             struct pipe_resource t = {.format = (enum pipe_format)f, .target = targets[k / 2u]};
-            struct sgx535_texture_layout l;
+            struct sgx_texture_layout l;
             t.bind = PIPE_BIND_SAMPLER_VIEW | (k % 2u ? PIPE_BIND_RENDER_TARGET : 0u);
             if (f == PIPE_FORMAT_Z16_UNORM || f == PIPE_FORMAT_Z24X8_UNORM ||
                 f == PIPE_FORMAT_Z24_UNORM_S8_UINT ||
@@ -487,7 +487,7 @@ static bool st_created(enum pipe_format format, enum pipe_texture_target target,
                                     .depth0 = target == PIPE_TEXTURE_3D ? 4 : 1,
                                     .array_size = target == PIPE_TEXTURE_CUBE ? 6 : 1};
     struct poulsback_depth_capture_description depth;
-    struct sgx535_texture_layout layout;
+    struct sgx_texture_layout layout;
     struct poulsback_ws_layout image;
     if (util_format_has_depth(util_format_description(format)))
         return poulsback_texture_depth_capture(&t, &depth);
@@ -945,15 +945,14 @@ int main(void)
          * ARB_vertex_program asks, and so many of 16 entries each fit, with room for the
          * program's fixed code */
         assert(vs->max_instructions >= 128u &&
-               vs->max_instructions * 16u + 128u <= SGX535_VERTEX_MAX_INSTRUCTIONS + 1u &&
+               vs->max_instructions * 16u + 128u <= SGX_VERTEX_MAX_INSTRUCTIONS + 1u &&
                vs->max_alu_instructions == vs->max_instructions &&
-               vs->max_temps == SGX535_VERTEX_TEMPS &&
-               vs->supported_irs == 1u << PIPE_SHADER_IR_NIR);
+               vs->max_temps == SGX_VERTEX_TEMPS && vs->supported_irs == 1u << PIPE_SHADER_IR_NIR);
         /* the published vertex texture units (explicit-LOD 2D reads): those whose every read
          * made in USE still links, of the program's units */
         assert(vs->max_texture_samplers == POULSBACK_VERTEX_TEXTURE_UNITS &&
                vs->max_sampler_views == POULSBACK_VERTEX_TEXTURE_UNITS &&
-               POULSBACK_VERTEX_TEXTURE_UNITS <= SGX535_VERTEX_SAMPLERS);
+               POULSBACK_VERTEX_TEXTURE_UNITS <= SGX_VERTEX_SAMPLERS);
         /* The whole constant buffer a context binds, in bytes: GL 2.0 asks for 512
          * components; indexed uniforms are loads, not st's if-else trees. */
         assert(vs->max_const_buffer0_size == POULSBACK_VERTEX_UNIFORM_BYTES &&
@@ -972,11 +971,11 @@ int main(void)
         const struct pipe_shader_caps *fs = &screen->shader_caps[MESA_SHADER_FRAGMENT];
         /* vec4 instructions, as the vertex stage's, at least ARB_fragment_program's 72 */
         assert(fs->max_instructions >= 72u &&
-               fs->max_instructions * 4u + 256u <= SGX535_FS_MAX_INSTRUCTIONS);
+               fs->max_instructions * 4u + 256u <= SGX_FS_MAX_INSTRUCTIONS);
         assert(fs->max_tex_instructions >= 24 && fs->max_tex_instructions <= fs->max_instructions &&
                fs->max_tex_indirections >= 4 && fs->max_tex_indirections <= 8 &&
                fs->max_tex_indirections <= fs->max_tex_instructions && fs->max_inputs >= 10 &&
-               fs->max_inputs == SGX535_FS_MAX_VARYINGS);
+               fs->max_inputs == SGX_FS_MAX_VARYINGS);
     }
     /* half floats are filtered, floats not */
     assert(screen->caps.texture_half_float_linear && !screen->caps.texture_float_linear);
@@ -1003,19 +1002,19 @@ int main(void)
         const float bias[] = {-max - 0.125f, -max,         -2.0f,   0.0f,    2.0f,
                               max,           max + 0.125f, 1.0e30f, -1.0e30f};
         static const unsigned field[] = {0, 0, 15, 31, 47, 62, 63, 63, 0};
-        struct sgx535_texture_layout layout;
-        struct sgx535_texture_sampler sampler = {
-            .wrap = {SGX535_WRAP_REPEAT, SGX535_WRAP_REPEAT, SGX535_WRAP_REPEAT},
-            .mip_filter = SGX535_MIP_NEAREST};
-        const struct sgx535_texture_view view = {0, 6, 0};
+        struct sgx_texture_layout layout;
+        struct sgx_texture_sampler sampler = {
+            .wrap = {SGX_WRAP_REPEAT, SGX_WRAP_REPEAT, SGX_WRAP_REPEAT},
+            .mip_filter = SGX_MIP_NEAREST};
+        const struct sgx_texture_view view = {0, 6, 0};
         struct sgx_texture_words words;
         assert(max >= 2.0f);
-        assert(sgx535_texture_layout_init(&layout, SGX535_TEXTURE_2D, SGX535_TEXEL_R8G8B8A8_UNORM,
-                                          64, 64, 1, 6, false) == SGX535_TEXTURE_OK);
+        assert(sgx535_texture_layout_init(&layout, SGX_TEXTURE_2D, SGX_TEXEL_R8G8B8A8_UNORM, 64, 64,
+                                          1, 6, false) == SGX_TEXTURE_OK);
         for (unsigned k = 0; k < ARRAY_SIZE(bias); k++) {
             sampler.lod_bias = bias[k];
             assert(sgx535_texture_words(&layout, &sampler, &view, 0x60340000, &words) ==
-                       SGX535_TEXTURE_OK &&
+                       SGX_TEXTURE_OK &&
                    (words.word[0] >> 21 & 63u) == field[k]);
         }
     }

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-/* CPU stand-ins for the kernel interfaces kernel/debug/sgx535_debug.c uses;
+/* CPU stand-ins for the kernel interfaces kernel/debug/poulsback_debug.c uses;
  * linux/ and trace/ here map its includes to this file. */
 #ifndef DEBUG_KERNEL_MOCKS_H
 #define DEBUG_KERNEL_MOCKS_H
@@ -130,8 +130,8 @@ static void cancel_work_sync(struct work_struct *work)
         mock_cancel_hook();
     mock_cancelled++;
 }
-static void trace_sgx535_cached_lifecycle(u64 seq, u32 kind, u64 id, u64 epoch, u64 serial,
-                                          u32 state, s32 error, u32 reason, u64 bytes)
+static void trace_poulsback_cached_lifecycle(u64 seq, u32 kind, u64 id, u64 epoch, u64 serial,
+                                             u32 state, s32 error, u32 reason, u64 bytes)
 {
     (void)epoch;
     (void)serial;
@@ -232,7 +232,7 @@ static struct proc_dir_entry mock_entry;
 static struct proc_dir_entry *proc_create(const char *name, unsigned int mode, void *parent,
                                           const struct proc_ops *ops)
 {
-    assert(!strcmp(name, "sgx535_cached_lifecycle") && !parent && ops);
+    assert(!strcmp(name, "poulsback_cached_lifecycle") && !parent && ops);
     assert(mock_lock_depth == 0);
     mock_proc_created++;
     mock_proc_mode = mode;

@@ -39,8 +39,11 @@ component and by kind of change.
 
 Labels follow by themselves: `type:…` from the title, `area:…` from the changed paths and from the
 area a `docs` or `test` title names. `docs`, `devices` and `tests` are area labels only when
-nothing else changes or the title names them. Give a revert a title of this form too, in place of
-GitHub's `Revert "…"`.
+nothing else changes or the title names them. `sgx:535` and `sgx:545` mark a change of one GPU
+core's own files, `sgx:core` one of GPU code that serves both, and a pull request can have several.
+A title that says `SGX535` or `SGX545` adds that core's label: name the core where a change concerns
+one of them, as most such changes are in files that serve both. Give a revert a title of this form
+too, in place of GitHub's `Revert "…"`.
 
 Not sure about the title? Open the pull request anyway: the check suggests one, and a maintainer
 can change it. To check a title first:

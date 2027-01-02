@@ -253,7 +253,7 @@ static int refuse(struct poulsback_video *video)
     return BadAlloc;
 }
 
-/* MATRIX is an enum sgx535_render_matrix. */
+/* MATRIX is an enum sgx_render_matrix. */
 static int put_frame(ScrnInfoPtr scrn, struct video_port *port, const struct poulsback_video_put *p,
                      int image, unsigned char *buf, short width, short height, uint8_t matrix,
                      RegionPtr clip, DrawablePtr draw)
@@ -303,7 +303,7 @@ static int PutImage(ScrnInfoPtr scrn, short src_x, short src_y, short drw_x, sho
     const struct video_port *port = data;
     const struct poulsback_video_put put = {src_x, src_y, src_w, src_h, drw_x, drw_y, drw_w, drw_h};
     return put_frame(scrn, data, &put, image, buf, width, height,
-                     port->bt709 ? SGX535_RENDER_BT709 : SGX535_RENDER_BT601, clip, draw);
+                     port->bt709 ? SGX_RENDER_BT709 : SGX_RENDER_BT601, clip, draw);
 }
 
 int poulsback_video_fallback_put(ScrnInfoPtr scrn, const struct poulsback_video_put *p, int image,
@@ -311,7 +311,7 @@ int poulsback_video_fallback_put(ScrnInfoPtr scrn, const struct poulsback_video_
                                  RegionPtr clip, DrawablePtr draw)
 {
     return put_frame(scrn, &pb_of(scrn)->video->fallback, p, image, buf, width, height,
-                     bt709 ? SGX535_RENDER_BT709 : SGX535_RENDER_BT601, clip, draw);
+                     bt709 ? SGX_RENDER_BT709 : SGX_RENDER_BT601, clip, draw);
 }
 
 /* xf86's Xv layer stops only ports whose video is overlaid, so nothing calls this for the textured

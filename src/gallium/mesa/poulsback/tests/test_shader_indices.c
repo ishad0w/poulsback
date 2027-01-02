@@ -24,7 +24,7 @@
 #include "nir_builder.h"
 #include "nir_constant_expressions.h"
 #include "nir_uniform_selects.h"
-#include "sgx535_fs_nir.h"
+#include "sgx_fs_nir.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -430,20 +430,20 @@ static void bounded_phi_selects(void)
  * 0's too; 3k + 1, s[k].c and ivec3 t[k]: the stride's). */
 static void fragment_selects(void)
 {
-    static struct sgx535_fs_nir ir;
-    static struct sgx535_fs_program p;
+    static struct sgx_fs_nir ir;
+    static struct sgx_fs_program p;
     static const struct {
         enum form form;
         uint32_t words; /* a mask of the table's dwords */
     } cases[] = {{BIAS, 0xffu}, {WRAP_3, 0x92u}, {STRUCT_C, 0x4210u}, {IVEC3, 0xfffu}};
     for (unsigned c = 0; c < ARRAY_SIZE(cases); c++) {
         nir_shader *shader = index_shader(cases[c].form, false);
-        CHECK(sgx535_fs_from_nir_reserved(SGX_USE_SGX535, shader, 0, &ir) == SGX535_FS_OK);
-        CHECK(sgx535_fs_compile(ir.ir, ir.count, &ir.key, &p) == SGX535_FS_OK);
+        CHECK(sgx_fs_from_nir_reserved(SGX_USE_SGX535, shader, 0, &ir) == SGX_FS_OK);
+        CHECK(sgx_fs_compile(ir.ir, ir.count, &ir.key, &p) == SGX_FS_OK);
         for (uint32_t w = 0; w < table_words(cases[c].form); w++) {
             bool found = false;
             for (uint32_t k = 0; k < p.constant_count; k++)
-                found |= p.constant[k].kind == SGX535_FS_CONSTANT_UNIFORM_INT &&
+                found |= p.constant[k].kind == SGX_FS_CONSTANT_UNIFORM_INT &&
                          p.constant[k].value == TABLE + w;
             CHECK(found == !!(cases[c].words >> w & 1u));
         }
@@ -453,14 +453,14 @@ static void fragment_selects(void)
 
 /* The fragment stage on struct { float a; int n[4]; float b; } at TABLE without its variable: n[k]
  * selects among a and b too, but a constant is kept for each kind of read, so a and b stay floats
- * beside their integer copies. The variant folded for a draw's values (sgx535_fs_nir_fold) computes
+ * beside their integer copies. The variant folded for a draw's values (sgx_fs_nir_fold) computes
  * what the program does, zeros of either sign and 1.0 and all. */
 static void struct_integer_folds(void)
 {
-    static struct sgx535_fs_nir ir;
-    static struct sgx535_fs_program p;
+    static struct sgx_fs_nir ir;
+    static struct sgx_fs_program p;
     static const float floats[] = {0.0f, -0.0f, 1.0f, -3.0f};
-    struct sgx535_fs_fold fold[SGX535_FS_FOLDS];
+    struct sgx_fs_fold fold[SGX_FS_FOLDS];
     nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "folds");
     nir_def *zero = nir_imm_int(&b, 0), *one = nir_imm_float(&b, 1.0f);
     nir_def *k =
@@ -481,24 +481,24 @@ static void struct_integer_folds(void)
                      .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
     b.shader->info.io_lowered = true;
     nir_validate_shader(b.shader, "folds fixture");
-    CHECK(sgx535_fs_from_nir_reserved(SGX_USE_SGX535, b.shader, 0, &ir) == SGX535_FS_OK);
-    CHECK(sgx535_fs_compile(ir.ir, ir.count, &ir.key, &p) == SGX535_FS_OK);
+    CHECK(sgx_fs_from_nir_reserved(SGX_USE_SGX535, b.shader, 0, &ir) == SGX_FS_OK);
+    CHECK(sgx_fs_compile(ir.ir, ir.count, &ir.key, &p) == SGX_FS_OK);
     unsigned kinds = 0; /* bit 0: a as a float, 1: as an integer; 2 and 3 for b */
     for (uint32_t c = 0; c < p.constant_count; c++)
         for (unsigned side = 0; side < 2u; side++)
             if (p.constant[c].value == TABLE + 5u * side)
-                kinds |= (p.constant[c].kind == SGX535_FS_CONSTANT_UNIFORM       ? 1u
-                          : p.constant[c].kind == SGX535_FS_CONSTANT_UNIFORM_INT ? 2u
-                                                                                 : 0u)
+                kinds |= (p.constant[c].kind == SGX_FS_CONSTANT_UNIFORM       ? 1u
+                          : p.constant[c].kind == SGX_FS_CONSTANT_UNIFORM_INT ? 2u
+                                                                              : 0u)
                          << 2u * side;
     CHECK(kinds == 15u);
-    const uint32_t folds = sgx535_fs_fold_candidates(ir.ir, ir.count, fold);
+    const uint32_t folds = sgx_fs_fold_candidates(ir.ir, ir.count, fold);
     unsigned both = 0;
     for (uint32_t i = 0; i < folds; i++)
         both |= fold[i].dword == TABLE ? 1u << fold[i].kind : 0u;
     CHECK(both);
     for (unsigned c = 0; c < 4u * 16u; c++) {
-        uint32_t want[4], got[4], key[SGX535_FS_FOLDS];
+        uint32_t want[4], got[4], key[SGX_FS_FOLDS];
         uniforms[0] = c & 3u;
         memcpy(&uniforms[TABLE], &floats[c >> 2 & 3u], 4);
         memcpy(&uniforms[TABLE + 5u], &floats[c >> 4], 4);
@@ -508,12 +508,12 @@ static void struct_integer_folds(void)
             const uint32_t u = uniforms[fold[i].dword];
             key[i] = fold[i].kind == 1   ? u
                      : fold[i].kind == 2 ? u != 0
-                     : u == 0            ? SGX535_FS_FOLD_ZERO
-                     : u == fui(1.0f)    ? SGX535_FS_FOLD_ONE
+                     : u == 0            ? SGX_FS_FOLD_ZERO
+                     : u == fui(1.0f)    ? SGX_FS_FOLD_ONE
                                          : 0;
         }
         nir_shader *folded = nir_shader_clone(NULL, b.shader);
-        sgx535_fs_nir_fold(folded, fold, key, folds);
+        sgx_fs_nir_fold(folded, fold, key, folds);
         nir_validate_shader(folded, "folded");
         run(b.shader, want);
         run(folded, got);
@@ -528,9 +528,9 @@ static void struct_integer_folds(void)
  * others, which leave the read. */
 static void float_folds(void)
 {
-    static struct sgx535_fs_nir ir;
+    static struct sgx_fs_nir ir;
     static const float floats[] = {0.0f, 1.0f, -0.0f, 0.5f, 2.0f};
-    struct sgx535_fs_fold fold[SGX535_FS_FOLDS];
+    struct sgx_fs_fold fold[SGX_FS_FOLDS];
     nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "float folds");
     nir_def *zero = nir_imm_int(&b, 0);
     nir_def *value =
@@ -544,25 +544,25 @@ static void float_folds(void)
                      .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
     b.shader->info.io_lowered = true;
     nir_validate_shader(b.shader, "float folds fixture");
-    CHECK(sgx535_fs_from_nir_reserved(SGX_USE_SGX535, b.shader, 0, &ir) == SGX535_FS_OK);
-    CHECK(sgx535_fs_fold_candidates(ir.ir, ir.count, fold) == 1 && fold[0].dword == TABLE &&
+    CHECK(sgx_fs_from_nir_reserved(SGX_USE_SGX535, b.shader, 0, &ir) == SGX_FS_OK);
+    CHECK(sgx_fs_fold_candidates(ir.ir, ir.count, fold) == 1 && fold[0].dword == TABLE &&
           !fold[0].kind);
     for (unsigned k = 0; k < ARRAY_SIZE(floats); k++) {
-        const uint32_t key[SGX535_FS_FOLDS] = {k == 0   ? SGX535_FS_FOLD_ZERO
-                                               : k == 1 ? SGX535_FS_FOLD_ONE
-                                                        : 0};
+        const uint32_t key[SGX_FS_FOLDS] = {k == 0   ? SGX_FS_FOLD_ZERO
+                                            : k == 1 ? SGX_FS_FOLD_ONE
+                                                     : 0};
         uint32_t want[4], got[4];
         bool reads = false;
         memcpy(&uniforms[TABLE], &floats[k], 4);
         nir_shader *folded = nir_shader_clone(NULL, b.shader);
-        sgx535_fs_nir_fold(folded, fold, key, 1);
+        sgx_fs_nir_fold(folded, fold, key, 1);
         nir_validate_shader(folded, "float folded");
         run(b.shader, want);
         run(folded, got);
         CHECK(!memcmp(want, got, sizeof(want)));
-        CHECK(sgx535_fs_from_nir_reserved(SGX_USE_SGX535, folded, 0, &ir) == SGX535_FS_OK);
+        CHECK(sgx_fs_from_nir_reserved(SGX_USE_SGX535, folded, 0, &ir) == SGX_FS_OK);
         for (uint32_t i = 0; i < ir.count; i++)
-            reads |= ir.ir[i].op == SGX535_FS_UNIFORM;
+            reads |= ir.ir[i].op == SGX_FS_UNIFORM;
         CHECK(reads == !key[0]);
         ralloc_free(folded);
     }
@@ -634,7 +634,7 @@ static bool lists_bo(const struct poulsback_frame_fragment *draw, uint32_t handl
 
 static void texture_size_queries(void)
 {
-    static struct sgx535_fs_nir ir;
+    static struct sgx_fs_nir ir;
     /* the F32 sizes 64, 32 (unit 0), 24, 12 (unit 1) and 16, 8 (unit 2) */
     static const uint32_t f64 = 0x42800000u, f32 = 0x42000000u, f24 = 0x41c00000u,
                           f12 = 0x41400000u, f16 = 0x41800000u, f8 = 0x41000000u;
@@ -646,14 +646,14 @@ static void texture_size_queries(void)
     struct poulsback_fragment *f;
     nir_shader *shader;
     struct poulsback_fragment_state state = {.key = {.colormask = 15},
-                                             .isp = {.object = SGX535_ISP_TRIANGLES}};
+                                             .isp = {.object = SGX_ISP_TRIANGLES}};
 
     /* PAIRED: units 0 and 2 drawn, unit 2's size (not unit 0's, the sampler field's) */
     shader = query_shader(PAIRED);
-    CHECK(sgx535_fs_from_nir_reserved(SGX_USE_SGX535, shader, 0, &ir) == SGX535_FS_OK);
+    CHECK(sgx_fs_from_nir_reserved(SGX_USE_SGX535, shader, 0, &ir) == SGX_FS_OK);
     CHECK(ir.sampler_mask == 5u);
     for (uint32_t k = 0; k < ir.count; k++)
-        CHECK(ir.ir[k].op != SGX535_FS_TEXSIZE || ir.ir[k].index == 2u);
+        CHECK(ir.ir[k].op != SGX_FS_TEXSIZE || ir.ir[k].index == 2u);
     f = poulsback_fragment_create(SGX_USE_SGX535, shader, &why);
     CHECK(f && !why && poulsback_fragment_samplers(f) == 5u);
     state.texture[0] = &unit0, state.texture[2] = &unit2;
@@ -670,7 +670,7 @@ static void texture_size_queries(void)
 
     /* QUERY_ONLY: unit 1 alone, captured for its size although nothing samples it */
     shader = query_shader(QUERY_ONLY);
-    CHECK(sgx535_fs_from_nir_reserved(SGX_USE_SGX535, shader, 0, &ir) == SGX535_FS_OK);
+    CHECK(sgx_fs_from_nir_reserved(SGX_USE_SGX535, shader, 0, &ir) == SGX_FS_OK);
     CHECK(ir.sampler_mask == 2u);
     why = NULL;
     f = poulsback_fragment_create(SGX_USE_SGX535, shader, &why);
@@ -685,7 +685,7 @@ static void texture_size_queries(void)
 
     /* DYNAMIC: refused by name */
     shader = query_shader(DYNAMIC);
-    CHECK(sgx535_fs_from_nir_reserved(SGX_USE_SGX535, shader, 0, &ir) != SGX535_FS_OK);
+    CHECK(sgx_fs_from_nir_reserved(SGX_USE_SGX535, shader, 0, &ir) != SGX_FS_OK);
     CHECK(strstr(ir.reason, "dynamic texture size query"));
     why = NULL;
     CHECK(!poulsback_fragment_create(SGX_USE_SGX535, shader, &why) && why);

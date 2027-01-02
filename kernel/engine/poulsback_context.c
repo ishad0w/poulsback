@@ -4,7 +4,7 @@
 #include "poulsback_compat.h"
 #include "poulsback_engine.h"
 #include "poulsback_errsite.h"
-#include "sgx535_debug.h"
+#include "poulsback_debug.h"
 #include "poulsback_exec_uapi.h"
 #include "poulsback_job.h"
 #include "poulsback_file.h"
@@ -137,7 +137,7 @@ static void context_free(struct kref *ref)
 	drm_sched_entity_destroy(&ctx->entity2d);
 	dma_fence_put(ctx->snapshot_error);
 	mutex_destroy(&ctx->push);
-	if (sgx535_debug_on(SGX535_DEBUG_MMU))
+	if (poulsback_debug_on(POULSBACK_DEBUG_MMU))
 		pr_debug("poulsback: %s ctx=%px\n", __func__, ctx);
 	call_rcu(&ctx->rcu, context_free_rcu);
 }
@@ -416,7 +416,7 @@ int poulsback_context_create_ioctl(struct drm_device *dev, void *data, struct dr
 	if (ret > 0) {
 		exec->count++;
 		args->handle = ret;
-		if (sgx535_debug_on(SGX535_DEBUG_MMU))
+		if (poulsback_debug_on(POULSBACK_DEBUG_MMU))
 			pr_debug("poulsback: %s ctx=%px file=%px handle=%u\n", __func__, ctx, file,
 				 args->handle);
 		ret = 0;

@@ -6,7 +6,7 @@
 #ifndef POULSBACK_VIDEO_LAYOUT_H
 #define POULSBACK_VIDEO_LAYOUT_H
 
-#include "sgx535_render.h"
+#include "sgx_render.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>

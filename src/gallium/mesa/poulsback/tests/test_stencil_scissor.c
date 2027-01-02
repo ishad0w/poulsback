@@ -25,7 +25,7 @@
  * usage: poulsback-stencil-scissor */
 #include "poulsback_context.c"
 #include "nir_builder.h"
-#include "sgx535_texture_words.h"
+#include "sgx_texture_state.h"
 
 static unsigned checks;
 #define CHECK(x)                                                                                   \
@@ -41,7 +41,7 @@ static unsigned checks;
 static unsigned draw_calls, link_calls;
 static uint8_t draw_pt, draw_two_face, draw_keep_tag;
 /* The status the next links with the variant's bit return instead of linking; 0: link. */
-static enum sgx535_fs_status forced_status;
+static enum sgx_fs_status forced_status;
 
 uint64_t __wrap_poulsback_ws_render_open_frame(const struct poulsback_ws_render *r);
 uint64_t __wrap_poulsback_ws_render_open_frame(const struct poulsback_ws_render *r)
@@ -66,15 +66,13 @@ __wrap_poulsback_fragment_draw(struct poulsback_fragment *f,
     return __real_poulsback_fragment_draw(f, s, refusal);
 }
 
-enum sgx535_fs_status __real_sgx535_fs_link(const struct sgx535_fs_program *,
-                                            const struct sgx535_fs_epilogue_key *,
-                                            struct sgx535_fs_variant *);
-enum sgx535_fs_status __wrap_sgx535_fs_link(const struct sgx535_fs_program *,
-                                            const struct sgx535_fs_epilogue_key *,
-                                            struct sgx535_fs_variant *);
-enum sgx535_fs_status __wrap_sgx535_fs_link(const struct sgx535_fs_program *body,
-                                            const struct sgx535_fs_epilogue_key *key,
-                                            struct sgx535_fs_variant *out)
+enum sgx_fs_status __real_sgx_fs_link(const struct sgx_fs_program *,
+                                      const struct sgx_fs_epilogue_key *, struct sgx_fs_variant *);
+enum sgx_fs_status __wrap_sgx_fs_link(const struct sgx_fs_program *,
+                                      const struct sgx_fs_epilogue_key *, struct sgx_fs_variant *);
+enum sgx_fs_status __wrap_sgx_fs_link(const struct sgx_fs_program *body,
+                                      const struct sgx_fs_epilogue_key *key,
+                                      struct sgx_fs_variant *out)
 {
     link_calls++;
     if (forced_status && key->stencil_pt) {
@@ -82,7 +80,7 @@ enum sgx535_fs_status __wrap_sgx535_fs_link(const struct sgx535_fs_program *body
         out->stencil_pt = 1;
         return forced_status;
     }
-    return __real_sgx535_fs_link(body, key, out);
+    return __real_sgx_fs_link(body, key, out);
 }
 
 /* ---- fragment programs: VAR0 passed through, or the sum of ten varyings and two texture reads
@@ -231,7 +229,7 @@ static void blend_state(struct poulsback_context *c, unsigned mask, bool blend)
 struct bound {
     uint32_t instructions, iterations, phase2, groups, ispa, bf_ispa, ispb, bf_ispb, ispc;
     uint32_t words[512];
-    uint32_t constant_count, constants[SGX535_FS_MAX_CONSTANTS];
+    uint32_t constant_count, constants[SGX_FS_MAX_CONSTANTS];
     uint8_t pt, two_face, keep_tag;
 };
 static char fake_query; /* the active query: the draw reads only that there is one */
@@ -240,7 +238,7 @@ static struct bound bind_prim(struct poulsback_context *c,
                               enum mesa_prim mode)
 {
     struct pipe_draw_info info = {.mode = mode};
-    struct poulsback_fragment_texture none[SGX535_FS_MAX_SAMPLERS];
+    struct poulsback_fragment_texture none[SGX_FS_MAX_SAMPLERS];
     const struct poulsback_frame_fragment *f;
     const char *refusal = NULL;
     uint8_t wants = 0;
@@ -254,7 +252,7 @@ static struct bound bind_prim(struct poulsback_context *c,
     CHECK(f && !refusal && draw_calls == 1);
     r.pt = draw_pt, r.two_face = draw_two_face, r.keep_tag = draw_keep_tag;
     r.constant_count = f->constant_count;
-    CHECK(f->constant_count <= SGX535_FS_MAX_CONSTANTS);
+    CHECK(f->constant_count <= SGX_FS_MAX_CONSTANTS);
     if (f->constant_count)
         memcpy(r.constants, f->constants, f->constant_count * sizeof(uint32_t));
     r.instructions = f->instruction_count, r.iterations = f->iteration_count;
@@ -286,7 +284,7 @@ static struct bound plain(struct poulsback_context *c, struct poulsback_fragment
     struct bound r = {0};
     CHECK(packed);
     s = *packed;
-    for (uint32_t u = 0; u < SGX535_FS_MAX_SAMPLERS; ++u)
+    for (uint32_t u = 0; u < SGX_FS_MAX_SAMPLERS; ++u)
         s.texture[u] = textures && poulsback_fragment_samplers(f) >> u & 1u ? &textures[u] : NULL;
     g = poulsback_fragment_draw(f, &s, &refusal);
     CHECK(g && !refusal && !s.key.stencil_pt);
@@ -330,16 +328,16 @@ static void takes_variant(const struct bound *r, const struct bound *p, unsigned
  * layout. */
 static void feedback_of(unsigned ref, unsigned mask, unsigned wmask, uint32_t w[2])
 {
-    const struct sgx535_fs_feedback fb = {.depth_func = PIPE_FUNC_ALWAYS,
-                                          .stencil_func = PIPE_FUNC_ALWAYS,
-                                          .stencil_ref = (uint8_t)ref,
-                                          .stencil_mask = (uint8_t)mask,
-                                          .stencil_writemask = (uint8_t)wmask,
-                                          .stencil_zpass = 2,
-                                          .back_func = PIPE_FUNC_ALWAYS,
-                                          .back_zpass = 2,
-                                          .alpha_func = PIPE_FUNC_ALWAYS};
-    sgx535_fs_feedback_words(&fb, w);
+    const struct sgx_fs_feedback fb = {.depth_func = PIPE_FUNC_ALWAYS,
+                                       .stencil_func = PIPE_FUNC_ALWAYS,
+                                       .stencil_ref = (uint8_t)ref,
+                                       .stencil_mask = (uint8_t)mask,
+                                       .stencil_writemask = (uint8_t)wmask,
+                                       .stencil_zpass = 2,
+                                       .back_func = PIPE_FUNC_ALWAYS,
+                                       .back_zpass = 2,
+                                       .alpha_func = PIPE_FUNC_ALWAYS};
+    sgx_fs_feedback_words(&fb, w);
 }
 /* Whether the SA block holds the four words in a row, as the link asks for them: FEEDBACK0 to 3. */
 static bool has_words(const struct bound *r, const uint32_t words[4])
@@ -496,7 +494,7 @@ static void discard_body(void)
     struct poulsback_fragment *f = fragment(1, 0, true);
     struct poulsback_context *c = context(f);
     struct pipe_draw_info info = {.mode = MESA_PRIM_TRIANGLES};
-    struct poulsback_fragment_texture none[SGX535_FS_MAX_SAMPLERS];
+    struct poulsback_fragment_texture none[SGX_FS_MAX_SAMPLERS];
     struct pipe_depth_stencil_alpha_state *z = &states[DEPTH].u.depth;
     const char *refusal = NULL;
     uint8_t wants = 0;
@@ -658,24 +656,24 @@ static void colour_write(void)
  * it is. */
 static void iteration_limit(void)
 {
-    struct sgx535_texture_layout layout;
-    const struct sgx535_texture_sampler repeat = {
-        .wrap = {SGX535_WRAP_REPEAT, SGX535_WRAP_REPEAT, SGX535_WRAP_CLAMP_TO_EDGE}};
-    const struct sgx535_texture_view view0 = {0};
-    struct poulsback_fragment_texture texture[SGX535_FS_MAX_SAMPLERS];
+    struct sgx_texture_layout layout;
+    const struct sgx_texture_sampler repeat = {
+        .wrap = {SGX_WRAP_REPEAT, SGX_WRAP_REPEAT, SGX_WRAP_CLAMP_TO_EDGE}};
+    const struct sgx_texture_view view0 = {0};
+    struct poulsback_fragment_texture texture[SGX_FS_MAX_SAMPLERS];
     memset(texture, 0, sizeof(texture));
-    CHECK(sgx535_texture_layout_init(&layout, SGX535_TEXTURE_2D, SGX535_TEXEL_U8, 32, 32, 1, 0,
-                                     false) == SGX535_TEXTURE_OK);
+    CHECK(sgx535_texture_layout_init(&layout, SGX_TEXTURE_2D, SGX_TEXEL_U8, 32, 32, 1, 0, false) ==
+          SGX_TEXTURE_OK);
     for (unsigned unit = 0; unit < 2; unit++) {
         texture[unit] = (struct poulsback_fragment_texture){
-            .form = {.result = SGX535_FS_RESULT_U8,
-                     .swizzle = {SGX535_FS_SWIZZLE_ZERO, SGX535_FS_SWIZZLE_ZERO,
-                                 SGX535_FS_SWIZZLE_ZERO, SGX535_FS_SWIZZLE_R}},
+            .form = {.result = SGX_FS_RESULT_U8,
+                     .swizzle = {SGX_FS_SWIZZLE_ZERO, SGX_FS_SWIZZLE_ZERO, SGX_FS_SWIZZLE_ZERO,
+                                 SGX_FS_SWIZZLE_R}},
             .handle = 100 + unit,
             .width = 32,
             .height = 32};
         CHECK(sgx535_texture_words(&layout, &repeat, &view0, 0x50000000, &texture[unit].words) ==
-              SGX535_TEXTURE_OK);
+              SGX_TEXTURE_OK);
     }
     for (unsigned textures = 1; textures < 3; textures++) {
         struct poulsback_fragment *f = fragment(10, textures, false);
@@ -792,13 +790,13 @@ static void primitives(void)
  * name of its own. */
 static void link_status(void)
 {
-    static const enum sgx535_fs_status statuses[] = {SGX535_FS_ERR_LIMIT, SGX535_FS_ERR_ARGUMENT,
-                                                     SGX535_FS_ERR_UNSUPPORTED};
+    static const enum sgx_fs_status statuses[] = {SGX_FS_ERR_LIMIT, SGX_FS_ERR_ARGUMENT,
+                                                  SGX_FS_ERR_UNSUPPORTED};
     for (unsigned i = 0; i < 3; i++) {
         struct poulsback_fragment *f = fragment(1, 0, false);
         struct poulsback_context *c = context(f);
         struct pipe_draw_info info = {.mode = MESA_PRIM_TRIANGLES};
-        struct poulsback_fragment_texture none[SGX535_FS_MAX_SAMPLERS];
+        struct poulsback_fragment_texture none[SGX_FS_MAX_SAMPLERS];
         const struct poulsback_frame_fragment *g;
         const char *refusal = NULL;
         uint8_t wants = 0;
@@ -881,7 +879,7 @@ static void loop_guard(void)
     struct bound r = bind_draw(c, NULL);
     CHECK(r.pt == 0 && !r.phase2);
     /* its bands, and the write under a cut */
-    c->banded = true, c->band = (struct sgx535_rect){0, 0, (int32_t)c->fb.width, 16};
+    c->banded = true, c->band = (struct sgx_rect){0, 0, (int32_t)c->fb.width, 16};
     CHECK(draw_fragment(c, mode) == other);
     r = bind_draw(c, NULL);
     CHECK(r.pt == 1 && r.phase2 && PASS_TYPE(r.ispa) == 4);

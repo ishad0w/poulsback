@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 ishad0w and the poulsback contributors
 // SPDX-License-Identifier: MIT
 
-/* The SGX545's vertex PDS and constants programs (src/compiler/sgx535_vertex_pds.c) against worked
+/* The SGX545's vertex PDS and constants programs (src/compiler/sgx_vertex_pds.c) against worked
  * examples. CPU only. */
-#include "sgx535_vertex_pds.h"
+#include "sgx_vertex_pds.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,9 +27,9 @@ static void descriptors(void)
                  {100, 0x02400099, 0, 0}, {128, 0x03c0007f, 0, 0},
                  {20, 0x02400019, 0, 0},  {200, 0x03c000bf, 0xc007, 768}};
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        struct sgx535_vertex_dma_plan plan;
-        CHECK(sgx535_vertex_dma_build(SGX_USE_SGX545, cases[i].dwords, SGX535_VERTEX_DMA_DRAW,
-                                      &plan) == SGX535_VERTEX_DMA_OK);
+        struct sgx_vertex_dma_plan plan;
+        CHECK(sgx_vertex_dma_build(SGX_USE_SGX545, cases[i].dwords, SGX_VERTEX_DMA_DRAW, &plan) ==
+              SGX_VERTEX_DMA_OK);
         CHECK(plan.transfers[0].descriptor_word == cases[i].word);
         CHECK(plan.transfers[1].descriptor_word == cases[i].rest);
         CHECK(plan.transfers[1].source_byte_offset == cases[i].offset);
@@ -49,7 +49,7 @@ static void tasks(void)
 static void vertex_programs(void)
 {
     static const struct {
-        struct sgx535_vertex_pds_layout in;
+        struct sgx_vertex_pds_layout in;
         uint32_t data_words, word_count, words[24];
     } cases[] = {
         /* three elements of one stride: position, two words, four bytes */
@@ -70,19 +70,19 @@ static void vertex_programs(void)
          {0, 3, 0, 0, 0x0001000a, 2, 0, 0, 0x07030223, 0x03040345, 0xaf000000}},
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        struct sgx535_vertex_pds p;
-        CHECK(sgx535_vertex_pds_build(SGX_USE_SGX545, &cases[i].in, &p) == SGX535_VERTEX_OK);
+        struct sgx_vertex_pds p;
+        CHECK(sgx_vertex_pds_build(SGX_USE_SGX545, &cases[i].in, &p) == SGX_VERTEX_OK);
         CHECK(p.data_words == cases[i].data_words && p.word_count == cases[i].word_count);
         CHECK(!memcmp(p.words, cases[i].words, 4u * p.word_count));
         for (uint32_t e = 0; e < cases[i].in.element_count; e++)
             CHECK(p.source_word[e] == 4u * e);
     }
     /* the most a program can have fits */
-    struct sgx535_vertex_pds_layout most = {.element_count = SGX535_VERTEX_PDS_ELEMENTS};
-    struct sgx535_vertex_pds p;
-    for (uint32_t e = 0; e < SGX535_VERTEX_PDS_ELEMENTS; e++)
-        most.element[e] = (struct sgx535_vertex_pds_element){4u * e, 4, 16u * (e % 4u + 1u)};
-    CHECK(sgx535_vertex_pds_build(SGX_USE_SGX545, &most, &p) == SGX535_VERTEX_OK);
+    struct sgx_vertex_pds_layout most = {.element_count = SGX_VERTEX_PDS_ELEMENTS};
+    struct sgx_vertex_pds p;
+    for (uint32_t e = 0; e < SGX_VERTEX_PDS_ELEMENTS; e++)
+        most.element[e] = (struct sgx_vertex_pds_element){4u * e, 4, 16u * (e % 4u + 1u)};
+    CHECK(sgx_vertex_pds_build(SGX_USE_SGX545, &most, &p) == SGX_VERTEX_OK);
     CHECK(p.data_words == 36 && p.word_count == 50 && p.words[2] == 16 && p.words[3] == 32 &&
           p.words[6] == 48 && p.words[7] == 64);
 }
@@ -101,9 +101,9 @@ static void constants_programs(void)
     };
     static const uint32_t task[3] = {0x00010000};
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        struct sgx535_vertex_secondary p;
-        CHECK(sgx535_vertex_secondary_build(SGX_USE_SGX545, cases[i].dwords, task, &p) ==
-              SGX535_VERTEX_OK);
+        struct sgx_vertex_secondary p;
+        CHECK(sgx_vertex_secondary_build(SGX_USE_SGX545, cases[i].dwords, task, &p) ==
+              SGX_VERTEX_OK);
         CHECK(p.data_words == cases[i].data_words && p.word_count == cases[i].word_count);
         CHECK(!memcmp(p.words, cases[i].words, 4u * p.word_count));
         for (uint32_t t = 0; t < p.transfer_count; t++)

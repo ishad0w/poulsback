@@ -1,0 +1,5 @@
+# Commits that change names or layout only. GitHub skips them in a blame by itself, git with
+# git config blame.ignoreRevsFile .git-blame-ignore-revs
+
+# Names of both GPU cores begin with sgx_, the kernel driver's with poulsback_
+42fc164f0aaf4fe22aeee9bcdfc37ce35115d11e

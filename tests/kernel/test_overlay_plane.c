@@ -150,8 +150,8 @@ int poulsback_framebuffer_gem_offset(const struct drm_framebuffer *fb, u32 *offs
     return 0;
 }
 /* The SGX source's epoch, bound unless a case loses it. */
-static struct sgx535_epoch_snapshot mock_epoch;
-void sgx535_epoch_snapshot(struct sgx535_epoch_snapshot *s)
+static struct poulsback_epoch_snapshot mock_epoch;
+void poulsback_epoch_snapshot(struct poulsback_epoch_snapshot *s)
 {
     *s = mock_epoch;
 }
@@ -349,7 +349,7 @@ static void setup(bool poulsbo)
     mock_bound_pipe = 0;
     mock_load_reads = 1;
     mock_ovadd_writes = mock_loads = 0;
-    mock_epoch = (struct sgx535_epoch_snapshot){.epoch = 7, .bound = true};
+    mock_epoch = (struct poulsback_epoch_snapshot){.epoch = 7, .bound = true};
     mock_errors = mock_display_get_err = mock_gtt_alloc_err = mock_gtt_store_err = 0;
     mock_released = 0;
     mock_now = 0;
@@ -1198,7 +1198,7 @@ static void test_refusals_before_session(void)
 {
     /* Lost GPU, no power, no display user, a full window: nothing taken. */
     setup(true);
-    mock_epoch.loss = SGX535_EPOCH_RESET;
+    mock_epoch.loss = POULSBACK_EPOCH_RESET;
     CHECK(commit(next_state(&fbs[0], 0, 0, 0, 640, 360)) == -ESTALE);
     mock_epoch.loss = 0;
     mock_power_off = true;

@@ -3,11 +3,11 @@
 
 /* Engine transition records behind the `debug` parameter's engine category
  * (docs/internals/kernel/diagnostics.md#engine-transitions). Off, a producer pays the branch on
- * sgx535_engine_on(). */
+ * poulsback_debug_engine_on(). */
 #ifndef POULSBACK_TRANSITION_H
 #define POULSBACK_TRANSITION_H
 
-#include "sgx535_debug.h"
+#include "poulsback_debug.h"
 
 #include <linux/types.h>
 
@@ -39,7 +39,7 @@ enum poulsback_transition_route {
 void poulsback_transition_note(u32 kind, u32 job, u32 aux);
 static inline void poulsback_transition(u32 kind, u32 job, u32 aux)
 {
-	if (sgx535_engine_on())
+	if (poulsback_debug_engine_on())
 		poulsback_transition_note(kind, job, aux);
 }
 /* Process context, before a submission's first record: allocates the ring once while the category
@@ -47,7 +47,7 @@ static inline void poulsback_transition(u32 kind, u32 job, u32 aux)
 void poulsback_transitions_alloc(void);
 static inline void poulsback_transitions_prepare(void)
 {
-	if (sgx535_engine_on())
+	if (poulsback_debug_engine_on())
 		poulsback_transitions_alloc();
 }
 #endif

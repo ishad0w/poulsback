@@ -261,10 +261,10 @@ static void split(const nir_shader *nir, const struct poulsback_vertex_shader *v
     CHECK(memcmp(pv[VARYING_SLOT_POS], want[VARYING_SLOT_POS], 16));
     ralloc_free(s);
     /* VS's limit of a vertex's size is the split's */
-    uint8_t components[SGX535_VERTEX_INPUTS];
+    uint8_t components[SGX_VERTEX_INPUTS];
     memset(components, 4, sizeof(components));
-    const struct sgx535_vertex_tc fits = {VARYING_SLOT_COL0, LIMIT - 4, 0},
-                                  more = {VARYING_SLOT_COL0, LIMIT - 3, 0};
+    const struct sgx_vertex_tc fits = {VARYING_SLOT_COL0, LIMIT - 4, 0},
+                               more = {VARYING_SLOT_COL0, LIMIT - 3, 0};
     CHECK(poulsback_vertex_shader_program_biased(two, components, &fits, 1, 0, NULL, NULL));
     CHECK(!poulsback_vertex_shader_program_biased(two, components, &more, 1, 0, NULL, NULL));
     poulsback_vertex_shader_destroy(two);

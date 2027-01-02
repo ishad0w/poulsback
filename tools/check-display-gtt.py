@@ -665,8 +665,8 @@ def run(output, series, i386=False, flavors=FLAVORS):
             "kernel/memory/poulsback_vm_layout.h",
             "kernel/engine/poulsback_twod.c",
             "kernel/engine/poulsback_twod.h",
-            "src/raster/sgx535_2d_encoder.c",
-            "src/raster/sgx535_2d_encoder.h",
+            "src/raster/sgx535/sgx535_2d_encoder.c",
+            "src/raster/sgx535/sgx535_2d_encoder.h",
             "kernel/engine/poulsback_sgx_regs.h",
         )
     ]
@@ -1469,6 +1469,8 @@ def run(output, series, i386=False, flavors=FLAVORS):
                     "-I" + str(ROOT / "kernel/memory"),
                     "-I" + str(ROOT / "kernel/engine"),
                     "-I" + str(ROOT / "src/raster"),
+                    "-I" + str(ROOT / "src/raster/sgx535"),
+                    "-I" + str(ROOT / "src/raster/sgx545"),
                     "-I" + str(ROOT / "kernel/source"),
                     "-I" + str(ROOT / "include/uapi/poulsback"),
                     "-I/usr/include/libdrm",

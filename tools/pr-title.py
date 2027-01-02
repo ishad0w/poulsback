@@ -20,7 +20,8 @@ from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = json.loads((ROOT / '.github/areas.json').read_text(encoding='utf-8'))
-AREAS, TYPES = CONFIG['areas'], CONFIG['types']
+AREAS, SGX, TYPES = CONFIG['areas'], CONFIG['sgx'], CONFIG['types']
+KINDS = {'area': AREAS, 'sgx': SGX, 'type': TYPES}
 TITLE = re.compile(r'(?P<type>[a-z]+)(?:\((?P<area>[a-z]+)\))?: \S.*')
 # Documentation and tests follow the code they belong to: alone they are an area of their own, and
 # their titles may name their subject instead, or nothing.
@@ -28,10 +29,10 @@ FOLLOWERS = {'docs', 'devices', 'tests'}
 SUBJECT_TYPES = {'docs', 'test'}
 
 
-def path_areas(path):
-    """The areas with the longest entry that names PATH, a pattern of it or a directory above it."""
+def path_areas(path, areas=AREAS):
+    """The AREAS with the longest entry that names PATH, a pattern of it or a directory above it."""
     best, found = 0, set()
-    for area, entry in AREAS.items():
+    for area, entry in areas.items():
         for prefix in entry['paths']:
             if not fnmatchcase(path, prefix + '*' if prefix.endswith('/') else prefix):
                 continue
@@ -42,15 +43,17 @@ def path_areas(path):
     return found
 
 
-def touched(paths):
-    return set().union(*map(path_areas, paths))
+def touched(paths, areas=AREAS):
+    return set().union(*(path_areas(path, areas) for path in paths))
 
 
 def labels(title, paths):
     areas = touched(paths)
     areas = areas - FOLLOWERS or areas
     match = TITLE.fullmatch(title)
-    wanted = set()
+    # Most changes for one core are in files that serve both: there only the title can name it.
+    named = {core for core in SGX if re.search(rf'\bsgx{core}\b', title, re.I)}
+    wanted = {'sgx:' + core for core in touched(paths, SGX) | named}
     if match:
         if match['area'] in AREAS and (
             match['type'] in SUBJECT_TYPES or match['area'] in touched(paths)
@@ -120,10 +123,10 @@ def gh(*arguments):
 
 
 def set_labels(repository, number, wanted):
-    """Make the area: and type: labels of the pull request WANTED; others are left alone."""
+    """Make the area:, sgx: and type: labels of the pull request WANTED; others are left alone."""
     issue = f'repos/{repository}/issues/{number}/labels'
     present = set(gh('api', '--paginate', issue, '--jq', '.[].name').splitlines())
-    derived = {name for name in present if name.startswith(('area:', 'type:'))}
+    derived = {name for name in present if name.startswith(tuple(kind + ':' for kind in KINDS))}
     for name in sorted(derived - wanted):
         gh('api', '--method', 'DELETE', f'{issue}/{quote(name, safe="")}')
     if wanted - present:
@@ -156,7 +159,7 @@ def ci(event):
 
 
 def create_labels(repository):
-    for kind, entries in (('area', AREAS), ('type', TYPES)):
+    for kind, entries in KINDS.items():
         for name, entry in entries.items():
             gh(
                 'label', 'create', f'{kind}:{name}', '--repo', repository, '--force',

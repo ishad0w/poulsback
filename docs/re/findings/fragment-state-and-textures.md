@@ -62,7 +62,7 @@ linear staging copy.
 Border colour is stored in border-map texels; mipmapped
 and rectangular border-map cases were not captured.
 
-The [project descriptor encoder](../../../src/raster/sgx535_texture_words.c)
+The [project descriptor encoder](../../../src/raster/sgx_texture_state.c)
 uses clamp value 0 for an ordinary multi-level layout with no mip filter.
 Its explicit-pitch stride form repurposes bits of the clamp and address-mode
 fields for pitch (S). See [texture delivery](../../hardware/shaders.md#texture-delivery)
@@ -99,7 +99,7 @@ for uniforms, sampler words and feedback values.
 
 The current [epilogue
 builder](../../../src/compiler/fs_epilogue.c) and [fragment program
-interface](../../../src/compiler/sgx535_fs.h) document the project's layout.
+interface](../../../src/compiler/sgx_fs.h) document the project's layout.
 
 ## Render targets and MSAA
 

@@ -700,7 +700,7 @@ static void msleep(unsigned int milliseconds)
         CHECK(milliseconds == 1);
     }
 }
-static int sgx535_epoch_bind(struct drm_device *dev)
+static int poulsback_epoch_bind(struct drm_device *dev)
 {
     CHECK(dev == &owner.dev && sgx_resets == 1);
     epoch_binds++;
@@ -1360,7 +1360,7 @@ static void requester_domains(void)
         CHECK(owner.gtt.gatt_start == apertures[a] &&
               host_pci.resource[PSB_GATT_RESOURCE].start == apertures[a]);
         CHECK(writes == display_writes && owner.gtt_map[0] == first_pte);
-        sgx535_u64 start, end;
+        poulsback_u64 start, end;
         CHECK(!poulsback_vm_class_range(POULSBACK_VM_2D, &start, &end));
         for (unsigned int edge = 0; edge < 2; edge++) {
             struct poulsback_bo_span bo = {edge ? end - 4096 : start, 4096};
@@ -1373,7 +1373,7 @@ static void requester_domains(void)
             CHECK(poulsback_twod_plan(&bo, 1, &surface, 1, &op, 1, words, 32, &plan) ==
                   POULSBACK_TWOD_OK);
             CHECK(plan.count == 16 && plan.expected == 4);
-            CHECK((sgx535_u64)POULSBACK_VM_TWOD_REQ_BASE + words[2] == bo.va);
+            CHECK((poulsback_u64)POULSBACK_VM_TWOD_REQ_BASE + words[2] == bo.va);
             CHECK(words[10] == 0); /* The real appended scratch fill addresses the private base. */
             bo.va = edge ? end : start - 4096;
             CHECK(poulsback_twod_plan(&bo, 1, &surface, 1, &op, 1, words, 32, &plan) ==
@@ -1606,21 +1606,21 @@ static bool psb_gem_retained(struct drm_device *dev)
     CHECK(dev == &owner.dev);
     return sleep_model.retained;
 }
-struct sgx535_epoch_snapshot {
+struct poulsback_epoch_snapshot {
     bool bound, loss;
 };
 #define THIS_MODULE (&sleep_model)
-#define SGX535_EPOCH_PM 4
+#define POULSBACK_EPOCH_PM 4
 #define drm_err(...) message(__VA_ARGS__)
 #define drm_info(...) message(__VA_ARGS__)
-static void sgx535_epoch_snapshot(struct sgx535_epoch_snapshot *s)
+static void poulsback_epoch_snapshot(struct poulsback_epoch_snapshot *s)
 {
     s->bound = !sleep_model.unbound;
     s->loss = sleep_model.lost;
 }
-static void sgx535_epoch_lost(struct drm_device *dev, int reason)
+static void poulsback_epoch_lost(struct drm_device *dev, int reason)
 {
-    CHECK(dev == &owner.dev && reason == SGX535_EPOCH_PM);
+    CHECK(dev == &owner.dev && reason == POULSBACK_EPOCH_PM);
     sleep_model.lost = true;
     sleep_model.losses++;
 }

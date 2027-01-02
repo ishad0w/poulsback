@@ -9,7 +9,7 @@
 #include "mipointer.h"
 #include "poulsback_bo_cache.h"
 #include "poulsback_handles.h"
-#include "sgx535_use_encode.h"
+#include "sgx_use_encode.h"
 #include <errno.h>
 #include <stdint.h>
 #include <sys/types.h>

@@ -4,8 +4,8 @@ The depth comparison, write enable, viewport transform and storage controls
 have different consumers. The project represents depth comparison and
 depth-write control separately in the ISP state and selects load/store
 behavior from the typed attachment. Its CPU tests establish field construction.
-[ISP constructor](../../../src/raster/sgx535_isp_words.c) and
-[ISP fixture](../../../tests/unit/test_sgx535_isp_words.c)
+[ISP constructor](../../../src/raster/sgx_isp_words.c) and
+[ISP fixture](../../../tests/unit/test_sgx_isp_words.c)
 
 ## Frontend state reaches the compiler
 
@@ -22,7 +22,7 @@ The project places the comparison selector in ISPA bits 24:22 and disables
 depth writes with bit 20 (S). The host fixture checks the independent
 compare and write-disable fields.
 
-[ISP fixture](../../../tests/unit/test_sgx535_isp_words.c)
+[ISP fixture](../../../tests/unit/test_sgx_isp_words.c)
 
 ## The compiled word is bound and serialized
 
@@ -30,7 +30,7 @@ The project uploads the ISP state through a per-draw MTE state object. Stencil,
 viewport, clipping and pixel-task groups are separately selected. The state
 object's size and the PDS/DMA transport capacities have different units.
 
-[MTE state interface](../../../src/raster/sgx535_mte_state.h) and
+[MTE state interface](../../../src/raster/sgx_mte_state.h) and
 [HW-PDS-005](../register.md#hw-pds-005--state-allocation)
 
 ## ZLS publication and the selected firmware store block
@@ -41,7 +41,7 @@ the scene and the intended ZLS backing before kicking the raster (S).
 The host tests for a partial render check when depth is loaded from the
 attachment and when it is stored to a separate continuation plane.
 
-[SPM fixture](../../../tests/unit/test_sgx535_spm.c)
+[SPM fixture](../../../tests/unit/test_sgx_spm.c)
 
 The matched legacy command exposes state pointing at a separate render
 resource (B). Its private pointer chain does not resolve a live depth
@@ -101,7 +101,7 @@ selected inputs. A coefficient input is a separate observation from an
 evaluated window Z.
 
 The matched viewport implementations (B) establish normalized range
-coefficients, and the project's [ISP fixture](../../../tests/unit/test_sgx535_isp_words.c)
+coefficients, and the project's [ISP fixture](../../../tests/unit/test_sgx_isp_words.c)
 checks comparison and independent write-disable fields (S). Neither
 observes an intermediate scalar depth.
 

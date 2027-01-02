@@ -31,7 +31,7 @@ import usse_decode  # noqa: E402
 from sgx_isa import SGX535, SGX545  # noqa: E402
 
 CHECK = ROOT / "kernel/memory/poulsback_code_check.c"
-CASES = ROOT / "tests/unit/sgx535_use_encode_cases.inc"
+CASES = ROOT / "tests/unit/sgx_use_encode_cases.inc"
 ROW = re.compile(r"^\{OP\(.*\), (0x[0-9a-f]{8}), (0x[0-9a-f]{8}), \"", re.MULTILINE)
 SPECIAL = 31
 LOAD_STORE = (29, 30)

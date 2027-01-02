@@ -13,7 +13,7 @@
 #include "poulsback_vm.h"
 #include "poulsback_vm_layout.h"
 #include "psb_drv.h"
-#include "sgx535_debug.h"
+#include "poulsback_debug.h"
 
 #include <asm/cacheflush.h>
 #include <drm/drm_print.h>
@@ -419,7 +419,7 @@ static void hw_write_clock_gating_off(struct drm_device *dev, u32 bits)
 		if ((after & bits) != bits)
 			drm_warn(dev, "MSVDX VDC clock gating unlatched: 0x%08x -> 0x%08x\n",
 				 before, after);
-		else if (sgx535_debug_on(SGX535_DEBUG_DMESG))
+		else if (poulsback_debug_on(POULSBACK_DEBUG_DMESG))
 			drm_info(dev, "MSVDX VDC clock gating 0x%08x -> 0x%08x\n", before, after);
 	}
 }
