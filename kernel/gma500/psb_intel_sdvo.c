@@ -1542,7 +1542,7 @@ static void psb_intel_sdvo_get_lvds_modes(struct drm_connector *connector)
 {
 	struct psb_intel_sdvo *psb_intel_sdvo = intel_attached_sdvo(connector);
 	struct drm_psb_private *dev_priv = to_drm_psb_private(connector->dev);
-	struct drm_display_mode *newmode;
+	struct drm_display_mode *newmode, *panel;
 
 	/*
 	 * Attempt to get the mode list from DDC.
@@ -1568,12 +1568,14 @@ static void psb_intel_sdvo_get_lvds_modes(struct drm_connector *connector)
 end:
 	list_for_each_entry(newmode, &connector->probed_modes, head) {
 		if (newmode->type & DRM_MODE_TYPE_PREFERRED) {
-			psb_intel_sdvo->sdvo_lvds_fixed_mode =
-				drm_mode_duplicate(connector->dev, newmode);
-
-			drm_mode_set_crtcinfo(psb_intel_sdvo->sdvo_lvds_fixed_mode,
-					      0);
-
+			/* The former copy stays if there is no memory. Who reads it holds
+			 * the connection_mutex, as the probe does. */
+			panel = drm_mode_duplicate(connector->dev, newmode);
+			if (!panel)
+				break;
+			drm_mode_set_crtcinfo(panel, 0);
+			drm_mode_destroy(connector->dev, psb_intel_sdvo->sdvo_lvds_fixed_mode);
+			psb_intel_sdvo->sdvo_lvds_fixed_mode = panel;
 			break;
 		}
 	}
@@ -2503,6 +2505,11 @@ bool psb_intel_sdvo_init(struct drm_device *dev, int sdvo_reg)
 	struct psb_intel_sdvo *psb_intel_sdvo;
 	int i;
 
+	/* A chip's setup that made no buses goes on, for the panel. */
+	if (!dev_priv->gmbus) {
+		drm_warn(dev, "no GMBUS, so no SDVO output\n");
+		return false;
+	}
 	psb_intel_sdvo = kzalloc_obj(struct psb_intel_sdvo);
 	if (!psb_intel_sdvo)
 		return false;

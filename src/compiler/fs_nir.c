@@ -554,7 +554,7 @@ struct ref {
     uint8_t mod, set;
 };
 
-/* The retries of sgx535_fs_from_nir. */
+/* The retries of from_nir. */
 enum {
     ARRAY_SELECTS = 1,
     UNIFORM_SELECTS = 2,
@@ -2200,7 +2200,7 @@ void sgx535_fs_nir_integers(const struct sgx535_fs_nir *p, const void *cb0, void
 }
 
 /* An indexed read of the constant buffer as a FETCH of the draw's copy, behind the program's array
- * words. sgx535_fs_from_nir retries the "indexed uniform" refusals by that name. */
+ * words. from_nir retries the "indexed uniform" refusals by that name. */
 static bool uniform_fetch(struct adapter *a, nir_intrinsic_instr *in)
 {
     const uint64_t base = (uint64_t)nir_intrinsic_base(in), range = nir_intrinsic_range(in);
@@ -3672,11 +3672,6 @@ enum sgx535_fs_status sgx535_fs_from_nir_reserved(uint8_t core, const nir_shader
                                                   uint32_t reserved, struct sgx535_fs_nir *out)
 {
     return from_nir(core, source, true, reserved, out);
-}
-enum sgx535_fs_status sgx535_fs_from_nir(uint8_t core, const nir_shader *source,
-                                         struct sgx535_fs_nir *out)
-{
-    return from_nir(core, source, true, 0, out);
 }
 enum sgx535_fs_status sgx535_fs_from_nir_unguarded(uint8_t core, const nir_shader *source,
                                                    uint32_t reserved, struct sgx535_fs_nir *out)

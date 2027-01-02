@@ -11991,7 +11991,7 @@ static void tnc_sdvo_divisors(void)
         const struct drm_display_mode mode = {.clock = rows[i].clock};
 
         model_tnc = rows[i].tnc;
-        if ((tnc_crtc_mode_valid(&crtc.base, &mode) == MODE_OK) != rows[i].taken)
+        if ((oaktrail_helper_funcs.mode_valid(&crtc.base, &mode) == MODE_OK) != rows[i].taken)
             fail("tnc_crtc_mode_valid: pipe B's clocks");
     }
     model_tnc = false;

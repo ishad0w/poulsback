@@ -766,10 +766,11 @@ It also runs the display fixtures under gcov, as the packaged kernel series comp
 `tools/check-display-gtt.py`. The functions they compile count by name for their source file; their
 lines are not reported.
 
-The [Gallium fixtures](#gallium-fixtures) run under gcov too, built with `-fno-inline` in a Mesa tree
-of their own below `BUILD_DIR/gallium/`: gcov does not list a function that was inlined away. Their
-executed functions count, their lines are not reported. A child process that leaves by `_exit()`
-writes its counts first, there and in the host suites.
+The [Gallium fixtures](#gallium-fixtures) and the shaders of the [fs-pins gate](#fs-pins-gate) run
+under gcov too, built with `-fno-inline` in a Mesa tree of their own below `BUILD_DIR/gallium/`: gcov
+does not list a function that was inlined away. Their executed functions count, their lines are not
+reported. A child process that leaves by `_exit()` writes its counts first, there and in the host
+suites.
 
 The Xorg PreInit fixture links under coverage through stand-ins for the VT entry
 and exit callbacks, which fail the fixture if PreInit ever calls them. The composite request
@@ -778,8 +779,8 @@ suite does the same with stand-ins for the region functions, which its cases nev
 The list's `coverage` entries are what neither runs: most of the X driver's hooks (the screen's
 start and end, the VT switch, DRI3 buffer sharing, EXA core drawing, the staged composites, the
 sprite cursor) and the video drawing it calls in `src/raster/`, which run on a machine only; and the
-functions of `kernel/gma500/` that no fixture runs yet (above all SDVO, the DDC buses, the VBT and
-the firmware tables), under `display-fixtures`. A fixture that runs one deletes its entry.
+functions of `kernel/gma500/` that no fixture runs yet (above all SDVO's), under `display-fixtures`.
+A fixture that runs one deletes its entry.
 
 A live function that no host suite or fixture can reach, or whose test would only repeat its text, may instead
 be a named exclusion: `EXCLUDED` in `tools/coverage.py` lists them under their reasons.

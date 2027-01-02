@@ -293,6 +293,7 @@ static uint64_t place_va(const struct sgx535_frame_place *p)
 {
     return p->bo->gpu_va + p->offset;
 }
+#if POULSBACK_SELFCHECK
 bool sgx_frame_kind_placed(const struct sgx_frame_core *core,
                            const struct poulsback_frame_shape *shape, bool own_copy,
                            const struct sgx535_frame_place at[SGX535_FRAME_PARTS])
@@ -314,6 +315,7 @@ bool sgx_frame_kind_placed(const struct sgx_frame_core *core,
     }
     return shape->cull <= POULSBACK_FRAME_CULL_CCW;
 }
+#endif
 /* The colour of a shape with inputs passes as texture coordinate 0, four F32 components. */
 static bool frame_kind(const struct sgx535_frame_state *s,
                        const struct poulsback_frame_shape *shape,

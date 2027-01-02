@@ -67,14 +67,15 @@ These extract bodies of `kernel/gma500/`; the first needs a staged kernel build:
 
 - [GEM policy](test_legacy_gem.c): `tools/check-gem-policy.py --kernel-build
   <build-kernel.py output> --output <new dir>` extracts the compiled
-  bodies of `psb_gem_pin`, `psb_gem_unpin`, `psb_gem_free_object` and the display gate
+  bodies of `psb_gem_create`, `psb_gem_pin`, `psb_gem_unpin`, `psb_gem_free_object` and the display gate
   and runs them on CPU models of pages, the GTT and HOLD. It requires an i686 environment; the
-  pinned build image works (`setarch i686`).
+  pinned build image works (`setarch i686`). The display GTT check below runs the same fixture over
+  the sources.
 - [Display GTT](test_display_gtt.c): see
   [`check-display-gtt.py`](../../docs/development/tests.md#display-fixtures). Runs the system
   sleep callbacks ([poulsback_sleep.c](../../kernel/integration/poulsback_sleep.c)) too: prepare refusal/cancellation, saved mappings, allocation
   failure, changed aperture or stolen base, readback mismatch, and power/IRQ
-  restoration failures; and Cedarview's cycle without the aperture's BARs, whose pipes are off across
+  restoration failures; the console's mapping, page by page; and Cedarview's cycle without the aperture's BARs, whose pipes are off across
   it and come back after a refusal, too, but not on a held device, and whose outputs are read again
   after it. Checks balanced PM references before power changes and
   retained references/mappings after an unknown outcome. Engine callbacks are
@@ -87,7 +88,7 @@ These extract bodies of `kernel/gma500/`; the first needs a staged kernel build:
   or panel mode is an error in the log on every other chip and information there.
   [test_sdvo_init.c](test_sdvo_init.c) fails each step of the SDVO encoder's init in turn on a
   device with every output: no connector of the freed encoder, allocation or DDC adapter stays,
-  and another encoder's connector does. Its HDMI detection, polled on Tunnel Creek alone,
+  and another encoder's connector does. Without the chip's GMBUS it makes nothing. Its HDMI detection, polled on Tunnel Creek alone,
   reads no EDID in a poll that finds a monitor connected already; nor, on 6.1, does its VGA detection.
   On Tunnel Creek the DDC adapter has its fixed bus number (HW-TNC-008).
   Tunnel Creek's receiver gets each argument of a command alone, on one hold of the bus (HW-TNC-015).
@@ -97,7 +98,8 @@ These extract bodies of `kernel/gma500/`; the first needs a staged kernel build:
   bytes of the answer. A commit on each output of the device, with nothing detected before, after a
   detection on any other output and with all of them sensed at once, names its connector's output in
   every command; a digital output keeps HDMI and sound while others are detected. Its check changes no
-  encoder field, and sends something for a TV and a panel only.
+  encoder field, and sends something for a TV and a panel only. A monitor's modes count on an output
+  of its own kind, and a panel keeps the mode that its EDID, else the VBT, prefers.
   [test_console_memory.c](test_console_memory.c) checks that the address the console gives user space
   is its own memory, also behind stolen pages that others took first, and that a failed framebuffer
   leaves no object.
@@ -112,20 +114,23 @@ These extract bodies of `kernel/gma500/`; the first needs a staged kernel build:
   each, before the fbdev console); a refusal or earlier failure unwinds with the console kept, also
   on a Cedarview whose firmware lights only DisplayPort or eDP or whose graphics island stays off; a
   failed removal fails the load, and a failed backlight init leaves the panel at the firmware's
-  level. A load that fails after the console was lit, in its last step or in the registration, ends
-  the polling and
-  turns the CRTCs off before its unwind. The unload releases the fbdev console with a framebuffer or
+  level. The backlight device's level reaches the panel with the display's power held, 1 at the
+  least, and waits while the panel is off. A load that fails after the console was lit, in its last step
+  or in the registration, ends the polling and turns the CRTCs off before its unwind. The unload releases the fbdev console with a framebuffer or
   without one (no connected output, fbdev emulation off), and a console that cannot be made releases
   its parts and keeps the load. From Linux 6.6 on this runs the console's DRM client: the next
   hotplug tries the setup once more, an open framebuffer device keeps the parts until its close, and
   a load without the client fails.
-  It also runs the interrupt ([test_system_sleep_irq.c](test_system_sleep_irq.c)), vblank
+  It also runs the GEM fixture above, the interrupt
+  ([test_system_sleep_irq.c](test_system_sleep_irq.c), with the pipe or the mailbox each display bit
+  goes to), vblank
   ([test_sleep_vblank.c](test_sleep_vblank.c), the pipe's count and pipe B's interrupt bit on each
   chip, and Cedarview's flips against a running scan: no event before the latch and no count with its
   neighbour's time), display access
   ([test_sleep_display_access.c](test_sleep_display_access.c)), unload and shutdown
   ([test_sleep_unwind.c](test_sleep_unwind.c)), opregion
-  ([test_sleep_opregion.c](test_sleep_opregion.c); on Tunnel Creek ASLE stays off), Oak Trail power and sleep
+  ([test_sleep_opregion.c](test_sleep_opregion.c): the firmware's region by its bytes, whichever
+  mailboxes it has; on Tunnel Creek ASLE stays off), Oak Trail power and sleep
   ([test_oaktrail_system_sleep.c](test_oaktrail_system_sleep.c): also the islands from load to
   unload and the panel's backlight switch), lit-pipe
   ([test_psb_sleep_blank.c](test_psb_sleep_blank.c), with Poulsbo's and Cedarview's registers),
@@ -133,10 +138,18 @@ These extract bodies of `kernel/gma500/`; the first needs a staged kernel build:
   LVDS port word, the table of hooks, the outputs of a load, pipe B's mode set and DPMS),
   GMBUS ([test_gmbus.c](test_gmbus.c):
   messages of any length, zero included, with their whole command words, Tunnel Creek's STOP after the
-  wait phase, its index cycle and timeout, the length of the driver's sleeps, and the adapters' teardown), ACPI backlight
+  wait phase, its index cycle and timeout, the length of the driver's sleeps, and the adapters' teardown),
+  I²C by the lines ([test_i2c_lines.c](test_i2c_lines.c): an EDID read bit by bit from a model of a
+  monitor on the GMBUS pins, on a GPIO pair and on the LPC's pins, and the setup of their adapters
+  with each of its failures), ACPI backlight
   ([test_acpi_backlight.c](test_acpi_backlight.c): the panel's choice, its range and first level,
-  the device's end, its level read and set, the firmware's power switch) and Poulsbo backlight
-  ([test_vbt_backlight.c](test_vbt_backlight.c): tables with and without the panel's data, and the list of child devices)
+  the device's end, its level read and set, the firmware's power switch), Poulsbo backlight
+  ([test_vbt_backlight.c](test_vbt_backlight.c): tables with and without the panel's data, the list of
+  child devices, and the panels' modes, the feature bits and the SDVO ports from tables written byte
+  for byte; none from behind a block), Oak Trail's fuses and panel table ([test_mid_bios.c](test_mid_bios.c): the panel's kind
+  and the core's clock, and the firmware's panel in each revision of the table) and the display's
+  making ([test_modeset_init.c](test_modeset_init.c): the CRTCs and the pipes of every output on each
+  chip, each failed step, Oak Trail's outputs, and its setup and Poulsbo's without a GMBUS)
   fixtures. It runs in `make check` through the project tests.
   `--series` names any [kernel series](../../docs/development/building.md#kernel-series),
   here and for the display modeset fixture; the bodies a series has or lacks are compiled by

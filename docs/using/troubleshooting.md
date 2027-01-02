@@ -251,9 +251,10 @@ Most of these lines appear in healthy systems and need no action; where one does
 | Kernel log | `HDMI is not supported yet` | At each mode change with an HDMI monitor on Tunnel Creek. The picture works; the driver only sends the monitor no description of it (an AVI infoframe). |
 | Kernel log | `Tunnel Creek: the HDMI receiver does not wake (…)` | HDMI stays dark. Restart the machine with the monitor connected, and report it with the whole log. |
 | Kernel log | `Tunnel Creek: … no HDMI`, `no GMBUS` | The driver found no second display function, its control bus failed, or the HDMI chip did not start. Only a problem if it has an HDMI port you expected to work; then please report it with the whole log. |
+| Kernel log | `no GMBUS, so no SDVO output` | The driver could not set up the display's control bus, so a monitor on the VGA, DVI or TV output stays dark. The built-in panel works. Restart the machine; if it comes again, report it with the whole log. |
 | Kernel log | `Tunnel Creek: pipe B's PLL does not lock` | This mode cannot be shown over HDMI; choose another one and report it. |
 | Kernel log | `GTT owned by the driver at …` | A Tunnel Creek firmware without a GTT of its own: there is no text console, use ssh. |
-| Kernel log | `Unknown revision of GCT!`, `Unable to read GCT!` | The firmware's display table has a revision the driver does not read; it uses the other firmware tables and the panel's own data. |
+| Kernel log | `Unknown revision of GCT!`, `Unable to read GCT!` | The firmware's display table has a revision the driver does not read, or names a panel that it does not hold; the driver uses the other firmware tables and the panel's own data. |
 | Kernel log | `VBT signature missing` | The firmware carries no video BIOS table; the driver uses the panel's own data. Expected on a Tunnel Creek board without a panel. |
 | Kernel log | `No ddc adapter available!` | The panel gave no EDID; the driver uses the firmware's data. Normal on the Q550/C and on a Tunnel Creek board without a panel. |
 | Kernel log | `Found no modes on the lvds, ignoring the LVDS` | No panel was found. Expected on a Tunnel Creek board without one; on a device with a panel, please report it. |

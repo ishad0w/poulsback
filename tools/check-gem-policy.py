@@ -35,6 +35,13 @@ def extract(raw, name):
     return item(raw.decode('utf-8'), pattern, name).encode()
 
 
+def gem_create(text):
+    """An object's operations and its making, from gem.c's TEXT."""
+    return item(
+        text, r'static const struct drm_gem_object_funcs psb_gem_object_funcs =', 'gem.c'
+    ) + item(text, r'struct psb_gem_object \*\npsb_gem_create\(', 'gem.c')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kernel-build", type=Path, required=True)
@@ -74,7 +81,8 @@ def main():
     for name in ('psb_gem_pin_for', 'psb_gem_pin', 'psb_gem_unpin_for', 'psb_gem_unpin'):
         extracted += extract(pins, name)
     extracted += extract(raw, 'psb_gem_free_object')
-    (output / 'gem-entrypoints.inc').write_bytes(extracted)
+    extracted += gem_create(raw.decode()).encode()
+    (output / 'gem-entrypoints.current.inc').write_bytes(extracted)
     # The fixture's own models stand in for its headers.
     (output / 'poulsback_gem_hold.current.inc').write_text(
         without_includes((stage / 'poulsback_gem_hold.c').read_text())

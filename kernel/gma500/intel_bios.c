@@ -152,6 +152,9 @@ static void parse_lfp_panel_data(struct drm_psb_private *dev_priv,
 	if (!lvds_lfp_data)
 		return;
 
+	/* A block that ends before the panel's entry has no mode for it. */
+	if ((lvds_options->panel_type + 1) * sizeof(*entry) > get_blocksize(lvds_lfp_data))
+		return;
 
 	entry = &lvds_lfp_data->data[lvds_options->panel_type];
 	dvo_timing = &entry->dvo_timing;
@@ -190,6 +193,10 @@ static void parse_sdvo_panel_data(struct drm_psb_private *dev_priv,
 
 	dvo_timing = find_section(bdb, BDB_SDVO_PANEL_DTDS);
 	if (!dvo_timing)
+		return;
+
+	/* As in parse_lfp_panel_data. */
+	if ((sdvo_lvds_options->panel_type + 1) * sizeof(*dvo_timing) > get_blocksize(dvo_timing))
 		return;
 
 	panel_fixed_mode = kzalloc_obj(*panel_fixed_mode);

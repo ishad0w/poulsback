@@ -121,7 +121,7 @@ static struct {
     unsigned int pipe_b_stops;
     bool backlight_lit, config_error, cfg_locked, stall_port, stall_panel, dsm_fail;
     bool pipe_b_stuck;
-    unsigned int pwm_switches, teardowns;
+    unsigned int pwm_switches, hdmi_teardowns, gmbus_teardowns;
     /* The ports the PUnit decodes (the bases it reports unless a test moves them). */
     u16 apm_port, ospm_port;
     char line[256];
@@ -402,9 +402,13 @@ static void gma_backlight_disable(struct drm_device *dev)
 static void poulsback_hdmi_teardown(struct drm_device *dev)
 {
     CHECK(dev == &owner.dev);
-    model.teardowns++;
+    model.hdmi_teardowns++;
 }
-#define gma_intel_teardown_gmbus poulsback_hdmi_teardown
+static void gma_intel_teardown_gmbus(struct drm_device *dev)
+{
+    CHECK(dev == &owner.dev);
+    model.gmbus_teardowns++;
+}
 #define dev_warn(device, ...) drm_warn(&owner.dev, __VA_ARGS__)
 #include "oaktrail-pm.current.inc"
 #define DRM_MODE_FLAG_PHSYNC (1U << 0)
@@ -1002,10 +1006,11 @@ static void islands_load_to_teardown(void)
         CHECK(model.clock_writes == 1);
         model.apm_status |= PSB_PWRGT_GFX_MASK;
         model.apm_cmd |= PSB_PWRGT_GFX_MASK;
-        model.teardowns = 0;
+        model.hdmi_teardowns = model.gmbus_teardowns = 0;
         oaktrail_teardown(&owner.dev);
         CHECK(model.apm_status == (loads[i] == VIDEO ? VIDEO : 0));
-        CHECK((model.apm_cmd & ~APM_ISLANDS) == 0x700 && model.teardowns == 2 && !model.warns);
+        CHECK((model.apm_cmd & ~APM_ISLANDS) == 0x700 && !model.warns);
+        CHECK(model.hdmi_teardowns == 1 && model.gmbus_teardowns == 1);
     }
     static const struct {
         u32 load, status, after;
@@ -1029,9 +1034,9 @@ static void islands_load_to_teardown(void)
     model.apm_base = 0;
     oaktrail_init_pm(&owner.dev);
     CHECK(owner.apm_sts_load == U32_MAX && !owner.apm_base);
-    model.teardowns = 0;
+    model.hdmi_teardowns = model.gmbus_teardowns = 0;
     oaktrail_teardown(&owner.dev);
-    CHECK(!model.port_writes && model.teardowns == 2);
+    CHECK(!model.port_writes && model.hdmi_teardowns == 1 && model.gmbus_teardowns == 1);
 }
 
 /* The panel's backlight goes through the firmware's method, else through the PWM the driver
@@ -1239,7 +1244,7 @@ static void tnc_second_function(void)
 }
 
 /* HW-TNC-008: with device 3 mapped, its GMBUS after the BIOS readers; a failure warns and still
- * binds. */
+ * binds. The chip's teardown ends that bus and nothing of Oak Trail's. */
 static void tnc_gmbus_setup(void)
 {
     int error;
@@ -1256,6 +1261,9 @@ static void tnc_gmbus_setup(void)
         CHECK(model.gmbus_setups == 1);
         CHECK(model.warns == (error ? 1U : 0U));
         model.gmbus_error = 0;
+        model.hdmi_teardowns = model.gmbus_teardowns = 0;
+        tnc_chip_teardown(&owner.dev);
+        CHECK(model.gmbus_teardowns == 1 && !model.hdmi_teardowns && !model.port_writes);
     }
 }
 

@@ -10,7 +10,9 @@
  * both once, before the CRTCs and the fbdev console. A
  * failed removal fails the load through the unwind. An LVDS panel whose
  * backlight init fails keeps the firmware's level: the load succeeds with a
- * warning and the backlight helpers never call ops->backlight_set. The fbdev
+ * warning and the backlight helpers never call ops->backlight_set. Else its class
+ * device sets and reads the level with the display's power held, never below 1, and
+ * goes at the unload before ACPI's view does. The fbdev
  * console's own setup and teardown (framebuffer.c, or fbdev.c's DRM client from
  * 6.6 on) run in the load and the unload: with a framebuffer, with none (no
  * connected output, fbdev emulation off) and after each failed setup. */
@@ -120,6 +122,10 @@ enum event {
     E_COLOUR_DEBUGFS,
     E_VIDEO_DEBUGFS,
     E_BL_SET,
+    E_DISPLAY_GET,
+    E_DISPLAY_PUT,
+    E_BL_UNREGISTER,
+    E_ACPI_BL_EXIT,
     /* the module's own starts, each followed by its stop, and the unload's barrier */
     E_DIAG_START,
     E_DIAG_STOP,
@@ -214,15 +220,28 @@ struct page {
 struct workqueue_struct {
     int unused;
 };
-struct backlight_device {
-    int unused;
-};
-struct backlight_ops {
-    int unused;
-};
 struct backlight_properties {
     int brightness, max_brightness, type;
 };
+struct backlight_device {
+    struct backlight_properties props;
+    void *data;
+    const struct backlight_ops *ops;
+    bool blank;
+};
+struct backlight_ops {
+    int (*get_brightness)(struct backlight_device *bd);
+    int (*update_status)(struct backlight_device *bd);
+};
+static void *bl_get_data(struct backlight_device *bd)
+{
+    return bd->data;
+}
+/* As the kernel's: a blanked panel's level is 0. */
+static int backlight_get_brightness(const struct backlight_device *bd)
+{
+    return bd->blank ? 0 : bd->props.brightness;
+}
 typedef struct {
     bool locked;
 } spinlock_t;
@@ -1029,6 +1048,16 @@ static bool acpi_video_backlight_use_native(void)
 {
     return true;
 }
+static int gma_display_get(struct drm_device *dev)
+{
+    assert(dev == &fx_priv.dev);
+    return fx_hit(E_DISPLAY_GET, 0) ? fx_fail_ret : 0;
+}
+static void gma_display_put(struct drm_device *dev)
+{
+    assert(dev == &fx_priv.dev);
+    fx_hit(E_DISPLAY_PUT, 0);
+}
 static struct backlight_device fx_backlight;
 static struct backlight_device *backlight_device_register(const char *name, struct device *parent,
                                                           void *devdata,
@@ -1038,7 +1067,18 @@ static struct backlight_device *backlight_device_register(const char *name, stru
     assert(!strcmp(name, "fx-bl") && parent == &fx_pdev.dev && devdata == &fx_priv.dev);
     assert(ops == &gma_backlight_ops && props->type == BACKLIGHT_RAW);
     assert(props->brightness == 100 && props->max_brightness == PSB_MAX_BRIGHTNESS);
+    fx_backlight = (struct backlight_device){.props = *props, .data = devdata, .ops = ops};
     return fx_hit(E_BL_REGISTER, 0) ? ERR_PTR(fx_fail_ret) : &fx_backlight;
+}
+static void backlight_device_unregister(struct backlight_device *bd)
+{
+    assert(bd == &fx_backlight);
+    fx_hit(E_BL_UNREGISTER, 0);
+}
+static void gma_acpi_backlight_exit(struct drm_device *dev)
+{
+    assert(dev == &fx_priv.dev);
+    fx_hit(E_ACPI_BL_EXIT, 0);
 }
 static int fx_backlight_init(struct drm_device *dev)
 {
@@ -1378,6 +1418,43 @@ static long fx_last_backlight_set(void)
     return -1;
 }
 
+/* What the user moves: the class device's level reaches the panel while the display is up, and is
+ * read back. 1 is the darkest, a blanked panel's too, as the panel's own power turns it off. Each
+ * access holds the display's power, and one that does not get it changes nothing. */
+static void backlight_slider(struct drm_device *dev)
+{
+    const struct backlight_ops *ops = fx_backlight.ops;
+    static const struct {
+        int asked, level;
+        bool blank;
+    } step[] = {{35, 35, false}, {1, 1, false}, {0, 1, false}, {70, 1, true}, {100, 100, false}};
+
+    fx_events = 0;
+    for (int i = 0; i < (int)(sizeof(step) / sizeof(step[0])); i++) {
+        fx_backlight.props.brightness = step[i].asked;
+        fx_backlight.blank = step[i].blank;
+        assert(!ops->update_status(&fx_backlight));
+        assert(fx_backlight_sets() == i + 1 && fx_last_backlight_set() == step[i].level);
+        assert(fx_log[fx_events - 3].event == E_DISPLAY_GET);
+        assert(fx_log[fx_events - 1].event == E_DISPLAY_PUT);
+        assert(ops->get_brightness(&fx_backlight) == step[i].level);
+        assert(fx_count(E_DISPLAY_GET) == 2 * (i + 1) && fx_count(E_DISPLAY_PUT) == 2 * (i + 1));
+    }
+    for (int reads = 0; reads < 2; reads++) {
+        fx_events = 0;
+        fx_backlight.props.brightness = 20;
+        fx_inject(E_DISPLAY_GET, 1, -EIO);
+        assert((reads ? ops->get_brightness : ops->update_status)(&fx_backlight) == -EIO);
+        assert(fx_events == 1 && fx_priv.backlight_level == 100);
+    }
+    /* the display off: the level waits for it */
+    gma_backlight_disable(dev);
+    assert(!ops->update_status(&fx_backlight) && fx_last_backlight_set() == 0);
+    assert(ops->get_brightness(&fx_backlight) == 20);
+    gma_backlight_enable(dev);
+    assert(fx_last_backlight_set() == 20);
+}
+
 /* The panel's backlight: a failed ops->backlight_init leaves it uncontrolled
  * (the firmware's level) and the load succeeds with a warning; a failed class
  * device registration warns but keeps the hardware control. */
@@ -1418,6 +1495,11 @@ static void backlight_cases(void)
     assert(fx_backlight_sets() == 2 && fx_last_backlight_set() == 40);
     gma_backlight_set(dev, 60);
     assert(fx_backlight_sets() == 3 && fx_last_backlight_set() == 60);
+    backlight_slider(dev);
+    fx_events = 0;
+    gma_backlight_exit(dev);
+    assert(fx_events == 2 && fx_log[0].event == E_BL_UNREGISTER);
+    assert(fx_log[1].event == E_ACPI_BL_EXIT);
 
     /* No class device: a warning, the hardware control stays. */
     fx_reset(0x8108);
@@ -1428,6 +1510,9 @@ static void backlight_cases(void)
     assert(!fx_count(E_ACPI_REGISTER_BL) && !fx_count(E_ACPI_BL_INIT));
     gma_backlight_set(dev, 30);
     assert(fx_backlight_sets() == 1 && fx_last_backlight_set() == 30);
+    fx_events = 0;
+    gma_backlight_exit(dev);
+    assert(fx_events == 1 && fx_log[0].event == E_ACPI_BL_EXIT);
 
     /* No LVDS or MIPI connector: no backlight at all. */
     fx_reset(0x8108);

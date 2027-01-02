@@ -16,6 +16,8 @@
  * - A destroyed engine leaves the registry: a later reclaim does not reach it.
  * - A utility slot's truncation witnesses are reported before a reclaim frees the ring.
  * - A new engine without room for its BOs also has its caller reclaim, once.
+ * Beside the reclaim, what an engine tells its callers: the GPU core the kernel named, and how
+ * often its writer built a frame state.
  * drmIoctl is wrapped: BO_CREATE places a CODE BO in a model of the range (4 KiB pages, aligned to
  * its power-of-two size, as the kernel's drm_mm with the class's alignment), refuses it for room
  * with ENOSPC, and maps every BO from one memfd; ioctl answers a sync-file's status. No DRM node or
@@ -56,6 +58,8 @@ static int job_status = 1; /* a job's status: 0 running, 1 signalled */
 static uint64_t next_offset;
 static unsigned code_refused, contexts;
 static int context_errno; /* CONTEXT_CREATE's refusal */
+static uint32_t core_id;  /* GPU_INFO's, with its capabilities; 0: a kernel without the query */
+static uint32_t core_caps;
 
 static uint32_t code_pages_used(void)
 {
@@ -156,6 +160,11 @@ int __wrap_drmIoctl(int fd, unsigned long request, void *arg)
             return -1;
         }
         ((struct poulsback_bo_info *)arg)->features = features;
+        return 0;
+    }
+    if (request == DRM_IOCTL_PB_GPU_INFO && core_id) {
+        ((struct poulsback_gpu_info *)arg)->core_id = core_id;
+        ((struct poulsback_gpu_info *)arg)->caps = core_caps;
         return 0;
     }
     errno = EINVAL;
@@ -464,6 +473,79 @@ static void test_reclaiming(int fd)
     CHECK(registered() == 0 && code_pages_used() == 0);
 }
 
+/* The core whose words the engine writes is the kernel's answer; a kernel from before the query
+ * drives an SGX535 alone. Another core, or one without an engine, makes none. */
+static void test_core(int fd)
+{
+    static const struct {
+        uint32_t id, caps;
+        int ret;
+        enum sgx_use_core core;
+        bool has_2d;
+    } kernel[] = {
+        {0, 0, 0, SGX_USE_SGX535, true},
+        {POULSBACK_GPU_CORE_SGX535, POULSBACK_GPU_CAP_ENGINE | POULSBACK_GPU_CAP_2D, 0,
+         SGX_USE_SGX535, true},
+        {POULSBACK_GPU_CORE_SGX545, POULSBACK_GPU_CAP_ENGINE, 0, SGX_USE_SGX545, false},
+        {POULSBACK_GPU_CORE_SGX545, 0, -EOPNOTSUPP, SGX_USE_SGX545, false},
+        {POULSBACK_GPU_CORE_SGX545 + 1u, POULSBACK_GPU_CAP_ENGINE, -EOPNOTSUPP, SGX_USE_SGX535,
+         false},
+    };
+    for (unsigned i = 0; i < sizeof(kernel) / sizeof(kernel[0]); i++) {
+        struct poulsback_engine *e = NULL;
+        int status;
+        core_id = kernel[i].id, core_caps = kernel[i].caps;
+        CHECK(poulsback_engine_create(fd, &e) == kernel[i].ret && !e == !!kernel[i].ret);
+        if (!e)
+            continue;
+        CHECK(poulsback_engine_core(e) == kernel[i].core);
+        CHECK(poulsback_engine_has_2d(e) == kernel[i].has_2d);
+        CHECK(!poulsback_engine_destroy(e, &status) && status == 1);
+    }
+    core_id = core_caps = 0;
+    CHECK(registered() == 0 && code_pages_used() == 0);
+}
+
+/* A frame of one triangle of one colour, given up before its job. */
+static void solid_frame(struct poulsback_engine *e, uint32_t width)
+{
+    static const float corner[3][4] = {
+        {-1.0f, -1.0f, 0.5f, 1.0f}, {1.0f, -1.0f, 0.5f, 1.0f}, {-1.0f, 1.0f, 0.5f, 1.0f}};
+    uint32_t clip[12];
+    const struct poulsback_frame_shape shape = {
+        .width = width, .height = 64, .no_depth = true, .shade = POULSBACK_FRAME_SOLID};
+    const struct poulsback_frame_vertices vertices = {.count = 3, .clip = clip};
+    const struct poulsback_frame_prepare item = {.shape = &shape, .vertex_bytes = sizeof(clip)};
+    const struct poulsback_frame_space space = {
+        .items = &item, .item_count = 1, .objects = 1, .stream_bytes = sizeof(clip)};
+    memcpy(clip, corner, sizeof(clip));
+    CHECK(!poulsback_engine_prepare(e, &space, &item, 1));
+    CHECK(!poulsback_engine_draw(e, &shape, &vertices));
+    engine_enter(e);
+    abort_owned(e);
+    engine_leave(e);
+}
+/* The frame states an engine built, which the X driver logs at its end: one for the first frame of
+ * a size, none for a later one of that size, and each engine counts its own. */
+static void test_state_builds(int fd)
+{
+    static const struct {
+        uint32_t width, builds;
+    } frame[] = {{64, 1}, {64, 1}, {96, 2}, {64, 2}, {96, 2}};
+    struct poulsback_engine *e, *other;
+    int status;
+    CHECK(!poulsback_engine_create(fd, &e) && !poulsback_engine_create(fd, &other));
+    CHECK(!poulsback_engine_state_builds(e));
+    for (unsigned i = 0; i < sizeof(frame) / sizeof(frame[0]); i++) {
+        solid_frame(e, frame[i].width);
+        CHECK(poulsback_engine_state_builds(e) == frame[i].builds);
+    }
+    CHECK(!poulsback_engine_state_builds(other));
+    CHECK(!poulsback_engine_destroy(e, &status) && status == 1);
+    CHECK(!poulsback_engine_destroy(other, &status) && status == 1);
+    CHECK(registered() == 0 && code_pages_used() == 0);
+}
+
 int main(void)
 {
     int fd = memfd_create("poulsback-code-ledger", MFD_CLOEXEC);
@@ -475,6 +557,8 @@ int main(void)
     test_kernels(fd, true);
     test_kernels(fd, false);
     test_reclaiming(fd);
+    test_core(fd);
+    test_state_builds(fd);
     printf("poulsback-code-ledger: %u checks, %u reclaims, %u CODE refusals\n", checks,
            code_reclaims, code_refused);
     return 0;
