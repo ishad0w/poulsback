@@ -481,6 +481,23 @@ class TextGates(Tree):
         self.assertEqual(hits["src/two.c"][0], 1)
         self.assertNotIn("src/other.c", hits)
 
+    def test_names_of_one_core_count_in_shared_code_only(self):
+        text = (
+            '/* SGX535 */\n#include "sgx545_spm.h"\n#include "sgx_spm.h"\n'
+            'int a(void) { return sgx535_spm() + SGX_USE_SGX545; } /* sgx545 */ char b[] = "SGX535";\n'
+            "int c(void) { return sgx535_2d_raster_fill(); }\n"
+        )
+        names = (
+            "src/raster/x.c",
+            "src/raster/sgx545/y.c",
+            "src/compiler/sgx535_z.c",
+            "kernel/engine/poulsback_gpu.c",
+        )
+        hits = QUALITY.gate_core_names(dict.fromkeys(names, text))
+        self.assertEqual({name: count for name, (count, _) in hits.items()}, {"src/raster/x.c": 3})
+        for name in QUALITY.CORE_TABLES:
+            self.assertTrue((ROOT / name).is_file(), name)
+
     def test_clone_windows_compare_equal_after_a_hash_collision(self):
         class Operator(str):
             def __hash__(self):

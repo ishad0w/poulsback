@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 
 """Standing quality gates: build lists, dead, test-only and unused code, globals
-that should be static, warnings, clones and size. Current hits live in the debt
+that should be static, warnings, clones, names of one GPU core in shared code and size. Current hits live in the debt
 list (quality-debts.txt); a hit outside it, a count above it, or an entry that no
 longer hits fails. Size is only reported. docs/development/tests.md#quality-gates owns the rules.
 The clones gate skips const data initialisers (hardware word and register tables) whose
@@ -55,6 +55,7 @@ CHECK_GATES = (
     "static",
     "warning",
     "clones",
+    "core-names",
     "size",
     "vendor-strings",
     "size-literals",
@@ -63,7 +64,7 @@ CHECK_GATES = (
 REACH_GATES = ("dead", "test-reach", "never-runs")
 # Every gate the list may name: these, stale (check-project.py), coverage (coverage.py).
 ALL_GATES = (*CHECK_GATES, *REACH_GATES, "stale", "coverage")
-COUNTED = {"clones", "warning", "size-literals"}
+COUNTED = {"clones", "core-names", "warning", "size-literals"}
 # Report only: `check` prints their hits and never fails on them; the list holds none.
 REPORTED = {"size"}
 # Every hit fails: the list may hold no entry of these gates.
@@ -806,6 +807,51 @@ def gate_clones(root, texts, window=CLONE_TOKENS):
         regions = 1 + sum(b != a + 1 for a, b in zip(ordered, ordered[1:]))
         shown = ", ".join(sorted(partners[relative] - {relative})[:3]) or "itself"
         hits[relative] = (regions, f"{regions} cloned regions of >= {window} tokens; with {shown}")
+    return hits
+
+
+# core-names: SGX535 and SGX545 in code that serves both (docs/architecture/gpu-cores.md). Only the
+# SGX535 has a 2D core, so sgx535_2d_ says no more than that.
+CORE_NAME = re.compile(r"sgx5[34]5(?!_2d_)", re.I)
+CORE_INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"[^"\n]*(sgx5[34]5)(?!_2d_)', re.I | re.M)
+# The places that tell the cores apart: each core's record and tables, side by side, and the chips
+# that name a record.
+CORE_TABLES = frozenset(
+    (
+        "kernel/engine/poulsback_gpu.c",
+        "kernel/engine/poulsback_gpu.h",
+        "kernel/engine/poulsback_mk_image.h",
+        "kernel/engine/poulsback_regtable.c",
+        "kernel/engine/poulsback_regtable.h",
+        "kernel/gma500/cdv_device.c",
+        "kernel/gma500/oaktrail_device.c",
+        "kernel/gma500/psb_device.c",
+        "kernel/integration/poulsback_tunnel_creek.c",
+        "kernel/memory/poulsback_code_check.c",
+        "kernel/memory/poulsback_code_check.h",
+        "kernel/memory/poulsback_vm_layout.c",
+        "kernel/memory/poulsback_vm_layout.h",
+        "src/compiler/use_encode.c",
+        "src/raster/poulsback_gpu_caps.h",
+        "src/raster/sgx_frame_core.h",
+    )
+)
+
+
+def gate_core_names(texts):
+    """A product file's names of one GPU core, includes of its files too, outside CORE_TABLES and
+    that core's own files, whose name or folder begins with it. Comments and strings are free."""
+    hits = {}
+    for relative, text in texts.items():
+        own = any(part.startswith(("sgx535", "sgx545")) for part in PurePosixPath(relative).parts)
+        if own or relative in CORE_TABLES:
+            continue
+        found = CORE_NAME.findall(code_text(text, keep_directives=True)) + CORE_INCLUDE.findall(
+            re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+        )
+        if found:
+            count = len(found)
+            hits[relative] = (count, f"{count} names of one GPU core in code that serves both")
     return hits
 
 
@@ -2261,6 +2307,8 @@ def collect(root, gates, directory, jobs, keep=None, build_dir=None, kernel="mod
         hits["size"] = gate_size(root, texts)
     if "clones" in gates:
         hits["clones"] = gate_clones(root, texts)
+    if "core-names" in gates:
+        hits["core-names"] = gate_core_names(texts)
     if "vendor-strings" in gates:
         hits["vendor-strings"] = gate_vendor_strings(root, texts)
     if "size-literals" in gates:

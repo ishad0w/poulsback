@@ -567,7 +567,7 @@ required change, and its component guide defines the applicable interface or int
 
 | Where | Command | Gates |
 | --- | --- | --- |
-| `make check` (every commit) | `tools/quality.py check`; QC-stale in `tools/check-project.py` | `sources`, `test-only`, `tools`, `static`, `warning`, `clones`, `size`, `size-literals`, `vendor-strings`, `fs-pins`, `stale` |
+| `make check` (every commit) | `tools/quality.py check`; QC-stale in `tools/check-project.py` | `sources`, `test-only`, `tools`, `static`, `warning`, `clones`, `core-names`, `size`, `size-literals`, `vendor-strings`, `fs-pins`, `stale` |
 | `make check-reach` (integration checkpoints) | `tools/quality.py reach` | `dead`, `test-reach`, `never-runs` |
 | `make coverage` (coverage checkpoints) | `tools/coverage.py check` | the reach gates and `coverage` |
 
@@ -579,6 +579,7 @@ required change, and its component guide defines the applicable interface or int
 | `static` | a global no other translation unit of any build references, that no Gallium fixture names and the VA driver does not [use](#what-the-va-driver-uses) |
 | `warning` | `-Wmissing-prototypes`, `-Wmissing-declarations`, `-Wunused*` or `-Wshadow` in product files, in the module, the Mesa archive, the DDX and the strict host TUs (counted per file and flag) |
 | `clones` | windows of 50 tokens equal after identifiers and literals are normalized, counted per file as maximal regions; constant tables are skipped ([details](#clones-gate)) |
+| `core-names` | `sgx535` or `sgx545` in the code or an include of a product file that serves both [cores](../architecture/gpu-cores.md), counted per file; free are the files of one core, the tables that hold the cores side by side (`CORE_TABLES` in `tools/quality.py`), comments, strings and `sgx535_2d_` |
 | `size` | never fails: `check` reports a product file over 1,500 lines or a function over 200 |
 | `size-literals` | any unqualified hardware constant ([details](#size-literals-gate)) |
 | `vendor-strings` | a C string literal in `kernel/`, `src/` or `include/` that names the vendor driver, one hit per literal; comments, tests and docs are outside it, and the list holds no `vendor-strings` entry |

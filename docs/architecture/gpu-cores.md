@@ -116,7 +116,9 @@ background and the registers. On SGX545 it refuses [these parts](../hardware/3d.
 
 A name with `sgx_` serves both cores, one with `sgx535_` or `sgx545_` that core alone. The
 raster files of one core lie in `src/raster/sgx535` and `src/raster/sgx545`. In the kernel the
-driver's own names begin with `poulsback_`, as `sgx_` means another thing in Linux.
+driver's own names begin with `poulsback_`, as `sgx_` means another thing in Linux. The gate
+[`core-names`](../development/tests.md#quality-gates) counts what shared code still names of one
+core: a count only falls, and a new difference becomes a field of the record.
 
 ### How a program gets its core
 

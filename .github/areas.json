@@ -69,7 +69,7 @@
    "description": "Build, checks, CI and repository configuration",
    "color": "bfd4f2",
    "paths": [
-    "tools/", ".github/", "Makefile", "ruff.toml", ".clang-format",
+    "tools/", ".github/", "Makefile", "ruff.toml", ".clang-format", ".git-blame-ignore-revs",
     ".editorconfig", ".gitattributes", ".gitignore", ".markdownlint.json",
     ".markdownlint-cli2.jsonc"
    ]
