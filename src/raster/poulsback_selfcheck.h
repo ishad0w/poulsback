@@ -6,7 +6,8 @@
  * whatever this says. It also gates the Mesa test option POULSBACK_NO_CONTINUATION
  * (docs/development/diagnostics.md). On by default; the product kernel module and Mesa driver set
  * 0. Use it as `if (POULSBACK_SELFCHECK && ...)`, which keeps the checks compiled and
- * type-checked. */
+ * type-checked. A function that only such checks of other files call is left out by `#if`: a product
+ * build would keep it without a caller. */
 #ifndef POULSBACK_SELFCHECK
 #define POULSBACK_SELFCHECK 1
 #endif

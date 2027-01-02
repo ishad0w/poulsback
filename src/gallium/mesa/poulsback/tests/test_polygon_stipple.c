@@ -237,7 +237,7 @@ static unsigned intrinsics_of(const nir_shader *nir, nir_intrinsic_op op)
 static void backend_of(const nir_shader *nir, unsigned *reads, unsigned *kills, uint32_t *units)
 {
     struct sgx535_fs_nir *ir = calloc(1, sizeof(*ir));
-    CHECK(ir && sgx535_fs_from_nir(SGX_USE_SGX535, nir, ir) == SGX535_FS_OK);
+    CHECK(ir && sgx535_fs_from_nir_reserved(SGX_USE_SGX535, nir, 0, ir) == SGX535_FS_OK);
     *reads = *kills = 0;
     for (uint32_t i = 0; i < ir->count; i++) {
         *reads += ir->ir[i].op == SGX535_FS_TEX;

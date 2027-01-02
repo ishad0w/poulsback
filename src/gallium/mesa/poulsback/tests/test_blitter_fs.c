@@ -2640,7 +2640,7 @@ static void qw_fold(const nir_shader *world, const struct sgx535_fs_fold *fold, 
     nir_shader *n = nir_shader_clone(NULL, world);
     sgx535_fs_nir_fold(n, fold, key, folds);
     nir_validate_shader(n, "quake-world folded");
-    CHECK(sgx535_fs_from_nir(SGX_USE_SGX535, n, ir) == SGX535_FS_OK);
+    CHECK(sgx535_fs_from_nir_reserved(SGX_USE_SGX535, n, 0, ir) == SGX535_FS_OK);
     if (s) {
         const char *why = NULL;
         struct poulsback_fragment *f = poulsback_fragment_create(SGX_USE_SGX535, n, &why);
@@ -2703,7 +2703,7 @@ static void uniform_fold_world(void)
     s.bytes = sizeof(cb);
     memset(cb, 0, sizeof(cb));
     cb[QW_ALPHA] = 1.0f, cb[QW_DENSITY] = 0.25f;
-    CHECK(sgx535_fs_from_nir(SGX_USE_SGX535, world, &ir) == SGX535_FS_OK);
+    CHECK(sgx535_fs_from_nir_reserved(SGX_USE_SGX535, world, 0, &ir) == SGX535_FS_OK);
     const uint32_t folds = sgx535_fs_fold_candidates(ir.ir, ir.count, fold);
     CHECK(folds == 6u && fold[0].dword == QW_ALPHA_TEST && fold[0].kind == 2);
     unsigned seen = 0;
@@ -3084,7 +3084,7 @@ static void colour_slots(void)
                          .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
         b.shader->info.io_lowered = true;
         nir_validate_shader(b.shader, "colour slots");
-        CHECK(sgx535_fs_from_nir((uint8_t)core, b.shader, &ir) == SGX535_FS_OK);
+        CHECK(sgx535_fs_from_nir_reserved((uint8_t)core, b.shader, 0, &ir) == SGX535_FS_OK);
         for (unsigned k = 0; k < 4; ++k)
             CHECK(ir.varying_location[k] == slots[core][k] &&
                   ir.key.varying[k].components == (core == SGX_USE_SGX545 && k < 2 ? 4u : 2u));
@@ -3196,7 +3196,7 @@ static void point_coord_fragments(void)
             for (unsigned core = 0; core < SGX_USE_CORES; ++core) {
                 static struct sgx535_fs_nir ir;
                 static struct sgx535_fs_program program;
-                CHECK(sgx535_fs_from_nir((uint8_t)core, b.shader, &ir) == SGX535_FS_OK);
+                CHECK(sgx535_fs_from_nir_reserved((uint8_t)core, b.shader, 0, &ir) == SGX535_FS_OK);
                 CHECK(sgx535_fs_compile(ir.ir, ir.count, &ir.key, &program) == SGX535_FS_OK);
                 CHECK(program.iteration_count == 1 &&
                       program.iteration[0].texture == (core == SGX_USE_SGX535));
@@ -5597,7 +5597,7 @@ static void gradient_reads(void)
         nir_validate_shader(b.shader, "read with gradients");
         static struct sgx535_fs_nir ir;
         unsigned levels = 0, sizes = 0;
-        CHECK(sgx535_fs_from_nir(SGX_USE_SGX535, b.shader, &ir) == SGX535_FS_OK);
+        CHECK(sgx535_fs_from_nir_reserved(SGX_USE_SGX535, b.shader, 0, &ir) == SGX535_FS_OK);
         for (unsigned i = 0; i < ir.count; i++) {
             if (ir.ir[i].op == SGX535_FS_TEXSIZE) /* a rectangle's divides its coordinates alone */
                 sizes++;
@@ -5712,7 +5712,7 @@ static void gradient_levels(void)
                          .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
         b.shader->info.io_lowered = true;
         nir_validate_shader(b.shader, "levels of gradients");
-        CHECK(sgx535_fs_from_nir(SGX_USE_SGX535, b.shader, &ir) == SGX535_FS_OK);
+        CHECK(sgx535_fs_from_nir_reserved(SGX_USE_SGX535, b.shader, 0, &ir) == SGX535_FS_OK);
         ralloc_free(b.shader);
         /* a compare, whose taps are USE's, reads plain here: its level is the question */
         for (uint32_t i = 0; i < ir.count; i++)
@@ -5904,7 +5904,8 @@ static void one_round_loops(void)
     for (unsigned k = 0; k < ARRAY_SIZE(cases); k++)
         for (unsigned guard = 0; guard < 2; guard++) {
             nir_shader *shader = one_round_shader(&cases[k].form, guard);
-            const enum sgx535_fs_status status = sgx535_fs_from_nir(SGX_USE_SGX535, shader, &ir);
+            const enum sgx535_fs_status status =
+                sgx535_fs_from_nir_reserved(SGX_USE_SGX535, shader, 0, &ir);
             unsigned loops = 0;
             ralloc_free(shader);
             CHECK(status == SGX535_FS_OK);
@@ -6167,7 +6168,8 @@ static void per_pixel_read_fragment(void)
         b.shader->info.io_lowered = true;
         nir_validate_shader(b.shader, "per-pixel read fixture");
         static struct sgx535_fs_nir ir;
-        enum sgx535_fs_status status = sgx535_fs_from_nir(SGX_USE_SGX535, b.shader, &ir);
+        enum sgx535_fs_status status =
+            sgx535_fs_from_nir_reserved(SGX_USE_SGX535, b.shader, 0, &ir);
         CHECK(status == SGX535_FS_OK);
         unsigned loops = 0;
         for (unsigned i = 0; i < ir.count; ++i) {
@@ -6412,7 +6414,7 @@ static void array_select_fragment(void)
         nir_shader *shader = array_fragment(looped, looped ? 11u : 512u);
         static struct sgx535_fs_nir ir;
         static struct sgx535_fs_program program;
-        CHECK(sgx535_fs_from_nir(SGX_USE_SGX535, shader, &ir) == SGX535_FS_OK);
+        CHECK(sgx535_fs_from_nir_reserved(SGX_USE_SGX535, shader, 0, &ir) == SGX535_FS_OK);
         CHECK(sgx535_fs_compile(ir.ir, ir.count, &ir.key, &program) == SGX535_FS_OK);
         CHECK(program.temps <= SGX535_FS_TEMPS);
         CHECK(looped || program.temps < 8u);
@@ -6422,7 +6424,7 @@ static void array_select_fragment(void)
             scratch_use(&ir, 44u, 44u + 8u + 44u, 3u, 44u);
         else
             scratch_use_none(&ir);
-        CHECK(sgx535_fs_from_nir(SGX_USE_SGX545, shader, &ir) == SGX535_FS_OK);
+        CHECK(sgx535_fs_from_nir_reserved(SGX_USE_SGX545, shader, 0, &ir) == SGX535_FS_OK);
         CHECK(sgx535_fs_compile(ir.ir, ir.count, &ir.key, &program) == SGX535_FS_OK);
         CHECK(ir.key.core == SGX_USE_SGX545 && program.core == SGX_USE_SGX545);
         ralloc_free(shader);
@@ -6435,7 +6437,8 @@ static void array_select_fragment(void)
         const unsigned entries = sizes[k];
         nir_shader *shader = array_fragment(FORM_DYNAMIC, entries);
         static struct sgx535_fs_nir ir;
-        const enum sgx535_fs_status status = sgx535_fs_from_nir(SGX_USE_SGX535, shader, &ir);
+        const enum sgx535_fs_status status =
+            sgx535_fs_from_nir_reserved(SGX_USE_SGX535, shader, 0, &ir);
         if (entries == 64u) {
             CHECK(status == SGX535_FS_ERR_UNSUPPORTED && !strcmp(ir.reason, "phis"));
             scratch_use_none(&ir);
@@ -6451,7 +6454,7 @@ static void array_select_fragment(void)
     {
         nir_shader *shader = array_fragment(FORM_BRANCH, 8);
         static struct sgx535_fs_nir ir;
-        CHECK(sgx535_fs_from_nir(SGX_USE_SGX535, shader, &ir) == SGX535_FS_OK);
+        CHECK(sgx535_fs_from_nir_reserved(SGX_USE_SGX535, shader, 0, &ir) == SGX535_FS_OK);
         scratch_use(&ir, 32u, 8u + 4u + 12u, 5u, 4u);
         ralloc_free(shader);
     }
@@ -6460,7 +6463,8 @@ static void array_select_fragment(void)
     for (unsigned entries = 255; entries <= 256; ++entries) {
         nir_shader *shader = array_fragment(FORM_FLOAT, entries);
         static struct sgx535_fs_nir ir;
-        const enum sgx535_fs_status status = sgx535_fs_from_nir(SGX_USE_SGX535, shader, &ir);
+        const enum sgx535_fs_status status =
+            sgx535_fs_from_nir_reserved(SGX_USE_SGX535, shader, 0, &ir);
         if (entries == 256u) {
             CHECK(status != SGX535_FS_OK);
             scratch_use_none(&ir);
@@ -6476,7 +6480,7 @@ static void array_select_fragment(void)
     for (unsigned form = FORM_READ; form <= FORM_TIE; ++form) {
         nir_shader *shader = array_fragment(form, 8u);
         static struct sgx535_fs_nir ir;
-        CHECK(sgx535_fs_from_nir(SGX_USE_SGX535, shader, &ir) == SGX535_FS_OK);
+        CHECK(sgx535_fs_from_nir_reserved(SGX_USE_SGX535, shader, 0, &ir) == SGX535_FS_OK);
         scratch_use_none(&ir);
         ralloc_free(shader);
     }
@@ -6489,7 +6493,7 @@ static void array_select_fragment(void)
         nir_shader *shader = array_fragment(quad_forms[c / 2u], entries);
         static struct sgx535_fs_nir ir;
         static struct sgx535_fs_program program;
-        CHECK(sgx535_fs_from_nir(SGX_USE_SGX535, shader, &ir) == SGX535_FS_OK);
+        CHECK(sgx535_fs_from_nir_reserved(SGX_USE_SGX535, shader, 0, &ir) == SGX535_FS_OK);
         scratch_use(&ir, 4u * entries, 8u + 8u, 3u, 4u);
         for (unsigned sampler = 0; sampler < 3; ++sampler) {
             struct sgx535_fs_key key = ir.key;
@@ -6948,14 +6952,14 @@ static void fragment_constant_spill(void)
              * condition reads are marked, and the program runs in the quad's invalid pixels
              * (no .skipinv on any word but the flow controls), so a task-uniform branch takes
              * the same value in every pixel */
-            CHECK(sgx535_fs_from_nir(SGX_USE_SGX535, shader, &ir) == SGX535_FS_OK);
+            CHECK(sgx535_fs_from_nir_reserved(SGX_USE_SGX535, shader, 0, &ir) == SGX535_FS_OK);
             CHECK(ir.cb_words && fs_fetch_count(&ir));
             CHECK(sgx535_fs_compile(ir.ir, ir.count, &ir.key, &p) == SGX535_FS_OK);
             CHECK(words_run_invalid(&p, false));
             ralloc_free(shader);
             continue;
         }
-        CHECK(sgx535_fs_from_nir(SGX_USE_SGX535, shader, &ir) == SGX535_FS_OK);
+        CHECK(sgx535_fs_from_nir_reserved(SGX_USE_SGX535, shader, 0, &ir) == SGX535_FS_OK);
         CHECK(ir.memory_words == (form == FS_ARRAY ? 20u : 0u));
         if (form == FS_QUAD) {
             /* a quad program runs its invalid pixels, and the fetches its gradient reads too */
@@ -7005,7 +7009,7 @@ static void fragment_constant_unread(void)
     nir_shader *shader;
     glsl_type_singleton_init_or_ref();
     shader = fs_spill_shader(159, FS_UNREAD);
-    CHECK(sgx535_fs_from_nir(SGX_USE_SGX535, shader, &ir) == SGX535_FS_OK);
+    CHECK(sgx535_fs_from_nir_reserved(SGX_USE_SGX535, shader, 0, &ir) == SGX535_FS_OK);
     CHECK(sgx535_fs_compile(ir.ir, ir.count, &ir.key, &p) == SGX535_FS_OK);
     CHECK(p.constant_count == SGX535_FS_MAX_CONSTANTS - 3u && ir.cb_words == 159u);
     for (uint32_t w = 120; w < 123u; ++w)
@@ -7024,7 +7028,7 @@ static void fragment_constant_boundary(void)
     static struct sgx535_fs_program p;
     for (unsigned floats = 118; floats <= 130u; ++floats) {
         nir_shader *shader = fs_spill_shader(floats, FS_PLAIN);
-        CHECK(sgx535_fs_from_nir(SGX_USE_SGX535, shader, &ir) == SGX535_FS_OK);
+        CHECK(sgx535_fs_from_nir_reserved(SGX_USE_SGX535, shader, 0, &ir) == SGX535_FS_OK);
         CHECK(sgx535_fs_compile(ir.ir, ir.count, &ir.key, &p) == SGX535_FS_OK);
         if (floats <= 124u) {
             CHECK(p.constant_count == floats + 1u && !ir.cb_words && !fs_fetch_count(&ir));
@@ -7102,7 +7106,7 @@ static void fragment_constant_copy(void)
             .isp = {.front_ccw = 1, .colormask = 15},
             .cb0 = cb};
         CHECK(f && !why);
-        CHECK(sgx535_fs_from_nir(SGX_USE_SGX535, shader, &ir) == SGX535_FS_OK);
+        CHECK(sgx535_fs_from_nir_reserved(SGX_USE_SGX535, shader, 0, &ir) == SGX535_FS_OK);
         CHECK(sgx535_fs_compile(ir.ir, ir.count, &ir.key, &body) == SGX535_FS_OK);
         CHECK(ir.cb_words == 128u && ir.memory_words == (form == FS_ARRAY ? 20u : 0u));
         CHECK(poulsback_fragment_memory_bytes(f) == (ir.memory_words + 128u) * 4u);
@@ -7346,7 +7350,8 @@ static void fragment_constant_range(void)
         nir_shader *shader = fs_far_shader(at, cases[i].table);
         const char *why = NULL;
         if (at + cases[i].table >= SGX535_FS_UNIFORM_DWORDS) {
-            CHECK(sgx535_fs_from_nir(SGX_USE_SGX535, shader, &ir) == SGX535_FS_ERR_UNSUPPORTED);
+            CHECK(sgx535_fs_from_nir_reserved(SGX_USE_SGX535, shader, 0, &ir) ==
+                  SGX535_FS_ERR_UNSUPPORTED);
             CHECK(!strcmp(ir.reason, "uniform words"));
             ralloc_free(shader);
             continue;
@@ -7360,7 +7365,7 @@ static void fragment_constant_range(void)
             .bytes = at * 4u};
         unsigned extent = 1, masks = 0, found = 0;
         CHECK(f && !why);
-        CHECK(sgx535_fs_from_nir(SGX_USE_SGX535, shader, &ir) == SGX535_FS_OK);
+        CHECK(sgx535_fs_from_nir_reserved(SGX_USE_SGX535, shader, 0, &ir) == SGX535_FS_OK);
         CHECK(sgx535_fs_compile(ir.ir, ir.count, &ir.key, &body) == SGX535_FS_OK);
         CHECK(ir.memory_words == cases[i].table);
         CHECK(fs_fetches(&ir, at) && !fs_has_word(&body, at) && ir.cb_words == at + 1u);
@@ -7450,7 +7455,7 @@ static void fragment_copy_integers(void)
         .cb0 = cb,
         .bytes = sizeof(cb)};
     CHECK(f && !why);
-    CHECK(sgx535_fs_from_nir(SGX_USE_SGX535, b.shader, &ir) == SGX535_FS_OK);
+    CHECK(sgx535_fs_from_nir_reserved(SGX_USE_SGX535, b.shader, 0, &ir) == SGX535_FS_OK);
     CHECK(ir.cb_words == WORDS && !ir.memory_words);
     const struct poulsback_frame_fragment *bound = poulsback_fragment_draw(f, &state, &why);
     CHECK(bound && !why);
@@ -7656,7 +7661,7 @@ static void fragment_uniform_selects(void)
     for (unsigned c = 0; c < ARRAY_SIZE(cases); ++c) {
         const unsigned count = cases[c].form == FI_VLOOP ? 12 : 8;
         nir_shader *shader = fs_index_shader(cases[c].form, count);
-        CHECK(sgx535_fs_from_nir(SGX_USE_SGX535, shader, &ir) == SGX535_FS_OK);
+        CHECK(sgx535_fs_from_nir_reserved(SGX_USE_SGX535, shader, 0, &ir) == SGX535_FS_OK);
         CHECK(sgx535_fs_compile(ir.ir, ir.count, &ir.key, &p) == SGX535_FS_OK);
         CHECK(!ir.memory_words && !fs_fetch_count(&ir));
         CHECK(ir.cb_words == (cases[c].form == FI_VLOOP ? 4u + count : 0u));
@@ -7805,7 +7810,7 @@ static void fragment_uniform_selects_reverse(void)
     static uint32_t cb[SGX535_FS_UNIFORM_DWORDS];
     glsl_type_singleton_init_or_ref();
     nir_shader *shader = fs_index_shader(FI_REVERSE, 8);
-    CHECK(sgx535_fs_from_nir(SGX_USE_SGX535, shader, &ir) == SGX535_FS_OK);
+    CHECK(sgx535_fs_from_nir_reserved(SGX_USE_SGX535, shader, 0, &ir) == SGX535_FS_OK);
     CHECK(sgx535_fs_compile(ir.ir, ir.count, &ir.key, &p) == SGX535_FS_OK);
     CHECK(!ir.cb_words && !ir.memory_words && !fs_fetch_count(&ir));
     for (uint32_t w = 0; w < 9u; ++w)
@@ -7832,7 +7837,7 @@ static void fragment_uniform_selects_stride(void)
     static uint32_t cb[SGX535_FS_UNIFORM_DWORDS];
     glsl_type_singleton_init_or_ref();
     nir_shader *shader = fs_index_shader(FI_STEP3, 9);
-    CHECK(sgx535_fs_from_nir(SGX_USE_SGX535, shader, &ir) == SGX535_FS_OK);
+    CHECK(sgx535_fs_from_nir_reserved(SGX_USE_SGX535, shader, 0, &ir) == SGX535_FS_OK);
     CHECK(sgx535_fs_compile(ir.ir, ir.count, &ir.key, &p) == SGX535_FS_OK);
     for (uint32_t w = 0; w < 10u; ++w)
         CHECK(fs_has_kind(&p, SGX535_FS_CONSTANT_UNIFORM_INT, w) ==
@@ -7898,7 +7903,7 @@ static void fragment_uniform_outside(void)
         nir_validate_shader(b.shader, "outside a uniform");
         for (unsigned k = 0; k < DWORDS; ++k)
             cb[k] = sgx535_sim_bits(1.0f + (float)k);
-        CHECK(sgx535_fs_from_nir(SGX_USE_SGX535, b.shader, &ir) == SGX535_FS_OK);
+        CHECK(sgx535_fs_from_nir_reserved(SGX_USE_SGX535, b.shader, 0, &ir) == SGX535_FS_OK);
         for (unsigned lane = 0; lane < 4; ++lane) {
             const unsigned at = cases[c].components == 4 ? lane : 0;
             const int dword = (int)cases[c].base + cases[c].offset + (int)at;
@@ -7934,7 +7939,7 @@ static void fragment_uniform_outside(void)
     const struct sgx535_fs_fold bound = {.dword = 0, .kind = 1};
     const uint32_t rounds = 5;
     sgx535_fs_nir_fold(shader, &bound, &rounds, 1);
-    CHECK(sgx535_fs_from_nir(SGX_USE_SGX535, shader, &ir) == SGX535_FS_OK);
+    CHECK(sgx535_fs_from_nir_reserved(SGX_USE_SGX535, shader, 0, &ir) == SGX535_FS_OK);
     unsigned reads = 0;
     for (uint32_t k = 0; k < ir.count; ++k) {
         CHECK(ir.ir[k].op != SGX535_FS_LOOP && ir.ir[k].op != SGX535_FS_FETCH);
@@ -7982,7 +7987,7 @@ static void fragment_uniform_fetch(void)
             .isp = {.front_ccw = 1, .colormask = 15},
             .cb0 = cb,
             .bytes = (end - 1u) * 4u};
-        CHECK(sgx535_fs_from_nir(SGX_USE_SGX535, shader, &ir) == SGX535_FS_OK);
+        CHECK(sgx535_fs_from_nir_reserved(SGX_USE_SGX535, shader, 0, &ir) == SGX535_FS_OK);
         CHECK(sgx535_fs_compile(ir.ir, ir.count, &ir.key, &p) == SGX535_FS_OK);
         CHECK(f && !why && ir.cb_words == end && !ir.memory_words);
         CHECK(fs_fetch_count(&ir) == 0 && fs_fetch_depth(&ir) == (form == FI_IF));
@@ -8031,7 +8036,7 @@ static void fragment_uniform_fetch_loop(void)
     shader = fs_index_shader(FI_LOOP, 520);
     f = poulsback_fragment_create(SGX_USE_SGX535, shader, &why);
     CHECK(f && !why);
-    CHECK(sgx535_fs_from_nir(SGX_USE_SGX535, shader, &ir) == SGX535_FS_OK);
+    CHECK(sgx535_fs_from_nir_reserved(SGX_USE_SGX535, shader, 0, &ir) == SGX535_FS_OK);
     CHECK(ir.cb_words == 4u + 4u * 520u && !fs_fetch_count(&ir));
     for (uint32_t k = 0; k < ir.count; ++k) {
         depth += ir.ir[k].op == SGX535_FS_LOOP;
@@ -8085,7 +8090,8 @@ static void fragment_uniform_refusals(void)
     glsl_type_singleton_init_or_ref();
     for (unsigned c = 0; c < ARRAY_SIZE(cases); ++c) {
         nir_shader *shader = fs_index_shader(cases[c].form, cases[c].count);
-        CHECK(sgx535_fs_from_nir(SGX_USE_SGX535, shader, &ir) == SGX535_FS_ERR_UNSUPPORTED);
+        CHECK(sgx535_fs_from_nir_reserved(SGX_USE_SGX535, shader, 0, &ir) ==
+              SGX535_FS_ERR_UNSUPPORTED);
         CHECK(!strcmp(ir.reason, cases[c].reason));
         ralloc_free(shader);
     }
@@ -8129,7 +8135,7 @@ static void fragment_uniform_fetch_invalid(void)
     for (unsigned c = 0; c < ARRAY_SIZE(cases); ++c) {
         nir_shader *shader = fs_index_shader(cases[c].form, cases[c].count);
         bool marked = false;
-        CHECK(sgx535_fs_from_nir(SGX_USE_SGX535, shader, &ir) == SGX535_FS_OK);
+        CHECK(sgx535_fs_from_nir_reserved(SGX_USE_SGX535, shader, 0, &ir) == SGX535_FS_OK);
         for (uint32_t k = 0; k < ir.count; ++k)
             marked |= ir.ir[k].op == SGX535_FS_FETCH && ir.ir[k].imm;
         CHECK(ir.cb_words && marked == (cases[c].form == FI_BRANCH));
@@ -8327,7 +8333,7 @@ static void fragment_constant_array(void)
     for (unsigned c = 0; c < ARRAY_SIZE(cases); ++c) {
         nir_shader *shader = fs_constant_array(cases[c].form);
         unsigned fetches = 0, marked = 0;
-        CHECK(sgx535_fs_from_nir(SGX_USE_SGX535, shader, &ir) == SGX535_FS_OK);
+        CHECK(sgx535_fs_from_nir_reserved(SGX_USE_SGX535, shader, 0, &ir) == SGX535_FS_OK);
         for (uint32_t k = 0; k < ir.count; ++k)
             if (ir.ir[k].op == SGX535_FS_FETCH)
                 fetches++, marked += ir.ir[k].imm != 0;
@@ -8377,7 +8383,7 @@ static void fragment_fold_index(void)
         const bool table = cases[c].table;
         nir_shader *shader =
             table ? fs_constant_array(cases[c].form) : fs_index_shader(cases[c].form, 8);
-        CHECK(sgx535_fs_from_nir(SGX_USE_SGX535, shader, &ir) == SGX535_FS_OK &&
+        CHECK(sgx535_fs_from_nir_reserved(SGX_USE_SGX535, shader, 0, &ir) == SGX535_FS_OK &&
               fs_index_fetches(&ir));
         for (uint32_t k = 0; k < ir.count; ++k)
             CHECK(ir.ir[k].op != SGX535_FS_LOOP);
@@ -8386,7 +8392,7 @@ static void fragment_fold_index(void)
             bool found = false;
             CHECK(fold[0].dword == 0 && fold[0].kind == 1);
             sgx535_fs_nir_fold(shader, fold, &value, 1);
-            CHECK(sgx535_fs_from_nir(SGX_USE_SGX535, shader, &ir) == SGX535_FS_OK);
+            CHECK(sgx535_fs_from_nir_reserved(SGX_USE_SGX535, shader, 0, &ir) == SGX535_FS_OK);
             CHECK(fs_index_fetches(&ir) == cases[c].left &&
                   (!ir.cb_words || cases[c].form == CA_NEST_UNIFORM));
             for (uint32_t k = 0; k < ir.count; ++k)
@@ -13163,7 +13169,7 @@ static void link_refusal(void)
         CHECK(ir && program);
         if (ir && program) {
             /* the premise: its own key compiles it, by the spill alone */
-            CHECK(sgx535_fs_from_nir(SGX_USE_SGX535, shader, ir) == SGX535_FS_OK);
+            CHECK(sgx535_fs_from_nir_reserved(SGX_USE_SGX535, shader, 0, ir) == SGX535_FS_OK);
             CHECK(sgx535_fs_compile(ir->ir, ir->count, &ir->key, program) == SGX535_FS_OK);
             bool local = false;
             for (uint32_t k = 1; k < program->constant_count; k++)

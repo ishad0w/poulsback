@@ -4,7 +4,7 @@
 /* The fragment backend against NIR: one GLSL pair is
  * compiled by Mesa's standalone frontend and lowered as st/mesa lowers I/O
  * (dword uniforms, I/O intrinsics, sampler indices). Then
- *  - the adapter and backend compile it (sgx535_fs_from_nir, sgx535_fs_compile);
+ *  - the adapter and backend compile it (sgx535_fs_from_nir_reserved, sgx535_fs_compile);
  *  - a NIR interpreter (Mesa's own constant evaluator, four lanes of a quad,
  *    control flow by lane masks on an out-of-SSA clone) and the USSE model
  *    (tests/unit/sgx535_use_sim.c) run the original NIR and our words on
@@ -1117,7 +1117,7 @@ static void compile_pair(const char *directory, unsigned glsl_version, const cha
     if (!nir)
         std::fprintf(stderr, "%s: %s\n", fragment, why.c_str());
     assert(nir);
-    enum sgx535_fs_status status = sgx535_fs_from_nir(SGX_USE_SGX535, nir, &ir);
+    enum sgx535_fs_status status = sgx535_fs_from_nir_reserved(SGX_USE_SGX535, nir, 0, &ir);
     if (status != SGX535_FS_OK)
         std::fprintf(stderr, "%s: the backend refused: %s\n", fragment, ir.reason);
     assert(status == SGX535_FS_OK);
@@ -2809,7 +2809,7 @@ static void check_spill_plan()
         if (vertex_case)
             vs_status = sgx535_nir_vertex_ir(SGX_USE_SGX535, vertex_stage, &vp);
         else
-            fs_status = sgx535_fs_from_nir(SGX_USE_SGX535, nir, &ir);
+            fs_status = sgx535_fs_from_nir_reserved(SGX_USE_SGX535, nir, 0, &ir);
     };
     auto chain = [](const char *v, unsigned n) {
         std::string body;
